@@ -8,9 +8,9 @@
 // provides the browser implementation.
 
 import {
-  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type SendState, type ViewUpdate, type WorkerEvent,
+  type ErrorCode, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
@@ -193,6 +193,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refreshAllowed = false;
   // Group messages with a retryGroupSend forwarded and not answered yet (retryDone).
   const retrying = new Set<string>();
+  // Text sends forwarded with a token and not answered yet: token -> conversation (at most
+  // LIMITS.pendingTexts). Only these answers reach the renderer, once each; forgotten with the
+  // renderer (retire) and the session.
+  const textTokens = new Map<string, string>();
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
@@ -281,6 +285,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     known.clear();
     groups.clear();
     retrying.clear();
+    textTokens.clear();
     openConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
@@ -724,6 +729,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    */
   function retire(): void {
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
+    textTokens.clear(); // a later answer is for a renderer that is gone
     const old = renderer;
     renderer = null;
     if (!old) return;
@@ -917,22 +923,39 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       }
       case "sendText": {
-        if (screen !== "chats" || a.convId !== openConv) return;
-        if (groups.has(a.convId) && groups.get(a.convId) !== "ok") return;
+        if (screen !== "chats") return;
+        const token = a.token;
+        // A token already in flight is never forwarded (or answered) twice.
+        if (token !== undefined && textTokens.has(token)) return;
+        // Not sent: with a token its own answer (the pending bubble says it), else an error
+        // as before. Only for a chat the renderer was given.
+        const refuse = (code: ErrorCode, message: string, noToken: boolean): void => {
+          if (token === undefined) {
+            if (noToken) renderer?.post({ t: "error", where: "send", code, message });
+          } else if (known.has(a.convId)) renderer?.post({ t: "textSendFailed", convId: a.convId, token, code, message });
+        };
+        if (a.convId !== openConv) { refuse("failed", "send failed", false); return; }
+        const state = groups.get(a.convId);
+        if (state !== undefined && state !== "ok") {
+          if (isSendRefusal(state)) refuse(state, "", false);
+          else refuse("failed", "send failed", false);
+          return;
+        }
         // The quote and the mentions name only what this chat showed / was given (the core
         // resolves them once more); refused as the core would refuse them.
         const bad = !replyOk(a.convId, a.replyTo) ? "bad reply target" : !mentionsOk(a.convId, a.mentions) ? "bad mention" : null;
-        if (bad !== null) {
-          renderer?.post({ t: "error", where: "send", code: "failed", message: bad });
-          return;
-        }
-        if (!takeSendToken()) {
-          renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
+        if (bad !== null) { refuse("failed", bad, true); return; }
+        if ((token !== undefined && textTokens.size >= LIMITS.pendingTexts) || !takeSendToken()) {
+          refuse("failed", "sending too fast, message dropped", true);
           return;
         }
         const cmd: ShellCommand = { t: "sendText", convId: a.convId, text: a.text };
         if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
         if (a.mentions !== undefined) cmd.mentions = a.mentions;
+        if (token !== undefined) {
+          cmd.token = token;
+          textTokens.set(token, a.convId);
+        }
         toWorker(cmd);
         return;
       }
@@ -1299,6 +1322,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "retryDone":
         retrying.delete(e.messageId);
         renderer?.post(e);
+        return;
+      case "textSendDone":
+      case "textSendFailed":
+        // Only the answer for a token this renderer's send carried, for its chat, once.
+        if (textTokens.get(e.token) !== e.convId) return;
+        textTokens.delete(e.token);
+        if (screen === "chats") renderer?.post(e);
         return;
       case "attachmentSendDone":
       case "attachmentSendFailed":

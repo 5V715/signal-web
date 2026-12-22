@@ -277,6 +277,9 @@ export type NotKept = "full" | "noCopy";
 /**
  * A text to send: `replyTo` a message id of this chat from its view (the quote); `mentions`
  * 1..LIMITS.mentions placeholders of `text` (see MentionOut). Both absent when unused.
+ * `token`: the renderer's pending bubble (TextToken), echoed in exactly one textSendDone or
+ * textSendFailed; never passed to the core, stored, sent or logged. Absent: no answer, the
+ * failure comes as an "error" (where "send") as before.
  */
 export interface SendText {
   t: "sendText";
@@ -284,6 +287,7 @@ export interface SendText {
   text: string;
   replyTo?: string;
   mentions?: MentionOut[];
+  token?: string;
 }
 
 /**
@@ -614,6 +618,16 @@ export type ViewUpdate =
   /** The media load finished: attachments kept and those that could not be loaded. */
   | { t: "mediaLoadDone"; kept: number; failed: number }
   | { t: "mediaLoadState"; state: MediaLoadState }
+  /**
+   * The text send with `token` (SendText) went out: its stored message came as "messages"
+   * first. Ids of the renderer's own choosing only (no core id).
+   */
+  | { t: "textSendDone"; convId: string; token: string }
+  /**
+   * The text send with `token` was not sent: refused (a C3 code, `message` "") or failed with
+   * a fixed text, as an "error" where "send" would carry them (it comes in place of one).
+   */
+  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string }
   /** A retryGroupSend finished (its result came as "messages" or "error" first). */
   | { t: "retryDone"; convId: string; messageId: string }
   /**
@@ -686,7 +700,7 @@ type Forwarded = Extract<ViewUpdate, {
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
     "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
-    "actionDone" | "actionFailed" | "members";
+    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed";
 }>;
 
 export type WorkerEvent =
@@ -820,6 +834,8 @@ export const LIMITS = Object.freeze({
   editStarts: 250,
   /** Members of one "members" answer (core `MAX_LIST_ENTRIES`: a group's member bound). */
   members: 1001,
+  /** Text sends with a token in flight (renderer and shell): a renderer cannot grow either's memory. */
+  pendingTexts: 32,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -1133,6 +1149,19 @@ export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
 const HANDLE = /^[0-9a-f]{32}$/;
 
 /**
+ * A pending text's token (SendText `token`): exactly 32 lowercase hex characters, the renderer's
+ * own random choice (128 bits); opaque to the shell and the worker, which only echo it.
+ */
+export const TEXT_TOKEN = /^[0-9a-f]{32}$/;
+
+/** Own `token` of `o`: undefined when absent, null when not a TEXT_TOKEN. */
+function tokenOf(o: Rec): string | null | undefined {
+  if (!Reflect.ownKeys(o).includes("token")) return undefined;
+  const v = own(o, "token");
+  return typeof v === "string" && TEXT_TOKEN.test(v) ? v : null;
+}
+
+/**
  * Own `mentions` of `o` for `text` (see MentionOut): undefined when absent; null when invalid
  * (not 1..LIMITS.mentions entries of exactly start, length 1 and a handle, a start that is not
  * a U+FFFC of `text`, a start used twice, or no text); else fresh entries.
@@ -1212,15 +1241,17 @@ function replyOf(o: Rec): string | null | undefined {
 
 /** The sendText action or command, strictly (see SendText). */
 function parseSendText(o: Rec): SendText | null {
-  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions"])) return null;
+  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions", "token"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const text = str(o, "text", LIMITS.sendText);
   const replyTo = replyOf(o);
   const mentions = mentionsOf(o, text);
-  if (convId === null || text === null || replyTo === null || mentions === null) return null;
+  const token = tokenOf(o);
+  if (convId === null || text === null || replyTo === null || mentions === null || token === null) return null;
   const out: SendText = { t: "sendText", convId, text };
   if (replyTo !== undefined) out.replyTo = replyTo;
   if (mentions !== undefined) out.mentions = mentions;
+  if (token !== undefined) out.token = token;
   return out;
 }
 
@@ -1889,6 +1920,23 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       if (!exactKeys(o, ["state"])) return null;
       const state = oneOf(o, "state", MEDIA_LOAD_STATES);
       return state ? { t, state } : null;
+    }
+    case "textSendDone": {
+      if (!exactKeys(o, ["convId", "token"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const token = tokenOf(o);
+      return convId && token ? { t, convId, token } : null;
+    }
+    case "textSendFailed": {
+      // The rules of an "error" where "send": a C3 refusal code with no text, else "failed".
+      if (!exactKeys(o, ["convId", "token", "code", "message"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const token = tokenOf(o);
+      const code = oneOf(o, "code", CODES);
+      const message = str(o, "message", LIMITS.message, 0);
+      if (!convId || !token || !code || message === null) return null;
+      if (isSendRefusal(code) ? message !== "" : message === "") return null;
+      return { t, convId, token, code, message };
     }
     case "retryDone": {
       const r = retryRef(o);

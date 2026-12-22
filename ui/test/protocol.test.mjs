@@ -1779,3 +1779,37 @@ test("locking_is_worker_to_shell_only", () => {
   assert.equal(parseWorkerEvent({ t: "locking", why: "x" }), null);
   assert.equal(parseViewUpdate({ t: "locking" }), null, "never reaches the renderer");
 });
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TOKEN = "0123456789abcdef0123456789abcdef";
+
+test("send_text_token_is_opaque_bounded_and_strict_at_both_hops", () => {
+  const a = { t: "sendText", convId: "c", text: "x", token: TOKEN };
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse(a), a);
+    assert.deepEqual(parse({ ...a, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: TOKEN }], text: "\uFFFC" }),
+      { ...a, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: TOKEN }], text: "\uFFFC" });
+    // Without a token as before.
+    assert.deepEqual(parse({ t: "sendText", convId: "c", text: "x" }), { t: "sendText", convId: "c", text: "x" });
+    for (const bad of ["", TOKEN.toUpperCase(), TOKEN.slice(1), TOKEN + "0", "g".repeat(32), 1, null, true, [TOKEN]]) {
+      assert.equal(parse({ ...a, token: bad }), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("text_send_answers_are_strict_and_reach_the_renderer", () => {
+  const done = { t: "textSendDone", convId: "aci:1", token: TOKEN };
+  const failed = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "send failed" };
+  const refused = { ...failed, code: "not-member", message: "" };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(done), done);
+    assert.deepEqual(parse(failed), failed);
+    assert.deepEqual(parse(refused), refused);
+    for (const bad of [{ ...done, x: 1 }, { ...done, token: "x" }, { ...done, token: TOKEN.toUpperCase() }, { ...done, convId: "" },
+      { t: "textSendDone", convId: "aci:1" }, { ...done, messageId: "a.1" },
+      { ...failed, code: "nope" }, { ...failed, message: 1 }, { ...failed, token: undefined }, { ...refused, message: "x" },
+      { ...failed, message: "x".repeat(LIMITS.message + 1) }, { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed" }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});

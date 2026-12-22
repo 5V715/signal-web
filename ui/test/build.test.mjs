@@ -204,14 +204,16 @@ test("renderer_creates_no_forms", async () => {
     ta.value = "hello";
     r.document.querySelector(".composer button.send").dispatchEvent(new r.window.Event("click"));
     await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "hello" });
+    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "hello", token: r.actions.at(-1).token });
+    assert.match(r.actions.at(-1).token, /^[0-9a-f]{32}$/);
     assert.equal(ta.value, "");
     ta.value = "again";
     const enter = new r.window.Event("keydown");
     enter.key = "Enter";
     ta.dispatchEvent(enter);
     await tick();
-    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "again" });
+    assert.deepEqual(r.actions.at(-1), { t: "sendText", convId: "c1", text: "again", token: r.actions.at(-1).token });
+    assert.match(r.actions.at(-1).token, /^[0-9a-f]{32}$/);
   } finally {
     r.close();
   }

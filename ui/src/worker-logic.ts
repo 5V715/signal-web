@@ -8,7 +8,7 @@ import {
   parseCoreHistoryStatus, parseCoreReactionNotify, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
-  type WorkerEvent,
+  type ErrorCode, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -916,6 +916,41 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     post({ t: "attachmentError", msgId, index, code });
   }
 
+  /** The text sends' queue: each waits for the one before it (settled either way). */
+  let textSends: Promise<void> = Promise.resolve();
+
+  /**
+   * Send one text. With a token, exactly one textSendDone (after its message) or
+   * textSendFailed (in place of the error) answers it; the token goes nowhere else.
+   */
+  async function sendText(cmd: Extract<ShellCommand, { t: "sendText" }>, c: CoreClient | null, gen: number): Promise<void> {
+    const token = cmd.token;
+    const failed = (code: ErrorCode, message: string): void => {
+      if (token !== undefined) post({ t: "textSendFailed", convId: cmd.convId, token, code, message });
+    };
+    // The session it came in ended while it waited: never sent in another one.
+    if (gen !== generation) return;
+    if (!c) { failed("failed", "locked"); return; }
+    try {
+      const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
+        { message?: unknown; persistError?: unknown } | null;
+      if (gen !== generation) return;
+      const m = out ? toMessage(out.message) : null;
+      if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+      if (out && typeof out.persistError === "string" && out.persistError) {
+        fail("send", NOT_SAVED_LOCALLY);
+      }
+      // Sent (the core resolved): its message came above or through the core's event.
+      if (token !== undefined) post({ t: "textSendDone", convId: cmd.convId, token });
+    } catch (e) {
+      if (gen !== generation) return;
+      if (token === undefined) { failSend(e); return; }
+      const m = e instanceof Error ? e.message : undefined;
+      if (m !== undefined && isSendRefusal(m)) failed(m, "");
+      else failed("failed", sendFailureText(e));
+    }
+  }
+
   async function handle(cmd: ShellCommand): Promise<void> {
     switch (cmd.t) {
       case "pair": {
@@ -1067,21 +1102,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return;
       }
       case "sendText": {
+        // One at a time, in the order they came: the core stores them in the order typed.
+        // The session is the one it came in (a lock meanwhile drops it).
         const c = client;
-        if (!c) return;
         const gen = generation;
-        try {
-          const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
-            { message?: unknown; persistError?: unknown } | null;
-          if (gen !== generation || !out) return;
-          const m = toMessage(out.message);
-          if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
-          if (typeof out.persistError === "string" && out.persistError) {
-            fail("send", NOT_SAVED_LOCALLY);
-          }
-        } catch (e) {
-          if (gen === generation) failSend(e);
-        }
+        const run = textSends.then(() => sendText(cmd, c, gen));
+        textSends = run.catch(() => {});
+        await run;
         return;
       }
       case "retryGroupSend": {

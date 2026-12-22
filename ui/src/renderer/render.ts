@@ -12,7 +12,7 @@ import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
-  ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
+  ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft } from "./compose.js";
@@ -169,7 +169,10 @@ export interface FailedSendView {
   error: string;
   /** Remove was pressed and its answer is pending: Remove is disabled. */
   removing: boolean;
-  /** "Photo" or the file name: context for the buttons' accessible names (data, not markup). */
+  /**
+   * "Photo" or the file name: context for the buttons' accessible names (data, not markup);
+   * "" for none (a pending text: the buttons are named by their own text).
+   */
   label: string;
   retry(): void;
   remove(): void;
@@ -188,7 +191,7 @@ function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
   const actions = el("div", "send-actions", "", doc);
   if (v.mode !== "again") {
     const retry = button("Retry", "secondary small", () => { if (!retry.disabled) v.retry(); }, doc);
-    retry.setAttribute("aria-label", `Retry sending ${v.label}`);
+    if (v.label !== "") retry.setAttribute("aria-label", `Retry sending ${v.label}`);
     retry.disabled = v.mode === "waiting";
     if (retry.disabled) retry.setAttribute("aria-busy", "true");
     actions.appendChild(retry);
@@ -200,13 +203,57 @@ function renderFailedSend(v: FailedSendView, doc: Document): HTMLDivElement {
       remove.disabled = true; // a second click before the re-render posts nothing
       v.remove();
     }, doc);
-    remove.setAttribute("aria-label", `Remove failed message ${v.label}`);
+    if (v.label !== "") remove.setAttribute("aria-label", `Remove failed message ${v.label}`);
     remove.disabled = v.removing;
     if (v.removing) remove.setAttribute("aria-busy", "true");
     actions.appendChild(remove);
   }
   box.appendChild(actions);
   return box;
+}
+
+/**
+ * A text the renderer sent that the core has not answered: only what was typed (the text,
+ * its mentions as ranges with the members' names, the quote of the reply as the reply bar
+ * showed it) and the time it was sent. No core id.
+ */
+export interface PendingTextView {
+  text: string;
+  ts: number;
+  ranges?: RangeView[] | undefined;
+  quote?: QuoteView | undefined;
+  /** null while sending; else the failure's fixed text ("Not sent" with Retry and Remove). */
+  error: string | null;
+  retry(): void;
+  remove(): void;
+}
+
+/**
+ * The bubble of a pending text, built like the stored message will be (renderMessage), with
+ * "Sending" in the status's place after the time; failed, the "Not sent" controls instead.
+ * `jump`: the quote's jump to its target (as the stored message's).
+ */
+export function renderPendingText(
+  v: PendingTextView, onOpenLink: (url: string) => void, doc: Document = document, jump?: (q: QuoteView) => void,
+): HTMLDivElement {
+  const m: Message = {
+    id: "", convId: "", sender: "", ts: v.ts, body: v.text, outgoing: true,
+    status: v.error === null ? "sent" : "failed", attachments: [],
+  };
+  if (v.ranges && v.ranges.length > 0) m.ranges = v.ranges;
+  if (v.quote) m.quote = v.quote;
+  const rich: RichHandlers = { revealed: new Set(), reveal: () => {}, jump: jump ?? (() => {}) };
+  const wrap = renderMessage(m, onOpenLink, doc, undefined, undefined, undefined, undefined, jump ? rich : undefined);
+  wrap.classList.add("pending");
+  const bubble = wrap.querySelector<HTMLElement>(".bubble");
+  const meta = wrap.querySelector<HTMLElement>(".meta");
+  if (meta) meta.textContent = v.error === null ? `${formatTime(v.ts)} · ${PENDING_TEXT.sending}` : formatTime(v.ts);
+  if (bubble && v.error !== null) {
+    bubble.appendChild(renderFailedSend({
+      mode: "retry", error: v.error, removing: false, label: "", retry: v.retry, remove: v.remove,
+    }, doc));
+  }
+  return wrap;
 }
 
 /** The sending bubble of the running attachment send, as the open chat shows it. */

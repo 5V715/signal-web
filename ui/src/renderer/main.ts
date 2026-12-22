@@ -9,7 +9,7 @@
 // type="button" with click handlers; Enter is handled by keydown.
 
 import {
-  HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
+  HISTORY_DAYS_DEFAULT, LIMITS, MAX_PICTURE_IDS, parseViewUpdate, type ErrorCode, type MentionOut,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate,
@@ -20,7 +20,7 @@ import {
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
-  renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
+  renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   type ActionEntry, type ConfirmView, type MessageActionsView,
@@ -337,9 +337,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (ui.composerText) ui.composerText.value = "";
     queue.clearAll();
     drafts.clearAll();
-    // Send outcomes of the session go with it.
+    // Send outcomes of the session go with it, and the text sends still unanswered (their
+    // texts went with forgetCompose).
     st.laterNotes.clear();
     st.openNotes = [];
+    textRoutes.clear();
   }
   // ---- profile and group pictures ---------------------------------------------
   // Blob URLs by conversation, for the ids of the latest "pictures" request only (the shell
@@ -1622,15 +1624,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
       const { text, mentions: ms } = mentions.build(ta.value);
       if (!text.trim()) return;
-      const a: SendText = { t: "sendText", convId, text };
-      const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
-      if (quoted !== null) a.replyTo = quoted;
-      if (ms.length > 0) a.mentions = ms;
+      // Too many unanswered: nothing is sent, the text stays.
+      if (!canSendText()) return;
+      // The pending bubble shows what the stored message will: the reply's quote as the bar
+      // showed it, and each mention as "@" + the member's name.
+      const p: PendingText = { token: "", convId, text, ts: Date.now(), error: null };
+      const target = replyTo !== null ? st.msgs.get(replyTo) : undefined;
+      if (replyTo !== null && target && target.deleted !== true) {
+        p.replyTo = replyTo;
+        p.quote = { ...replyQuoteOf(target, authorOf(target)), targetId: replyTo };
+      }
+      if (ms.length > 0) {
+        p.mentions = ms;
+        p.ranges = ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
+          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember }));
+      }
       ta.value = "";
       mentions.reset("");
       closePicker();
       if (replyTo !== null) stopReply();
-      send(a);
+      pendingTexts.push(p);
+      postPending(p);
+      refreshMessages(true);
     };
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
@@ -1885,6 +1900,89 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** The open chat's sending bubble (null when not shown). */
   let sendingEl: HTMLElement | null = null;
 
+  /**
+   * A text of the open chat sent and not answered (`error` null: "Sending"), or not sent
+   * (`error`: "Not sent" with Retry and Remove). Only what was typed; dropped (never kept for
+   * another chat) on a chat switch, lock, wipe and every screen change.
+   */
+  interface PendingText {
+    token: string;
+    convId: string;
+    text: string;
+    replyTo?: string;
+    mentions?: MentionOut[];
+    ts: number;
+    ranges?: RangeView[];
+    quote?: QuoteView;
+    error: string | null;
+  }
+  /** The open chat's pending texts, in the order sent. */
+  let pendingTexts: PendingText[] = [];
+  /**
+   * Text sends posted and not answered: token -> chat (no text), at most LIMITS.pendingTexts.
+   * A failure whose bubble went (another chat was opened) still says so in its chat.
+   */
+  const textRoutes = new Map<string, string>();
+
+  /** 128 random bits as 32 lowercase hex characters (protocol TEXT_TOKEN); never shown. */
+  function newToken(): string {
+    const b = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  /** Room for one more text send in flight (else the text stays in the composer). */
+  function canSendText(): boolean {
+    return textRoutes.size < LIMITS.pendingTexts && pendingTexts.length < LIMITS.pendingTexts;
+  }
+
+  /** Post `p` under a fresh token; "Sending" until its answer. */
+  function postPending(p: PendingText): void {
+    p.token = newToken();
+    p.error = null;
+    const a: SendText = { t: "sendText", convId: p.convId, text: p.text, token: p.token };
+    if (p.replyTo !== undefined) a.replyTo = p.replyTo;
+    if (p.mentions !== undefined) a.mentions = p.mentions;
+    if (send(a)) textRoutes.set(p.token, p.convId);
+    else p.error = "send failed"; // no shell: nothing will answer
+  }
+
+  /** A text send was answered: its pending bubble goes (done) or says "Not sent" (failed). */
+  function textAnswered(convId: string, token: string, failed: { code: ErrorCode; message: string } | null): void {
+    if (textRoutes.get(token) !== convId) return;
+    textRoutes.delete(token);
+    const i = pendingTexts.findIndex((p) => p.token === token);
+    const text = failed === null ? null : isSendRefusal(failed.code) ? SEND_STATE_TEXT[failed.code] : failed.message;
+    if (i < 0) {
+      // Its bubble went with a chat switch: the chat still says it was not sent (no text).
+      if (text !== null) sendNote(convId, "Message not sent: " + text);
+      return;
+    }
+    const p = pendingTexts[i];
+    if (!p) return;
+    if (text === null) pendingTexts.splice(i, 1);
+    else p.error = text;
+    if (convId === st.current) refreshMessages(false);
+  }
+
+  /** The bubble of pending text `p` of the open chat. */
+  function pendingBubble(p: PendingText): HTMLElement {
+    return renderPendingText({
+      text: p.text, ts: p.ts, ranges: p.ranges, quote: p.quote, error: p.error,
+      retry: () => {
+        if (st.current !== p.convId || p.error === null || !pendingTexts.includes(p) ||
+          sendStateOf(st.convs.get(p.convId)) !== "ok" || textRoutes.size >= LIMITS.pendingTexts) return;
+        postPending(p);
+        refreshMessages(false);
+      },
+      remove: () => {
+        if (st.current !== p.convId || p.error === null) return;
+        pendingTexts = pendingTexts.filter((x) => x !== p);
+        refreshMessages(false);
+      },
+    }, openLink, doc, jumpTo);
+  }
+
   function sendingView(convId: string): SendingView | null {
     const run = queue.running(convId);
     return run && { label: run.label, size: run.size, sent: run.sent, total: run.total, waiting: queue.waiting(convId) };
@@ -1980,6 +2078,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // The open chat's message nodes by id (the jump target lookup; ids never reach the DOM).
   const msgEls = new Map<string, HTMLElement>();
+  // The open chat's pending text bubbles by token (focus kept across a re-render; never in the DOM).
+  const pendingEls = new Map<string, HTMLElement>();
   let flashTimer: number | null = null;
   let toastTimer: number | null = null;
 
@@ -2365,6 +2465,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let picker: { items: MemberView[]; active: number; at: number; end: number; query: string } | null = null;
 
   function forgetCompose(): void {
+    // The open chat's pending texts (what was typed) go; their answers still route (textRoutes).
+    pendingTexts = [];
     replyTo = null;
     editing = null;
     editPending = false;
@@ -2615,23 +2717,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   }
 
-  /** The focused control inside a message of the list, as (message id, class, index), or null. */
-  function focusedControl(): { id: string; cls: string; i: number } | null {
+  /**
+   * The focused control inside a message of the list, as (message id, class, index), or null;
+   * `pending`: the id is a pending text's token (its bubble in pendingEls).
+   */
+  function focusedControl(): { id: string; cls: string; i: number; pending: boolean } | null {
     const a = doc.activeElement as HTMLElement | null | undefined;
     if (!a || !msgSection || !msgSection.contains(a) || a === msgSection) return null;
-    for (const [id, node] of msgEls) {
-      if (!node.contains(a)) continue;
-      const cls = (a.getAttribute("class") ?? "").split(" ")[0] ?? "";
-      if (cls === "") return { id, cls: "", i: -1 };
-      const i = [...node.querySelectorAll<HTMLElement>("." + cls)].indexOf(a);
-      return { id, cls, i };
+    for (const [els, pending] of [[msgEls, false], [pendingEls, true]] as const) {
+      for (const [id, node] of els) {
+        if (!node.contains(a)) continue;
+        const cls = (a.getAttribute("class") ?? "").split(" ")[0] ?? "";
+        if (cls === "") return { id, cls: "", i: -1, pending };
+        const i = [...node.querySelectorAll<HTMLElement>("." + cls)].indexOf(a);
+        return { id, cls, i, pending };
+      }
     }
     return null;
   }
 
   /** Focus the same control of the same message in the rebuilt list, else the list itself. */
-  function restoreFocus(was: { id: string; cls: string; i: number }): void {
-    const node = msgEls.get(was.id);
+  function restoreFocus(was: { id: string; cls: string; i: number; pending: boolean }): void {
+    const node = (was.pending ? pendingEls : msgEls).get(was.id);
     const again = node && was.cls !== "" ? node.querySelectorAll<HTMLElement>("." + was.cls)[was.i] : undefined;
     if (again) { again.focus?.(); return; }
     if (!msgSection) return;
@@ -2658,6 +2765,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const was = focusedControl();
     tileEls.clear();
     msgEls.clear();
+    pendingEls.clear();
     for (const id of st.revealed.keys()) if (!st.msgs.has(id)) st.revealed.delete(id);
     sendingEl = null;
     const run = queue.running(convId);
@@ -2684,6 +2792,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (run !== null && sendingEl === null) nodes.push(sendingBubble(convId));
     else if (run === null && queue.waiting(convId) > 0) {
       nodes.push(renderWaiting(queue.waiting(convId), () => cancelWaiting(convId), doc));
+    }
+    // The texts sent and not answered, in the order sent, after everything stored.
+    for (const p of pendingTexts) {
+      if (p.convId !== convId) continue;
+      const node = pendingBubble(p);
+      pendingEls.set(p.token, node);
+      nodes.push(node);
     }
     // Outcomes that happened while this chat was closed (the list is a polite live region).
     for (const text of st.openNotes) nodes.push(el("div", "note err", text, doc));
@@ -2717,6 +2832,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.removing.clear();
     st.laterNotes.clear();
     st.openNotes = [];
+    textRoutes.clear();
+    pendingTexts = [];
     st.revealed.clear();
     st.flash = null;
     st.ndOpen.clear();
@@ -2755,6 +2872,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       drafts.clearAll();
       st.laterNotes.clear();
       st.openNotes = [];
+      textRoutes.clear();
     }
     sendingEl = null;
     forgetPictures();
@@ -3109,6 +3227,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       }
       case "retryDone":
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
+        return;
+      case "textSendDone":
+        textAnswered(u.convId, u.token, null);
+        return;
+      case "textSendFailed":
+        textAnswered(u.convId, u.token, { code: u.code, message: u.message });
         return;
       case "actionDone":
         // The local effect (the reaction, the edit, the wipe) comes as "messages"; a sent edit

@@ -32,6 +32,13 @@ export const NOT_KEPT_TEXT: Readonly<Record<NotKept, string>> = Object.freeze({
   noCopy: "Not kept on this device. Available for about 45 days.",
 });
 
+/**
+ * A text just sent that the core has not answered yet: Desktop's outgoing status
+ * `icu:AxoOutgoingStatus.Sending` "Sending" (_locales/en/messages.json L66-69), in the place
+ * of "Sent" after the time (MessageMetadata.dom.tsx: the status after the timestamp).
+ */
+export const PENDING_TEXT = Object.freeze({ sending: "Sending" });
+
 /** A failed outgoing attachment message whose bytes are gone (constraint C1). */
 export const ATTACH_AGAIN_TEXT = "Not sent. Attach the file again to resend.";
 

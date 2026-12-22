@@ -3300,3 +3300,84 @@ test("a_worker_initiated_lock_gets_the_same_grace", async () => {
   assert.equal(env2.workers[0].terminated, false);
   assert.equal(env2.renderers.length, 1);
 });
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TK = (n) => n.toString(16).padStart(32, "0");
+
+async function textChat() {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [
+    { id: "c", kind: "direct", title: "c", lastTs: 1, unread: 0, autoKeep: false },
+    { id: "d", kind: "direct", title: "d", lastTs: 1, unread: 0, autoKeep: false },
+    group("not-member"),
+  ] });
+  r.act({ t: "openConversation", id: "c" });
+  w.sent.length = 0;
+  return { env, w, r, texts: () => w.sent.filter((c) => c.t === "sendText") };
+}
+const answers = (r) => r.got.filter((u) => u.t === "textSendDone" || u.t === "textSendFailed" || (u.t === "error" && u.where === "send"));
+
+test("send_text_token_goes_to_the_worker_and_only_its_answer_comes_back", async () => {
+  const { w, r, texts } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  assert.deepEqual(texts(), [{ t: "sendText", convId: "c", text: "hi", token: TK(1) }]);
+  // An answer for a token the shell did not forward, or for another chat, is dropped.
+  w.emit({ t: "textSendDone", convId: "c", token: TK(2) });
+  w.emit({ t: "textSendDone", convId: "d", token: TK(1) });
+  assert.deepEqual(answers(r), []);
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1) });
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1) });
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "send failed" });
+  assert.deepEqual(answers(r), [{ t: "textSendDone", convId: "c", token: TK(1) }], "once");
+  // A token already in flight is not forwarded twice.
+  r.act({ t: "sendText", convId: "c", text: "a", token: TK(3) });
+  r.act({ t: "sendText", convId: "c", text: "b", token: TK(3) });
+  assert.equal(texts().filter((c) => c.token === TK(3)).length, 1);
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(3), code: "failed", message: "network error" });
+  assert.deepEqual(answers(r).at(-1), { t: "textSendFailed", convId: "c", token: TK(3), code: "failed", message: "network error" });
+});
+
+test("a_send_the_shell_drops_is_answered_for_its_token", async () => {
+  const { w, r, texts } = await textChat();
+  for (let i = 0; i < 6; i++) r.act({ t: "sendText", convId: "c", text: "m", token: TK(10 + i) });
+  assert.equal(texts().length, 5);
+  assert.deepEqual(answers(r), [{ t: "textSendFailed", convId: "c", token: TK(15), code: "failed", message: "sending too fast, message dropped" }],
+    "the bubble's own answer, no separate error note");
+  r.got.length = 0;
+  w.sent.length = 0;
+  // A chat that is not open (the renderer switched meanwhile), a bad reply, a group that may not send.
+  r.act({ t: "sendText", convId: "d", text: "x", token: TK(20) });
+  r.act({ t: "sendText", convId: "c", text: "x", replyTo: "forged.1", token: TK(21) });
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "sendText", convId: "g:abc", text: "x", token: TK(22) });
+  assert.deepEqual(texts(), []);
+  assert.deepEqual(answers(r), [
+    { t: "textSendFailed", convId: "d", token: TK(20), code: "failed", message: "send failed" },
+    { t: "textSendFailed", convId: "c", token: TK(21), code: "failed", message: "bad reply target" },
+    { t: "textSendFailed", convId: "g:abc", token: TK(22), code: "not-member", message: "" },
+  ]);
+  // An unknown chat gets no answer (nothing of it is echoed).
+  r.act({ t: "sendText", convId: "attacker", text: "x", token: TK(23) });
+  assert.equal(answers(r).length, 3);
+});
+
+test("text_tokens_in_flight_are_bounded_and_forgotten_with_the_renderer", async () => {
+  const { LIMITS } = await import("../build/protocol.js");
+  const { env, w, r, texts } = await textChat();
+  for (let i = 0; i < LIMITS.pendingTexts + 1; i++) {
+    env.clock += 1000;
+    r.act({ t: "sendText", convId: "c", text: "m", token: TK(100 + i) });
+  }
+  assert.equal(texts().length, LIMITS.pendingTexts);
+  assert.deepEqual(answers(r).at(-1), { t: "textSendFailed", convId: "c", token: TK(100 + LIMITS.pendingTexts), code: "failed",
+    message: "sending too fast, message dropped" });
+  // A lock replaces the renderer: a late answer reaches nobody.
+  r.act({ t: "lock" });
+  w.emit({ t: "textSendDone", convId: "c", token: TK(100) });
+  assert.equal(env.renderers.at(-1).got.some((u) => u.t === "textSendDone"), false);
+  assert.equal(r.got.some((u) => u.t === "textSendDone"), false);
+});

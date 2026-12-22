@@ -2284,3 +2284,83 @@ test("every_client_drop_says_locking_first", async () => {
   for (let i = 0; i < 4; i++) await tick();
   assert.deepEqual(u.out.slice(k).map((e) => e.t).slice(0, 2), ["unlinked", "locking"]);
 });
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TKN = "0123456789abcdef0123456789abcdef";
+
+test("a_text_send_with_a_token_is_answered_after_its_message_and_the_token_never_reaches_the_core", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  assert.deepEqual(out.slice(n).map((e) => e.t), ["messages", "textSendDone"]);
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN });
+  const call = core.calls.find((c) => c[0] === "sendText");
+  assert.ok(!JSON.stringify(call).includes(TKN), "not passed to the core");
+  // Sent but not saved: still done (the note as before).
+  core.client.sendText = async () => JSON.stringify({ message: msg({ id: "me.3", outgoing: true, status: "sent" }), syncOk: true, persistError: "disk" });
+  const m = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  assert.deepEqual(out.slice(m).map((e) => e.t), ["messages", "error", "textSendDone"]);
+});
+
+test("a_failed_text_send_with_a_token_answers_failed_with_the_fixed_text_only", async () => {
+  const { core, out, h } = await boot();
+  const cases = [
+    [new Error("not-member"), "not-member", ""],
+    [new Error("network error: connect to relay.example failed"), "failed", "network error"],
+    [new Error("storage error: /secret/path"), "failed", "send failed"],
+  ];
+  for (const [err, code, message] of cases) {
+    core.client.sendText = async () => { throw err; };
+    const n = out.length;
+    await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+    assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code, message }], "no separate error");
+  }
+  // Without a token the old error stays.
+  core.client.sendText = async () => { throw new Error("not-member"); };
+  await h({ t: "sendText", convId: "aci:1", text: "x" });
+  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "not-member", message: "" });
+});
+
+test("text_sends_reach_the_core_one_at_a_time_in_order", async () => {
+  const { core, out, h } = await boot();
+  const started = [];
+  const finish = [];
+  core.client.sendText = (c, t) => {
+    started.push(t);
+    return new Promise((res) => finish.push(() => res(JSON.stringify({
+      message: msg({ id: "me." + t, outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }))));
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "1", token: TKN });
+  const b = h({ t: "sendText", convId: "aci:1", text: "2", token: TKN.replace("0", "1") });
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1"], "the second waits for the first");
+  finish[0]();
+  await a;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1", "2"]);
+  finish[1]();
+  await b;
+  assert.deepEqual(out.filter((e) => e.t === "textSendDone").map((e) => e.token), [TKN, TKN.replace("0", "1")]);
+});
+
+test("a_text_send_waiting_behind_another_is_dropped_by_a_lock", async () => {
+  const { core, out, h } = await boot();
+  const started = [];
+  let finish = null;
+  core.client.sendText = (c, t) => {
+    started.push(t);
+    return new Promise((res) => { finish = () => res(JSON.stringify({ message: msg({ id: "me.1", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null })); });
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "1", token: TKN });
+  const b = h({ t: "sendText", convId: "aci:1", text: "2", token: TKN.replace("0", "1") });
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  await h({ t: "lock" });
+  finish();
+  await a;
+  await b;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1"], "the waiting one never reaches the core");
+  assert.equal(out.slice(n).some((e) => e.t === "textSendDone" || e.t === "textSendFailed" || e.t === "messages"), false);
+});

@@ -152,6 +152,13 @@ function rendererWithPort() {
   return { h, document, sent, click: (e) => e.dispatchEvent(new window.Event("click")) };
 }
 
+/** A sendText without its token (a fresh random one per send; checked in the Task 3 tests). */
+const noToken = (a) => {
+  assert.match(a.token, /^[0-9a-f]{32}$/);
+  const { token: _t, ...rest } = a;
+  return rest;
+};
+
 const button = (document, label) =>
   elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === label);
 
@@ -468,7 +475,7 @@ test("group_composer_only_when_send_state_is_ok", () => {
   const ta = r.els().find((e) => e.tagName === "TEXTAREA");
   ta.value = "hello team";
   r.click(r.els().find((e) => e.className === "send"));
-  assert.deepEqual(r.sent.at(-1), { t: "sendText", convId: "g:abc", text: "hello team" });
+  assert.deepEqual(noToken(r.sent.at(-1)), { t: "sendText", convId: "g:abc", text: "hello team" });
   assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"), "old hint gone");
 });
 
@@ -2705,7 +2712,7 @@ test("send_with_drafts_queues_them_with_the_caption_and_revokes_previews", async
     assert.equal(r.draftEls().length, 0);
     r.ta().value = "plain";
     r.click(r.document.querySelector(".send"));
-    assert.deepEqual(r.sent().at(-1), { t: "sendText", convId: "aci:1", text: "plain" });
+    assert.deepEqual(noToken(r.sent().at(-1)), { t: "sendText", convId: "aci:1", text: "plain" });
   } finally { u.restore(); }
 });
 
@@ -4678,7 +4685,7 @@ test("reply_shows_a_bar_with_the_quoted_author_and_excerpt_and_a_close_control",
     assert.equal(f.last, ta(r.document), "focus in the composer");
     typeIn(r.document, "on my way");
     key(r.document, ta(r.document), "Enter");
-    assert.deepEqual(sentOf(r, "sendText"), [{ t: "sendText", convId: CONV.id, text: "on my way", replyTo: "a.1" }]);
+    assert.deepEqual(sentOf(r, "sendText").map(noToken), [{ t: "sendText", convId: CONV.id, text: "on my way", replyTo: "a.1" }]);
     assert.equal(r.document.querySelector(".reply-bar"), null, "gone once sent");
     // Our own message: "You"; Close drops it and nothing is quoted.
     reply("me.1");
@@ -4688,7 +4695,7 @@ test("reply_shows_a_bar_with_the_quoted_author_and_excerpt_and_a_close_control",
     assert.equal(f.last, ta(r.document));
     typeIn(r.document, "plain");
     key(r.document, ta(r.document), "Enter");
-    assert.deepEqual(sentOf(r, "sendText").at(-1), { t: "sendText", convId: CONV.id, text: "plain" });
+    assert.deepEqual(noToken(sentOf(r, "sendText").at(-1)), { t: "sendText", convId: CONV.id, text: "plain" });
     // Escape in the composer drops the reply too.
     reply("a.1");
     key(r.document, ta(r.document), "Escape");
@@ -4917,7 +4924,7 @@ test("typing_at_in_a_group_opens_the_member_list_by_keyboard", () => {
   assert.equal(ta(r.document).value, "hi @Bo and @Émile Zola ");
   typeIn(r.document, "hi @Bo and @Émile Zola !");
   key(r.document, ta(r.document), "Enter");
-  assert.deepEqual(sentOf(r, "sendText"), [{
+  assert.deepEqual(sentOf(r, "sendText").map(noToken), [{
     t: "sendText", convId: GROUP.id, text: `hi ${OBJ} and ${OBJ} !`,
     mentions: [{ start: 3, length: 1, member: HB }, { start: 9, length: 1, member: HC }],
   }]);
@@ -5435,4 +5442,182 @@ test("the_pill_says_what_it_missed_once_when_it_is_heard_again", () => {
   h2.apply({ t: "conversations", items: [], complete: true });
   assert.equal(q.document.querySelector(".pill").textContent, before);
   assert.equal(t2.length, 0);
+});
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const pendingEls = (document) => [...document.querySelectorAll(".msg.pending")];
+const lastText = (r) => sentOf(r, "sendText").at(-1);
+const sendNow = (r, text) => {
+  typeIn(r.document, text);
+  key(r.document, ta(r.document), "Enter");
+  return lastText(r);
+};
+const stored = (a, id, over = {}) => mine({ id, body: a.text, ts: Date.now(), status: "sent", ...over });
+const msgTexts = (document) => [...document.querySelectorAll(".msg")].map((m) => m.querySelector(".body")?.textContent);
+
+test("enter_shows_pending_bubble_with_sending", () => {
+  const r = actionChat([rich({ id: "a.1", body: "hi", ts: Date.now() - 1000 })]);
+  const a = sendNow(r, "hello there");
+  assert.match(a.token, /^[0-9a-f]{32}$/, "an opaque random token");
+  assert.deepEqual({ ...a, token: undefined }, { t: "sendText", convId: CONV.id, text: "hello there", token: undefined });
+  assert.equal(ta(r.document).value, "", "the composer is empty");
+  const [p] = pendingEls(r.document);
+  assert.ok(p, "shown at once");
+  assert.ok(p.classList.contains("out"));
+  assert.equal(p.querySelector(".body").textContent, "hello there");
+  const meta = p.querySelector(".meta");
+  assert.ok(meta.textContent.endsWith("Sending"), "icu:AxoOutgoingStatus.Sending in the status's place: " + meta.textContent);
+  assert.equal(p.querySelector("button"), null, "nothing interactive while sending");
+  assert.deepEqual(msgTexts(r.document), ["hi", "hello there"], "after the stored messages");
+  // A second token for the next send; tokens never reach the DOM.
+  const b = sendNow(r, "again");
+  assert.notEqual(b.token, a.token);
+  assert.ok(![a.token, b.token].some((t) => r.document.body.toString().includes(t)));
+  assertInert(elements(p).filter((e) => e !== p), "pending bubble");
+});
+
+test("stored_message_replaces_pending", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "hello");
+  assert.equal(pendingEls(r.document).length, 1, "pending until the core answers");
+  // The core's stored message comes first, then the answer for the token.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.2")] });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token });
+  assert.deepEqual(pendingEls(r.document), []);
+  assert.deepEqual(msgTexts(r.document), ["hello"], "exactly once");
+  assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
+  // A stale or unknown answer changes nothing.
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "send failed" });
+  assert.deepEqual(msgTexts(r.document), ["hello"]);
+  assert.equal(r.document.body.textContent.includes("Not sent"), false);
+});
+
+test("failure_turns_pending_into_not_sent", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "hello");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "sending too fast, message dropped" });
+  const [p] = pendingEls(r.document);
+  assert.ok(p, "the bubble stays");
+  assert.equal(p.querySelector(".body").textContent, "hello");
+  assert.ok(p.querySelector(".bubble").classList.contains("failed"));
+  assert.equal(p.querySelector(".send-status").textContent, "Not sent");
+  assert.equal(p.querySelector(".send-error").textContent, "sending too fast, message dropped");
+  assert.equal(p.querySelector(".meta").textContent.includes("Sending"), false);
+  assert.equal(r.document.querySelector(".note.err"), null, "no separate note");
+  // Retry sends the same text again under a new token, back to "Sending".
+  const retry = [...p.querySelectorAll("button")].find((b) => b.textContent === "Retry");
+  assert.ok(retry);
+  click(r.document, retry);
+  const b = lastText(r);
+  assert.equal(b.text, "hello");
+  assert.notEqual(b.token, a.token);
+  assert.equal(pendingEls(r.document).length, 1);
+  assert.ok(pendingEls(r.document)[0].querySelector(".meta").textContent.endsWith("Sending"));
+  // A refusal reads as the chat's fixed text; Remove drops the bubble.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: b.token, code: "not-member", message: "" });
+  assert.equal(pendingEls(r.document)[0].querySelector(".send-error").textContent, "You're not a member of this group.");
+  const remove = [...pendingEls(r.document)[0].querySelectorAll("button")].find((x) => x.textContent === "Remove");
+  click(r.document, remove);
+  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(sentOf(r, "sendText").length, 2, "Remove sends nothing");
+});
+
+test("two_quick_sends_keep_order", () => {
+  const r = actionChat([rich({ id: "a.1", body: "first", ts: Date.now() - 5000 })]);
+  const one = sendNow(r, "one");
+  const two = sendNow(r, "two");
+  const three = sendNow(r, "three");
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
+  // "one" is stored and answered.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(one, "me.10", { ts: Date.now() })] });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: one.token });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
+  assert.equal(pendingEls(r.document).length, 2);
+  // "two" fails while offline, "three" is sent: each keeps its place, none lost or doubled.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: two.token, code: "failed", message: "network error" });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(three, "me.11", { ts: Date.now() + 1 })] });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: three.token });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "three", "two"], "stored ones by time, the failed one after them");
+  assert.equal(pendingEls(r.document).length, 1);
+  // A core echo of the same stored message again changes nothing.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(three, "me.11", { ts: Date.now() + 1 })] });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "three", "two"]);
+});
+
+test("lock_or_switch_drops_pending", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "secret one");
+  assert.equal(pendingEls(r.document).length, 1);
+  // Switching chats: the bubble and its text go.
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(r.document.body.textContent.includes("secret one"), false);
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
+  assert.deepEqual(pendingEls(r.document), [], "not back on return");
+  // Its failure still says so in that chat (it was not sent), without its text.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error" });
+  assert.ok(r.document.body.textContent.includes("Message not sent: network error"));
+  assert.equal(r.document.body.textContent.includes("secret one"), false);
+  // Lock: everything pending goes at once.
+  sendNow(r, "secret two");
+  assert.equal(pendingEls(r.document).length, 1);
+  click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Lock"));
+  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(r.document.body.textContent.includes("secret two"), false);
+  // And the shell's wipe.
+  const r2 = actionChat([]);
+  sendNow(r2, "secret three");
+  r2.h.apply({ t: "wipe" });
+  assert.deepEqual(pendingEls(r2.document), []);
+  assert.equal(r2.document.body.textContent.includes("secret three"), false);
+});
+
+test("reply_and_mentions_shown_in_pending", () => {
+  const r = actionChat([rich({ id: "a.1", body: "where are you?", ts: Date.now() - 1000, senderName: "Ana" })], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }] });
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  typeIn(r.document, "hi @");
+  key(r.document, ta(r.document), "ArrowDown");
+  key(r.document, ta(r.document), "Enter");
+  typeIn(r.document, "hi @Bo !");
+  key(r.document, ta(r.document), "Enter");
+  const a = lastText(r);
+  assert.equal(a.replyTo, "a.1");
+  assert.deepEqual(a.mentions, [{ start: 3, length: 1, member: HB }]);
+  const [p] = pendingEls(r.document);
+  assert.ok(p);
+  assert.equal(p.querySelector(".quote-author").textContent, "Ana");
+  assert.equal(p.querySelector(".quote-text").textContent, "where are you?");
+  assert.equal(p.querySelector(".body .mention").textContent, "@Bo");
+  assert.equal(p.querySelector(".body").textContent, "hi @Bo !");
+  // The final bubble shows the same.
+  r.h.apply({ t: "messages", convId: GROUP.id, append: true, items: [{ ...stored(a, "me.3"), convId: GROUP.id,
+    ranges: [{ start: 3, length: 1, kind: "mention", name: "Bo" }],
+    quote: { authorName: "Ana", text: "where are you?", state: "normal", targetId: "a.1" } }] });
+  r.h.apply({ t: "textSendDone", convId: GROUP.id, token: a.token });
+  const fin = [...r.document.querySelectorAll(".msg")].at(-1);
+  assert.equal(fin.querySelector(".quote-author").textContent, "Ana");
+  assert.equal(fin.querySelector(".body").textContent, "hi @Bo !");
+  assert.ok(![HA, HB, a.token].some((h) => r.document.body.toString().includes(h)));
+});
+
+test("a_not_sent_text_keeps_focus_across_a_rerender_and_retry_focuses_the_list", () => {
+  const r = actionChat([]);
+  const f = trackFocus(r.document);
+  Object.defineProperty(r.document, "activeElement", { configurable: true, get: () => f.last ?? r.document.body });
+  try {
+    const a = sendNow(r, "hello");
+    r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error" });
+    const remove = () => [...pendingEls(r.document)[0].querySelectorAll("button")].find((b) => b.textContent === "Remove");
+    remove().focus();
+    // Another message arrives: the list is rebuilt, focus stays on the same control.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.9", body: "hey", ts: Date.now() })] });
+    assert.ok(f.last === remove(), "the same control is focused again");
+    // Retry: its buttons go, focus goes to the list.
+    click(r.document, [...pendingEls(r.document)[0].querySelectorAll("button")].find((b) => b.textContent === "Retry"));
+    assert.ok(f.last === r.document.querySelector(".messages"), "the list");
+  } finally { delete r.document.activeElement; f.restore(); }
 });
