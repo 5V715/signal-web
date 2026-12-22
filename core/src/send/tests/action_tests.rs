@@ -325,6 +325,44 @@ fn a_resend_of_a_message_expired_meanwhile_sends_nothing() {
     });
 }
 
+/// Final wave: the expiry sweep removed the record between the caller's
+/// read and the ACI lock: the caller's copy had expired by server time, so
+/// it is never sent (`nothing to retry`), though a record that is gone
+/// otherwise goes without one.
+#[test]
+fn a_resend_of_a_message_swept_meanwhile_sends_nothing() {
+    block_on(async {
+        let us = super::sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let mut pending = ours(&us, &bob, T0 - 300);
+        pending.status = MessageStatus::Failed;
+        pending.expires_in_ms = Some(1_000);
+        pending.expires_at = Some(T0 - 1);
+        // Not in the store: swept.
+        let r = us
+            .sender
+            .send_direct(
+                &bob,
+                &pending.body,
+                pending.attachments.clone(),
+                &Compose::of(&pending),
+                T0,
+                Some(&pending),
+            )
+            .await;
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e.error, CoreError::Protocol(m) if m == "nothing to retry"),
+            "{:?}",
+            e.error
+        );
+        assert!(us.server.accepted().is_empty(), "nothing went out");
+        assert!(us.server.unauth_puts.borrow().is_empty());
+    });
+}
+
 #[test]
 fn a_resend_of_a_message_deleted_meanwhile_sends_nothing() {
     block_on(async {

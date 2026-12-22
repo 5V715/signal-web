@@ -2891,6 +2891,38 @@ mod actions {
         });
     }
 
+    /// Final wave: swept (its record gone) after the caller read an
+    /// expired copy: never sent.
+    #[test]
+    fn a_group_resend_of_a_message_swept_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            pending.expires_in_ms = Some(1_000);
+            pending.expires_at = Some(T0 - 1);
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            assert_eq!(perr_text(&r.unwrap_err().error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+        });
+    }
+
     #[test]
     fn a_group_resend_of_a_message_deleted_meanwhile_sends_nothing() {
         block_on(async {

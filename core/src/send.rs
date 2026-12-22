@@ -1495,7 +1495,8 @@ pub(crate) fn check_text(text: &str) -> Result<(), CoreError> {
 /// as before; without it (a resend before anything is stored or uploaded,
 /// `store_failed`), there is nothing left to resend: `nothing to retry`.
 /// A record whose disappearing timer ran out by `server_now` (Signal
-/// server time; not yet swept) is never resent either: `nothing to retry`.
+/// server time; still stored, or swept: the caller's copy `r` had
+/// expired) is never resent either: `nothing to retry`.
 /// Reads only.
 pub(crate) async fn resend_still_wanted<B: KvBackend + Clone>(
     store: &crate::store::EncryptedStore<B>,
@@ -1505,7 +1506,9 @@ pub(crate) async fn resend_still_wanted<B: KvBackend + Clone>(
     server_now: Option<u64>,
 ) -> Result<(), CoreError> {
     match crate::receive::get_message(store, conv, &r.id).await {
-        Ok(None) if gone_sends => Ok(()),
+        // Gone: the caller's copy tells whether the sweep took it because
+        // its timer ran out (never resent) or it went otherwise.
+        Ok(None) if gone_sends && !compose::expired(r, server_now) => Ok(()),
         Ok(None) => Err(perr("nothing to retry")),
         Ok(Some(m)) if !m.deleted && m.ts == r.ts && !compose::expired(&m, server_now) => Ok(()),
         Ok(Some(_)) | Err(CoreError::Decode(_)) => Err(perr("nothing to retry")),
