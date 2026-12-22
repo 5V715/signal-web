@@ -687,6 +687,101 @@ fn a_half_written_give_up_alone_ends_the_session_once() {
     );
 }
 
+/// Task 2 (item 8): the loop's end owns the session (it took the pair and
+/// is locking the vault; its close is held here, before `Closed`) when the
+/// user locks or resets. Neither tears down, wipes or answers before the
+/// vault said goodbye and closed; the reset wipes nothing against the
+/// closing vault and reports `locked`. Neither hangs once the close goes
+/// on (`eventually` bounds every wait).
+#[test]
+fn a_lock_or_reset_while_the_loop_ends_waits_for_the_vault_goodbye() {
+    use super::vaultkit::DEACTIVATION;
+    for reset in [false, true] {
+        let mut v = venv();
+        let (c1, seen1) = v.pair();
+        let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+        let (_push, _events, done) = connect_vault(&mut v, &c1);
+        let w = v.e.world.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("signal connected", move || {
+                !w.requests_to("GET", "/v2/keys?identity=aci").is_empty()
+            }),
+        );
+        DEACTIVATION.with(|d| {
+            d.entered.set(false);
+            d.hold.set(true);
+        });
+        let s = c1.session().unwrap();
+        c1.inner.end_uncommitted(&s);
+        drop(s);
+        // The loop's end took the pair and the vault's close is under way.
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("the vault is closing", || {
+                DEACTIVATION.with(|d| d.entered.get())
+            }),
+        );
+        assert!(c1.inner.pair.borrow().is_none() && c1.inner.running.borrow().is_none());
+        assert!(seen1.closed().is_none());
+        let written = v.st.knobs.mutations();
+        let answer: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+        {
+            let (c, a) = (c1.clone(), answer.clone());
+            v.pool
+                .spawner()
+                .spawn_local(async move {
+                    let r = if reset {
+                        c.reset_data(crate::client::RESET_CONFIRM).await
+                    } else {
+                        c.lock().await;
+                        Ok(())
+                    };
+                    *a.borrow_mut() = Some(r);
+                })
+                .unwrap();
+        }
+        run(&mut v.pool, &v.st, async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        assert!(
+            answer.borrow().is_none(),
+            "answered before the vault closed"
+        );
+        assert_eq!(v.st.knobs.mutations(), written, "nothing wiped meanwhile");
+        DEACTIVATION.with(|d| d.hold.set(false));
+        let a = answer.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("answered", move || a.borrow().is_some()),
+        );
+        assert!(seen1.closed().is_some(), "answered after the close");
+        let r = answer.borrow_mut().take().unwrap();
+        if reset {
+            assert!(
+                matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+                "{r:?}"
+            );
+        } else {
+            assert!(r.is_ok());
+        }
+        assert_eq!(v.st.knobs.mutations(), written, "nothing wiped");
+        assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+        assert!(c1.inner.session.borrow().is_none(), "keys torn down");
+        assert!(c1.inner.store.borrow().is_none());
+        let d = done.clone();
+        run(
+            &mut v.pool,
+            &v.st,
+            eventually("loop ended", move || d.get()),
+        );
+        assert_eq!(seen1.closed_count(), 1, "one Closed");
+    }
+}
+
 /// A flush from another task must not commit a half-handled envelope: while an
 /// envelope is being handled (here: held inside the store), commits wait.
 #[test]

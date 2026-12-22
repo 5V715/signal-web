@@ -1447,6 +1447,25 @@ impl Signal {
     }
 }
 
+/// [`Inner::loop_end`] while a loop's end owns the session: on drop (the
+/// end is over, or its future went), the signal fires and the slot is
+/// cleared if it still holds this one.
+struct LoopEnded<'a> {
+    slot: &'a RefCell<Option<Rc<Signal>>>,
+    ended: Rc<Signal>,
+}
+
+impl Drop for LoopEnded<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.borrow_mut();
+        if slot.as_ref().is_some_and(|s| Rc::ptr_eq(s, &self.ended)) {
+            *slot = None;
+        }
+        drop(slot);
+        self.ended.fire();
+    }
+}
+
 /// Future of [`Signal::wait`]; frees its waker slot when dropped.
 pub(crate) struct SignalWait<'a> {
     signal: &'a Signal,
@@ -1761,6 +1780,12 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// The vault session (see [`Client::pair`]); `None` for clients not paired
     /// with a vault, and once [`Client::lock`] or the last handle released it.
     pair: RefCell<Option<VaultSession>>,
+    /// Set while the connection loop's own end ([`Inner::end_session_from_loop`])
+    /// owns the session (it took the pair and is locking the vault, whose
+    /// goodbye is in flight); fired once that lock (or the teardown) is
+    /// over, also when the loop's future is dropped meanwhile.
+    /// [`Client::lock`] and [`Client::reset_data`] wait for it.
+    loop_end: RefCell<Option<Rc<Signal>>>,
     /// Set when this session ended uncommitted (N1, [`Inner::end_uncommitted`]):
     /// the vault session's `Closed` is then reported as a failed commit's
     /// (shared with the `on_state` hook of [`Client::pair`]).
@@ -1891,6 +1916,13 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
     ///   for this loop's `done`, then tears down itself. Nothing here may
     ///   wait for that owner (the vault's `lock` waits for its session
     ///   future, which waits for this loop): return at once.
+    ///
+    /// While this end owns the session, [`Self::loop_end`] is set: a
+    /// [`Client::lock`] or [`Client::reset_data`] meanwhile finds neither
+    /// the pair nor the loop to end and waits for it instead, so it never
+    /// tears down, wipes or answers before the vault's goodbye and close.
+    /// No deadlock: that wait is never on the loop's own future (both are
+    /// calls from outside it), and the vault's close waits for neither.
     async fn end_session_from_loop(&self, stop: &Rc<Signal>) {
         let ours = self
             .running
@@ -1900,12 +1932,28 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         if !ours {
             return;
         }
+        let ended = Rc::new(Signal::default());
+        *self.loop_end.borrow_mut() = Some(ended.clone());
+        // Fired (and cleared) on every way out, also a drop of this future.
+        let _over = LoopEnded {
+            slot: &self.loop_end,
+            ended,
+        };
         drop(self.running.borrow_mut().take());
         self.stop_linking();
         let pair = self.pair.borrow_mut().take();
         match pair {
             Some(p) => p.lock().await,
             None => self.teardown(),
+        }
+    }
+
+    /// Wait until a loop's end that owns the session ([`Self::loop_end`])
+    /// is over (none: at once).
+    async fn wait_loop_end(&self) {
+        let ending = self.loop_end.borrow().clone();
+        if let Some(e) = ending {
+            e.wait().await;
         }
     }
 
@@ -2402,6 +2450,7 @@ where
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
+            loop_end: RefCell::new(None),
             ended_uncommitted: Rc::default(),
             open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
             pending: RefCell::new(HashMap::new()),
@@ -4133,6 +4182,13 @@ where
             r.stop.fire();
             r.done.wait().await;
         }
+        // The loop's own end is locking the vault: nothing is wiped against
+        // the closing vault, and the answer comes after its close.
+        if self.inner.loop_end.borrow().is_some() {
+            drop(store);
+            self.lock().await;
+            return Err(locked());
+        }
         let wiped = {
             let _keeping = self.inner.keep_lock.lock().await;
             self.inner.kept_total.set(None);
@@ -4147,7 +4203,9 @@ where
         wiped
     }
 
-    /// Stop the connection loop (waits for it) and forget all keys.
+    /// Stop the connection loop (waits for it) and forget all keys. When
+    /// the loop's own end is already ending the session, wait for it (the
+    /// vault's goodbye and close) first.
     pub async fn lock(&self) {
         self.inner.stop_linking();
         // A vault session ends first (it says goodbye, drops the cache and
@@ -4161,6 +4219,7 @@ where
             r.stop.fire();
             r.done.wait().await;
         }
+        self.inner.wait_loop_end().await;
         self.inner.teardown();
     }
 }
@@ -6748,6 +6807,8 @@ where
     /// End of session (the backend and its cache are already gone): stop the
     /// Signal loop and wait for it, abandon linking, forget every key.
     async fn deactivate(&self) {
+        #[cfg(test)]
+        tests::vaultkit::deactivation_probe(&self.clock).await;
         let running = self.running.borrow_mut().take();
         if let Some(r) = running {
             r.stop.fire();
