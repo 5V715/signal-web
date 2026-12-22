@@ -583,7 +583,19 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
     let store = c1.store().unwrap();
     run(&mut v.pool, &v.st, store.put("client", "left-behind", &1u8)).unwrap();
     drop(store);
-    let written = v.st.knobs.mutations();
+    // Settle first: an earlier commit's writes and its garbage collection
+    // may still be landing (counted until they stop).
+    let mut written = v.st.knobs.mutations();
+    loop {
+        run(&mut v.pool, &v.st, async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        });
+        let now = v.st.knobs.mutations();
+        if now == written {
+            break;
+        }
+        written = now;
+    }
     end(&mut v, &c1);
     // Bounded: `eventually` panics after 10 s (a hang).
     let (s, d) = (seen1.clone(), done.clone());
