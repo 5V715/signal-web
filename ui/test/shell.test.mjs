@@ -4020,3 +4020,23 @@ test("keeps_in_flight_are_bounded_until_the_worker_answers", async () => {
   for (const index of [0, 1, 2, 3]) fresh.act({ t: "keepAttachment", msgId: "m1", index });
   assert.equal(keeps().length, 4);
 });
+
+// ---- Final review T2 ---------------------------------------------------------------------
+test("a_lock_confirmed_during_an_unanswered_reset_leaves_no_late_reset_failed", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await unlocked(env);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  r.act({ t: "lock" });
+  // The worker confirms the lock normally (no terminate).
+  w.emit({ t: "state", state: "pair" });
+  await sleep(20);
+  assert.equal(w.terminated, false);
+  // Later the worker fails on the pair screen and is terminated: no resetFailed then.
+  w.fail();
+  const notices = env.renderers.flatMap((x) => x.got.filter((u) => u.t === "notice"));
+  assert.deepEqual(notices, [], "not this reset's outcome any more");
+});

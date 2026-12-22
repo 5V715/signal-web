@@ -179,8 +179,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refused: BuildRefusal | null = null; // an update was refused (and why)
   let signer = ""; // fingerprint of the installed build's signer
   let pairClosed = false; // the vault session ended: a retry is allowed
-  // A resetData went to the current worker and its "reset" answer has not come: a terminate
-  // meanwhile leaves the vault-side reset unknown (maybe partial), so it says resetFailed.
+  // A resetData went to the current worker and neither its "reset" answer nor a locked state
+  // the worker confirmed has come: a terminate meanwhile leaves the vault-side reset unknown
+  // (maybe partial), so it says resetFailed.
   let resetInFlight = false;
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
@@ -1554,6 +1555,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "state":
         coreReady = true;
         if (e.state === "pair") clearLockTimer();
+        // The worker confirmed the locked state itself: a reset it never answered is no longer
+        // in flight (only a terminate with the reset unanswered says resetFailed).
+        if (e.state === "pair") resetInFlight = false;
         showState(e.state);
         return;
       case "lockFailed":
