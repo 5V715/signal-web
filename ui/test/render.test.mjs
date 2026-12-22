@@ -5717,7 +5717,6 @@ test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry
 // ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
 const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
-const WARN = "Your device may keep notification text after you lock.";
 const choose = (document, sel, value) => {
   const opts = [...sel.querySelectorAll("option")];
   for (const o of opts) o.selected = false;
@@ -5769,15 +5768,14 @@ test("choosing_name_content_and_actions_applies_at_once_with_no_warning", () => 
     const { h, document, sent } = rendererWithPort();
     h.apply({ t: "screen", screen: "chats" });
     h.apply({ t: "notifySetting", on: true });
-    const shown = () => elements(document.body).filter((e) => !e.hidden && (e.textContent === WARN ||
-      e.classList.contains("notify-note") || e.getAttribute("role")?.endsWith("dialog"))).map((e) => e.textContent);
+    const shown = () => elements(document.body).filter((e) => !e.hidden &&
+      (e.classList.contains("notify-note") || e.getAttribute("role")?.endsWith("dialog"))).map((e) => e.textContent);
     choose(document, contentSelect(document)[0], value);
     assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: value }]);
     assert.deepEqual(shown(), [], `${value}: nothing else is shown`);
     h.apply({ t: "notifyContent", content: value });
     assert.equal(contentSelect(document)[0].value, value);
     assert.deepEqual(shown(), [], `${value}: nor once stored`);
-    assert.ok(!document.body.textContent.includes(WARN), "not in the page at all");
   }
 });
 

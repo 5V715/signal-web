@@ -3581,20 +3581,25 @@ test("a_save_all_request_is_rejected", async () => {
   assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 1, purpose: "save" }]);
 });
 
-test("each_attachment_of_a_message_saves_on_its_own", async () => {
+test("each_attachment_of_a_message_saves_on_its_own", async (t) => {
   const { env, w, r } = await chatWithAttachments("a.png", "b.pdf", "c.bin");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const index of [2, 0]) {
     r.act({ t: "saveAttachment", msgId: "m1", index });
     w.emit(bytesOf(index, index + 1));
-    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    t.mock.timers.tick(S.LINK_OPEN_DELAY_MS);
     click(env, saveDialog(env).querySelector("button.save"));
   }
   assert.deepEqual(w.sent.map((c) => c.index), [2, 0], "only what was asked for is fetched");
   assert.deepEqual(env.clicks.map((c) => c.download), ["c.bin", "a.png"]);
   assert.ok(!r.got.some((u) => u.t === "attachment"), "no bytes reach the renderer");
-  // The URLs go at once on a lock.
+  // 1 ms before the first URL's own expiry (its click was LINK_OPEN_DELAY_MS before the second).
+  t.mock.timers.tick(S.SAVE_REVOKE_MS - S.LINK_OPEN_DELAY_MS - 1);
   assert.deepEqual(env.revoked, []);
+  // The URLs go at once on a lock, and their timers do not revoke them again.
   w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(env.revoked, ["blob:shell/1", "blob:shell/2"]);
+  t.mock.timers.tick(S.SAVE_REVOKE_MS);
   assert.equal(env.revoked.length, 2);
 });
 
