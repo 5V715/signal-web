@@ -1002,8 +1002,32 @@ impl Alice {
         self.pushed(phone, ts)
     }
 
+    /// [`Self::content_to`] with the uploaded one-time pre-keys at `at`
+    /// (two senders in one test must not take the same ones).
+    async fn content_to_at(
+        &self,
+        w: &World,
+        phone: &Phone,
+        content: &sp::Content,
+        ts: u64,
+        at: usize,
+    ) -> Vec<u8> {
+        self.prepare_keys_at(w, phone, at);
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
     /// Our device's pre-keys as the client uploaded them.
     fn prepare_keys(&self, w: &World, phone: &Phone) {
+        self.prepare_keys_at(w, phone, 0);
+    }
+
+    /// [`Self::prepare_keys`] with the one-time pre-keys at `at`.
+    fn prepare_keys_at(&self, w: &World, phone: &Phone, at: usize) {
         let link: Value =
             serde_json::from_slice(&w.requests_to("PUT", "/v1/devices/link")[0].1).unwrap();
         let upload: Value =
@@ -1013,9 +1037,9 @@ impl Alice {
             "devices": [{
                 "deviceId": OUR_DEVICE,
                 "registrationId": link["accountAttributes"]["registrationId"],
-                "preKey": upload["preKeys"][0],
+                "preKey": upload["preKeys"][at],
                 "signedPreKey": link["aciSignedPreKey"],
-                "pqPreKey": upload["pqPreKeys"][0],
+                "pqPreKey": upload["pqPreKeys"][at],
             }],
         });
     }
@@ -10213,4 +10237,146 @@ fn imported_reaction_never_notifies() {
         "{ev:?}"
     );
     pool.run_until(client.lock());
+}
+
+/// Fix round 1 (minor 2): within one receive batch, a `reactionNotify` is
+/// dropped when a later envelope of the batch takes that reactor's
+/// reaction back or turns the message into a tombstone (Desktop's
+/// `removeBy`, `Reactions.preload.ts` L482-490, and
+/// `deleteForEveryone.preload.ts` L114-115). A replacing add keeps it.
+#[test]
+fn a_reaction_taken_back_in_the_same_batch_does_not_notify() {
+    // The debug build's receive futures for a first contact need more than
+    // the test thread's 2 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(taken_back_in_the_same_batch)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn taken_back_in_the_same_batch() {
+    use crate::model::{ConversationKind, MessageStatus};
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(Box::pin(link(&e)));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let bob = pool.run_until(Box::pin(Alice::new()));
+    let own = pool.run_until(Box::pin(Alice::own_phone(&phone)));
+    let bob_id = bob.aci.service_id_string();
+    let me = phone.aci.service_id_string();
+    let ours = [T0 - 4_000, T0 - 3_000, T0 - 2_000, T0 - 1_000];
+    for ts in ours {
+        let mut m = compose::msg(&bob_id, &me, ts, "ours", true);
+        m.status = MessageStatus::Delivered;
+        compose::put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    }
+    let react = |target: u64, emoji: &str, remove: bool, ts: u64| sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            reaction: Some(sp::data_message::Reaction {
+                emoji: Some(emoji.into()),
+                remove: Some(remove),
+                target_author_aci: Some(me.clone()),
+                target_sent_timestamp: Some(target),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let delete = |target: u64, ts: u64| sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob_id.clone()),
+                timestamp: Some(ts),
+                message: Some(sp::DataMessage {
+                    delete: Some(sp::data_message::Delete {
+                        target_sent_timestamp: Some(target),
+                    }),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut id = 500u64;
+    let mut batch = |pool: &mut LocalPool, items: Vec<(&Alice, sp::Content, u64)>| -> Vec<Value> {
+        let bodies: Vec<(u64, Vec<u8>)> = items
+            .into_iter()
+            .map(|(who, c, ts)| {
+                id += 1;
+                // Bob takes the first one-time pre-keys, our phone the next.
+                let at = usize::from(std::ptr::eq(who, &own));
+                (
+                    id,
+                    pool.run_until(Box::pin(who.content_to_at(&w, &phone, &c, ts, at))),
+                )
+            })
+            .collect();
+        let before = events.borrow().len();
+        for (id, body) in &bodies {
+            push_tx
+                .unbounded_send(WebSocketRequestMessage {
+                    verb: Some("PUT".into()),
+                    path: Some("/api/v1/message".into()),
+                    body: Some(body.clone()),
+                    headers: vec![format!("X-Signal-Timestamp:{}", T0 + 50)],
+                    id: Some(*id),
+                })
+                .unwrap();
+        }
+        pool.run_until_stalled();
+        for (id, _) in &bodies {
+            assert!(w.acks.borrow().contains(&(*id, 200)), "acked {id}");
+        }
+        let ev = events.borrow()[before..].to_vec();
+        ev.into_iter()
+            .filter(|v| v["type"] == "reactionNotify")
+            .collect()
+    };
+    let thumb = "\u{1F44D}";
+    let heart = "\u{2764}\u{FE0F}";
+    // Control: an add alone notifies.
+    let n = batch(
+        &mut pool,
+        vec![(&bob, react(ours[0], thumb, false, T0 + 1), T0 + 1)],
+    );
+    assert_eq!(n, vec![json!({"type": "reactionNotify", "convId": bob_id})]);
+    // Added, then removed by Bob in the same batch: none.
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[1], thumb, false, T0 + 2), T0 + 2),
+            (&bob, react(ours[1], thumb, true, T0 + 3), T0 + 3),
+        ],
+    );
+    assert!(n.is_empty(), "{n:?}");
+    // Added, then our phone deletes the message for everyone: none.
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[2], thumb, false, T0 + 4), T0 + 4),
+            (&own, delete(ours[2], T0 + 5), T0 + 5),
+        ],
+    );
+    assert!(n.is_empty(), "{n:?}");
+    // Added, then replaced by Bob: kept (both adds notify).
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[3], thumb, false, T0 + 6), T0 + 6),
+            (&bob, react(ours[3], heart, false, T0 + 7), T0 + 7),
+        ],
+    );
+    assert_eq!(n.len(), 2, "{n:?}");
+    pool.run_until(Box::pin(client.lock()));
 }

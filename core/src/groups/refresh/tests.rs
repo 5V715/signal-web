@@ -1316,7 +1316,9 @@ fn held_reaction_to_our_message_notifies_after_the_refresh() {
         let notify: Vec<usize> = ev
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e, Event::ReactionNotify { conv_id } if *conv_id == f.gid))
+            .filter(
+                |(_, e)| matches!(e, Event::ReactionNotify { conv_id, .. } if *conv_id == f.gid),
+            )
             .map(|(i, _)| i)
             .collect();
         assert_eq!(notify.len(), 1, "{ev:?}");

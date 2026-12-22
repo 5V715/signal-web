@@ -3782,10 +3782,34 @@ pub enum Event {
     /// (facts 5.11: live, or held and replayed in this session; never a
     /// removal, our own, a sync transcript or the history import), after
     /// the commit that stored it. Content-free: the UI shows the same fixed
-    /// notification as for a new message.
+    /// notification as for a new message. `keys` (core only, never
+    /// serialized) lets a later event of the same receive batch take it
+    /// back ([`crate::receive::drop_taken_back`]).
     ReactionNotify {
         conv_id: String,
+        #[serde(skip)]
+        keys: NotifyKeys,
     },
+    /// Core only, never emitted (dropped by
+    /// [`crate::receive::drop_taken_back`] and by the client's `emit`): these
+    /// reactors' reactions to our messages were removed, so an earlier
+    /// [`Event::ReactionNotify`] of the same batch for them is taken back
+    /// (Desktop `notificationService.removeBy`).
+    #[serde(skip)]
+    ReactionTakenBack {
+        keys: NotifyKeys,
+    },
+}
+
+/// The (message id, reactor ACI) pairs a reaction notification stands for.
+/// Core only: never serialized, redacted in `Debug`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NotifyKeys(pub Vec<(String, String)>);
+
+impl fmt::Debug for NotifyKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} redacted>", self.0.len())
+    }
 }
 
 /// Phase of the history transfer ([`Event::HistoryProgress`]).
@@ -4089,9 +4113,21 @@ mod tests {
     fn reaction_notify_event_json_is_content_free() {
         assert_eq!(
             j(&Event::ReactionNotify {
-                conv_id: "g:00".into()
+                conv_id: "g:00".into(),
+                keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
             }),
             json!({"type": "reactionNotify", "convId": "g:00"})
+        );
+        let dbg = format!(
+            "{:?}",
+            Event::ReactionNotify {
+                conv_id: "g:00".into(),
+                keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
+            }
+        );
+        assert!(
+            !dbg.contains("secret-reactor") && !dbg.contains("a.1"),
+            "{dbg}"
         );
     }
 

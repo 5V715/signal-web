@@ -2233,6 +2233,10 @@ async fn store_read_syncs<B: KvBackend + Clone>(
 }
 
 fn emit(sink: &EventSink, e: &Event) {
+    // Core only: never serialized (`drop_taken_back` removes it first).
+    if matches!(e, Event::ReactionTakenBack { .. }) {
+        return;
+    }
     sink(serde_json::to_string(e).expect("events serialize"));
 }
 
@@ -6461,6 +6465,9 @@ where
                 for seen in s.receiver.take_revisions_seen() {
                     let _ = group_revisions.unbounded_send(seen);
                 }
+                // A reaction notification a later envelope of this batch
+                // took back (removal, delete for everyone) is not shown.
+                crate::receive::drop_taken_back(&mut events);
                 for e in &events {
                     emit(sink, e);
                 }

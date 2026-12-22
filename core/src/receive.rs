@@ -3639,7 +3639,7 @@ pub(crate) use quote::{
     quote_key, quoted_by_key_of, quoted_by_keys, read_index as read_quote_index, read_quoted_by,
     reply_quote, settle_imported_quote, wipe_quote, write_quoted_by,
 };
-pub(crate) use reaction::{import_reactions, wipe_reactions};
+pub(crate) use reaction::{drop_taken_back, import_reactions, wipe_reactions};
 
 #[cfg(test)]
 mod tests;

@@ -2182,10 +2182,20 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   - No mute and no notification profiles: signal-web stores neither, for messages either, so
     Desktop's `isAllowedByConversation` and profile checks (`maybeNotify.preload.ts` L144-164,
     L339-363) have nothing to apply to.
+  - No block list: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
+    before it is applied (`isMessageAMatchForReaction`, `Reactions.preload.ts` L191-196), so it never
+    notifies; signal-web stores no blocked state (5.13 "Blocked"), so every sender that passes 5.3 counts.
   - A shown notification is never taken back: the shell has one fixed notification, not one per
-    reactor or message, so a later removal (Desktop `removeBy`, L482-490) or a delete for everyone
-    (`deleteForEveryone.preload.ts` L114-115) in a later envelope leaves it shown, as a message's
-    notification stays after its delete.
+    reactor or message. Within one receive batch (the envelopes committed together) the core does
+    take it back before anything is emitted: a `reactionNotify` is dropped when a later envelope of
+    the batch removes that reactor's reaction (Desktop `removeBy`, L482-490) or deletes the message
+    for everyone (`deleteForEveryone.preload.ts` L114-115); a replacing add keeps it. Once emitted, a
+    removal or delete in a later batch leaves it shown, as a message's notification stays after its
+    delete.
+  - Expiry (the same effect as Desktop, whose timer deletes the message on time): a target whose disappearing timer ran out by Signal server time (the expiry sweep's
+    clock) is gone even before the sweep removes it, as for replies and send actions
+    (`send::compose::expired`): the reaction is dropped, stored nowhere and never notifies, live,
+    replayed, after a group refresh and in the import (each with its own server time).
 
 ### 5.12 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
 
@@ -2238,7 +2248,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Own sync reaction | reactor us, no membership check, timestamp rules | CONFIRMED |
 | Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
 | Replay order | arrival | CONFIRMED |
-| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted message, also when a held one is replayed; never the import; after the commit; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, never taken back) |
+| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted, unexpired message, also when a held one is replayed; never the import; after the commit; taken back within the batch by a later removal or delete; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, never taken back) |
 | Chip groups | by parent emoji (skin tones merged, `emoji::parent`); unknown emoji skipped; count desc, then first's `sent_ts` desc | CONFIRMED |
 | Chip emoji | mine first, else newest | CONFIRMED |
 | Chip count | shown above 1 | CONFIRMED |

@@ -9382,7 +9382,7 @@ fn reaction_to_our_outgoing_message() {
         assert!(
             matches!(
                 ev.as_slice(),
-                [Event::MessageUpdated { .. }, Event::ReactionNotify { conv_id }] if *conv_id == a.aci()
+                [Event::MessageUpdated { .. }, Event::ReactionNotify { conv_id, .. }] if *conv_id == a.aci()
             ),
             "{ev:?}"
         );
@@ -10485,7 +10485,7 @@ fn a_failed_edit_write_keeps_the_quote_index() {
 fn notifies(ev: &[Event]) -> Vec<String> {
     ev.iter()
         .filter_map(|e| match e {
-            Event::ReactionNotify { conv_id } => Some(conv_id.clone()),
+            Event::ReactionNotify { conv_id, .. } => Some(conv_id.clone()),
             _ => None,
         })
         .collect()
@@ -10605,7 +10605,7 @@ fn removal_own_sync_or_others_message_never_notifies() {
 }
 
 /// Desktop replays an early reaction through the same `handleReaction`
-/// (`modifyTargetMessage.preload.ts` L306-327, `shouldPersist: false`),
+/// (`modifyTargetMessage.preload.ts` L305-327, `shouldPersist: false`),
 /// which notifies at L533-542: a held reaction (memory only, this session)
 /// to our message notifies when the target is stored. A held removal does
 /// not.
@@ -10708,4 +10708,53 @@ fn expired_target_takes_no_reaction_and_never_notifies() {
         assert_eq!(rx.held_reaction_count(), 0, "dropped, not held");
         assert!(stored(&us, &a.aci(), &me, t2).await.reactions.is_empty());
     });
+}
+
+/// Fix round 1 (minor 2): the batch filter drops a notification only when
+/// a *later* event takes all its reactions back or tombstones its message;
+/// an add after the take-back stays; take-backs are never left.
+#[test]
+fn drop_taken_back_follows_the_batch_order() {
+    use crate::model::NotifyKeys;
+    let n = |m: &str, r: &str| Event::ReactionNotify {
+        conv_id: "c".into(),
+        keys: NotifyKeys(vec![(m.into(), r.into())]),
+    };
+    let back = |m: &str, r: &str| Event::ReactionTakenBack {
+        keys: NotifyKeys(vec![(m.into(), r.into())]),
+    };
+    let only = |mut ev: Vec<Event>| {
+        crate::receive::drop_taken_back(&mut ev);
+        assert!(
+            ev.iter()
+                .all(|e| !matches!(e, Event::ReactionTakenBack { .. }))
+        );
+        ev.len()
+    };
+    assert_eq!(only(vec![n("a.1", "x"), back("a.1", "x")]), 0);
+    assert_eq!(
+        only(vec![back("a.1", "x"), n("a.1", "x")]),
+        1,
+        "re-added after"
+    );
+    assert_eq!(
+        only(vec![n("a.1", "x"), back("a.1", "y")]),
+        1,
+        "another reactor"
+    );
+    assert_eq!(
+        only(vec![n("a.1", "x"), back("a.2", "x")]),
+        1,
+        "another message"
+    );
+    let two = Event::ReactionNotify {
+        conv_id: "c".into(),
+        keys: NotifyKeys(vec![("a.1".into(), "x".into()), ("a.1".into(), "y".into())]),
+    };
+    assert_eq!(
+        only(vec![two.clone(), back("a.1", "x")]),
+        1,
+        "y still counts"
+    );
+    assert_eq!(only(vec![two, back("a.1", "x"), back("a.1", "y")]), 0);
 }

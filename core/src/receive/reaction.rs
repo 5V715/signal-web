@@ -48,16 +48,19 @@
 //! **someone else** (live, not our ACI) lands on **our outgoing**,
 //! non-deleted message: never for a removal, our own or a sync
 //! transcript's. A held reaction notifies when it is replayed, as Desktop's
-//! early reactions do (`modifyTargetMessage.preload.ts` L306-327); within
+//! early reactions do (`modifyTargetMessage.preload.ts` L305-327); within
 //! one replay, a later removal by the same reactor takes it back, as
-//! Desktop's `notificationService.removeBy` does. The history import never
+//! Desktop's `notificationService.removeBy` does, and the client drops a
+//! notification that a later envelope of the same receive batch took back
+//! ([`drop_taken_back`]). A target expired by server time is gone (no
+//! reaction, no notification). The history import never
 //! notifies (`Receiver::settle_imported` keeps only the updates). Every
 //! caller emits the events after the commit that stored the reaction.
 
 use super::*;
 use crate::backup::proto as bp;
 use crate::emoji;
-use crate::model::{MAX_REACTIONS, Reaction};
+use crate::model::{MAX_REACTIONS, NotifyKeys, Reaction};
 
 /// Held early reactions (oldest dropped first); facts 5.8.
 pub(crate) const MAX_HELD_REACTIONS: usize = 128;
@@ -316,10 +319,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Outcome::Dropped => Ok(vec![]),
             Outcome::Applied(m) => {
                 let mut events = vec![self.updated_event(&m).await?];
+                let key = NotifyKeys(vec![(m.id.clone(), h.reactor.clone())]);
                 if self.notifies(&m, &h) {
                     events.push(Event::ReactionNotify {
                         conv_id: m.conv_id.clone(),
+                        keys: key,
                     });
+                } else if self.takes_back(&m, &h) {
+                    events.push(Event::ReactionTakenBack { keys: key });
                 }
                 Ok(events)
             }
@@ -335,20 +342,29 @@ impl<B: KvBackend + Clone> Receiver<B> {
         !h.remove && !h.from_sync && msg.outgoing && !msg.deleted && h.reactor != self.our_aci_str()
     }
 
-    /// Track, over one replay, the reactors whose applied reaction still
-    /// counts for a notification: an add counts, a later removal by the
+    /// Whether `h`, just applied to `msg`, takes back a notification of
+    /// this reactor (Desktop `Reactions.preload.ts` L482-490): someone
+    /// else's removal of their reaction to our outgoing message.
+    fn takes_back(&self, msg: &Message, h: &HeldReaction) -> bool {
+        h.remove && !h.from_sync && msg.outgoing && h.reactor != self.our_aci_str()
+    }
+
+    /// Track, over one replay, the reactions that still count for a
+    /// notification (`pending`) and the removals that take back one of an
+    /// earlier envelope (`taken`): an add counts, a later removal by the
     /// same reactor takes it back (Desktop removes that reactor's
     /// notification, `Reactions.preload.ts` L482-490).
-    fn track_notify(&self, pending: &mut Vec<(String, String)>, msg: &Message, h: &HeldReaction) {
+    fn track_notify(&self, t: &mut Replayed, msg: &Message, h: &HeldReaction) {
+        let key = (msg.id.clone(), h.reactor.clone());
         if self.notifies(msg, h) {
-            if !pending
-                .iter()
-                .any(|(id, r)| *id == msg.id && *r == h.reactor)
-            {
-                pending.push((msg.id.clone(), h.reactor.clone()));
+            if !t.pending.contains(&key) {
+                t.pending.push(key);
             }
-        } else if h.remove {
-            pending.retain(|(id, r)| !(*id == msg.id && *r == h.reactor));
+        } else if self.takes_back(msg, h) {
+            t.pending.retain(|k| *k != key);
+            if !t.taken.contains(&key) {
+                t.taken.push(key);
+            }
         }
     }
 
@@ -547,12 +563,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
             h.author == fresh.sender && h.conv_id == fresh.conv_id && stamps.contains(&h.target_ts)
         });
         let mut last = None;
-        let mut pending = vec![];
+        let mut replayed = Replayed::default();
         let server_now = self.server_now.get();
         for h in mine {
             match self.try_reaction(&h, server_now).await? {
                 Outcome::Applied(m) => {
-                    self.track_notify(&mut pending, &m, &h);
+                    self.track_notify(&mut replayed, &m, &h);
                     last = Some(m);
                 }
                 Outcome::NeedsGroup => {
@@ -574,12 +590,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         };
         let mut events = vec![self.updated_event(&m).await?];
-        // At most one: a notification names only the conversation.
-        if !pending.is_empty() {
-            events.push(Event::ReactionNotify {
-                conv_id: m.conv_id.clone(),
-            });
-        }
+        replayed.push_events(&mut events, &m.conv_id);
         Ok(events)
     }
 
@@ -611,13 +622,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let mine = self.take_held_reactions(|h| h.awaiting_group && h.conv_id == conv_id);
         let mut events = vec![];
-        let mut pending = vec![];
+        let mut replayed = Replayed::default();
         for mut h in mine {
             // One refresh settles it, whatever the revision.
             h.settled = true;
             match self.try_reaction(&h, server_now).await? {
                 Outcome::Applied(m) => {
-                    self.track_notify(&mut pending, &m, &h);
+                    self.track_notify(&mut replayed, &m, &h);
                     events.push(self.updated_event(&m).await?);
                 }
                 Outcome::Missing => self.hold_reaction(HeldReaction {
@@ -627,11 +638,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Outcome::NeedsGroup | Outcome::Dropped => {}
             }
         }
-        if !pending.is_empty() {
-            events.push(Event::ReactionNotify {
-                conv_id: conv_id.to_owned(),
-            });
-        }
+        replayed.push_events(&mut events, conv_id);
         Ok(events)
     }
 
@@ -708,6 +715,67 @@ fn last_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
         }
     }
     list
+}
+
+/// What one replay of held reactions leaves for notifications.
+#[derive(Default)]
+struct Replayed {
+    /// (message id, reactor) of the adds that still count.
+    pending: Vec<(String, String)>,
+    /// (message id, reactor) of the removals that take back an earlier
+    /// envelope's notification.
+    taken: Vec<(String, String)>,
+}
+
+impl Replayed {
+    /// The take-backs first (they concern earlier envelopes), then at most
+    /// one notification: it names only the conversation.
+    fn push_events(self, events: &mut Vec<Event>, conv_id: &str) {
+        if !self.taken.is_empty() {
+            events.push(Event::ReactionTakenBack {
+                keys: NotifyKeys(self.taken),
+            });
+        }
+        if !self.pending.is_empty() {
+            events.push(Event::ReactionNotify {
+                conv_id: conv_id.to_owned(),
+                keys: NotifyKeys(self.pending),
+            });
+        }
+    }
+}
+
+/// Before a batch's events are emitted: drop each
+/// [`Event::ReactionNotify`] whose reactions a later event of the batch
+/// took back ([`Event::ReactionTakenBack`]) or whose message a later event
+/// shows deleted for everyone (Desktop `Reactions.preload.ts` L482-490,
+/// `deleteForEveryone.preload.ts` L114-115), and every take-back (never
+/// emitted). A notification goes only when none of its reactions is left.
+pub(crate) fn drop_taken_back(events: &mut Vec<Event>) {
+    let mut taken: Vec<(String, String)> = vec![];
+    let mut deleted: Vec<String> = vec![];
+    let mut keep = vec![true; events.len()];
+    for (i, e) in events.iter_mut().enumerate().rev() {
+        match e {
+            Event::ReactionTakenBack { keys } => {
+                taken.append(&mut keys.0);
+                keep[i] = false;
+            }
+            Event::MessageAdded { message } | Event::MessageUpdated { message }
+                if message.deleted =>
+            {
+                deleted.push(message.id.clone());
+            }
+            Event::ReactionNotify { keys, .. } => {
+                keys.0
+                    .retain(|k| !taken.contains(k) && !deleted.contains(&k.0));
+                keep[i] = !keys.0.is_empty();
+            }
+            _ => {}
+        }
+    }
+    let mut it = keep.into_iter();
+    events.retain(|_| it.next().unwrap_or(true));
 }
 
 /// Server time for the held reactions replayed within a scope (the history

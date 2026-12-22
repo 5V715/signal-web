@@ -496,6 +496,8 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         };
         self.receiver.commit_held(&gate).await?;
         drop(gate);
+        let mut reacted = reacted;
+        crate::receive::drop_taken_back(&mut reacted);
         for e in &reacted {
             self.env.emit(e);
         }
