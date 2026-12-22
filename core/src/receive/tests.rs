@@ -10710,6 +10710,79 @@ fn expired_target_takes_no_reaction_and_never_notifies() {
     });
 }
 
+/// Task 2 (carried minor 1): the history import's replay judges expiry by
+/// the import's own server time, passed in, never through the receiver's
+/// shared live clock. A live envelope whose clock `serve` sets while the
+/// import is suspended keeps that clock (it is not put back to the value
+/// from before the import), and the import's replay is not judged by it.
+#[test]
+fn the_import_clock_never_clobbers_the_live_one() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        // Ours, live: expires at T0 + 1000.
+        deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        let mut m = stored(&us, &a.aci(), &me, T0).await;
+        m.expires_in_ms = Some(1_000);
+        m.expires_at = Some(T0 + 1_000);
+        put_message(&us.store, &m).await.unwrap();
+        // A held reaction to an imported one of ours (expires at T0 + 1500).
+        let t2 = T0 + 5;
+        rx.set_server_now(Some(T0 + 10));
+        deliver(&rx, &us, &a, &react(&me, t2, THUMB, T0 + 20), T0 + 20).await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        let mut m2 = m.clone();
+        m2.id = format!("{me}.{t2}");
+        m2.ts = t2;
+        m2.expires_at = Some(T0 + 1_500);
+        put_message(&us.store, &m2).await.unwrap();
+        us.store
+            .put(NS_MSGIDX, &m2.id, &m2.conv_id.to_string())
+            .await
+            .unwrap();
+        // The live clock before the import: nothing expired yet.
+        rx.set_server_now(Some(T0 + 500));
+        let gone = [crate::backup::import::StoredRef {
+            conv_id: a.aci(),
+            author: me.clone(),
+            ts: T0 + 7,
+            stamps: vec![],
+        }];
+        let written = [crate::backup::import::StoredRef {
+            conv_id: a.aci(),
+            author: me.clone(),
+            ts: t2,
+            stamps: vec![],
+        }];
+        let envelope = send(&a, &us, &react(&me, T0, HEART, T0 + 30), T0 + 30).await;
+        // The import suspends at its first read (after it took the persist
+        // lock); meanwhile `serve` sets the live clock (both messages
+        // expired by it) and handles a reaction to the first.
+        us.backend.yield_next_gets(1);
+        let import = rx.settle_imported(&gone, &written, T0 + 100);
+        let live = async {
+            rx.set_server_now(Some(T0 + 2_000));
+            rx.handle(&envelope, T0 + 30).await.unwrap()
+        };
+        let (settled, live_ev) = futures::join!(import, live);
+        settled.unwrap();
+        // The live reaction was judged by the live clock: refused.
+        assert!(live_ev.is_empty(), "{live_ev:?}");
+        assert!(stored(&us, &a.aci(), &me, T0).await.reactions.is_empty());
+        // The import's replay by its own time: applied.
+        assert_eq!(
+            pairs(&stored(&us, &a.aci(), &me, t2).await),
+            vec![(a.aci(), THUMB.into(), T0 + 20)]
+        );
+        assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
 /// Fix round 1 (minor 2): the batch filter drops a notification only when
 /// a *later* event takes all its reactions back or tombstones its message;
 /// an add after the take-back stays; take-backs are never left.

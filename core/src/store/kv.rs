@@ -58,6 +58,8 @@ pub struct MemoryBackend {
     flushes: Rc<std::cell::Cell<usize>>,
     #[cfg(test)]
     fail_flush: Rc<std::cell::Cell<bool>>,
+    #[cfg(test)]
+    yield_gets: Rc<std::cell::Cell<usize>>,
 }
 
 impl MemoryBackend {
@@ -77,6 +79,14 @@ impl MemoryBackend {
         self.fail_flush.set(fail);
     }
 
+    /// Test-only: the next `n` gets each yield once to the executor before
+    /// they answer (another task may run in between, as with a real
+    /// backend).
+    #[cfg(test)]
+    pub(crate) fn yield_next_gets(&self, n: usize) {
+        self.yield_gets.set(n);
+    }
+
     /// Test-only: every raw (key, value) pair currently stored.
     #[cfg(test)]
     pub(crate) fn raw_entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -91,6 +101,21 @@ impl MemoryBackend {
 #[async_trait::async_trait(?Send)]
 impl KvBackend for MemoryBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        #[cfg(test)]
+        if self.yield_gets.get() > 0 {
+            self.yield_gets.set(self.yield_gets.get() - 1);
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
         Ok(self.map.borrow().get(k).cloned())
     }
     async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {

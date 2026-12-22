@@ -344,13 +344,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 // timestamp set).
                 events.extend(self.settle_held_delete_of(&m, received_ms).await?);
                 events.extend(
-                    self.settle_held_edits(&m.sender, &m.conv_id, newest_ts(&m), received_ms)
-                        .await?,
+                    self.settle_held_edits(
+                        &m.sender,
+                        &m.conv_id,
+                        newest_ts(&m),
+                        received_ms,
+                        self.server_now.get(),
+                    )
+                    .await?,
                 );
                 // Replies that named this edit's timestamp before it was
                 // known.
                 events.extend(self.settle_replies(&m.sender, edit_ts).await?);
-                events.extend(self.settle_held_reactions_of(&m).await?);
+                events.extend(
+                    self.settle_held_reactions_of(&m, self.server_now.get())
+                        .await?,
+                );
                 super::delete::finalize_deleted(&mut events);
                 Ok(events)
             }
@@ -510,13 +519,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Apply the held edits that name the newest version (`newest`) of
     /// `author`'s message in `conv_id`, one after the other; `now_ms` is
-    /// server time. Their validation happens now, as in Desktop.
+    /// server time. Their validation happens now, as in Desktop. The held
+    /// reactions of each version replay by `server_now`, the expiry clock
+    /// of the caller (the live envelope's or the import's).
     pub(super) async fn settle_held_edits(
         &self,
         author: &str,
         conv_id: &str,
         mut newest: u64,
         now_ms: u64,
+        server_now: Option<u64>,
     ) -> Result<Vec<Event>, CoreError> {
         let mut events = vec![];
         // Timestamps of the edits applied here: replies naming them are
@@ -538,7 +550,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     events.extend(deleted);
                     break;
                 }
-                events.extend(self.settle_held_reactions_of(&m).await?);
+                events.extend(self.settle_held_reactions_of(&m, server_now).await?);
                 newest = newest_ts(&m);
             }
         }

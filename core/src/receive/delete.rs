@@ -453,8 +453,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Err(CoreError::Storage("locked".into()));
         }
         // The held reactions replayed here judge expiry by the import's
-        // server time; the envelope clock comes back after.
-        let _now = super::reaction::ServerNowScope::set(&self.server_now, Some(now_ms));
+        // server time, passed down (never through the live clock, which
+        // `serve` may set while this waits on the store).
+        let import_now = Some(now_ms);
         let mut changed: Vec<String> = vec![];
         let mut messages: Vec<String> = vec![];
         // Held modifiers and tombstones: nothing to do for neither, and the
@@ -523,7 +524,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 if !touched {
                     let newest = m.edited_at.unwrap_or(m.ts);
                     let events = self
-                        .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms)
+                        .settle_held_edits(&m.sender, &m.conv_id, newest, now_ms, import_now)
                         .await?;
                     touched = !events.is_empty();
                     // The message itself, and any reply a held edit's
@@ -542,7 +543,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 // current state, as when a live message arrives. Only the
                 // updates are kept: the history import never notifies
                 // (facts 5.11), so a `ReactionNotify` is dropped here.
-                for e in self.settle_held_reactions_of(&m).await? {
+                for e in self.settle_held_reactions_of(&m, import_now).await? {
                     if let Event::MessageUpdated { message } = e {
                         if message.id == m.id {
                             touched = true;
@@ -626,7 +627,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             events.extend(self.deleted_events(&m, &replies).await?);
         } else {
-            events.extend(self.settle_held_edits(author, conv_id, ts, now_ms).await?);
+            events.extend(
+                self.settle_held_edits(author, conv_id, ts, now_ms, self.server_now.get())
+                    .await?,
+            );
         }
         // After the held deletes and edits: a deleted message ignores them.
         // Only if one names this message: otherwise no read (edits settle
@@ -638,7 +642,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .any(|h| h.names(author, conv_id, ts))
             && let Some(m) = get_message(&self.store, conv_id, &format!("{author}.{ts}")).await?
         {
-            events.extend(self.settle_held_reactions_of(&m).await?);
+            events.extend(
+                self.settle_held_reactions_of(&m, self.server_now.get())
+                    .await?,
+            );
         }
         finalize_deleted(events);
         Ok(())

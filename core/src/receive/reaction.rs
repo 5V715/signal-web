@@ -541,6 +541,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(super) async fn settle_held_reactions_of(
         &self,
         m: &Message,
+        server_now: Option<u64>,
     ) -> Result<Vec<Event>, CoreError> {
         if self.held_reactions.borrow().is_empty() {
             return Ok(vec![]);
@@ -564,7 +565,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         });
         let mut last = None;
         let mut replayed = Replayed::default();
-        let server_now = self.server_now.get();
         for h in mine {
             match self.try_reaction(&h, server_now).await? {
                 Outcome::Applied(m) => {
@@ -776,26 +776,6 @@ pub(crate) fn drop_taken_back(events: &mut Vec<Event>) {
     }
     let mut it = keep.into_iter();
     events.retain(|_| it.next().unwrap_or(true));
-}
-
-/// Server time for the held reactions replayed within a scope (the history
-/// import's); the previous value is restored on drop, also on an error.
-pub(super) struct ServerNowScope<'a> {
-    cell: &'a Cell<Option<u64>>,
-    old: Option<u64>,
-}
-
-impl<'a> ServerNowScope<'a> {
-    pub(super) fn set(cell: &'a Cell<Option<u64>>, now: Option<u64>) -> Self {
-        let old = cell.replace(now);
-        Self { cell, old }
-    }
-}
-
-impl Drop for ServerNowScope<'_> {
-    fn drop(&mut self) {
-        self.cell.set(self.old);
-    }
 }
 
 /// Overwrite and forget a reaction list (a staged message's, once written
