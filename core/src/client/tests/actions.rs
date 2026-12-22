@@ -1024,6 +1024,112 @@ fn an_unreadable_queue_is_quarantined_and_a_fresh_one_starts() {
     c.pool.run_until(c.client.lock());
 }
 
+/// The raw bytes of `key` in the `client` namespace (as stored).
+fn plain_record(c: &mut Chat, key: &str) -> Option<Vec<u8>> {
+    let store = c.client.store().unwrap();
+    c.pool
+        .run_until(store.get_with(crate::client::NS, key, |b| Ok(b.to_vec())))
+        .unwrap()
+}
+
+fn put_record(c: &mut Chat, key: &str, bytes: &[u8]) {
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, key, bytes)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+/// Task 2 (item 5, Review Focus 4): a queue record of a version newer than
+/// this build (written by a newer build, read after a downgrade) is never
+/// quarantined, rewritten or deleted: its bytes survive every action and
+/// flush, actions are refused with `send failed`, and nothing is stored
+/// or sent for them. Only a known version that does not decode is damaged.
+#[test]
+fn a_newer_queue_record_is_never_touched_and_actions_fail_closed() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let b = c.theirs(T0 - 900);
+    let newer = [crate::model::V3 + 1, 0x01, 0x02, 0x03];
+    put_record(&mut c, "action-queue", &newer);
+    let before = c.stored(&m);
+    for r in [
+        c.pool.run_until(c.client.send_delete(&m.id)),
+        c.pool.run_until(c.client.send_edit(&m.id, "x", &[])),
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    ] {
+        let e = r.unwrap_err();
+        assert_eq!(crate::client::action_error_text(&e), "send failed", "{e:?}");
+    }
+    assert_eq!(c.stored(&m), before, "nothing applied");
+    // The connection's flushes leave it too.
+    c.connect();
+    c.pool.run_until_stalled();
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    assert_eq!(c.client.actions_quarantined(), 0);
+    for i in 0..8 {
+        assert!(plain_record(&mut c, &format!("action-queue.quarantine.{i}")).is_none());
+    }
+    // It survives a lock and unlock as it was.
+    c.relock_and_connect();
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    assert!(
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{}", c.bob))
+            .is_empty(),
+        "nothing sent"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// Task 2 (item 3, Review Focus 5): with all 8 quarantine slots taken, a
+/// damaged record fails closed: actions are refused (`send failed`), the
+/// record and every slot keep their bytes, and no slot or key is added.
+#[test]
+fn all_quarantine_slots_full_fails_closed() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    for i in 0..8u8 {
+        put_record(
+            &mut c,
+            &format!("action-queue.quarantine.{i}"),
+            &[1, 0xf0, i],
+        );
+    }
+    let damaged = [1u8, 0xff, 0xff];
+    put_record(&mut c, "action-queue", &damaged);
+    let snapshot = |c: &mut Chat| {
+        let mut all: Vec<_> = (0..9)
+            .map(|i| plain_record(c, &format!("action-queue.quarantine.{i}")))
+            .collect();
+        all.push(plain_record(c, "action-queue"));
+        all
+    };
+    let before = snapshot(&mut c);
+    assert!(before[8].is_none(), "no ninth slot");
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    let e = r.unwrap_err();
+    assert_eq!(crate::client::action_error_text(&e), "send failed", "{e:?}");
+    assert!(!c.stored(&m).deleted, "nothing applied");
+    c.connect();
+    c.pool.run_until_stalled();
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(snapshot(&mut c), before, "every byte kept, nothing added");
+    assert_eq!(c.client.actions_quarantined(), 0);
+    c.pool.run_until(c.client.lock());
+}
+
 #[test]
 fn a_failing_entry_backs_off_and_blocks_its_conversation_only() {
     let mut c = connected();

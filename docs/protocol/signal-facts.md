@@ -2325,9 +2325,12 @@ what Desktop **sends** and when.
   sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock, never
   as a recipient update (stricter than Desktop, which resends to the recipients too; their
   dedupe makes that a no-op). The 24 h give-up applies as to any entry. A damaged queue record
-  no longer blocks every action: its bytes move unchanged to a quarantine key
-  (`client/action-queue.quarantine.<n>`, at most 8; with all taken it stays and actions are
-  refused) and an empty queue starts (counted, `actions_quarantined`).
+  (a version this build knows, or none, that does not decode) no longer blocks every action:
+  its bytes move unchanged to a quarantine key (`client/action-queue.quarantine.<n>`, at most
+  8; with all taken it stays and actions are refused, `send failed`) and an empty queue starts
+  (counted, `actions_quarantined`). A record of a version newer than the build (a newer build's,
+  read after a downgrade) is not damaged: it is never quarantined, rewritten or deleted, and
+  actions are refused (`send failed`) while it is there, so a downgrade never loses its entries.
 
 ### 6.2 Replies: building the quote (`util/makeQuote.preload.ts`)
 

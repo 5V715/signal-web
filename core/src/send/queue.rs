@@ -281,6 +281,12 @@ impl ActionQueue {
         encode_tagged("action queue", V3, &self.entries)
     }
 
+    /// Whether `bytes` are a record of a version newer than this build
+    /// knows (written by a newer build: never damaged, never touched).
+    pub fn is_newer(bytes: &[u8]) -> bool {
+        matches!(record_layout(bytes), Layout::Version(tag) if tag > V3)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         let legacy = |bytes: &[u8]| -> Result<Vec<ActionEntry>, CoreError> {
             let mut old: Vec<LegacyEntry> = exact("action queue", bytes)?;

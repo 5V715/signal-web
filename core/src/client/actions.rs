@@ -206,6 +206,11 @@ const ACTION_RECHECK_MS: u64 = 5_000;
 /// Most damaged queue records kept aside ([`Inner::quarantine_actions`]).
 const MAX_QUARANTINED: usize = 8;
 
+/// The error of a queue record of a version newer than this build
+/// ([`ActionQueue::is_newer`]): it stays as it is, actions are refused
+/// (`send failed`) and flushes have nothing to do.
+const NEWER_QUEUE: &str = "action queue record: written by a newer version";
+
 /// Key of quarantine slot `i` in the `client` namespace.
 fn quarantine_key(i: usize) -> String {
     format!("{K_ACTIONS}.quarantine.{i}")
@@ -1095,7 +1100,12 @@ where
     ) -> Result<Option<u64>, CoreError> {
         let q = match load_actions(&s.store).await {
             // Boxed: rare, kept off the stack of the connection's task.
-            Err(CoreError::Decode(_)) => Box::pin(self.quarantine_and_reload(s)).await?,
+            Err(CoreError::Decode(_)) => match Box::pin(self.quarantine_and_reload(s)).await {
+                // A newer build's queue: nothing this build may send or
+                // change; nothing is due (a new action is refused).
+                Err(CoreError::Decode(m)) if m == NEWER_QUEUE => return Ok(None),
+                r => r?,
+            },
             r => r?,
         };
         let mut convs: Vec<String> = vec![];
@@ -1227,9 +1237,14 @@ where
     /// as stored, go to the first free of [`MAX_QUARANTINED`] quarantine
     /// keys, never rewritten or dropped, and the record goes, so an empty
     /// queue starts (the damaged entries were unsendable already); counted
-    /// ([`Client::actions_quarantined`]). Nothing happens to a readable or
-    /// absent record. With every slot taken the record stays and the error
-    /// with it (fails closed: actions are refused, `send failed`). The move
+    /// ([`Client::actions_quarantined`]). Damaged means a version this
+    /// build knows (or no version tag) that does not decode. Nothing
+    /// happens to a readable or absent record, nor to one of a version
+    /// newer than this build ([`ActionQueue::is_newer`]: a newer build's,
+    /// read after a downgrade): it stays exactly as it is and the error
+    /// with it ([`NEWER_QUEUE`]; actions are refused, `send failed`), so a
+    /// downgrade never loses its entries. With every slot taken the record
+    /// stays and the error with it (fails closed the same way). The move
     /// is two writes: one that fails after the copy ends the session
     /// uncommitted.
     pub(super) async fn quarantine_actions(&self, s: &Session<B>) -> Result<(), CoreError> {
@@ -1248,6 +1263,9 @@ where
         else {
             return Ok(());
         };
+        if ActionQueue::is_newer(&raw) {
+            return Err(CoreError::Decode(NEWER_QUEUE.into()));
+        }
         let mut slot = None;
         for i in 0..MAX_QUARANTINED {
             let k = quarantine_key(i);
