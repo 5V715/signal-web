@@ -33,23 +33,34 @@
 //! At most [`MAX_ACTIONS`] entries: Desktop's job queue has no count
 //! bound (only the 24 h one); the vault needs one for this single record.
 //! 512 is far above what one person does in the 24 h an entry may live
-//! while offline, and keeps the actions' part of the record under about
-//! 100 KB, the size of the read sync queue's bound. A new action over the
-//! cap is refused before anything is stored or sent. Read receipts may
+//! while offline. A typical entry is a few hundred bytes (512 of them about
+//! 100 KB, the read sync queue's bound), but a group entry may record up to
+//! [`MAX_LIST_ENTRIES`] members (16 bytes each) between `pending` and
+//! `delivered` together, so the worst case the bounds allow is about
+//! 16.5 KB per entry and **8.43 MB** (8 432 643 bytes) for the record,
+//! under [`MAX_RECORD_BYTES`] (10 MiB), which [`ActionQueue::encode`]
+//! enforces as a backstop with a fixed error, well below the vault's
+//! 16 MiB value limit. A new action over the cap is refused before
+//! anything is stored or sent. Read receipts may
 //! take at most [`MAX_RECEIPT_ENTRIES`] of the entries (each up to 100
 //! timestamps, under 1 KB; about 100 KB more at most), so reading never
 //! fills the queue for the user's own actions; receipts over it are not
 //! queued (Desktop has no bound and never reports a receipt failure).
 //!
-//! The record (`V3`, postcard, with [`ActionEntry::sync_owed`]; `V2`, Task
-//! 3's layout without it, and `V1`, Task 2's without receipts, still read,
-//! as not owed) is checked strictly on decode: unknown versions, trailing
-//! bytes, more than [`MAX_ACTIONS`] entries or [`MAX_RECEIPT_ENTRIES`]
-//! receipts, a receipt in a `V1` record or owed a transcript, empty or
-//! over-long ids, an emoji outside 1..=[`MAX_EMOJI_BYTES`] bytes, more
-//! than [`MAX_LIST_ENTRIES`] pending members, a receipt with pending
-//! members or outside 1..=[`MAX_RECEIPT_TIMESTAMPS`] timestamps, or two
-//! entries with one timestamp are errors. An older build reads a newer
+//! The record (`V4`, postcard, with [`ActionEntry::sync_owed`],
+//! [`ActionEntry::delivered`] and [`ActionEntry::synced`]; still read:
+//! `V3`, the shipped layout with `sync_owed` only (fe4c949), as no members
+//! recorded and synced when reached and not owed, exactly as that build
+//! sent its next transcript; `V2`, Task 3's layout without `sync_owed`,
+//! and `V1`, Task 2's without receipts, as not owed, no members recorded,
+//! synced once reached) is checked strictly on
+//! decode: unknown versions, trailing bytes, more than [`MAX_ACTIONS`]
+//! entries or [`MAX_RECEIPT_ENTRIES`] receipts, a receipt in a `V1` record,
+//! owed or synced a transcript or with members, members recorded outside a
+//! group, empty or over-long ids, an emoji outside 1..=[`MAX_EMOJI_BYTES`]
+//! bytes, more than [`MAX_LIST_ENTRIES`] pending or delivered members, a
+//! receipt with pending members or outside 1..=[`MAX_RECEIPT_TIMESTAMPS`]
+//! timestamps, or two entries with one timestamp are errors. An older build reads a newer
 //! record as an unknown version (an error, never rewritten), so it never
 //! mis-decodes one. Ids, emoji, senders and timestamps are wiped on
 //! drop; `Debug` shows only the kind and the attempts.
@@ -57,15 +68,21 @@
 use crate::CoreError;
 use crate::groups::state::MAX_LIST_ENTRIES;
 use crate::model::{
-    Layout, MAX_EMOJI_BYTES, V1, V2, V3, encode_tagged, exact, record_err, record_layout,
+    Layout, MAX_EMOJI_BYTES, V1, V2, V3, V4, encode_tagged, exact, record_err, record_layout,
     unknown_version,
 };
+use libsignal_core::Aci;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Most entries the queue holds (module docs, "Bounds").
 pub const MAX_ACTIONS: usize = 512;
+/// Largest encoded record [`ActionQueue::encode`] gives (module docs,
+/// "Bounds"): above the worst case the entry bounds allow (8.43 MB, 8 432 643 bytes),
+/// well below the vault's `MAX_VALUE` (16 MiB). A backstop: a bigger
+/// record is refused with a fixed error and never reaches the vault.
+pub const MAX_RECORD_BYTES: usize = 10 * 1024 * 1024;
 /// Most read receipt entries among them (module docs, "Bounds").
 pub const MAX_RECEIPT_ENTRIES: usize = 128;
 /// Desktop's `CHUNK_SIZE`: most timestamps in one `ReceiptMessage`
@@ -136,10 +153,22 @@ pub struct ActionEntry {
     /// Its last transcript to our own devices failed (and none went
     /// since): the entry stays (Desktop fails the job when the sync message
     /// fails, `util/wrapWithSyncMessageSend.preload.ts` L83-97). Once every
-    /// recipient has it, a retry sends the transcript alone; the next
-    /// transcript is never a recipient update. Never set on a receipt. New
-    /// in `V3`.
+    /// recipient has it, a retry sends the transcript alone. Never set on a
+    /// receipt. New in `V3`.
     pub sync_owed: bool,
+    /// Groups: the members (16-byte ACIs) that have it so far, in the
+    /// order they got it: every transcript lists them all in
+    /// `unidentifiedStatus` (Desktop's `sendSyncMessage` lists every
+    /// recipient sent to so far, `messages/send.preload.ts` L365-389). At
+    /// most [`MAX_LIST_ENTRIES`] together with `pending` (the oldest go first). Empty for direct
+    /// chats, receipts and entries read from `V1`-`V3`. New in `V4`.
+    pub delivered: Vec<[u8; 16]>,
+    /// A transcript of it reached our own devices (Desktop's `synced`): the
+    /// next one, also an owed one sent alone, is a recipient update
+    /// (`isUpdate = synced`, L365). Never set on a receipt. New in `V4`
+    /// (entries read from `V1`/`V2` count as synced once somebody had them,
+    /// as their transcript went then; from `V3`, also only when not owed).
+    pub synced: bool,
 }
 
 /// [`ActionEntry`] as `V1` and `V2` records hold it (no `sync_owed`);
@@ -175,6 +204,8 @@ impl LegacyEntry {
             pending: self.pending.take(),
             reached: self.reached,
             sync_owed: false,
+            delivered: vec![],
+            synced: self.reached && !matches!(self.kind, ActionKind::Receipt { .. }),
         }
     }
 }
@@ -183,6 +214,26 @@ impl Drop for LegacyEntry {
     fn drop(&mut self) {
         // The same wipe as the entry's.
         drop(self.take());
+    }
+}
+
+/// [`ActionEntry`] as `V3` records hold it (fe4c949's layout, shipped on
+/// main: `V2`'s fields + `sync_owed`); wiped on drop as the entry is.
+#[derive(Serialize, Deserialize)]
+struct V3Entry {
+    old: LegacyEntry,
+    sync_owed: bool,
+}
+
+impl V3Entry {
+    /// The entry it holds (moved out), with no members recorded and
+    /// synced exactly when fe4c949 sent its next group transcript as a
+    /// recipient update (`reached && !sync_owed`), so it goes on as it did.
+    fn take(&mut self) -> ActionEntry {
+        let mut e = self.old.take();
+        e.sync_owed = self.sync_owed;
+        e.synced = e.reached && !e.sync_owed && !e.is_receipt();
+        e
     }
 }
 
@@ -201,6 +252,66 @@ impl ActionEntry {
         matches!(self.kind, ActionKind::Receipt { .. })
     }
 
+    /// Record a failed or partial attempt (the queue's reschedule): one
+    /// more attempt, due at `due_ms`; `delivered_any`: somebody got it this
+    /// time ([`Self::reached`]); `delivered`: the group members that got it
+    /// this time (added to [`Self::delivered`]); `not_delivered`: the group
+    /// members still owed (`None`: unknown, kept as it was); `sync`:
+    /// whether its transcript went this time (`None`: none was tried).
+    pub fn after_attempt(
+        &mut self,
+        due_ms: u64,
+        delivered_any: bool,
+        delivered: &[Aci],
+        not_delivered: Option<&[Aci]>,
+        sync: Option<bool>,
+    ) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.due_ms = due_ms;
+        self.reached |= delivered_any || !delivered.is_empty();
+        if let Some(ok) = sync
+            && !self.is_receipt()
+        {
+            self.sync_owed = !ok;
+            self.synced |= ok;
+        }
+        if self.conv.starts_with("g:") && !self.is_receipt() {
+            for a in delivered {
+                let b = uuid::Uuid::from(*a).into_bytes();
+                if !self.delivered.contains(&b) {
+                    self.delivered.push(b);
+                }
+            }
+        }
+        if let Some(nd) = not_delivered.filter(|_| !self.is_receipt()) {
+            if let Some(p) = self.pending.as_mut() {
+                p.zeroize();
+            }
+            self.pending = Some(
+                nd.iter()
+                    .map(|a| uuid::Uuid::from(*a).into_bytes())
+                    .collect(),
+            );
+        }
+        // Together at most a group's member list: the oldest of those who
+        // have it go first (who is still owed is kept).
+        let owed = self.pending.as_ref().map_or(0, Vec::len);
+        let over = (owed + self.delivered.len())
+            .saturating_sub(MAX_LIST_ENTRIES)
+            .min(self.delivered.len());
+        for mut gone in self.delivered.drain(..over) {
+            gone.zeroize();
+        }
+    }
+
+    /// The members that have it so far ([`Self::delivered`]).
+    pub fn delivered_members(&self) -> Vec<Aci> {
+        self.delivered
+            .iter()
+            .map(|b| Aci::from_uuid_bytes(*b))
+            .collect()
+    }
+
     fn kind_name(&self) -> &'static str {
         match self.kind {
             ActionKind::Reaction { .. } => "reaction",
@@ -215,10 +326,8 @@ impl ActionEntry {
         let emoji_ok = |s: &str| !s.is_empty() && s.len() <= MAX_EMOJI_BYTES;
         id_ok(&self.conv)
             && self.target().is_none_or(id_ok)
-            && self
-                .pending
-                .as_ref()
-                .is_none_or(|p| p.len() <= MAX_LIST_ENTRIES)
+            && self.pending.as_ref().map_or(0, Vec::len) + self.delivered.len() <= MAX_LIST_ENTRIES
+            && (self.delivered.is_empty() || self.conv.starts_with("g:"))
             && match &self.kind {
                 ActionKind::Reaction { emoji, prev, .. } => {
                     emoji_ok(emoji) && prev.as_ref().is_none_or(|p| emoji_ok(&p.emoji))
@@ -227,6 +336,8 @@ impl ActionEntry {
                     (1..=MAX_RECEIPT_TIMESTAMPS).contains(&timestamps.len())
                         && self.pending.is_none()
                         && !self.sync_owed
+                        && !self.synced
+                        && self.delivered.is_empty()
                 }
                 _ => true,
             }
@@ -239,6 +350,7 @@ impl Drop for ActionEntry {
         if let Some(p) = self.pending.as_mut() {
             p.zeroize();
         }
+        self.delivered.zeroize();
         match &mut self.kind {
             ActionKind::Reaction {
                 target,
@@ -278,7 +390,43 @@ pub struct ActionQueue {
 
 impl ActionQueue {
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        encode_tagged("action queue", V3, &self.entries)
+        let bytes = encode_tagged("action queue", V4, &self.entries)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            // (Dropped wiped.)
+            return Err(CoreError::Storage("action queue record too large".into()));
+        }
+        Ok(bytes)
+    }
+
+    /// The newest `created_ms` among the entries of a record that does not
+    /// decode strictly (a quarantined one), read leniently: the layout of
+    /// its known version, trailing bytes and bounds ignored. `None` when
+    /// even that fails or there are no entries. Reads only; what it read
+    /// is wiped on drop.
+    pub fn newest_created(bytes: &[u8]) -> Option<u64> {
+        let rest = bytes.get(1..)?;
+        let created: Vec<u64> = match record_layout(bytes) {
+            Layout::Version(V1 | V2) => {
+                let (old, _): (Vec<LegacyEntry>, _) = postcard::take_from_bytes(rest).ok()?;
+                old.iter().map(|e| e.created_ms).collect()
+            }
+            Layout::Version(V3) => {
+                let (old, _): (Vec<V3Entry>, _) = postcard::take_from_bytes(rest).ok()?;
+                old.iter().map(|e| e.old.created_ms).collect()
+            }
+            Layout::Version(V4) => {
+                let (new, _): (Vec<ActionEntry>, _) = postcard::take_from_bytes(rest).ok()?;
+                new.iter().map(|e| e.created_ms).collect()
+            }
+            _ => return None,
+        };
+        created.into_iter().max()
+    }
+
+    /// Whether `bytes` are a record of a version newer than this build
+    /// knows (written by a newer build: never damaged, never touched).
+    pub fn is_newer(bytes: &[u8]) -> bool {
+        matches!(record_layout(bytes), Layout::Version(tag) if tag > V4)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
@@ -289,7 +437,11 @@ impl ActionQueue {
         let (entries, v1): (Vec<ActionEntry>, bool) = match record_layout(bytes) {
             Layout::Version(V1) => (legacy(&bytes[1..])?, true),
             Layout::Version(V2) => (legacy(&bytes[1..])?, false),
-            Layout::Version(V3) => (exact("action queue", &bytes[1..])?, false),
+            Layout::Version(V3) => {
+                let mut old: Vec<V3Entry> = exact("action queue", &bytes[1..])?;
+                (old.iter_mut().map(V3Entry::take).collect(), false)
+            }
+            Layout::Version(V4) => (exact("action queue", &bytes[1..])?, false),
             Layout::Version(tag) => return Err(unknown_version("action queue", tag)),
             Layout::M1 => return Err(record_err("action queue", "not a versioned record")),
         };
@@ -384,6 +536,8 @@ mod tests {
             pending: Some(vec![[1; 16]]),
             reached: true,
             sync_owed: false,
+            delivered: vec![],
+            synced: false,
         }
     }
 
@@ -424,7 +578,7 @@ mod tests {
             ],
         };
         let bytes = q.encode().unwrap();
-        assert_eq!(bytes[0], V3);
+        assert_eq!(bytes[0], V4);
         assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
         let mut extra = bytes.to_vec();
         extra.push(0);
@@ -481,6 +635,30 @@ mod tests {
         assert!(!d.contains("10"), "no timestamp: {d}");
     }
 
+    /// `q` as a `V3` record (fe4c949's layout).
+    fn v3_record(q: &ActionQueue) -> Vec<u8> {
+        let old: Vec<V3Entry> = legacy(q)
+            .into_iter()
+            .zip(&q.entries)
+            .map(|(old, e)| V3Entry {
+                old,
+                sync_owed: e.sync_owed,
+            })
+            .collect();
+        encode_tagged("action queue", V3, &old).unwrap().to_vec()
+    }
+
+    /// `q` as a `V1`/`V2` record of it reads back: no members kept, synced
+    /// once somebody had it.
+    fn legacy_read(q: &ActionQueue) -> ActionQueue {
+        let mut q = q.clone();
+        for e in &mut q.entries {
+            e.delivered.clear();
+            e.synced = e.reached;
+        }
+        q
+    }
+
     /// `q`'s entries in the `V1`/`V2` layout.
     fn legacy(q: &ActionQueue) -> Vec<LegacyEntry> {
         q.entries
@@ -519,13 +697,13 @@ mod tests {
         let bytes = q.encode().unwrap();
         assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
         let v2 = encode_tagged("action queue", V2, &legacy(&q)).unwrap();
-        assert_eq!(ActionQueue::decode(&v2).unwrap(), q);
+        assert_eq!(ActionQueue::decode(&v2).unwrap(), legacy_read(&q));
         // A V1 record (Task 2's, no receipts) still reads.
         let v1 = ActionQueue {
             entries: vec![reaction(10)],
         };
         let old = encode_tagged("action queue", V1, &legacy(&v1)).unwrap();
-        assert_eq!(ActionQueue::decode(&old).unwrap(), v1);
+        assert_eq!(ActionQueue::decode(&old).unwrap(), legacy_read(&v1));
         // A V1 record never holds a receipt.
         let mut bad = v2.to_vec();
         bad[0] = V1;
@@ -570,18 +748,23 @@ mod tests {
 
     #[test]
     fn v3_keeps_the_owed_transcript_and_v2_v1_still_read() {
-        // I1: `sync_owed` is stored (V3); V2 and V1 records read with it
+        // I1: `sync_owed` is stored (V3, read as V4 with no members and
+        // synced as fe4c949 treated it); V2 and V1 records read with it
         // off; decoding stays strict.
         let mut owed = reaction(10);
         owed.sync_owed = true;
         let q = ActionQueue {
-            entries: vec![owed, receipt(11, 2)],
+            entries: vec![owed, receipt(11, 2), reaction(12)],
         };
-        let bytes = q.encode().unwrap();
+        let bytes = v3_record(&q);
         assert_eq!(bytes[0], 3, "V3");
         let back = ActionQueue::decode(&bytes).unwrap();
-        assert_eq!(back, q);
-        assert!(back.entries[0].sync_owed);
+        let mut want = legacy_read(&q);
+        want.entries[0].sync_owed = true;
+        want.entries[0].synced = false;
+        assert_eq!(back, want);
+        assert!(back.entries[0].sync_owed && !back.entries[0].synced);
+        assert!(back.entries[2].synced, "reached, not owed: an update next");
         let mut extra = bytes.to_vec();
         extra.push(0);
         assert!(ActionQueue::decode(&extra).is_err(), "trailing bytes");
@@ -590,12 +773,12 @@ mod tests {
             entries: vec![reaction(10), receipt(11, 2)],
         };
         let v2 = encode_tagged("action queue", V2, &legacy(&old)).unwrap();
-        assert_eq!(ActionQueue::decode(&v2).unwrap(), old);
+        assert_eq!(ActionQueue::decode(&v2).unwrap(), legacy_read(&old));
         let v1q = ActionQueue {
             entries: vec![reaction(10)],
         };
         let v1 = encode_tagged("action queue", V1, &legacy(&v1q)).unwrap();
-        assert_eq!(ActionQueue::decode(&v1).unwrap(), v1q);
+        assert_eq!(ActionQueue::decode(&v1).unwrap(), legacy_read(&v1q));
         // A V3 record read as V2 is rejected (its layout differs), never
         // mis-read; a receipt is never owed a transcript.
         let mut as_v2 = bytes.to_vec();
@@ -604,10 +787,263 @@ mod tests {
         let mut bad = receipt(12, 1);
         bad.sync_owed = true;
         let q = ActionQueue { entries: vec![bad] };
+        assert!(ActionQueue::decode(&v3_record(&q)).is_err());
+        let mut v5 = bytes.to_vec();
+        v5[0] = 5;
+        assert!(ActionQueue::decode(&v5).is_err(), "unknown version");
+    }
+
+    #[test]
+    fn newest_created_reads_a_damaged_record_leniently() {
+        let mut a = reaction(10);
+        a.created_ms = 70;
+        let mut b = receipt(11, 2);
+        b.created_ms = 90;
+        let q = ActionQueue {
+            entries: vec![a, b],
+        };
+        let mut v4 = q.encode().unwrap().to_vec();
+        v4.push(0);
+        assert!(ActionQueue::decode(&v4).is_err());
+        assert_eq!(ActionQueue::newest_created(&v4), Some(90));
+        let v2 = encode_tagged("action queue", V2, &legacy(&q)).unwrap();
+        assert_eq!(ActionQueue::newest_created(&v2), Some(90));
+        for bad in [&[1u8, 0xff, 0xff][..], &[3, 0], &[], &[9, 1, 2], &[200, 1]] {
+            assert_eq!(ActionQueue::newest_created(bad), None, "{bad:?}");
+        }
+        assert!(ActionQueue::is_newer(&[V4 + 1]) && !ActionQueue::is_newer(&v4));
+        assert!(!ActionQueue::is_newer(&[200, 1]), "no version tag: damaged");
+    }
+
+    #[test]
+    fn v4_keeps_who_has_it_and_whether_our_devices_do() {
+        // Task 2 (item 1): `delivered` and `synced` are stored and bounded.
+        let mut g = reaction(10);
+        g.delivered = vec![[7; 16], [8; 16]];
+        g.synced = true;
+        g.sync_owed = true;
+        let q = ActionQueue {
+            entries: vec![g.clone(), receipt(11, 1)],
+        };
+        let bytes = q.encode().unwrap();
+        assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
+        let mut over = g.clone();
+        over.delivered = (0..=MAX_LIST_ENTRIES as u32)
+            .map(|i| uuid::Uuid::from_u128(u128::from(i) + 1).into_bytes())
+            .collect();
+        let mut direct = g.clone();
+        direct.conv = "a.b".into();
+        let mut synced_receipt = receipt(12, 1);
+        synced_receipt.synced = true;
+        let mut delivered_receipt = receipt(12, 1);
+        delivered_receipt.conv = "g:ab".into();
+        delivered_receipt.delivered = vec![[1; 16]];
+        for bad in [over, direct, synced_receipt, delivered_receipt] {
+            let q = ActionQueue { entries: vec![bad] };
+            assert!(ActionQueue::decode(&q.encode().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn after_attempt_adds_who_got_it_once_and_stays_bounded() {
+        let a = Aci::from_uuid_bytes([0xa; 16]);
+        let b = Aci::from_uuid_bytes([0xb; 16]);
+        let mut e = reaction(10);
+        e.pending = None;
+        e.reached = false;
+        e.after_attempt(500, true, &[a], Some(&[b]), Some(false));
+        assert_eq!((e.attempts, e.due_ms), (3, 500));
+        assert!(e.reached && e.sync_owed && !e.synced);
+        assert_eq!(e.delivered, vec![[0xa; 16]]);
+        assert_eq!(e.pending, Some(vec![[0xb; 16]]));
+        e.after_attempt(900, true, &[b, a], Some(&[]), Some(true));
+        assert!(!e.sync_owed && e.synced);
+        assert_eq!(
+            e.delivered,
+            vec![[0xa; 16], [0xb; 16]],
+            "each once, in order"
+        );
+        // No transcript tried: as it was.
+        e.after_attempt(950, false, &[], None, None);
+        assert!(e.synced && !e.sync_owed);
+        assert_eq!(e.pending, Some(vec![]));
+        // At most MAX_LIST_ENTRIES, the oldest go first.
+        let many: Vec<Aci> = (0..MAX_LIST_ENTRIES as u128 + 2)
+            .map(|i| Aci::from_uuid_bytes(uuid::Uuid::from_u128(i + 100).into_bytes()))
+            .collect();
+        e.after_attempt(990, true, &many, None, Some(true));
+        assert_eq!(e.delivered.len(), MAX_LIST_ENTRIES);
+        assert_eq!(
+            e.delivered.last(),
+            Some(&uuid::Uuid::from(*many.last().unwrap()).into_bytes())
+        );
+        assert!(ActionQueue { entries: vec![e] }.encode().is_ok());
+        // A direct chat keeps no members; a receipt is never synced.
+        let mut d = reaction(11);
+        d.conv = "a.b".into();
+        d.after_attempt(1, true, &[], None, Some(true));
+        assert!(d.reached, "a direct send reached its peer");
+        assert!(d.delivered.is_empty() && d.synced);
+        let mut r = receipt(12, 1);
+        r.after_attempt(1, true, &[a], None, Some(true));
+        r.after_attempt(2, false, &[], Some(&[a]), None);
+        assert!(!r.synced && !r.sync_owed && r.delivered.is_empty() && r.pending.is_none());
+        assert!(ActionQueue::decode(&ActionQueue { entries: vec![r] }.encode().unwrap()).is_ok());
+    }
+
+    /// A `V3` record as fe4c949's encoder wrote it (shipped on main): a
+    /// group delete owed its transcript (attempts 2, pending one member,
+    /// reached) and a reaction not owed (reached).
+    const V3_FIXTURE: &str = "030204673a61620a0103612e3101050209010101010101010101010101010101010101010104673a61620b0003612e310104f09f918d0000060100000100";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_shipped_v3_record_still_reads_as_it_did() {
+        let bytes = unhex(V3_FIXTURE);
+        let q = ActionQueue::decode(&bytes).expect("a shipped V3 record reads");
+        assert_eq!(q.entries.len(), 2);
+        let (d, r) = (&q.entries[0], &q.entries[1]);
+        assert_eq!(
+            (d.conv.as_str(), d.ts, d.created_ms, d.attempts, d.due_ms),
+            ("g:ab", 10, 5, 2, 9)
+        );
+        assert!(
+            d.kind
+                == ActionKind::Delete {
+                    target: "a.1".into(),
+                    target_ts: 1
+                }
+        );
+        assert_eq!(d.pending, Some(vec![[1; 16]]));
+        // Owed: its next transcript is a full one, as fe4c949 sent it
+        // (`update = reached && !sync_owed`).
+        assert!(d.reached && d.sync_owed && !d.synced && d.delivered.is_empty());
+        // Not owed and reached: its next transcript is an update.
+        assert!(r.reached && !r.sync_owed && r.synced && r.delivered.is_empty());
+        assert!(matches!(&r.kind, ActionKind::Reaction { emoji, .. } if emoji == "\u{1F44D}"));
+        // Strict as before.
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(ActionQueue::decode(&extra).is_err());
+        assert!(!ActionQueue::is_newer(&bytes));
+    }
+
+    #[test]
+    fn v4_roundtrips_and_is_what_this_build_writes() {
+        let mut g = reaction(10);
+        g.delivered = vec![[7; 16]];
+        g.synced = true;
+        let q = ActionQueue {
+            entries: vec![g, receipt(11, 1)],
+        };
+        let bytes = q.encode().unwrap();
+        assert_eq!(bytes[0], 4, "V4");
+        assert_eq!(ActionQueue::decode(&bytes).unwrap(), q);
+        let mut v5 = bytes.to_vec();
+        v5[0] = 5;
+        assert!(ActionQueue::is_newer(&v5) && ActionQueue::decode(&v5).is_err());
+        // A V4 record read as V3 is rejected, never mis-read.
+        let mut as_v3 = bytes.to_vec();
+        as_v3[0] = V3;
+        assert!(ActionQueue::decode(&as_v3).is_err());
+    }
+
+    /// The largest entry the bounds allow: a reaction with the longest
+    /// ids and emoji, a previous reaction, and `MAX_LIST_ENTRIES` members
+    /// between `pending` and `delivered`.
+    fn largest(ts: u64) -> ActionEntry {
+        let id = "x".repeat(MAX_ID);
+        let emoji = "e".repeat(MAX_EMOJI_BYTES);
+        let member = |i: usize| uuid::Uuid::from_u128(u128::MAX - i as u128).into_bytes();
+        let half = MAX_LIST_ENTRIES / 2;
+        ActionEntry {
+            conv: format!("g:{}", "a".repeat(MAX_ID - 2)),
+            ts: u64::MAX - ts,
+            kind: ActionKind::Reaction {
+                target: id,
+                target_ts: u64::MAX,
+                emoji: emoji.clone(),
+                remove: true,
+                prev: Some(PrevReaction {
+                    emoji,
+                    sent_ts: u64::MAX,
+                }),
+            },
+            created_ms: u64::MAX,
+            attempts: u32::MAX,
+            due_ms: u64::MAX,
+            pending: Some((0..half).map(member).collect()),
+            reached: true,
+            sync_owed: true,
+            delivered: (half..MAX_LIST_ENTRIES).map(member).collect(),
+            synced: true,
+        }
+    }
+
+    #[test]
+    fn pending_and_delivered_together_stay_within_the_member_bound() {
+        // Minor 1: together never more than a group's member list.
+        let mut over = largest(1);
+        over.delivered.push([0x42; 16]);
+        let q = ActionQueue {
+            entries: vec![over],
+        };
         assert!(ActionQueue::decode(&q.encode().unwrap()).is_err());
-        let mut v4 = bytes.to_vec();
-        v4[0] = 4;
-        assert!(ActionQueue::decode(&v4).is_err(), "unknown version");
+        let q = ActionQueue {
+            entries: vec![largest(1)],
+        };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_ok());
+        // An attempt that would go over drops the oldest delivered first;
+        // who is still owed is kept.
+        let mut e = largest(1);
+        let owed: Vec<Aci> = (0..600u128)
+            .map(|i| Aci::from_uuid_bytes(uuid::Uuid::from_u128(i + 1).into_bytes()))
+            .collect();
+        let newest = Aci::from_uuid_bytes([0x43; 16]);
+        e.after_attempt(1, true, &[newest], Some(&owed), Some(false));
+        assert_eq!(e.pending.as_ref().unwrap().len(), 600);
+        assert_eq!(
+            e.pending.as_ref().unwrap().len() + e.delivered.len(),
+            MAX_LIST_ENTRIES
+        );
+        assert_eq!(e.delivered.last(), Some(&[0x43; 16]), "the newest stays");
+        let q = ActionQueue { entries: vec![e] };
+        assert!(ActionQueue::decode(&q.encode().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_largest_queue_fits_and_an_oversized_record_is_refused() {
+        // Minor 1: the worst case the bounds allow encodes well under the
+        // record cap (and so under the vault's value limit).
+        let q = ActionQueue {
+            entries: (0..MAX_ACTIONS as u64).map(largest).collect(),
+        };
+        let bytes = q.encode().unwrap();
+        assert!(bytes.len() <= MAX_RECORD_BYTES, "{}", bytes.len());
+        assert!(bytes.len() > 8_000_000, "the worst case: {}", bytes.len());
+        assert_eq!(
+            ActionQueue::decode(&bytes).unwrap().entries.len(),
+            MAX_ACTIONS
+        );
+        // A record over the cap (out of bounds) is refused with a fixed
+        // error before anything is written.
+        let mut huge = largest(1);
+        huge.delivered = vec![[1; 16]; MAX_RECORD_BYTES / 16 + 1];
+        let e = ActionQueue {
+            entries: vec![huge],
+        }
+        .encode()
+        .unwrap_err();
+        assert!(
+            matches!(&e, CoreError::Storage(m) if m == "action queue record too large"),
+            "{e:?}"
+        );
     }
 
     #[test]

@@ -63,6 +63,7 @@ else
   [ -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-}" ] \
     || die "RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS / CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS) set: it would drop the wasm stack size of .cargo/config.toml"
   (cd "$ROOT" && wasm-pack build core --target web --release)
+  node "$ROOT/scripts/check-wasm-stack.mjs" "$PKG/signal_web_core_bg.wasm" || die "the built core's wasm stack is not 8 MiB, stack first"
 fi
 [ -f "$PKG/signal_web_core.js" ] || die "$PKG/signal_web_core.js missing"
 [ -f "$PKG/signal_web_core_bg.wasm" ] || die "$PKG/signal_web_core_bg.wasm missing"

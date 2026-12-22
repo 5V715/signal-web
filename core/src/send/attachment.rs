@@ -38,8 +38,9 @@
 //! replaces that record (same id and timestamp), and the UI hears of the
 //! message once, in its final state. If that replace fails after the
 //! delivery, the held placeholder events are dropped: a record that
-//! vanished (its disappearing timer ran out during the upload) means
-//! delivered with no record ([`AttachmentSend::stored`] false); any other
+//! vanished during the upload (removed while its timer had not run out; a
+//! record the expiry sweep removed is never sent, and its held view is
+//! never shown) means delivered with no record ([`AttachmentSend::stored`] false); any other
 //! failure is reported as [`ERR_SENT_NOT_SAVED`], and the vault may keep
 //! the `Failed` record of the delivered message. A failure or cancel
 //! before the send (form, upload, cancel, or the client's lock: see
@@ -171,8 +172,8 @@ pub(crate) struct AttachmentSend {
     /// only then may they be kept as its own copy.
     pub(crate) uploaded: bool,
     /// The message is stored: false when it was delivered but its pending
-    /// record had vanished meanwhile (its disappearing timer ran out), so
-    /// there is nothing to show or keep.
+    /// record had vanished meanwhile (removed while its timer had not run
+    /// out), so there is nothing to show or keep.
     pub(crate) stored: bool,
 }
 
@@ -578,8 +579,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                     && !has_message_event(&outcome.events, &pending.id)
                 {
                     // Delivered, but the pending record was not replaced:
-                    // gone (its timer ran out during the upload) means
-                    // delivered with no record; otherwise the vault keeps
+                    // gone (removed meanwhile, its timer not run out: an
+                    // expired one is never sent) means delivered with no
+                    // record; otherwise the vault keeps
                     // the `Failed` record and the caller hears "not saved".
                     let left =
                         crate::receive::get_message(self.receiver.store(), &conv, &pending.id)
@@ -607,12 +609,18 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             // pending record stays `Failed` with the placeholder (no key,
             // no locator), so the user can retry with the same file. One
             // deleted for everyone meanwhile was not sent: its pending
-            // view (the caption) is not shown again.
+            // view (the caption) is not shown again. Nor is one the expiry
+            // sweep removed (gone, its timer ran out by server time): no
+            // record is left that could ever clear that view.
             Err(f) => {
                 let left =
                     crate::receive::get_message(self.receiver.store(), &conv, &pending.id).await;
+                let swept = || {
+                    super::compose::expired(&pending, self.server_time.fresh_now_ms((up.now_ms)()))
+                };
                 let events = match left {
                     Ok(Some(m)) if m.deleted => vec![],
+                    Ok(None) if swept() => vec![],
                     _ => pending_events,
                 };
                 Err(SendFailure::recorded(f.error, Ok(events)))
@@ -686,12 +694,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        // Deleted for everyone (or unreadable) since it was read: `nothing
-        // to retry`, as the other resend paths say under this lock. A record
-        // that is gone passes here; its replace below then fails (`message
-        // not found`).
+        // Deleted for everyone, gone (its timer ran out) or unreadable since
+        // it was read: `nothing to retry`, as the other resend paths say
+        // under this lock; nothing is stored or uploaded.
         if let Some(r) = retry {
-            super::resend_still_wanted(self.receiver.store(), conv, r).await?;
+            let server_now = self.server_time.fresh_now_ms(now_ms);
+            super::resend_still_wanted(self.receiver.store(), conv, r, false, server_now).await?;
         }
         let ts = match retry {
             Some(r) => r.ts,

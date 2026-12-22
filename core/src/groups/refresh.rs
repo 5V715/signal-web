@@ -490,12 +490,14 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             // the commit if it fails, as every held modifier).
             let reacted = self
                 .receiver
-                .settle_held_reactions_of_group(conv_id)
+                .settle_held_reactions_of_group(conv_id, self.env.server_now_ms())
                 .await?;
             (picture_dropped, reacted)
         };
         self.receiver.commit_held(&gate).await?;
         drop(gate);
+        let mut reacted = reacted;
+        crate::receive::drop_taken_back(&mut reacted);
         for e in &reacted {
             self.env.emit(e);
         }

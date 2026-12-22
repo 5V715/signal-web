@@ -540,6 +540,8 @@ fn a_full_queue_refuses_before_anything_is_stored() {
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             })
             .collect(),
     };
@@ -1024,6 +1026,345 @@ fn an_unreadable_queue_is_quarantined_and_a_fresh_one_starts() {
     c.pool.run_until(c.client.lock());
 }
 
+/// The raw bytes of `key` in the `client` namespace (as stored).
+fn plain_record(c: &mut Chat, key: &str) -> Option<Vec<u8>> {
+    let store = c.client.store().unwrap();
+    c.pool
+        .run_until(store.get_with(crate::client::NS, key, |b| Ok(b.to_vec())))
+        .unwrap()
+}
+
+fn put_record(c: &mut Chat, key: &str, bytes: &[u8]) {
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put_encoded(crate::client::NS, key, bytes)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+/// Task 2 (item 5, Review Focus 4): a queue record of a version newer than
+/// this build (written by a newer build, read after a downgrade) is never
+/// quarantined, rewritten or deleted: its bytes survive every action and
+/// flush, actions are refused with `send failed`, and nothing is stored
+/// or sent for them. Only a known version that does not decode is damaged.
+#[test]
+fn a_newer_queue_record_is_never_touched_and_actions_fail_closed() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let b = c.theirs(T0 - 900);
+    let newer = [crate::model::V4 + 1, 0x01, 0x02, 0x03];
+    put_record(&mut c, "action-queue", &newer);
+    let before = c.stored(&m);
+    for r in [
+        c.pool.run_until(c.client.send_delete(&m.id)),
+        c.pool.run_until(c.client.send_edit(&m.id, "x", &[])),
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    ] {
+        let e = r.unwrap_err();
+        assert_eq!(crate::client::action_error_text(&e), "send failed", "{e:?}");
+    }
+    assert_eq!(c.stored(&m), before, "nothing applied");
+    // The connection's flushes leave it too.
+    c.connect();
+    c.pool.run_until_stalled();
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    assert_eq!(c.client.actions_quarantined(), 0);
+    for i in 0..8 {
+        assert!(plain_record(&mut c, &format!("action-queue.quarantine.{i}")).is_none());
+    }
+    // It survives a lock and unlock as it was.
+    c.relock_and_connect();
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    assert!(
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{}", c.bob))
+            .is_empty(),
+        "nothing sent"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// V4 ruling: a `V3` queue record as shipped (fe4c949's encoder; the
+/// fixture of `send::queue::tests`) is read, never quarantined: its
+/// entries stay queued next to a new action, which writes the record as
+/// `V4`.
+#[test]
+fn a_shipped_v3_queue_is_kept_not_quarantined() {
+    let mut c = offline();
+    let fixture = "030204673a61620a0103612e3101050209010101010101010101010101010101010101010104673a61620b0003612e310104f09f918d0000060100000100";
+    let bytes: Vec<u8> = (0..fixture.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&fixture[i..i + 2], 16).unwrap())
+        .collect();
+    put_record(&mut c, "action-queue", &bytes);
+    let b = c.theirs(T0 - 500);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    );
+    assert_eq!(c.client.actions_quarantined(), 0);
+    assert!(plain_record(&mut c, "action-queue.quarantine.0").is_none());
+    let q = c.queue();
+    let ts: Vec<u64> = q.entries.iter().map(|e| e.ts).collect();
+    assert!(ts.starts_with(&[10, 11]), "{ts:?}");
+    assert!(q.entries[0].sync_owed && !q.entries[0].synced);
+    assert_eq!(
+        plain_record(&mut c, "action-queue").unwrap()[0],
+        4,
+        "written as V4"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// Final wave: with every slot taken by an earlier build (no `.at`), the
+/// sweep before a quarantine gives each slot its time; when no slot can be
+/// freed the action is refused, and those writes are committed with the
+/// refusal (never left buffered to ride on a later commit).
+#[test]
+fn a_refused_quarantine_commits_the_sweeps_writes() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    for i in 0..8u8 {
+        put_record(
+            &mut c,
+            &format!("action-queue.quarantine.{i}"),
+            &[1, 0xf0, i],
+        );
+    }
+    put_record(&mut c, "action-queue", &[1u8, 0xff, 0xff]);
+    let flushes = c.e.backend.flushes.get();
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        c.e.backend.flushes.get() > flushes,
+        "committed with the refusal"
+    );
+    // Durable: still there after a lock (which drops what is buffered).
+    c.relock_and_connect();
+    for i in 0..8 {
+        assert!(
+            plain_record(&mut c, &format!("action-queue.quarantine.{i}.at")).is_some(),
+            "slot {i}"
+        );
+    }
+    c.pool.run_until(c.client.lock());
+}
+
+/// Minor 6: a quarantine slot lives until max(at, newest + 24 h), capped
+/// at at + 24 h: never past a day after its quarantine, never before its
+/// quarantine (low, corrupt timestamps), and as long as its entries live
+/// when that is within the day.
+#[test]
+fn a_quarantine_slot_lives_by_its_entries_within_a_day() {
+    use crate::client::actions::quarantine_ends;
+    let at = 400 * DAY;
+    let hour = 3_600_000;
+    let record = |created: u64| {
+        let e = ActionEntry {
+            conv: "g:ab".into(),
+            ts: 1,
+            kind: ActionKind::Delete {
+                target: "x.1".into(),
+                target_ts: 1,
+            },
+            created_ms: created,
+            attempts: 1,
+            due_ms: 0,
+            pending: None,
+            reached: false,
+            sync_owed: false,
+            delivered: vec![],
+            synced: false,
+        };
+        let mut b = ActionQueue { entries: vec![e] }.encode().unwrap().to_vec();
+        b.push(0);
+        b
+    };
+    assert_eq!(quarantine_ends(&record(at - hour), at), at + 23 * hour);
+    assert_eq!(
+        quarantine_ends(&record(at + 5 * hour), at),
+        at + DAY,
+        "capped"
+    );
+    assert_eq!(
+        quarantine_ends(&record(0), at),
+        at,
+        "never before the quarantine"
+    );
+    assert_eq!(quarantine_ends(&record(at - 2 * DAY), at), at);
+    assert_eq!(
+        quarantine_ends(&[1, 0xff, 0xff], at),
+        at + DAY,
+        "tells nothing"
+    );
+}
+
+/// Minor 2: a newer build's queue record leaves nothing to flush, but the
+/// worker still drops quarantined bytes when they are due (and wakes for
+/// it); the newer record stays as it is.
+#[test]
+fn quarantined_bytes_go_also_next_to_a_newer_queue_record() {
+    let mut c = offline();
+    let at = c.e.clock.now_ms();
+    put_record(&mut c, "action-queue.quarantine.0", &[1, 0xff, 0xff]);
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put(crate::client::NS, "action-queue.quarantine.0.at", &at)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let newer = [crate::model::V4 + 1, 0x09];
+    put_record(&mut c, "action-queue", &newer);
+    c.connect();
+    c.e.clock.advance(DAY - 1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, "action-queue.quarantine.0").is_some());
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, "action-queue.quarantine.0").is_none(),
+        "dropped when due"
+    );
+    assert!(plain_record(&mut c, "action-queue.quarantine.0.at").is_none());
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// Task 2 (item 3, Review Focus 5): with all 8 quarantine slots taken, a
+/// damaged record fails closed: actions are refused (`send failed`), the
+/// record and every slot keep their bytes, and no slot or key is added.
+#[test]
+fn all_quarantine_slots_full_fails_closed() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    for i in 0..8u8 {
+        put_record(
+            &mut c,
+            &format!("action-queue.quarantine.{i}"),
+            &[1, 0xf0, i],
+        );
+    }
+    let damaged = [1u8, 0xff, 0xff];
+    put_record(&mut c, "action-queue", &damaged);
+    let snapshot = |c: &mut Chat| {
+        let mut all: Vec<_> = (0..9)
+            .map(|i| plain_record(c, &format!("action-queue.quarantine.{i}")))
+            .collect();
+        all.push(plain_record(c, "action-queue"));
+        all
+    };
+    let before = snapshot(&mut c);
+    assert!(before[8].is_none(), "no ninth slot");
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    let e = r.unwrap_err();
+    assert_eq!(crate::client::action_error_text(&e), "send failed", "{e:?}");
+    assert!(!c.stored(&m).deleted, "nothing applied");
+    c.connect();
+    c.pool.run_until_stalled();
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(snapshot(&mut c), before, "every byte kept, nothing added");
+    assert_eq!(c.client.actions_quarantined(), 0);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Task 2 (item 2): quarantined queue bytes are dropped once their
+/// entries' 24 h life is over, which the record's own timestamps tell
+/// (the newest entry's `created_ms`); bytes that do not decode at all go
+/// 24 h after they were quarantined. The connection's worker wakes for it.
+/// A reset wipes them with everything else.
+#[test]
+fn quarantined_bytes_go_when_their_entries_life_is_over() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let slot0 = "action-queue.quarantine.0";
+    let hour = 3_600_000;
+    // Damaged (a trailing byte), but its entries read: the newest was
+    // queued an hour before the quarantine.
+    let at = c.e.clock.now_ms();
+    let entry = |ts: u64, created_ms: u64| ActionEntry {
+        conv: m.conv_id.clone(),
+        ts,
+        kind: ActionKind::Delete {
+            target: "x.1".into(),
+            target_ts: 1,
+        },
+        created_ms,
+        attempts: 1,
+        due_ms: 0,
+        pending: None,
+        reached: false,
+        sync_owed: false,
+        delivered: vec![],
+        synced: false,
+    };
+    let q = ActionQueue {
+        entries: vec![entry(1, at - 3 * hour), entry(2, at - hour)],
+    };
+    let mut readable = q.encode().unwrap().to_vec();
+    readable.push(0);
+    put_record(&mut c, "action-queue", &readable);
+    c.connect();
+    assert_eq!(c.client.actions_quarantined(), 1);
+    assert_eq!(plain_record(&mut c, slot0).as_deref(), Some(&readable[..]));
+    c.e.clock.advance(23 * hour - 1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, slot0).is_some(),
+        "an entry still lives"
+    );
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, slot0).is_none(),
+        "dropped at 24 h of the newest"
+    );
+    // Bytes that do not decode: 24 h after the quarantine.
+    let damaged = [1u8, 0xff, 0xff];
+    put_record(&mut c, "action-queue", &damaged);
+    let at = c.e.clock.now_ms();
+    assert_eq!(
+        status(c.pool.run_until(c.client.send_delete(&m.id))),
+        "sent"
+    );
+    assert_eq!(plain_record(&mut c, slot0).as_deref(), Some(&damaged[..]));
+    // Across a lock: the time of the quarantine is stored with it.
+    c.relock_and_connect();
+    c.connect();
+    c.e.clock.advance(24 * hour - 1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, slot0).is_some(), "kept until 24 h");
+    assert_eq!(c.e.clock.now_ms(), at + 24 * hour - 1);
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, slot0).is_none(), "dropped 24 h after");
+    // A reset wipes a quarantined record.
+    put_record(&mut c, "action-queue", &damaged);
+    let b = c.theirs(T0 - 500);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    );
+    assert!(plain_record(&mut c, slot0).is_some());
+    c.pool.run_until(c.client.reset_data("RESET")).unwrap();
+    assert!(c.e.backend.inner.raw_entries().is_empty(), "wiped");
+}
+
 #[test]
 fn a_failing_entry_backs_off_and_blocks_its_conversation_only() {
     let mut c = connected();
@@ -1129,6 +1470,8 @@ fn a_group_reaction_that_reached_somebody_stays_on_give_up() {
             pending: Some(vec![[9; 16]]),
             reached: true,
             sync_owed: false,
+            delivered: vec![],
+            synced: false,
         }],
     };
     c.pool.run_until(async {
@@ -1658,6 +2001,106 @@ fn an_attachment_resend_of_a_message_deleted_meanwhile_is_nothing_to_retry() {
             .unwrap()
             .unwrap();
         assert!(again.deleted, "n={n}: the tombstone stays");
+    }
+    assert!(hit >= 1);
+}
+
+/// Task 2 (item 7): a resend of an attachment message whose record is gone
+/// (its timer ran out and the sweep removed it) while the retry read its
+/// conversation answers `nothing to retry`, not a storage error: nothing is
+/// stored, uploaded or sent.
+#[test]
+fn an_attachment_resend_of_a_message_gone_meanwhile_is_nothing_to_retry() {
+    let mut hit = 0;
+    for n in 0..4 {
+        let (mut pool, e) = env();
+        let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+        let me = phone.aci.service_id_string();
+        pool.run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(500, 58)),
+            Some("cap"),
+            None,
+            |_| {},
+            || true,
+            &mut |_| {},
+        ))
+        .unwrap_err();
+        let store = client.store().unwrap();
+        let msgs: Value =
+            serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap())
+                .unwrap();
+        let id = msgs[0]["id"].as_str().unwrap().to_owned();
+        let conv_key = store.physical_key_for_test(crate::receive::NS_CONV, &me);
+        *e.backend.gate.watch.borrow_mut() = Some((conv_key, n));
+        e.backend.gate.seen.set(0);
+        let result: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+        let started = Rc::new(Cell::new(false));
+        let (c, r, id2, me2, st) = (
+            client.clone(),
+            result.clone(),
+            id.clone(),
+            me.clone(),
+            started.clone(),
+        );
+        pool.spawner()
+            .spawn_local(async move {
+                let out = c
+                    .send_attachment(
+                        &me2,
+                        outgoing(png_file(500, 58)),
+                        Some("cap"),
+                        Some(&id2),
+                        |_| {},
+                        || false,
+                        &mut |_| st.set(true),
+                    )
+                    .await;
+                *r.borrow_mut() = Some(out.map(|_| ()));
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        if !e.backend.gate.held.get() || started.get() {
+            // Not held, or held after `store_failed` (the record it wrote
+            // is a new message's pending record by then).
+            e.backend.gate.release();
+            pool.run_until_stalled();
+            continue;
+        }
+        hit += 1;
+        // Gone meanwhile (as the expiry sweep removes it).
+        pool.run_until(async {
+            store
+                .delete(&crate::receive::msg_ns(&me), &id)
+                .await
+                .unwrap();
+            store.delete(crate::receive::NS_MSGIDX, &id).await.unwrap();
+            store.flush().await.unwrap();
+        });
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        let r = result.borrow_mut().take().expect("finished");
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+            "n={n}: {r:?}"
+        );
+        assert!(!started.get(), "n={n}: refused before `started`");
+        assert!(
+            e.world.uploaded.borrow().is_empty(),
+            "n={n}: nothing uploaded"
+        );
+        assert!(
+            e.world
+                .requests_to("PUT", &format!("/v1/messages/{me}"))
+                .is_empty(),
+            "n={n}: nothing sent"
+        );
+        assert!(
+            pool.run_until(crate::receive::get_message(&store, &me, &id))
+                .unwrap()
+                .is_none(),
+            "n={n}: nothing stored"
+        );
     }
     assert!(hit >= 1);
 }
@@ -2267,5 +2710,103 @@ fn a_stored_mention_of_length_other_than_one_takes_no_edit() {
     c.put(&ok);
     let v = MessageView::from(&c.stored(&ok));
     assert!(v.can_edit && v.edit_any_time);
+    c.pool.run_until(c.client.lock());
+}
+
+// ------------------------------------------------------- Task 2 (item 4)
+
+/// A reaction through the client's whole retry path: queued and applied
+/// locally, its first send fails (Bob unknown for now) and backs off, the
+/// retry reaches Bob while our transcript fails (owed, as Desktop fails the
+/// job), and the next retry sends the transcript alone. The reaction stays.
+#[test]
+fn a_reaction_goes_through_the_client_retry_path() {
+    let mut c = connected();
+    let me = c.me();
+    let b = c.theirs(T0 - 500);
+    c.e.world.unregistered.borrow_mut().insert(c.bob.clone());
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&b.id, THUMBS, false));
+    assert_eq!(status(r), "queued");
+    assert_eq!(our_reaction(&c.stored(&b), &me).unwrap().emoji, THUMBS);
+    let e = c.queue().entries[0].clone();
+    assert!(
+        e.attempts == 1 && !e.reached && !e.sync_owed && !e.synced,
+        "{e:?}"
+    );
+    assert_eq!(c.sends(), 0);
+    // The retry when due: Bob gets it, our transcript fails.
+    c.e.world.unregistered.borrow_mut().clear();
+    c.e.world.own_keys_status.set(Some(500));
+    c.e.clock.advance(backoff_ms(2));
+    c.pool.run_until_stalled();
+    assert_eq!(c.sends(), 1, "Bob got it");
+    let e = c.queue().entries[0].clone();
+    assert!(
+        e.attempts == 2 && e.reached && e.sync_owed && !e.synced,
+        "{e:?}"
+    );
+    assert!(e.delivered.is_empty(), "a direct chat keeps no members");
+    // The transcript alone, same timestamp; then done.
+    let before = c.own_fetches();
+    c.e.world.own_keys_status.set(None);
+    c.e.clock.advance(backoff_ms(3));
+    c.pool.run_until_stalled();
+    assert_eq!(c.sends(), 1, "not to Bob again");
+    assert_eq!(c.own_fetches(), before + 1, "the transcript went");
+    assert!(c.queue().entries.is_empty());
+    assert_eq!(our_reaction(&c.stored(&b), &me).unwrap().emoji, THUMBS);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A group reaction through the client's whole retry path: queued and
+/// applied locally, every attempt fails (this test server has no group
+/// endpoints) and backs off by Desktop's steps, the entry (with what it
+/// records of who has it) survives a lock in the vault, and after a day it
+/// gives up: having reached nobody, our reaction falls back to the one
+/// before it.
+#[test]
+fn a_group_reaction_goes_through_the_client_retry_path() {
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x74; 32], &[x], |_| {});
+    let mut t = msg(&gid, &x.service_id_string(), T0 - 100, "hi", false);
+    t.reactions = vec![Reaction {
+        reactor: me.clone(),
+        emoji: HEART.into(),
+        sent_ts: T0 - 90,
+    }];
+    c.put_group_msg(&t);
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&t.id, THUMBS, false));
+    assert_eq!(status(r), "queued");
+    assert_eq!(our_reaction(&c.stored(&t), &me).unwrap().emoji, THUMBS);
+    let first = c.queue().entries[0].clone();
+    assert_eq!(first.attempts, 1);
+    assert_eq!(first.due_ms, c.e.clock.now_ms() + backoff_ms(2));
+    for n in 2..5u32 {
+        c.e.clock.advance(backoff_ms(n));
+        c.pool.run_until_stalled();
+        let e = c.queue().entries[0].clone();
+        assert_eq!(e.attempts, n, "retried when due");
+        assert_eq!(e.due_ms, c.e.clock.now_ms() + backoff_ms(n + 1));
+        assert!(!e.reached && e.delivered.is_empty() && !e.synced);
+    }
+    // In the vault across a lock, as it was.
+    let kept = c.queue().entries[0].clone();
+    c.relock_and_connect();
+    c.connect();
+    let back = c.queue().entries[0].clone();
+    assert_eq!((back.ts, back.created_ms), (kept.ts, kept.created_ms));
+    assert!(back.attempts >= kept.attempts);
+    // A day after it was queued: given up, the reaction falls back.
+    c.e.clock.advance(DAY);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty(), "given up");
+    let r = our_reaction(&c.stored(&t), &me).unwrap();
+    assert_eq!((r.emoji.as_str(), r.sent_ts), (HEART, T0 - 90));
     c.pool.run_until(c.client.lock());
 }

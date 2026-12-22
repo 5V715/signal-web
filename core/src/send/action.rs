@@ -53,11 +53,13 @@ use libsignal_core::{Aci, ServiceId};
 pub(crate) enum ActionSent {
     /// It went out: `not_delivered` are the group members it did not reach
     /// (empty: done); `delivered_any`: somebody got it in this attempt;
+    /// `delivered`: the group members that got it in this attempt;
     /// `sync`: whether the transcript to our own devices went (`None`: none
     /// was tried, nobody got it or nothing was owed).
     Sent {
         not_delivered: Vec<Aci>,
         delivered_any: bool,
+        delivered: Vec<Aci>,
         sync: Option<bool>,
     },
     /// Its target is gone, deleted or expired: nothing was sent (the entry
@@ -67,12 +69,13 @@ pub(crate) enum ActionSent {
 
 /// A failed send of an entry: the error, the group members still not
 /// reached (`None`: nothing is known, all of them), whether somebody
-/// got it in this attempt, and whether its transcript went (as
-/// [`ActionSent::Sent`]). `Debug` shows counts only.
+/// got it in this attempt (and which group members did), and whether its
+/// transcript went (as [`ActionSent::Sent`]). `Debug` shows counts only.
 pub(crate) struct ActionFailure {
     pub(crate) error: CoreError,
     pub(crate) not_delivered: Option<Vec<Aci>>,
     pub(crate) delivered_any: bool,
+    pub(crate) delivered: Vec<Aci>,
     pub(crate) sync: Option<bool>,
 }
 
@@ -94,11 +97,13 @@ impl std::fmt::Debug for ActionSent {
             Self::Sent {
                 not_delivered,
                 delivered_any,
+                delivered,
                 sync,
             } => f
                 .debug_struct("Sent")
                 .field("not_delivered", &not_delivered.len())
                 .field("delivered_any", delivered_any)
+                .field("delivered", &delivered.len())
                 .field("sync", sync)
                 .finish(),
             Self::Cancelled => f.write_str("Cancelled"),
@@ -112,6 +117,7 @@ impl std::fmt::Debug for ActionFailure {
             .field("error", &error_kind(&self.error))
             .field("not_delivered", &self.not_delivered.as_ref().map(Vec::len))
             .field("delivered_any", &self.delivered_any)
+            .field("delivered", &self.delivered.len())
             .field("sync", &self.sync)
             .finish()
     }
@@ -123,6 +129,7 @@ impl From<CoreError> for ActionFailure {
             error,
             not_delivered: None,
             delivered_any: false,
+            delivered: vec![],
             sync: None,
         }
     }
@@ -480,6 +487,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(ActionSent::Sent {
             not_delivered: vec![],
             delivered_any: !note_to_self && !sync_only,
+            delivered: vec![],
             sync: Some(sync_ok),
         })
     }
@@ -533,6 +541,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(ActionSent::Sent {
             not_delivered: vec![],
             delivered_any: true,
+            delivered: vec![],
             sync: None,
         })
     }

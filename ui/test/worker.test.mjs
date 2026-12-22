@@ -1904,6 +1904,30 @@ test("a_deleted_incoming_message_posts_no_incoming_event", async () => {
   assert.equal(out.filter((e) => e.t === "incoming").length, 1);
 });
 
+test("reaction_notify_posts_incoming", async () => {
+  // Facts 5.11: the core's reactionNotify (someone else added a reaction to our message,
+  // after its commit) becomes the same content-free incoming post as a new message, and
+  // nothing else; the shell's notifier applies the setting, visibility and rate window.
+  const { core, out } = await boot();
+  const incomings = () => out.filter((e) => e.t === "incoming");
+  let n = out.length;
+  core.emit({ type: "reactionNotify", convId: "g:abc" });
+  assert.deepEqual(out.slice(n), [{ t: "incoming", convId: "g:abc" }]);
+  // Strict: exactly type and convId, the id 1..LIMITS.id code units. Anything else: nothing.
+  n = out.length;
+  core.emit({ type: "reactionNotify", convId: "g:abc", emoji: "x" });
+  core.emit({ type: "reactionNotify" });
+  core.emit({ type: "reactionNotify", convId: 7 });
+  core.emit({ type: "reactionNotify", convId: "" });
+  core.emit({ type: "reactionNotify", convId: "a".repeat(LIMITS.id + 1) });
+  core.emit({ type: "reactionNotify", convId: "g:abc", message: msg() });
+  assert.deepEqual(out.slice(n), []);
+  // A burst: one post each; the shell's window collapses them (notifier tests).
+  core.emit({ type: "reactionNotify", convId: "aci:1" });
+  core.emit({ type: "reactionNotify", convId: "aci:1" });
+  assert.equal(incomings().length, 3);
+});
+
 // ---- send actions (replies, mentions, reactions, edits, deletes) ----------------------------
 
 const HA = "0123456789abcdef0123456789abcdef";

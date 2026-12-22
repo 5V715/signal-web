@@ -1002,8 +1002,32 @@ impl Alice {
         self.pushed(phone, ts)
     }
 
+    /// [`Self::content_to`] with the uploaded one-time pre-keys at `at`
+    /// (two senders in one test must not take the same ones).
+    async fn content_to_at(
+        &self,
+        w: &World,
+        phone: &Phone,
+        content: &sp::Content,
+        ts: u64,
+        at: usize,
+    ) -> Vec<u8> {
+        self.prepare_keys_at(w, phone, at);
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
     /// Our device's pre-keys as the client uploaded them.
     fn prepare_keys(&self, w: &World, phone: &Phone) {
+        self.prepare_keys_at(w, phone, 0);
+    }
+
+    /// [`Self::prepare_keys`] with the one-time pre-keys at `at`.
+    fn prepare_keys_at(&self, w: &World, phone: &Phone, at: usize) {
         let link: Value =
             serde_json::from_slice(&w.requests_to("PUT", "/v1/devices/link")[0].1).unwrap();
         let upload: Value =
@@ -1013,9 +1037,9 @@ impl Alice {
             "devices": [{
                 "deviceId": OUR_DEVICE,
                 "registrationId": link["accountAttributes"]["registrationId"],
-                "preKey": upload["preKeys"][0],
+                "preKey": upload["preKeys"][at],
                 "signedPreKey": link["aciSignedPreKey"],
-                "pqPreKey": upload["pqPreKeys"][0],
+                "pqPreKey": upload["pqPreKeys"][at],
             }],
         });
     }
@@ -8837,9 +8861,12 @@ fn paused_send<'a>(
     (fut, id)
 }
 
+/// A pending record deleted by hand mid-upload (no disappearing timer is
+/// set, so nothing expired) is still sent, without a record. (A record the
+/// expiry sweep removed is never sent:
+/// `a_pending_record_swept_for_its_expiry_shows_nothing`.)
 #[test]
-fn a_pending_record_gone_during_the_upload_is_sent_without_a_record() {
-    // Its disappearing timer ran out (the sweep removed it) mid-upload.
+fn a_pending_record_deleted_by_hand_during_the_upload_is_sent_without_a_record() {
     let (mut pool, e) = env();
     let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
     let me = phone.aci.service_id_string();
@@ -8874,6 +8901,99 @@ fn a_pending_record_gone_during_the_upload_is_sent_without_a_record() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Residual: a send whose pending record's disappearing timer ran out
+/// during the upload, and that the sweep removed, is not sent; and its
+/// held pending view (the caption, "Not sent") never reaches the screen:
+/// nothing could ever clear it. 1:1 (Note to Self) and group.
+#[test]
+fn a_pending_record_swept_for_its_expiry_shows_nothing() {
+    for group in [false, true] {
+        let (mut pool, e) = env();
+        let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+        let me = phone.aci.service_id_string();
+        server_time(&client, &e, e.clock.now_ms());
+        let store = client.store().unwrap();
+        let conv = if group {
+            let gid = super::tests::compose::put_group_with(
+                &mut pool,
+                &client,
+                [0x5a; 32],
+                phone.aci,
+                &[random_aci()],
+                &[Some("M")],
+            );
+            pool.run_until(async {
+                let mut g = crate::receive::get_group(&store, &gid)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                g.state.as_mut().unwrap().timer_secs = Some(1);
+                crate::receive::put_group(&store, &g).await.unwrap();
+                store.flush().await.unwrap();
+            });
+            gid
+        } else {
+            pool.run_until(async {
+                put_conversation_for(&store, &me).await;
+                store.flush().await.unwrap();
+            });
+            me.clone()
+        };
+        let before = events.borrow().len();
+        let progressed = Cell::new(false);
+        let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> =
+            Box::pin(client.send_attachment_json(
+                &conv,
+                outgoing(png_file(600, 47)),
+                Some("the caption"),
+                None,
+                &[],
+                None,
+                |_, _| progressed.set(true),
+                Box::leak(Box::new(|_: &str| {})),
+            ));
+        run_until_flag(&mut pool, &mut fut, &progressed);
+        let msgs: Value = serde_json::from_str(
+            &pool
+                .run_until(client.messages(&conv, u64::MAX, 10))
+                .unwrap(),
+        )
+        .unwrap();
+        let id = msgs[0]["id"].as_str().unwrap().to_owned();
+        let pending = pool
+            .run_until(crate::receive::get_message(&store, &conv, &id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            pending.expires_at.is_some(),
+            "group {group}: its timer runs"
+        );
+        // Its timer runs out; the sweep removes it.
+        e.clock.advance(5_000);
+        pool.run_until(async {
+            store
+                .delete(&crate::receive::msg_ns(&conv), &id)
+                .await
+                .unwrap();
+            store.delete(crate::receive::NS_MSGIDX, &id).await.unwrap();
+            store.flush().await.unwrap();
+        });
+        let r = pool.run_until(fut);
+        assert!(r.is_err(), "group {group}: {r:?}");
+        assert!(
+            e.world
+                .requests_to("PUT", &format!("/v1/messages/{me}"))
+                .is_empty(),
+            "group {group}: nothing sent"
+        );
+        let ev: Vec<Value> = events.borrow()[before..].to_vec();
+        assert!(
+            !ev.iter().any(|e| e["message"]["id"] == id.as_str()),
+            "group {group}: {ev:?}"
+        );
+    }
 }
 
 #[test]
@@ -10119,4 +10239,240 @@ fn sweep_emits_the_replies_whose_copied_quote_it_wiped() {
     let all = serde_json::to_string(&*events.borrow()).unwrap();
     assert!(!all.contains("SECRET"), "{all}");
     pool.run_until(client.lock());
+}
+
+/// Facts 5.11: the history import never notifies, also for a reaction of
+/// someone else to our message in the archive (it emits no `messageAdded`
+/// either). The control: a live reaction of the same contact to the same
+/// imported message does, as `{"type":"reactionNotify","convId"}` only.
+#[test]
+fn imported_reaction_never_notifies() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let bob = fx::sid(fx::BOB);
+    let ours = T0 - 20_000;
+    let mut sm = fx::text("ours");
+    sm.reactions = vec![fx::breaction("\u{1F44D}", fx::R_BOB, ours + 10, 1)];
+    let mut frames = fx::header();
+    frames.push(fx::item_frame(fx::chat_item(
+        fx::C_BOB,
+        fx::R_SELF,
+        ours,
+        fx::outgoing(bp::send_status::DeliveryStatus::Delivered(
+            bp::send_status::Delivered::default(),
+        )),
+        bp::chat_item::Item::StandardMessage(sm),
+    )));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let ev = events.borrow().clone();
+    assert!(
+        ev.iter()
+            .any(|v| v["type"] == "historyProgress" && v["phase"] == "done"),
+        "{ev:?}"
+    );
+    assert!(ev.iter().all(|v| v["type"] != "reactionNotify"), "{ev:?}");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs[0]["outgoing"], true, "{msgs}");
+    assert!(msgs[0]["reactions"].is_object(), "imported: {msgs}");
+
+    // Control: Bob's live reaction to it.
+    let b = pool.run_until(Alice::with(
+        Aci::from_uuid_bytes(fx::BOB),
+        IdentityKeyPair::generate(&mut SystemRng),
+    ));
+    let ts = T0 + 10;
+    let content = sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            reaction: Some(sp::data_message::Reaction {
+                emoji: Some("\u{2764}\u{FE0F}".into()),
+                remove: Some(false),
+                target_author_aci: Some(phone.aci.service_id_string()),
+                target_sent_timestamp: Some(ours),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let env_bytes = pool.run_until(b.content_to(&w, &phone, &content, ts));
+    let before = events.borrow().len();
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", ts + 5)],
+            id: Some(77),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(w.acks.borrow().contains(&(77, 200)));
+    let ev = events.borrow()[before..].to_vec();
+    let n: Vec<&Value> = ev
+        .iter()
+        .filter(|v| v["type"] == "reactionNotify")
+        .collect();
+    assert_eq!(
+        n,
+        vec![&json!({"type": "reactionNotify", "convId": bob})],
+        "{ev:?}"
+    );
+    pool.run_until(client.lock());
+}
+
+/// Fix round 1 (minor 2): within one receive batch, a `reactionNotify` is
+/// dropped when a later envelope of the batch takes that reactor's
+/// reaction back or turns the message into a tombstone (Desktop's
+/// `removeBy`, `Reactions.preload.ts` L482-490, and
+/// `deleteForEveryone.preload.ts` L114-115). A replacing add keeps it.
+#[test]
+fn a_reaction_taken_back_in_the_same_batch_does_not_notify() {
+    // The debug build's receive futures for a first contact need more than
+    // the test thread's 2 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(taken_back_in_the_same_batch)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn taken_back_in_the_same_batch() {
+    use crate::model::{ConversationKind, MessageStatus};
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone) = pool.run_until(Box::pin(link(&e)));
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let bob = pool.run_until(Box::pin(Alice::new()));
+    let own = pool.run_until(Box::pin(Alice::own_phone(&phone)));
+    let bob_id = bob.aci.service_id_string();
+    let me = phone.aci.service_id_string();
+    let ours = [T0 - 4_000, T0 - 3_000, T0 - 2_000, T0 - 1_000];
+    for ts in ours {
+        let mut m = compose::msg(&bob_id, &me, ts, "ours", true);
+        m.status = MessageStatus::Delivered;
+        compose::put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    }
+    let react = |target: u64, emoji: &str, remove: bool, ts: u64| sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            reaction: Some(sp::data_message::Reaction {
+                emoji: Some(emoji.into()),
+                remove: Some(remove),
+                target_author_aci: Some(me.clone()),
+                target_sent_timestamp: Some(target),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let delete = |target: u64, ts: u64| sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(bob_id.clone()),
+                timestamp: Some(ts),
+                message: Some(sp::DataMessage {
+                    delete: Some(sp::data_message::Delete {
+                        target_sent_timestamp: Some(target),
+                    }),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut id = 500u64;
+    let mut batch = |pool: &mut LocalPool, items: Vec<(&Alice, sp::Content, u64)>| -> Vec<Value> {
+        let bodies: Vec<(u64, Vec<u8>)> = items
+            .into_iter()
+            .map(|(who, c, ts)| {
+                id += 1;
+                // Bob takes the first one-time pre-keys, our phone the next.
+                let at = usize::from(std::ptr::eq(who, &own));
+                (
+                    id,
+                    pool.run_until(Box::pin(who.content_to_at(&w, &phone, &c, ts, at))),
+                )
+            })
+            .collect();
+        let before = events.borrow().len();
+        for (id, body) in &bodies {
+            push_tx
+                .unbounded_send(WebSocketRequestMessage {
+                    verb: Some("PUT".into()),
+                    path: Some("/api/v1/message".into()),
+                    body: Some(body.clone()),
+                    headers: vec![format!("X-Signal-Timestamp:{}", T0 + 50)],
+                    id: Some(*id),
+                })
+                .unwrap();
+        }
+        pool.run_until_stalled();
+        for (id, _) in &bodies {
+            assert!(w.acks.borrow().contains(&(*id, 200)), "acked {id}");
+        }
+        let ev = events.borrow()[before..].to_vec();
+        ev.into_iter()
+            .filter(|v| v["type"] == "reactionNotify")
+            .collect()
+    };
+    let thumb = "\u{1F44D}";
+    let heart = "\u{2764}\u{FE0F}";
+    // Control: an add alone notifies.
+    let n = batch(
+        &mut pool,
+        vec![(&bob, react(ours[0], thumb, false, T0 + 1), T0 + 1)],
+    );
+    assert_eq!(n, vec![json!({"type": "reactionNotify", "convId": bob_id})]);
+    // Added, then removed by Bob in the same batch: none.
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[1], thumb, false, T0 + 2), T0 + 2),
+            (&bob, react(ours[1], thumb, true, T0 + 3), T0 + 3),
+        ],
+    );
+    assert!(n.is_empty(), "{n:?}");
+    // Added, then our phone deletes the message for everyone: none.
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[2], thumb, false, T0 + 4), T0 + 4),
+            (&own, delete(ours[2], T0 + 5), T0 + 5),
+        ],
+    );
+    assert!(n.is_empty(), "{n:?}");
+    // Added, then replaced by Bob: kept (both adds notify).
+    let n = batch(
+        &mut pool,
+        vec![
+            (&bob, react(ours[3], thumb, false, T0 + 6), T0 + 6),
+            (&bob, react(ours[3], heart, false, T0 + 7), T0 + 7),
+        ],
+    );
+    assert_eq!(n.len(), 2, "{n:?}");
+    pool.run_until(Box::pin(client.lock()));
 }

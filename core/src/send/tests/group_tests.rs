@@ -256,6 +256,9 @@ struct FakeRefresh {
     /// A message of the group to delete for everyone during the next
     /// refresh (a delete handled while the send waits for the network).
     wipe: RefCell<Option<String>>,
+    /// A message of the group whose disappearing timer runs out (by
+    /// server time) during the next refresh.
+    expire: RefCell<Option<String>>,
 }
 
 #[async_trait(?Send)]
@@ -269,6 +272,16 @@ impl GroupStateRefresh for FakeRefresh {
         let wipe = self.wipe.borrow_mut().take();
         if let Some(id) = wipe {
             super::wipe_original(&self.store, _conv_id, &id).await;
+        }
+        let expire = self.expire.borrow_mut().take();
+        if let Some(id) = expire {
+            let mut m = crate::receive::get_message(&self.store, _conv_id, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            m.expires_in_ms = Some(1_000);
+            m.expires_at = Some(T0 - 1);
+            crate::receive::put_message(&self.store, &m).await.unwrap();
         }
         Ok(())
     }
@@ -501,6 +514,7 @@ async fn world(n: usize, devices: &[u32]) -> World {
         calls: Cell::new(0),
         next: RefCell::default(),
         wipe: RefCell::default(),
+        expire: RefCell::default(),
     });
     let sender = Sender::new(
         rx.clone(),
@@ -2264,6 +2278,8 @@ mod actions {
             pending: None,
             reached: false,
             sync_owed: false,
+            delivered: vec![],
+            synced: false,
         }
     }
 
@@ -2355,7 +2371,7 @@ mod actions {
             );
             let sent = w.sender.send_action(&r, T0 + 10).await.unwrap();
             assert!(
-                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
+                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true), .. } if not_delivered.is_empty())
             );
             // The edit, applied locally first (the stored message is the
             // edited one), then the delete.
@@ -2444,7 +2460,7 @@ mod actions {
             let syncs = w.syncs().len();
             let r = w.sender.send_action(&e, T0 + 20).await.unwrap();
             assert!(
-                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true), .. } if not_delivered.is_empty()),
                 "{r:?}"
             );
             assert_eq!(w.multi().len(), multis, "nothing to the members");
@@ -2465,6 +2481,169 @@ mod actions {
             let r = w.sender.send_action(&e, T0 + 30).await.unwrap();
             assert!(matches!(r, ActionSent::Sent { sync: None, .. }), "{r:?}");
             assert_eq!(w.syncs().len(), syncs + 1);
+        });
+    }
+
+    /// Our own transcript of `put` (to our device 1).
+    async fn transcript_of(w: &World, put: &Put) -> sp::sync_message::Sent {
+        let own = w.us.aci_str();
+        let remotes = w.us.server.remotes.borrow();
+        sent_of(&open(&w.us, &remotes[&own], 1, put).await.1)
+    }
+
+    fn listed(sent: &sp::sync_message::Sent) -> Vec<String> {
+        let mut v: Vec<String> = sent
+            .unidentified_status
+            .iter()
+            .map(|u| {
+                assert_eq!(u.unidentified, Some(true));
+                u.destination_service_id.clone().unwrap()
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// One attempt of `e` as the queue makes it: send, then record it
+    /// ([`ActionEntry::after_attempt`], as the client's reschedule does).
+    async fn attempt(w: &World, e: &mut ActionEntry, now: u64) -> ActionSent {
+        let r = w.sender.send_action(e, now).await.unwrap();
+        if let ActionSent::Sent {
+            not_delivered,
+            delivered_any,
+            delivered,
+            sync,
+        } = &r
+        {
+            e.after_attempt(now, *delivered_any, delivered, Some(not_delivered), *sync);
+        }
+        r
+    }
+
+    /// Task 2 (item 1): after a partial send whose transcript failed, the
+    /// full transcript that goes once the last member has it lists every
+    /// member reached so far (not only this attempt's), as Desktop's
+    /// `sendSyncMessage` lists every recipient sent to so far.
+    #[test]
+    fn an_owed_full_transcript_lists_every_member_reached_so_far() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            // Members 0 and 1 get it; our transcript fails.
+            w.us.server.script(500, json!({}));
+            let r = attempt(&w, &mut e, T0 + 10).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(false),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.sync_owed && !e.synced);
+            // Member 2 now: the transcript goes, a full one, listing all.
+            w.gs.keys_denied.borrow_mut().clear();
+            let syncs = w.syncs().len();
+            let r = attempt(&w, &mut e, T0 + 60_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let sent = transcript_of(&w, &all[syncs]).await;
+            assert_eq!(sent.is_recipient_update, None, "our devices never had one");
+            let mut want: Vec<String> = (0..3).map(|i| w.sid(i)).collect();
+            want.sort();
+            assert_eq!(listed(&sent), want);
+        });
+    }
+
+    /// Task 2 (item 1): a recipient update that fails is retried as a
+    /// recipient update (our devices have the first transcript), alone once
+    /// every member has it, listing every member reached so far.
+    #[test]
+    fn a_failed_recipient_update_is_retried_as_an_update() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            let r = attempt(&w, &mut e, T0 + 10).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.synced && !e.sync_owed);
+            // Member 2 gets it; the recipient update fails.
+            w.gs.keys_denied.borrow_mut().clear();
+            w.us.server.script(500, json!({}));
+            let r = attempt(&w, &mut e, T0 + 60_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(false),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.sync_owed && e.synced);
+            assert_eq!(e.pending.as_deref(), Some(&[][..]));
+            // The retry: the update alone, nothing to the members.
+            let (multis, syncs) = (w.multi().len(), w.syncs().len());
+            let r = attempt(&w, &mut e, T0 + 120_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert_eq!(w.multi().len(), multis, "nothing to the members");
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let sent = transcript_of(&w, &all[syncs]).await;
+            assert_eq!(sent.is_recipient_update, Some(true), "retried as an update");
+            assert_eq!(sent.timestamp, Some(T0 + 10));
+            let mut want: Vec<String> = (0..3).map(|i| w.sid(i)).collect();
+            want.sort();
+            assert_eq!(listed(&sent), want);
+            assert!(!e.sync_owed);
         });
     }
 
@@ -2656,6 +2835,91 @@ mod actions {
                 ))
             );
             assert_eq!(dm.required_protocol_version, Some(6));
+        });
+    }
+
+    /// Minor 5: a group resend whose record's disappearing timer ran out
+    /// during the refresh (after the caller read it, before the ACI lock)
+    /// is never sent: `nothing to retry`, for the upload's resend of its
+    /// pending record and for a text retry to who did not get it.
+    #[test]
+    fn a_group_resend_of_a_message_expired_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            super::super::put_original(&w.us.store, &pending).await;
+            *w.refresh.expire.borrow_mut() = Some(pending.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            assert_eq!(perr_text(&r.unwrap_err().error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            // A text retry: member 1 did not get it; it expires during the
+            // retry's refresh.
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w.send("brief", T0 + 10).await.unwrap();
+            assert_eq!(out.message.not_delivered.len(), 1);
+            w.gs.keys_denied.borrow_mut().clear();
+            *w.refresh.expire.borrow_mut() = Some(out.message.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w.retry(&out.message.id, T0 + 20).await;
+            assert!(
+                matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+                "{:?}",
+                r.as_ref().map(|_| ())
+            );
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+        });
+    }
+
+    /// Final wave: swept (its record gone) after the caller read an
+    /// expired copy: never sent.
+    #[test]
+    fn a_group_resend_of_a_message_swept_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            pending.expires_in_ms = Some(1_000);
+            pending.expires_at = Some(T0 - 1);
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            assert_eq!(perr_text(&r.unwrap_err().error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
         });
     }
 

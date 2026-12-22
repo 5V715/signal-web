@@ -40,7 +40,10 @@
 //! the entry too ([`ActionEntry::sync_owed`]; Desktop fails the job,
 //! `util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient
 //! has it, the retry sends the transcript alone, with the same timestamp,
-//! rebuilt from the store under the ACI lock. A send takes the ACI lock for its delivery
+//! rebuilt from the store under the ACI lock. A group entry keeps who has
+//! it so far ([`ActionEntry::delivered`]) and whether our devices have a
+//! transcript ([`ActionEntry::synced`]): every transcript lists them all,
+//! a recipient update once synced (Desktop's `sendSyncMessage`). A send takes the ACI lock for its delivery
 //! (encrypt, PUT, transcript), by the send paths' existing convention, and
 //! no other lock; the certificate fetch and the group refresh run outside
 //! it. Queue changes are made under the commit gate and the persist lock
@@ -206,9 +209,34 @@ const ACTION_RECHECK_MS: u64 = 5_000;
 /// Most damaged queue records kept aside ([`Inner::quarantine_actions`]).
 const MAX_QUARANTINED: usize = 8;
 
+/// The error of a queue record of a version newer than this build
+/// ([`ActionQueue::is_newer`]): it stays as it is, actions are refused
+/// (`send failed`) and flushes have nothing to do.
+const NEWER_QUEUE: &str = "action queue record: written by a newer version";
+
 /// Key of quarantine slot `i` in the `client` namespace.
 fn quarantine_key(i: usize) -> String {
     format!("{K_ACTIONS}.quarantine.{i}")
+}
+
+/// Key of the time (local clock, ms) slot `i` was filled; the slot itself
+/// holds the record's bytes exactly as they were.
+fn quarantine_at_key(i: usize) -> String {
+    format!("{K_ACTIONS}.quarantine.{i}.at")
+}
+
+/// When the bytes in a quarantine slot filled at `at` go (local clock, as
+/// the entries' own 24 h, [`MAX_ACTION_AGE_MS`]): when the newest entry the
+/// record still tells of is a day old, but never before the quarantine
+/// (low, corrupt timestamps cannot shorten it) and never later than a day
+/// after it (a clock that went back): max(at, newest + 24 h), capped at
+/// at + 24 h. A record that tells nothing goes a day after the quarantine.
+pub(super) fn quarantine_ends(raw: &[u8], at: u64) -> u64 {
+    let cap = at.saturating_add(MAX_ACTION_AGE_MS);
+    match ActionQueue::newest_created(raw) {
+        Some(newest) => at.max(newest.saturating_add(MAX_ACTION_AGE_MS)).min(cap),
+        None => cap,
+    }
 }
 
 /// The queued actions. An unreadable record is an error
@@ -303,6 +331,8 @@ pub(super) async fn queue_receipts<B: KvBackend + Clone>(
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             });
         }
     }
@@ -542,6 +572,11 @@ where
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
+                } else {
+                    // Refused whole (no slot, a newer record): what its
+                    // sweep wrote (complete changes) is committed now,
+                    // never left to ride on a later commit.
+                    session.receiver.commit_held(&gate).await?;
                 }
                 return Err(e);
             }
@@ -559,6 +594,8 @@ where
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             };
             let edit = match &req {
                 Request::Edit { text, .. } => Some(EditInput {
@@ -709,6 +746,11 @@ where
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
+                } else {
+                    // Refused whole (no slot, a newer record): what its
+                    // sweep wrote (complete changes) is committed now,
+                    // never left to ride on a later commit.
+                    session.receiver.commit_held(&gate).await?;
                 }
                 return Err(e);
             }
@@ -731,6 +773,8 @@ where
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             };
             let conv = entry.conv.clone();
             if !change_actions(&session, |q| q.push(entry)).await? {
@@ -1095,7 +1139,18 @@ where
     ) -> Result<Option<u64>, CoreError> {
         let q = match load_actions(&s.store).await {
             // Boxed: rare, kept off the stack of the connection's task.
-            Err(CoreError::Decode(_)) => Box::pin(self.quarantine_and_reload(s)).await?,
+            Err(CoreError::Decode(_)) => match Box::pin(self.quarantine_and_reload(s)).await {
+                // A newer build's queue: nothing this build may send or
+                // change (a new action is refused); quarantined bytes
+                // still go when due.
+                Err(CoreError::Decode(m)) if m == NEWER_QUEUE => {
+                    return match only {
+                        None => Box::pin(self.sweep_quarantine(s)).await,
+                        Some(_) => Ok(None),
+                    };
+                }
+                r => r?,
+            },
             r => r?,
         };
         let mut convs: Vec<String> = vec![];
@@ -1114,10 +1169,20 @@ where
             Box::pin(self.flush_conversation(s, &busy.conv, force)).await?;
         }
         let q = load_actions(&s.store).await?;
-        Ok(q.entries
+        let next = q
+            .entries
             .iter()
             .map(|e| e.due_ms.min(e.created_ms.saturating_add(MAX_ACTION_AGE_MS)))
-            .min())
+            .min();
+        // The connection's worker also drops quarantined bytes when due.
+        let swept = match only {
+            None => Box::pin(self.sweep_quarantine(s)).await?,
+            Some(_) => None,
+        };
+        Ok(match (next, swept) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     /// Flush conversation `conv`'s entries in order. A read receipt never
@@ -1164,6 +1229,7 @@ where
                 Ok(ActionSent::Sent {
                     not_delivered,
                     delivered_any,
+                    delivered,
                     sync,
                 }) => {
                     // A transcript that failed (and none since) keeps the
@@ -1175,7 +1241,8 @@ where
                         self.done(s, &e).await?;
                     } else {
                         let pending = e.conv.starts_with("g:").then_some(not_delivered);
-                        self.reschedule(s, &e, pending, delivered_any, sync).await?;
+                        self.reschedule(s, &e, pending, delivered_any, &delivered, sync)
+                            .await?;
                         return Ok(());
                     }
                 }
@@ -1184,8 +1251,15 @@ where
                     self.give_up(s, &e).await?
                 }
                 Err(f) => {
-                    self.reschedule(s, &e, f.not_delivered, f.delivered_any, f.sync)
-                        .await?;
+                    self.reschedule(
+                        s,
+                        &e,
+                        f.not_delivered,
+                        f.delivered_any,
+                        &f.delivered,
+                        f.sync,
+                    )
+                    .await?;
                     if receipt {
                         passed.insert(e.ts);
                         continue;
@@ -1227,9 +1301,14 @@ where
     /// as stored, go to the first free of [`MAX_QUARANTINED`] quarantine
     /// keys, never rewritten or dropped, and the record goes, so an empty
     /// queue starts (the damaged entries were unsendable already); counted
-    /// ([`Client::actions_quarantined`]). Nothing happens to a readable or
-    /// absent record. With every slot taken the record stays and the error
-    /// with it (fails closed: actions are refused, `send failed`). The move
+    /// ([`Client::actions_quarantined`]). Damaged means a version this
+    /// build knows (or no version tag) that does not decode. Nothing
+    /// happens to a readable or absent record, nor to one of a version
+    /// newer than this build ([`ActionQueue::is_newer`]: a newer build's,
+    /// read after a downgrade): it stays exactly as it is and the error
+    /// with it ([`NEWER_QUEUE`]; actions are refused, `send failed`), so a
+    /// downgrade never loses its entries. With every slot taken the record
+    /// stays and the error with it (fails closed the same way). The move
     /// is two writes: one that fails after the copy ends the session
     /// uncommitted.
     pub(super) async fn quarantine_actions(&self, s: &Session<B>) -> Result<(), CoreError> {
@@ -1248,33 +1327,124 @@ where
         else {
             return Ok(());
         };
+        if ActionQueue::is_newer(&raw) {
+            return Err(CoreError::Decode(NEWER_QUEUE.into()));
+        }
+        // Slots whose bytes are due to go free up first.
+        let now = self.clock.now_ms();
+        self.sweep_quarantine_locked(s, now).await?;
         let mut slot = None;
         for i in 0..MAX_QUARANTINED {
-            let k = quarantine_key(i);
-            if s.store.get_with(NS, &k, |_| Ok(())).await?.is_none() {
-                slot = Some(k);
+            if s.store
+                .get_with(NS, &quarantine_key(i), |_| Ok(()))
+                .await?
+                .is_none()
+            {
+                slot = Some(i);
                 break;
             }
         }
-        let Some(slot) = slot else {
+        let Some(i) = slot else {
             return Err(CoreError::Decode(
                 "action queue record: damaged, no quarantine slot left".into(),
             ));
         };
-        s.store.put_encoded(NS, &slot, &raw).await?;
-        let moved = s.store.delete(NS, K_ACTIONS).await;
+        s.store.put_encoded(NS, &quarantine_key(i), &raw).await?;
+        let moved = async {
+            s.store.put(NS, &quarantine_at_key(i), &now).await?;
+            s.store.delete(NS, K_ACTIONS).await
+        }
+        .await;
         self.or_end_uncommitted(s, moved)?;
+        let due = quarantine_ends(&raw, now);
+        s.quarantine_due.set(Some(Some(
+            s.quarantine_due.get().flatten().map_or(due, |d| d.min(due)),
+        )));
         self.actions_quarantined
             .set(self.actions_quarantined.get().saturating_add(1));
         Ok(())
+    }
+
+    /// Drop the quarantined bytes that are due to go ([`quarantine_ends`];
+    /// caller holds the persist lock and the commit gate, and commits):
+    /// slot and time go together. A slot without a time (filled by an
+    /// earlier build) gets the time now. Remembers when the next one is due
+    /// ([`Session::quarantine_due`]) and returns that. A write that fails
+    /// partway ends the session uncommitted.
+    async fn sweep_quarantine_locked(
+        &self,
+        s: &Session<B>,
+        now: u64,
+    ) -> Result<Option<u64>, CoreError> {
+        let mut next: Option<u64> = None;
+        let swept = async {
+            for i in 0..MAX_QUARANTINED {
+                let Some(raw) = s
+                    .store
+                    .get_with(NS, &quarantine_key(i), |b| {
+                        Ok(zeroize::Zeroizing::new(b.to_vec()))
+                    })
+                    .await?
+                else {
+                    continue;
+                };
+                let at = match s.store.get::<u64>(NS, &quarantine_at_key(i)).await {
+                    Ok(Some(at)) => at,
+                    Ok(None) | Err(CoreError::Decode(_)) => {
+                        s.store.put(NS, &quarantine_at_key(i), &now).await?;
+                        now
+                    }
+                    Err(e) => return Err(e),
+                };
+                let ends = quarantine_ends(&raw, at);
+                if now >= ends {
+                    s.store.delete(NS, &quarantine_key(i)).await?;
+                    s.store.delete(NS, &quarantine_at_key(i)).await?;
+                } else {
+                    next = Some(next.map_or(ends, |n| n.min(ends)));
+                }
+            }
+            Ok::<_, CoreError>(())
+        }
+        .await;
+        self.or_end_uncommitted(s, swept)?;
+        s.quarantine_due.set(Some(next));
+        Ok(next)
+    }
+
+    /// [`Self::sweep_quarantine_locked`] when a slot may be due (or none is
+    /// known yet), under the commit gate and the persist lock, committed.
+    /// When the next one is due.
+    async fn sweep_quarantine(&self, s: &Session<B>) -> Result<Option<u64>, CoreError> {
+        let now = self.clock.now_ms();
+        match s.quarantine_due.get() {
+            Some(None) => return Ok(None),
+            Some(Some(due)) if due > now => return Ok(Some(due)),
+            _ => {}
+        }
+        let gate = s.receiver.commit_gate().lock().await;
+        let next = {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(crate::receive::wiped_err());
+            }
+            self.sweep_quarantine_locked(s, now).await?
+        };
+        s.receiver.commit_held(&gate).await?;
+        Ok(next)
     }
 
     /// [`Self::quarantine_actions`] under the commit gate, committed; the
     /// queue read again.
     async fn quarantine_and_reload(&self, s: &Session<B>) -> Result<ActionQueue, CoreError> {
         let gate = s.receiver.commit_gate().lock().await;
-        self.quarantine_actions(s).await?;
-        s.receiver.commit_held(&gate).await?;
+        let moved = self.quarantine_actions(s).await;
+        // Also on a refusal (no slot, a newer record): the sweep's writes
+        // are committed, not left buffered (unless the session ended).
+        if moved.is_ok() || !s.receiver.is_uncommitted() {
+            s.receiver.commit_held(&gate).await?;
+        }
+        moved?;
         drop(gate);
         load_actions(&s.store).await
     }
@@ -1293,35 +1463,30 @@ where
     }
 
     /// `e` failed: one more attempt, due after the backoff; a group send
-    /// keeps only the members still owed (`not_delivered`); `sync`: whether
-    /// its transcript went this time ([`ActionEntry::sync_owed`]).
+    /// keeps only the members still owed (`not_delivered`) and adds who
+    /// got it this time (`delivered`) to who had it; `sync`: whether its
+    /// transcript went this time ([`ActionEntry::after_attempt`]).
     async fn reschedule(
         &self,
         s: &Session<B>,
         e: &ActionEntry,
         not_delivered: Option<Vec<Aci>>,
         delivered_any: bool,
+        delivered: &[Aci],
         sync: Option<bool>,
     ) -> Result<(), CoreError> {
         let now = self.clock.now_ms();
         let gate = s.receiver.commit_gate().lock().await;
         change_actions(s, |q| {
             if let Some(x) = q.get_mut(e.ts) {
-                x.attempts = x.attempts.saturating_add(1);
-                x.due_ms = now.saturating_add(backoff_ms(x.attempts.saturating_add(1)));
-                x.reached |= delivered_any;
-                if let Some(ok) = sync
-                    && !x.is_receipt()
-                {
-                    x.sync_owed = !ok;
-                }
-                if let Some(nd) = not_delivered {
-                    x.pending = Some(
-                        nd.iter()
-                            .map(|a| uuid::Uuid::from(*a).into_bytes())
-                            .collect(),
-                    );
-                }
+                let due = now.saturating_add(backoff_ms(x.attempts.saturating_add(2)));
+                x.after_attempt(
+                    due,
+                    delivered_any,
+                    delivered,
+                    not_delivered.as_deref(),
+                    sync,
+                );
             }
         })
         .await?;

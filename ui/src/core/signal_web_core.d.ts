@@ -70,6 +70,13 @@ export class Client {
    * "cancelled"; an open caches nothing, a keep deletes what it wrote). No-op when none runs.
    */
   cancelAttachment(msgId: string, index: number): void;
+  /**
+   * Start the connection loop; `onEvent(json)` gets every event. Among them
+   * `{"type":"reactionNotify","convId"}` (content-free: no emoji, name or message id): someone
+   * else added a reaction to our outgoing message in `convId`, after the commit that stored it
+   * and after its "messageUpdated" (facts 5.11; never for a removal, our own, a sync transcript
+   * or the history import).
+   */
   connect(onEvent: (json: string) => void): Promise<void>;
   /**
    * The user saw conversation `convId`: its unread incoming messages are marked read (one

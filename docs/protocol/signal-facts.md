@@ -2025,7 +2025,7 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   arrives stays until restart. The envelope stays in Desktop's persisted receiver cache until then
   (`removeFromMessageReceiverCache`, L64, L78-81), as for edits and deletes (3.5).
 - **CONFIRMED.** On the target's arrival `findReactionsForMessage` (L83-101: same match rules, 5.3,
-  removed from the map) feeds them to `handleReaction` (`util/modifyTargetMessage.preload.ts` L305-326),
+  removed from the map) feeds them to `handleReaction` (`util/modifyTargetMessage.preload.ts` L305-327),
   in map (arrival) order, with `shouldPersist: false` (saved with the message).
 - **CONFIRMED.** A reaction that matches no stored message (a non-member sender, the wrong author, a
   message not yet there) is handled the same: it stays in the map (L256-263).
@@ -2154,9 +2154,48 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   `{sender} in {group}` (`icu:notificationSenderInGroup`, L202-205); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
   {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
   `{message}` is truncated).
-- **signal-web: DIFFERS (not in this PR).** The views and events of PR 3 carry no reaction
-  notification; whether a later PR adds one is the owner's call (there is only one notification switch,
-  `NotifyRecord`). The strings are listed so the owner can decide.
+- **CONFIRMED** (held reactions). Desktop keeps an early reaction (`reactionCache`, its envelope
+  stays in the receiver cache, `Reactions.preload.ts` L76-80, L242-262) and replays it when the
+  target is stored through the same `handleReaction` (`util/modifyTargetMessage.preload.ts`
+  L305-327, `shouldPersist: false`), whose rule at L533-542 notifies: a replayed early reaction
+  notifies like a live one. Desktop has no hold for a group's state; such a reaction would have
+  been applied, and notified, on arrival. Desktop's backup import is not in the checkout:
+  **UNVERIFIED** whether it notifies (signal-web never does, below).
+- **signal-web: as Desktop, content-free** (the owner's "Anonymous only"). The core emits
+  `{"type":"reactionNotify","convId"}` (`receive/reaction.rs`) only for an **added** reaction from
+  **someone else** (a live envelope, not a sync transcript, and not our own ACI) to **our outgoing**,
+  non-deleted message, after its `messageUpdated`, and every caller emits it only after the commit
+  that stored the reaction (the receive batch, the group refresh). Held reactions (memory only, this
+  session, 5.13) notify when replayed: at the target's arrival (also an edit's), and after the
+  group refresh for one held for the state; one replay gives at most one event, and a removal by
+  the same reactor later in the same replay takes it back (Desktop's `removeBy` within the replay).
+  Never: a removal, our own (sync or live), someone else's message, a deleted or failed target (the
+  reaction is not applied, 5.3, 5.5), the history import (archive reactions, and held reactions the
+  import applies: `settle_imported` keeps only the updates). The worker posts the existing
+  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New message", one
+  tag) under the same switch (`settings/notify`), the same tab-hidden or other-chat rule, the same
+  5 s window and the same "importing" pause as for messages. None of the 5.12 notification strings
+  are used; nothing of the reaction (emoji, name, text, id) reaches the OS.
+- **signal-web: DIFFERS.**
+  - No `reaction-notification` setting: the one switch covers messages and reactions (the owner
+    approved no new setting).
+  - No mute and no notification profiles: signal-web stores neither, for messages either, so
+    Desktop's `isAllowedByConversation` and profile checks (`maybeNotify.preload.ts` L144-164,
+    L339-363) have nothing to apply to.
+  - No block list: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
+    before it is applied (`isMessageAMatchForReaction`, `Reactions.preload.ts` L191-196), so it never
+    notifies; signal-web stores no blocked state (5.13 "Blocked"), so every sender that passes 5.3 counts.
+  - A shown notification is never taken back: the shell has one fixed notification, not one per
+    reactor or message. Within one receive batch (the envelopes committed together) the core does
+    take it back before anything is emitted: a `reactionNotify` is dropped when a later envelope of
+    the batch removes that reactor's reaction (Desktop `removeBy`, L482-490) or deletes the message
+    for everyone (`deleteForEveryone.preload.ts` L114-115); a replacing add keeps it. Once emitted, a
+    removal or delete in a later batch leaves it shown, as a message's notification stays after its
+    delete.
+  - Expiry (the same effect as Desktop, whose timer deletes the message on time): a target whose disappearing timer ran out by Signal server time (the expiry sweep's
+    clock) is gone even before the sweep removes it, as for replies and send actions
+    (`send::compose::expired`): the reaction is dropped, stored nowhere and never notifies, live,
+    replayed, after a group refresh and in the import (each with its own server time).
 
 ### 5.12 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
 
@@ -2174,11 +2213,11 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
-| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used in PR 3) |
-| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used in PR 3) |
-| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used in PR 3) |
-| `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used in PR 3) |
-| `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used in PR 3) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used: the notification is content-free) |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used: content-free, 5.11) |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used: content-free, 5.11) |
+| `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used: one switch, 5.11) |
+| `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used: one switch, 5.11) |
 
 Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) and a chip's count.
 "Unknown member" is signal-web's existing `names::UNKNOWN_MEMBER`, not a Desktop string; "You" is
@@ -2209,7 +2248,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Own sync reaction | reactor us, no membership check, timestamp rules | CONFIRMED |
 | Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
 | Replay order | arrival | CONFIRMED |
-| Notifications | Desktop: added reaction from others to our message, default on; signal-web: none in PR 3 | CONFIRMED / DIFFERS |
+| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted, unexpired message, also when a held one is replayed; never the import; after the commit; taken back within the batch by a later removal or delete; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, not taken back after emission) |
 | Chip groups | by parent emoji (skin tones merged, `emoji::parent`); unknown emoji skipped; count desc, then first's `sent_ts` desc | CONFIRMED |
 | Chip emoji | mine first, else newest | CONFIRMED |
 | Chip count | shown above 1 | CONFIRMED |
@@ -2265,8 +2304,10 @@ what Desktop **sends** and when.
   existing send paths (no new network path). What each kind does on final failure is in its
   subsection.
 - **signal-web queue (Task 2, built):** `client/action-queue` (`send/queue.rs`, `ActionQueue`
-  `V3`; `V2` (Task 3, receipts) and `V1` (Task 2) still read, strictly), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
-  person's offline actions and keeps the record near the read sync queue's ~100 KB; a new
+  `V4`; `V3`, `V2` (Task 3, receipts) and `V1` (Task 2) still read, strictly), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
+  person's offline actions; typical entries are a few hundred bytes, but a group entry may record up to
+  1001 members between `pending` and `delivered` together, so the worst case is 8.43 MB (8 432 643 bytes), under
+  a 10 MiB encode cap (`MAX_RECORD_BYTES`, fixed error, never written) and the vault's 16 MiB; a new
   action over it is refused, `send queue full`, before anything is stored). An entry holds
   references only (conversation, the action's own timestamp, target id and timestamp; a
   reaction's emoji and our reaction before it; a group send's members still owed), never
@@ -2281,14 +2322,25 @@ what Desktop **sends** and when.
   (encrypt, PUT, transcript) runs under the ACI lock, by the send paths' existing convention,
   and no other lock; the certificate fetch and group refresh run before it, outside every lock.
 - **signal-web, final fix wave (built):** a failed sync transcript keeps the entry
-  (`sync_owed`, record `V3`), as Desktop fails the job when the sync message fails
+  (`sync_owed`, record `V3`; `V4` adds who has it), as Desktop fails the job when the sync message fails
   (`util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient has it, the retry
-  sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock, never
-  as a recipient update (stricter than Desktop, which resends to the recipients too; their
-  dedupe makes that a no-op). The 24 h give-up applies as to any entry. A damaged queue record
-  no longer blocks every action: its bytes move unchanged to a quarantine key
-  (`client/action-queue.quarantine.<n>`, at most 8; with all taken it stays and actions are
-  refused) and an empty queue starts (counted, `actions_quarantined`).
+  sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock
+  (stricter than Desktop, which resends to the recipients too; their dedupe makes that a
+  no-op). As Desktop's `sendSyncMessage` (`messages/send.preload.ts` L365-389), every group
+  transcript lists every member reached so far in `unidentifiedStatus` (the entry keeps them, record `V4`;
+  `V3` still reads, as before, with none kept;
+  `delivered`, at most 1001, as a group's member list), and is a recipient update once our devices have a transcript of
+  it (`isUpdate = synced`; the entry's `synced`): a full transcript owed after a partial send
+  lists them all, and a failed recipient update is retried as an update. The 24 h give-up applies as to any entry. A damaged queue record
+  (a version this build knows, or none, that does not decode) no longer blocks every action:
+  its bytes move unchanged to a quarantine key (`client/action-queue.quarantine.<n>`, at most
+  8; with all taken it stays and actions are refused, `send failed`) and an empty queue starts
+  (counted, `actions_quarantined`). The slot's bytes go once their entries' 24 h life is over,
+  as the record's own `created_ms` tell (read leniently; the newest counts, never later than the
+  quarantine), or 24 h after the quarantine when they tell nothing (its time is kept beside
+  the slot, `.at`); the connection's worker drops them when due, and a reset wipes them. A record of a version newer than the build (a newer build's,
+  read after a downgrade) is not damaged: it is never quarantined, rewritten or deleted, and
+  actions are refused (`send failed`) while it is there, so a downgrade never loses its entries.
 
 ### 6.2 Replies: building the quote (`util/makeQuote.preload.ts`)
 
@@ -2705,7 +2757,7 @@ what Desktop **sends** and when.
   (**DIFFERS**; the sender sees the original as read, not the edit). Not cheap here: it needs a
   per-version read state in the message record, a record bump and its own receipt path.
 - **signal-web (Task 3, built):** receipts are `ActionKind::Receipt` entries of `client/action-queue`
-  (record `V3` now; `V2` and `V1` still read, `V1` never with a receipt), queued in the **read** conversation (Desktop's
+  (record `V4` now; `V3`, `V2` and `V1` still read, `V1` never with a receipt), queued in the **read** conversation (Desktop's
   `Receipts` job of `conversationJobQueue`, `markConversationRead` L263-270), one per sender and chunk
   of 100, at most 128 receipt entries (receipts over it are not queued), committed with the read marks
   and read syncs; the unread -> read transition in the message record is the at-most-once marker. The

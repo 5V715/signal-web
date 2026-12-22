@@ -793,6 +793,8 @@ fn a_receipt_whose_timestamp_is_taken_is_skipped_alone() {
         pending: Some(vec![]),
         reached: true,
         sync_owed: false,
+        delivered: vec![],
+        synced: false,
     };
     let store = c.client.store().unwrap();
     let q = ActionQueue {

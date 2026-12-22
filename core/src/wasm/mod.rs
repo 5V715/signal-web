@@ -244,7 +244,12 @@ impl JsClient {
     }
 
     /// Start the connection loop in the background; `onEvent(json)` gets
-    /// every event. Resolves once started.
+    /// every event. Among them `{"type":"reactionNotify","convId"}`
+    /// (content-free: no emoji, name or message id): someone else added a
+    /// reaction to our outgoing message in `convId`, after the commit that
+    /// stored it and after its `messageUpdated` (facts 5.11; never for a
+    /// removal, our own, a sync transcript or the history import).
+    /// Resolves once started.
     pub fn connect(&self, on_event: Function) -> Promise {
         let run = self.core.connect(callback(on_event));
         future_to_promise(async move {

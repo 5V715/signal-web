@@ -52,6 +52,21 @@ pub(crate) async fn activation_probe(clock: &impl Clock) {
     }
 }
 
+thread_local! {
+    /// Probe at the start of the client's deactivation hook
+    /// (`Inner::deactivate`, test builds): the vault's close waits there
+    /// (before `Closed`) while `hold`.
+    pub(crate) static DEACTIVATION: ActivationProbe = ActivationProbe::default();
+}
+
+/// Called at the start of `Inner::deactivate`.
+pub(crate) async fn deactivation_probe(clock: &impl Clock) {
+    DEACTIVATION.with(|a| a.entered.set(true));
+    while DEACTIVATION.with(|a| a.hold.get()) {
+        clock.sleep_ms(5).await;
+    }
+}
+
 /// Run `f` on `pool` with the stack's tokio runtime entered.
 pub(crate) fn run<F: Future>(pool: &mut LocalPool, st: &Stack, f: F) -> F::Output {
     let _g = st.rt.enter();
