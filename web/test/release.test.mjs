@@ -59,12 +59,13 @@ test("placeholder_key_refuses_install", async () => {
   assert.equal((await caches.keys()).length, 0);
 });
 
-test("install_first_release_fetches_no_store_and_pins", async () => {
+test("install_first_release_fetches_no_cache_and_pins", async () => {
   const { rel, pubB64 } = await setup(4);
   const fetchFn = server(rel), caches = new FakeCaches(), meta = memoryMeta();
   const r = await installRelease({ fetchFn, caches, meta, publicKeyB64: pubB64 });
   assert.equal(r.status, "installed");
-  for (const [, init] of fetchFn.log) assert.equal(init.cache, "no-store");
+  // Revalidated (a 304 lets the browser hand over its cached copy), never taken unchecked.
+  for (const [, init] of fetchFn.log) assert.equal(init.cache, "no-cache");
   assert.equal(fetchFn.log.length, 2 + Object.keys(CONTENT).length);
   const st = await meta.get();
   assert.equal(st.current.version, 4);
@@ -486,4 +487,15 @@ test("install_progress_never_changes_what_is_verified_or_cached", async () => {
   }), /hash/);
   assert.deepEqual(await caches.keys(), [], "partial cache deleted");
   for (const p of seen) assert.ok(p.total === null || p.received <= p.total);
+});
+
+test("a_raw_304_is_refused_not_cached", async () => {
+  // fetch() with cache "no-cache" turns the server's 304 into the cached 200 itself; a 304
+  // that reaches the service worker (no body) is a failed fetch: nothing is staged or pinned.
+  const { rel, pubB64 } = await setup(2);
+  const fetchFn = server(rel, { overrides: { "/app.js": new Response(null, { status: 304 }) } });
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await assert.rejects(installRelease({ fetchFn, caches, meta, publicKeyB64: pubB64 }), /304/);
+  assert.equal((await meta.get())?.current ?? null, null);
+  assert.deepEqual(await caches.keys(), []);
 });

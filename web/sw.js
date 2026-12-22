@@ -917,8 +917,14 @@ function withLock(locks, fn) {
 const versionOf = (name) => (name.startsWith(RELEASE_CACHE_PREFIX) && /^\d+$/.test(name.slice(RELEASE_CACHE_PREFIX.length))
   ? Number(name.slice(RELEASE_CACHE_PREFIX.length)) : null);
 
+/**
+ * GET `url` revalidated against the HTTP cache (`no-cache`): a file the relay answers with
+ * 304 (its ETag matched) comes as the browser's cached 200, so an update downloads only what
+ * changed. The bytes are hashed against the signed manifest all the same. A 304 that reaches
+ * here itself (no body) is not ok and fails like any other status.
+ */
 async function fetchOk(fetchFn, url, progress = null) {
-  const res = await fetchFn(url, { cache: "no-store" });
+  const res = await fetchFn(url, { cache: "no-cache" });
   if (!res.ok) throw new Error(`fetch ${url} failed: ${res.status}`);
   if (!progress) return new Uint8Array(await res.arrayBuffer());
   progress.start(declaredSize(res.headers));
