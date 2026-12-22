@@ -1098,3 +1098,35 @@ fn prefetch_bounded_in_flight_and_evictions_counted() {
     run(&mut v.pool, &v.st, kv.flush()).unwrap();
     assert_eq!(kv.evictions(), 2, "re-evicted after the commit");
 }
+
+/// N2 (startup-speed Task 3, fix round 2): a send whose failed-send commit fails ends the
+/// session uncommitted, and with no connection loop running (never connected) the send's own
+/// entry point tears it down: the store is gone and the vault reports `commit failed`.
+#[test]
+fn a_failed_send_commit_without_a_loop_tears_the_session_down() {
+    let mut v = venv();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let bob = random_aci().service_id_string();
+    assert!(c1.inner.running.borrow().is_none(), "no loop");
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    // Bob is unknown to the server: the text fails, its Failed record is staged, and its
+    // commit fails.
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_text_with_record(&bob, "x", None, &[]),
+    );
+    let e = r.unwrap_err();
+    assert!(e.record_id.is_none(), "{:?}", e.error);
+    assert!(e.error.to_string().contains(NOTE_NOT_SAVED), "{}", e.error);
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    assert!(c1.store().is_err(), "torn down: the store is gone");
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+}

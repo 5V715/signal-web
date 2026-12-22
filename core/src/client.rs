@@ -3329,6 +3329,7 @@ where
                 let (error, emitted) = self.failed_send_emitted(&session, f).await;
                 // Named only when its event went out (a failed commit emits none).
                 let record_id = record_id.filter(|_| emitted);
+                self.lock_if_uncommitted(&session).await;
                 return Err(TextSendError { error, record_id });
             }
         };
@@ -3443,6 +3444,22 @@ where
         Ok(serde_json::Value::Array(list).to_string())
     }
 
+    /// N2: a public entry point whose call ended session `s` uncommitted
+    /// ([`Inner::end_uncommitted`]) tears it down itself once its guards
+    /// are dropped, so it ends also with no connection loop running (whose
+    /// stop would otherwise do it). Only while `s` is still the session.
+    async fn lock_if_uncommitted(&self, s: &Rc<Session<B>>) {
+        let current = self
+            .inner
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(c, s));
+        if current && s.receiver.is_uncommitted() {
+            self.lock().await;
+        }
+    }
+
     /// A send that failed (`f`): a `Failed` record is durable before the
     /// error is reported, and the UI gets its events; a failed commit is
     /// noted on the error (never dropped), emits nothing and ends the
@@ -3519,7 +3536,12 @@ where
             .await
             {
                 Ok(out) => out,
-                Err(f) => return Err(self.failed_send(&session, f).await),
+                Err(f) => {
+                    let error = self.failed_send(&session, f).await;
+                    drop(_retrying);
+                    self.lock_if_uncommitted(&session).await;
+                    return Err(error);
+                }
             };
             return Ok(self.sent_json(&session, out, None).await);
         }
@@ -3576,19 +3598,24 @@ where
         cancel: impl Fn() -> bool,
         started: &mut dyn FnMut(&str),
     ) -> Result<crate::send::SendOutcome, CoreError> {
-        self.send_attachment_in(
-            conv_id,
-            att,
-            caption,
-            &Default::default(),
-            retry_of,
-            progress,
-            cancel,
-            started,
-            None,
-        )
-        .await
-        .map(|(out, _)| out)
+        let session = self.session()?;
+        let r = self
+            .send_attachment_in(
+                conv_id,
+                att,
+                caption,
+                &Default::default(),
+                retry_of,
+                progress,
+                cancel,
+                started,
+                None,
+            )
+            .await;
+        if r.is_err() {
+            self.lock_if_uncommitted(&session).await;
+        }
+        r.map(|(out, _)| out)
     }
 
     /// [`Self::send_attachment`] holding the conversation's upload `slot`
@@ -3698,6 +3725,7 @@ where
             .map(crate::attachment::encrypted_len)
             .unwrap_or(u64::MAX);
         let cancelled = slot.cancelled.clone();
+        let session = self.session()?;
         // The slot is freed once the send is committed, before the own copy
         // is kept (or with the error).
         let out = self
@@ -3712,7 +3740,15 @@ where
                 started,
                 Some(slot),
             )
-            .await?;
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                // The slot went with the call; no guard is held here.
+                self.lock_if_uncommitted(&session).await;
+                return Err(e);
+            }
+        };
         let (out, stored) = out;
         let not_delivered = conv_id
             .starts_with("g:")

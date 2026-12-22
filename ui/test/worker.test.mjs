@@ -2549,3 +2549,33 @@ test("an_overflowing_hold_passes_the_oldest_and_a_record_passed_already_drops_th
   assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error", recordShown: true });
   assert.equal(out.slice(n).filter((e) => e.t === "messages" && e.items[0].id === "me.7").length, 1, "shown once");
 });
+
+// ---- Task 3 fix round 2 ------------------------------------------------------------------
+test("a_held_message_removed_meanwhile_is_not_brought_back_by_done", async () => {
+  const { core, out, h } = await boot();
+  const ours = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: ours });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.5" });
+  s.finish().res(JSON.stringify({ message: ours, syncOk: true, persistError: null }));
+  await s.run;
+  const after = out.slice(n);
+  assert.deepEqual(after.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN }, "done without the removed message");
+  assert.equal(after.some((e) => e.t === "messages"), false, "never posted");
+});
+
+test("a_held_record_removed_meanwhile_leaves_a_plain_not_sent", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  const s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: rec });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.6" });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.deepEqual(out.slice(n).at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
+  assert.equal(out.slice(n).some((e) => e.t === "messages"), false);
+});

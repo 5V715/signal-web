@@ -296,8 +296,8 @@ interface TextHold {
   text: string;
   /** Newest copy by id, in the order first held. */
   held: Map<string, Message>;
-  /** Ids passed on to make room. */
-  passed: Set<string>;
+  /** Held ids the core removed meanwhile (never posted, never brought back by the answer). */
+  removed: Set<string>;
 }
 
 /** Whether `m` could be the record of a text send of `text`: ours, live, sent or failed, no attachments, that body. */
@@ -460,7 +460,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * attachments, the sent text as body) is held until its answer, by id, and so is every
    * later event of a held id (the newest copy replaces the held one), so its stored message
    * reaches the renderer only with the answer. At most LIMITS.pendingTexts are held: the
-   * oldest is passed on to make room (`passed`). Dropped with the session (bumpGeneration).
+   * oldest is passed on to make room. A held message the core removes meanwhile is dropped
+   * (`removed`). Dropped with the session (bumpGeneration).
    */
   let textHold: TextHold | null = null;
   // Generation whose client is linking (null: none). A link abandoned by
@@ -649,7 +650,6 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             if (hold.held.size >= LIMITS.pendingTexts) {
               const [oldId, old] = hold.held.entries().next().value as [string, Message];
               hold.held.delete(oldId);
-              hold.passed.add(oldId);
               post({ t: "messages", convId: old.convId, items: [old], append: true });
             }
             hold.held.set(m.id, m);
@@ -686,9 +686,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           ? { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail }
           : { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail, older: e.older }) as WorkerEvent);
         return;
-      case "messageRemoved":
+      case "messageRemoved": {
+        // A held message removed meanwhile (its timer ran out, a removal): dropped, never
+        // brought back by its send's answer. The removal still goes on (harmless for ids
+        // nobody holds).
+        const hold = textHold;
+        if (hold !== null && hold.gen === generation && e.convId === hold.convId && typeof e.messageId === "string" &&
+          hold.held.delete(e.messageId)) hold.removed.add(e.messageId);
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
+      }
       // Fixed fields only (the parser drops anything else); messagesDone is not shown.
       case "mediaBackfillProgress":
         post({ t: "mediaBackfill", done: e.conversationsDone, total: e.conversationsTotal } as WorkerEvent);
@@ -986,12 +993,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (gen !== generation) return;
     if (!c) { failed("failed", "locked"); return; }
     const hold: TextHold | null = token !== undefined ?
-      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), passed: new Set() } : null;
+      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), removed: new Set() } : null;
     textHold = hold;
     /** The held messages (newest copies) but `except`, posted as the core's events (session still current). */
     const release = (except: (m: Message) => boolean): void => {
       if (textHold === hold) textHold = null;
       if (!hold || gen !== generation) return;
+      // As additions, not `update: true`: none of them reached the renderer or the shell yet
+      // (their messageAdded was held), and both drop an update of a message they do not hold.
       for (const m of hold.held.values()) if (!except(m)) post({ t: "messages", convId: m.convId, items: [m], append: true });
       hold.held.clear();
     };
@@ -1010,9 +1019,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // Sent: the stored message comes with the answer only, as its newest held copy if one
         // came after the core's answer was made.
         const newest = hold?.held.get(m.id) ?? m;
+        const removed = hold?.removed.has(m.id) === true;
         release((x) => x.id === m.id);
         if (notSaved) fail("send", NOT_SAVED_LOCALLY);
-        if (newest.deleted !== true) post({ t: "textSendDone", convId: cmd.convId, token, message: newest });
+        // Removed meanwhile: the bubble only goes (the message is gone).
+        if (removed) post({ t: "textSendDone", convId: cmd.convId, token });
+        else if (newest.deleted !== true) post({ t: "textSendDone", convId: cmd.convId, token, message: newest });
         else {
           // Deleted meanwhile: the bubble goes, then its tombstone as the core's event.
           post({ t: "textSendDone", convId: cmd.convId, token });
@@ -1043,6 +1055,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       const message = sendFailureText(e);
       if (token === undefined) return;
       if (record) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });
+      // Removed meanwhile: nothing of it is shown; the bubble says "Not sent".
+      else if (id !== null && hold?.removed.has(id) === true) failed("failed", message);
       // Named but not held (passed on, or not as a record now): it is shown; only the bubble goes.
       else if (id !== null) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, recordShown: true });
       else failed("failed", message);
