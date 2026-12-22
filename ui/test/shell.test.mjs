@@ -3507,3 +3507,37 @@ test("a_stricter_setting_applies_to_pending_and_shown_notifications", async () =
   notify.fire(5000);
   assert.deepEqual(notify.shown.at(-1).text, { title: "Bob", body: "New message" });
 });
+
+// ---- Task 5: emoji recents and skin tone (facts 6.14) --------------------------------------
+
+test("recents_persist_in_vault", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const prefs = { t: "emojiPrefs", skinTone: 2, recents: ["\u{1F525}"] };
+  w.emit({ t: "state", state: "pair" });
+  w.emit(prefs); // locked: ignored
+  w.emit({ t: "state", state: "link" });
+  w.emit(prefs);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "emojiPrefs"), [], "not on the link screen");
+  w.emit({ t: "state", state: "chats" });
+  const r = env.renderers.at(-1);
+  assert.deepEqual(r.got.filter((u) => u.t === "emojiPrefs"), [prefs], "told once on chats");
+  // The renderer's uses and tone go to the worker, strictly, on chats only.
+  r.act({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+  r.act({ t: "useEmoji", emoji: "lol" }); // not an emoji: dropped
+  r.act({ t: "setSkinTone", tone: 4 });
+  r.act({ t: "setSkinTone", tone: 7 }); // dropped
+  assert.deepEqual(w.sent.filter((c) => c.t === "useEmoji" || c.t === "setSkinTone"),
+    [{ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" }, { t: "setSkinTone", tone: 4 }]);
+  const next = { t: "emojiPrefs", skinTone: 4, recents: ["\u{1F44D}", "\u{1F525}"] };
+  w.emit(next);
+  assert.deepEqual(r.got.filter((u) => u.t === "emojiPrefs").at(-1), next);
+  // Lock: forgotten; the next chats screen hears only what the worker reports then.
+  w.emit({ t: "state", state: "pair" });
+  const locked = env.renderers.at(-1);
+  locked.act({ t: "useEmoji", emoji: "\u{1F44D}" });
+  assert.equal(w.sent.filter((c) => c.t === "useEmoji").length, 1, "not off the chats screen");
+  w.emit({ t: "state", state: "chats" });
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "emojiPrefs"), [], "nothing stale after a lock");
+});

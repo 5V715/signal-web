@@ -9,7 +9,7 @@
 
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
-  type BuildRefusal, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  type BuildRefusal, type EmojiPrefs, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
@@ -267,6 +267,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // allow reaches the OS.
   let notifyContent: NotifyContent = "count";
   let notifyContentReported = false;
+  // The emoji recents and default skin tone of this session (facts 6.14; null until reported).
+  let emojiPrefs: EmojiPrefs | null = null;
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
   let notifyAsking = false;
   let notifyAsk = 0;
@@ -285,6 +287,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     notifyOn = null;
     notifyContent = "count";
     notifyContentReported = false;
+    emojiPrefs = null;
     notifyAsking = false;
     notifyAsk++;
     if (askTimer !== null) notifyEnv.clearTimer(askTimer);
@@ -1058,6 +1061,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Applied once the worker reports it stored ("notifyContent"). The value only.
         if (screen === "chats") toWorker({ t: "setNotifyContent", content: a.content });
         return;
+      case "useEmoji":
+        // The worker answers with "emojiPrefs" once stored. The emoji only (a table emoji).
+        if (screen === "chats") toWorker({ t: "useEmoji", emoji: a.emoji });
+        return;
+      case "setSkinTone":
+        if (screen === "chats") toWorker({ t: "setSkinTone", tone: a.tone });
+        return;
       case "setNotify":
         // Applied once the worker reports it stored ("notifySetting").
         if (screen !== "chats") return;
@@ -1248,6 +1258,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // Reported on the link screen: the renderer learns it once the chats screen shows.
     if (state === "chats" && notifyOn !== null) postNotifySetting(notifyOn);
     if (state === "chats" && notifyContentReported) renderer?.post({ t: "notifyContent", content: notifyContent });
+    if (state === "chats" && emojiPrefs !== null) renderer?.post(emojiPrefs);
     if (state === "pair" && pendingNotice) {
       const notice = pendingNotice;
       pendingNotice = null;
@@ -1308,6 +1319,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         notifyContentReported = true;
         notifier.restrict(e.content); // pending and shown notifications follow it at once
         if (screen === "chats") renderer?.post({ t: "notifyContent", content: e.content });
+        return;
+      case "emojiPrefs":
+        // As notifyContent: only an unlocked session has them; the renderer sees them on chats.
+        if (screen !== "chats" && screen !== "link") return;
+        emojiPrefs = { t: "emojiPrefs", skinTone: e.skinTone, recents: [...e.recents] };
+        if (screen === "chats") renderer?.post(emojiPrefs);
         return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen

@@ -42,6 +42,15 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     content: "count",
     getNotifyContent: async () => { calls.push(["getNotifyContent"]); return client.content; },
     setNotifyContent: async (c) => { calls.push(["setNotifyContent", c]); client.content = c; },
+    emoji: { skinTone: null, recents: [] },
+    getEmojiPrefs: async () => { calls.push(["getEmojiPrefs"]); return typeof client.emoji === "string" ? client.emoji : JSON.stringify(client.emoji); },
+    useEmoji: async (e) => {
+      calls.push(["useEmoji", e]);
+      const p = e.codePointAt(0) === 0x1f44d ? "\u{1F44D}" : e; // the fake knows one variant's parent
+      client.emoji = { ...client.emoji, recents: [p, ...client.emoji.recents.filter((x) => x !== p)].slice(0, 32) };
+      return JSON.stringify(client.emoji);
+    },
+    setEmojiSkinTone: async (t) => { calls.push(["setEmojiSkinTone", t]); client.emoji = { ...client.emoji, skinTone: t }; return JSON.stringify(client.emoji); },
     text: null,
     notificationText: async (c, m, r) => { calls.push(["notificationText", c, m, r]); return typeof client.text === "function" ? client.text(c, m, r) : client.text; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
@@ -258,6 +267,7 @@ test("connects_and_lists_after_approval", async () => {
     { t: "themeSetting", setting: "dark" },
     { t: "notifySetting", on: false },
     { t: "notifyContent", content: "count" },
+    { t: "emojiPrefs", skinTone: null, recents: [] },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
     { t: "conversations", items: [conv], complete: true },
@@ -304,7 +314,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.slice(-4), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }]);
+  assert.deepEqual(out.slice(-5), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false, historyDays: 45 });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false, 45]);
@@ -405,7 +415,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.slice(-4), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }]);
+  assert.deepEqual(out.slice(-5), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }]);
   const second = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -568,7 +578,7 @@ test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
   for (let i = 0; i < 6; i++) await tick();
   const link = out.findIndex((e) => e.t === "state" && e.state === "link");
   assert.ok(link >= 0);
-  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }], "unreadable: dark");
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }], "unreadable: dark");
 });
 
 test("stored system reads as dark", async () => {
@@ -2739,4 +2749,62 @@ test("nothing_to_notify_is_dropped_not_the_fixed_text", async () => {
   core.emit({ type: "messageAdded", message: msg({ id: "a.16" }) });
   await settle();
   assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.15", "a.16"]);
+});
+
+// ---- Task 5: emoji recents and skin tone (facts 6.14) --------------------------------------
+
+test("recents_persist_in_vault", async () => {
+  const core = fakeCore();
+  core.client.emoji = { skinTone: 3, recents: ["\u{1F525}"] };
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  // Read from the vault at unlock and posted with the other settings.
+  assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: 3, recents: ["\u{1F525}"] }]);
+  // A use goes to the core, which answers the new settings.
+  await h({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+  await settle();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "useEmoji"), [["useEmoji", "\u{1F44D}\u{1F3FD}"]]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 3, recents: ["\u{1F44D}", "\u{1F525}"] });
+  await h({ t: "setSkinTone", tone: 0 });
+  await settle();
+  assert.deepEqual(core.calls.at(-1), ["setEmojiSkinTone", 0]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 0, recents: ["\u{1F44D}", "\u{1F525}"] });
+  // Uses are stored one at a time, in order (each reads what the one before wrote).
+  const order = [];
+  const slow = core.client.useEmoji;
+  core.client.useEmoji = async (e) => { order.push("start " + e); await settle(2); const r = await slow(e); order.push("end " + e); return r; };
+  void h({ t: "useEmoji", emoji: "\u{1F600}" });
+  void h({ t: "useEmoji", emoji: "\u{1F603}" });
+  await settle(20);
+  assert.deepEqual(order, ["start \u{1F600}", "end \u{1F600}", "start \u{1F603}", "end \u{1F603}"]);
+  assert.deepEqual(out.at(-1).recents.slice(0, 2), ["\u{1F603}", "\u{1F600}"]);
+  // A refused write reports the error and the settings as they were.
+  core.client.useEmoji = async () => { throw new Error("vault write failed"); };
+  const before = out.filter((e) => e.t === "emojiPrefs").at(-1);
+  await h({ t: "useEmoji", emoji: "\u{1F602}" });
+  await settle();
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), before);
+  // Locked: nothing stored, nothing reported.
+  await h({ t: "lock" });
+  await settle();
+  const calls = core.calls.length;
+  const n = out.length;
+  await h({ t: "useEmoji", emoji: "\u{1F602}" });
+  await h({ t: "setSkinTone", tone: 2 });
+  await settle();
+  assert.equal(core.calls.length, calls);
+  assert.ok(!out.slice(n).some((e) => e.t === "emojiPrefs"));
+});
+
+test("unreadable_emoji_prefs_read_as_none", async () => {
+  for (const stored of ["{bad", JSON.stringify({ skinTone: 9, recents: [] }), JSON.stringify({ skinTone: null, recents: ["lol"] }), null]) {
+    const core = fakeCore();
+    core.client.getEmojiPrefs = async () => { if (stored === null) throw new Error("emoji record: unknown record version 2"); return stored; };
+    const out = [];
+    startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+    await settle();
+    assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: [] }], String(stored));
+  }
 });

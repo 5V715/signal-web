@@ -5,9 +5,9 @@
 
 import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
   type ErrorCode, type WorkerEvent,
 } from "./protocol.js";
 
@@ -93,6 +93,12 @@ export interface CoreClient {
   getNotifyContent(): Promise<string>;
   /** Store what notifications show; rejects for any other string. */
   setNotifyContent(content: NotifyContent): Promise<void>;
+  /** The emoji settings: JSON `{"skinTone": null | 0..5, "recents": [parent, ...]}` (parseCoreEmojiPrefs). */
+  getEmojiPrefs(): Promise<string>;
+  /** An emoji was used: its parent goes first in the recents; answers like getEmojiPrefs. */
+  useEmoji(emoji: string): Promise<string>;
+  /** Store the default skin tone (0..5); answers like getEmojiPrefs. */
+  setEmojiSkinTone(tone: number): Promise<string>;
   /**
    * The notification's text for message `msgId` (`reaction`: for the newest reaction from
    * someone else to it), by the stored setting: JSON `{"title","body"}`, null for the fixed
@@ -156,6 +162,8 @@ export interface CoreModule {
 
 /** Device name shown on the phone for the pairing. */
 const DEVICE_NAME = "signal-web (browser)";
+/** No skin tone chosen, no recents: before the vault is read, after a lock, for an unreadable record. */
+const NO_EMOJI_PREFS: EmojiPrefs = Object.freeze({ t: "emojiPrefs", skinTone: null, recents: [] }) as EmojiPrefs;
 
 export const PAGE_SIZE = 50;
 
@@ -498,6 +506,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifyContent: NotifyContent = "count";
   /** Bumped by every setNotifyContent: a read that started before one is stale. */
   let notifyContentWrites = 0;
+  /** The emoji settings of the open session, as last reported (none until read). */
+  let emojiPrefs: EmojiPrefs = NO_EMOJI_PREFS;
+  /** Emoji writes run one at a time (each reads what the one before wrote), in order. */
+  let emojiChain: Promise<void> = Promise.resolve();
+  /** Bumped by every emoji write: a read that started before one is stale. */
+  let emojiWrites = 0;
   /** Notification texts are asked of the core one at a time, so they go out in order. */
   let notifyChain: Promise<void> = Promise.resolve();
   /** Notifications queued on `notifyChain` and not yet posted (a fixed text waits behind them). */
@@ -520,6 +534,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     themeSetting = "dark";
     notifySetting = false;
     notifyContent = "count";
+    emojiPrefs = NO_EMOJI_PREFS;
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
@@ -950,6 +965,39 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       // An unreadable record: the default.
     }
     if (contentWrites === notifyContentWrites) notifyContent = content;
+    const emojiWritesAtRead = emojiWrites;
+    let prefs: EmojiPrefs = NO_EMOJI_PREFS;
+    try {
+      prefs = parseCoreEmojiPrefs(await c.getEmojiPrefs()) ?? NO_EMOJI_PREFS;
+    } catch {
+      // An unreadable record: none (the next write starts afresh).
+    }
+    if (emojiWritesAtRead === emojiWrites) emojiPrefs = prefs;
+  }
+
+  /**
+   * An emoji write (`useEmoji`, `setSkinTone`) after the ones before it; the core answers the
+   * new settings, which are reported. A failure reports the error and the settings as they were.
+   */
+  function emojiWrite(write: (c: CoreClient) => Promise<string>): Promise<void> {
+    const c = client;
+    if (!c) return Promise.resolve();
+    const gen = generation;
+    emojiWrites++;
+    const run = emojiChain.then(async () => {
+      if (gen !== generation || client !== c) return;
+      try {
+        const p = parseCoreEmojiPrefs(await write(c));
+        if (gen !== generation) return;
+        if (p) emojiPrefs = p;
+      } catch (e) {
+        if (gen !== generation) return;
+        fail("core", e);
+      }
+      post(emojiPrefs);
+    });
+    emojiChain = run.catch(() => {});
+    return run;
   }
 
   /**
@@ -998,6 +1046,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     post({ t: "themeSetting", setting: themeSetting });
     post({ t: "notifySetting", on: notifySetting });
     post({ t: "notifyContent", content: notifyContent });
+    post(emojiPrefs);
   };
 
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
@@ -1176,6 +1225,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   themeSetting = "dark";
                   notifySetting = false;
                   notifyContent = "count";
+                  emojiPrefs = NO_EMOJI_PREFS;
                   bumpGeneration();
                   linkingGen = null;
                   // The core is still running this callback: free the handle only once it
@@ -1212,6 +1262,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             themeSetting = "dark";
             notifySetting = false;
             notifyContent = "count";
+            emojiPrefs = NO_EMOJI_PREFS;
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -1523,6 +1574,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "notifyContent", content: notifyContent });
+        return;
+      }
+      case "useEmoji": {
+        const emoji = cmd.emoji;
+        await emojiWrite((c) => c.useEmoji(emoji));
+        return;
+      }
+      case "setSkinTone": {
+        const tone = cmd.tone;
+        await emojiWrite((c) => c.setEmojiSkinTone(tone));
         return;
       }
       case "skipHistory":

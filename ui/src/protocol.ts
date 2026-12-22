@@ -1650,7 +1650,11 @@ function skinToneOf(v: unknown): SkinTone | null {
 
 /** An "emojiPrefs" (EmojiPrefs), strictly: a tone or null, recents parents of the table, each once. */
 function parseEmojiPrefs(o: Rec): EmojiPrefs | null {
-  if (!exactKeys(o, ["skinTone", "recents"])) return null;
+  return exactKeys(o, ["skinTone", "recents"]) ? emojiPrefsOf(o) : null;
+}
+
+/** The fields of an EmojiPrefs (its keys already checked). */
+function emojiPrefsOf(o: Rec): EmojiPrefs | null {
   const tone = own(o, "skinTone");
   const skinTone = tone === null ? null : skinToneOf(tone);
   if (tone !== null && skinTone === null) return null;
@@ -2312,6 +2316,13 @@ export function parseCoreNotificationText(x: unknown): { title: string; body: st
   const title = str(o, "title", LIMITS.notifyTitle);
   const body = str(o, "body", LIMITS.notifyBody, 0);
   return title !== null && body !== null ? { title, body } : null;
+}
+
+/** The core's emoji settings (`getEmojiPrefs`, `useEmoji`, `setEmojiSkinTone`: JSON `{skinTone, recents}`), strictly. */
+export function parseCoreEmojiPrefs(x: unknown): EmojiPrefs | null {
+  if (typeof x !== "string") return null;
+  const o = rec(parseJsonSafe(x));
+  return o && onlyKeys(o, ["skinTone", "recents"]) ? emojiPrefsOf(o) : null;
 }
 
 /** Exactly these own data properties (a core object: no `t`). */
