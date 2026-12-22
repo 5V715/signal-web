@@ -2152,8 +2152,8 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   L208-240 `notificationService.add`): the title is the reactor's name, or `icu:unknownContact`
   ("Unknown contact", `_locales/en/messages.json` L214-217) without one (L199), and in a group
   `{sender} in {group}` (`icu:notificationSenderInGroup`, L202-205); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
-  {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
-  `{message}` is truncated).
+  {message}" (applied in `services/notifications.dom.ts` L681-686, CONFIRMED: `{message}` is not
+  truncated, 6.13).
 - **CONFIRMED** (held reactions). Desktop keeps an early reaction (`reactionCache`, its envelope
   stays in the receiver cache, `Reactions.preload.ts` L76-80, L242-262) and replays it when the
   target is stored through the same `handleReaction` (`util/modifyTargetMessage.preload.ts`
@@ -2161,7 +2161,8 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   notifies like a live one. Desktop has no hold for a group's state; such a reaction would have
   been applied, and notified, on arrival. Desktop's backup import is not in the checkout:
   **UNVERIFIED** whether it notifies (signal-web never does, below).
-- **signal-web: as Desktop, content-free** (the owner's "Anonymous only"). The core emits
+- **signal-web: as Desktop, content-free by default** (the owner's "Anonymous only"; with
+  the notification content setting, 6.13, its title and body follow Desktop's rules). The core emits
   `{"type":"reactionNotify","convId"}` (`receive/reaction.rs`) only for an **added** reaction from
   **someone else** (a live envelope, not a sync transcript, and not our own ACI) to **our outgoing**,
   non-deleted message, after its `messageUpdated`, and every caller emits it only after the commit
@@ -2213,9 +2214,9 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
-| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used: the notification is content-free) |
-| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used: content-free, 5.11) |
-| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used: content-free, 5.11) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body under "Name, content, and actions" (6.13; content-free by default) |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group, under "Name only" and above (6.13) |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (6.13) |
 | `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used: one switch, 5.11) |
 | `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used: one switch, 5.11) |
 
@@ -2849,6 +2850,26 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11) |
 | `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
 | `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12; its use for this state INFERRED) |
+| `icu:Preferences__Notifications__Show__Label` | 8987-8990 | `Show` | startup-speed Task 4: the label of the notification content select (6.13) |
+| `icu:nameAndMessage` | 3084-3087 | `Name, content, and actions` | Task 4: option `message` (6.13; signal-web has no actions, DIFFERS) |
+| `icu:nameOnly` | 3092-3095 | `Name only` | Task 4: option `name` |
+| `icu:noNameOrMessage` | 3088-3091 | `No name or content` | Task 4: option `count`, the default |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | Task 4: a group notification's title (core `notify::sender_in_group`) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | Task 4: a reaction's body under `message` |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | Task 4: a sender without a name |
+| `icu:unknownGroup` | 226-229 | `Unknown group` | Task 4: a group without a title (the existing `names::UNKNOWN_GROUP`) |
+| `icu:message--getNotificationText--messageRequest` | 3661-3664 | `Message Request` | Task 4: the body for a chat that is not accepted |
+| `icu:message--getNotificationText--text-with-emoji` | 3697-3700 | `{emoji} {text}` | Task 4: an attachment's emoji before its label or caption |
+| `icu:message--getNotificationText--photo` | 3669-3672 | `Photo` | Task 4: 📷 |
+| `icu:message--getNotificationText--video` | 3673-3676 | `Video` | Task 4: 🎥 |
+| `icu:message--getNotificationText--gif` | 3665-3668 | `GIF` | Task 4: 🎡 |
+| `icu:message--getNotificationText--voice-message` | 3677-3680 | `Voice Message` | Task 4: 🎤 |
+| `icu:message--getNotificationText--audio-message` | 3681-3684 | `Audio Message` | Task 4: 🔈 |
+| `icu:message--getNotificationText--file` | 3685-3688 | `File` | Task 4: 📎 |
+| `icu:mediaMessage` | 3183-3186 | `Media Message` | Task 4: 📎, a view-once message (no media type known) |
+| (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
+| `icu:newMessage` | 3096-3099 | `New Message` | Task 4: NOT used verbatim: signal-web keeps its existing `New message` (DIFFERS, case; owner sign-off) |
+| (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3060,6 +3081,103 @@ signal-web, as built:
   `textSendFailed` carries it (`record`) and it
   replaces the bubble: "Not sent" with Retry (the same message sent again in place,
   `retryGroupSend` on a direct chat: same id and timestamp) and Remove. One message either way.
+
+### 6.13 Notification content (startup speed, Task 4)
+
+Owner 2026-12-22 13:04: "We should also allow if notification shows content or just new
+message". Desktop (Signal-Desktop checkout; `services/notifications.dom.ts`,
+`messages/maybeNotify.preload.ts`, `util/getNotificationTextForMessage.preload.ts`,
+`util/getNotificationDataForMessage.preload.ts`, `types/BodyRange.std.ts`,
+`components/Preferences.dom.tsx`):
+
+- **Setting, CONFIRMED.** `NotificationSetting` (`notifications.dom.ts` L125-130): `off`,
+  `count` (No name or content), `name` (Name only), `message` (Name, content, and actions);
+  Desktop's default is `message` (L132-135). Preferences > Notifications: the switch
+  "Enable notifications", then the select "Show"
+  (`icu:Preferences__Notifications__Show__Label`), disabled while notifications are off, its
+  options in the order Name, content, and actions / Name only / No name or content
+  (`Preferences.dom.tsx` L1534-1561). Desktop has no warning that the OS keeps notification
+  text.
+- **Title and body, CONFIRMED** (`redactMessageNotificationContent`, L645-713): `count`:
+  "Signal" and `icu:newMessage`; `name`: the sender title and `icu:newMessage`; `message`: the
+  sender title and the message text, or for a reaction `icu:notificationReactionMessage`
+  (`sender` is the sender title, so `{sender} in {group}` in a group; `emoji`; the
+  reacted-to message's text; L681-686). A disappearing message's body is
+  `icu:newMessage` on Windows and macOS before 12 (`shouldHideExpiringMessageBody`,
+  `types/Settings.std.ts` L70-73). Sender title (`maybeNotify.preload.ts` L199-205): the
+  sender's (a reaction: the reactor's) title, `icu:unknownContact` without one; in a group
+  `icu:notificationSenderInGroup` with the group's title. Icon: the avatar (not used here).
+- **Message text, CONFIRMED** (`getNotificationTextForMessage` L16-90 and
+  `getNotificationDataForMessage` L83-587, in that order, for what signal-web stores):
+  a conversation not accepted: `icu:message--getNotificationText--messageRequest`;
+  view-once (tap-to-view, L253-275): the photo / video labels by the media type, with no
+  image or video known `icu:mediaMessage` and 📎; attachments, by the first (L372-429): GIF
+  (`image/gif` or the GIF flag 8 on a playable video) 🎡, a supported image (`GoogleChrome`
+  list, not SVG) 📷 Photo, a playable video (mp4, ogg, webm) 🎥 Video, a voice message (flag 1,
+  or audio without a file name) 🎤 Voice Message, audio (not aiff) 🔈 Audio Message, else 📎
+  File; the trimmed body with its ranges in place of the label when there is one, as
+  `{emoji} {text}`; a sticker: `icu:message--getNotificationText--stickers`; otherwise the
+  trimmed body. Ranges: `applyRangesToText(..., {replaceMentions, replaceSpoilers})`
+  (`BodyRange.std.ts` L662-693): every spoiler becomes `■■■■` (L483), latest first, then every
+  mention `@` + the contact's title; other ranges are moved or dropped
+  (`snapSpanToEdgesOfReplacement`, L511-567). Quotes are not part of the text. No truncation
+  (the OS cuts). Edits never notify (no `maybeNotify` on an edit); a delete for everyone removes
+  the message's notification (`util/deleteForEveryone.preload.ts` L114-115, `removeBy`).
+- **"Actions", DIFFERS.** Desktop's notifications carry reply and mark-read actions
+  (Windows toasts); signal-web's carry none (title, body, the one tag). The label is kept.
+
+signal-web, as built:
+- **Stored** in the vault as `settings/notify-content` beside `settings/notify`
+  (`NotifyContentRecord` V1: one byte 0/1/2; missing = `count`; a damaged record is an error,
+  read by the worker as `count`). Default `count`: today's fixed "Signal" / "New message"
+  (DIFFERS from Desktop's default `message`: the owner's earlier "Anonymous only" and the
+  maximum-security choice). It stays stored across a lock; notifications stop with the session.
+- **Built in the core** (`core/src/notify.rs`, `Client::notification_text`) from the vault
+  only: the stored message (or, for a reaction, our message and its newest reaction from
+  someone else), the contact names (`names::contact_name`, else `Unknown contact`), the
+  group's title (`names::group_name`, else `Unknown group`), the mention names of the views
+  (`with_member_names`; `Unknown member` without one, DIFFERS from Desktop's contact title).
+  Read only (no lock, no write). The renderer never sends text and never receives any.
+- **Path:** the worker asks the core (`notificationText(convId, msgId, reaction)`) only when the
+  setting is not `count`, one at a time in arrival order (a fixed-text notification waits behind
+  one still being built; a lock drops the queue), and drops an answer that comes after the
+  session ended; it posts `incoming {convId, msgId, title?, body?}` (bounded: title 1024,
+  body 4096 UTF-16 units; the core cuts at a character boundary, DIFFERS: Desktop does not
+  cut). The core's `reactionNotify` now names our message (`messageId`, never the reactor).
+  The shell enforces the setting again on every text (`count`: the fixed text; `name`: the
+  title and "New message"; `message`: both), so nothing the setting does not allow reaches the
+  OS. The text lives in the shell's notifier memory only until it is shown, replaced, taken
+  back or the session ends (`clear()` on lock drops it).
+- **Never shown:** spoiler text (each spoiler becomes `■■■■`; DIFFERS: the ranges are applied
+  to the stored body before trimming, so a spoiler always covers its own text, where Desktop
+  applies untrimmed offsets to the trimmed body); a view-once message's text (stored as its
+  marker, with or without the real caption: always `📎 Media Message`, DIFFERS: signal-web
+  keeps no media type); a disappearing message's text (always `New message`, DIFFERS: Desktop
+  only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
+  timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
+  Note to Self, we sent in the chat, or a direct chat with a system contact; stricter,
+  DIFFERS); quotes; anything of our own messages.
+- **Not applicable:** stickers (signal-web stores no sticker-only message), gift badges,
+  payments, polls, calls, group updates, story replies, end-session and incoming-error
+  messages (none notify here); Desktop's all-attachments-too-big text
+  (`icu:message--attachmentTooBig--one`, L378-386 of `getNotificationDataForMessage`):
+  signal-web stores no too-big attachment.
+- **Emoji, DIFFERS:** always shown (Desktop drops it on Linux, L79-87). Linux markup escaping
+  (`filterNotificationBody`, L621-626) is not applied: the browser passes the body as text
+  (UNVERIFIED for every Linux notification daemon).
+- **Take-back:** a message deleted for everyone (`messages` update with `deleted`) or removed
+  (`messageRemoved`) closes its shown notification or drops it if pending (Desktop's
+  `removeBy`). A reaction removed later is still not taken back (5.11).
+- **Body without content:** signal-web's existing `New message` (Desktop's `icu:newMessage` is
+  `New Message`: DIFFERS in case, kept so the default is unchanged; owner sign-off).
+- **UI:** a "Show" select under the notifications switch, Desktop's three labels in Desktop's
+  order, disabled while notifications are off (showing the stored value; DIFFERS: Desktop shows
+  no value then, its placeholder "Name, content, and actions"), not optimistic (it shows the
+  stored value until the shell reports the new one). The renderer sends only the value, parsed strictly at every
+  hop (`count` / `name` / `message`). The first choice of more than the default in a session
+  shows once, as a polite status line: "Your device may keep notification text after you
+  lock." (INFERRED, no Desktop string; owner sign-off); it goes when the default is chosen
+  again and is not shown again that session.
 
 ---
 
