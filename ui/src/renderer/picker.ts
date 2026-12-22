@@ -281,9 +281,11 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       return sec;
     });
     body.replaceChildren(...parts);
-    // One tab stop in the grid: the focused cell if it is still shown, else the first (Desktop's isTabbable).
-    const keep = cells.find((c) => c.button.getAttribute("data-key") === focusedKey) ?? cells[0];
-    keep?.button.setAttribute("tabindex", "0");
+    // The tab stops (Desktop's isTabbable, L552-555): the focused cell if it is still shown, else
+    // each section's first cell.
+    const keep = cells.find((c) => c.button.getAttribute("data-key") === focusedKey);
+    if (keep) keep.button.setAttribute("tabindex", "0");
+    else for (const c of cells) if (c.row === 0 && c.col === 0) c.button.setAttribute("tabindex", "0");
   }
 
   /** The Smileys & People header's button: choose the default skin tone (Desktop's SectionSkinToneHeaderPopover). */

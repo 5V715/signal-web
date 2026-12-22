@@ -2659,11 +2659,17 @@ what Desktop **sends** and when.
   defaults, in order **❤️ (U+2764 U+FE0F), 👍, 👎, 😂, 😮, 😢**, in the default skin tone (L18-26);
   a stored preferred list replaces them slot by slot (L28-44). signal-web stores no preferred
   list: the six defaults always (DIFFERS: no customising). The picker's "More" opens the full emoji
-  picker (`ReactionPicker.dom.tsx` L128-140); signal-web: the six only unless Task 4 builds more.
+  picker (`ReactionPicker.dom.tsx` L128-140). **Startup-speed Task 5 (built, 6.14):** signal-web
+  has it too: "More" (`icu:Reactions--more`) opens the emoji picker (closes on a pick, This
+  Message first); any emoji of the table may be a new reaction, so the six-only rule below is
+  replaced.
   **Task 4 (built):** the list is core `client::DEFAULT_REACTIONS`, mirrored by `ui/src/protocol.ts`
-  `DEFAULT_REACTIONS` (a UI test reads the Rust source); the UI protocol takes a new reaction only
-  from these six and a removal of any emoji (Desktop's picker shows our current non-default
-  emoji in the "More" slot to remove it, L89-90, L118-126); the core checks the table and that a removal is ours.
+  `DEFAULT_REACTIONS` (a UI test reads the Rust source); the UI protocol takes a removal of any
+  emoji (Desktop's picker shows our current non-default emoji in the "More" slot to remove it,
+  L89-90, L118-126); the core checks the table and that a removal is ours. **Startup-speed Task 5:**
+  a new reaction is any emoji of the core's table (`isTableEmoji`, `ui/src/emoji-set.ts`, made
+  from the same pinned datasource; a UI test checks it holds exactly `core/src/emoji.rs`'s parents
+  and variants), at both hops; the core checks `emoji::is_emoji` again.
 - **Toggle and removal, CONFIRMED** `components/conversation/TimelineMessage.dom.tsx` L461-470:
   picking the emoji that is already ours sends `remove: true`; the selected emoji carries the
   title "Remove reaction" (`ReactionPicker.dom.tsx` L116-126). A removal sends the **removed
@@ -2870,6 +2876,21 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
 | `icu:newMessage` | 3096-3099 | `New Message` | Task 4: NOT used verbatim: signal-web keeps its existing `New message` (DIFFERS, case; owner sign-off) |
 | (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
+| `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here) |
+| `icu:Reactions--more` | 4753-4756 | `More` | Task 5: the reaction picker's More button, and the name of the picker it opens |
+| `icu:FunPanelEmojis__SearchLabel` | 4057-4060 | `Search emoji` | Task 5: the search field's label |
+| `icu:FunPanelEmojis__SearchPlaceholder` | 4061-4064 | `Search emoji` | Task 5: its placeholder |
+| `icu:FunPanelEmojis__SubNavLabel` | 4065-4068 | `Emoji Categories` | Task 5: the category bar (a listbox) |
+| `icu:FunPanelEmojis__SubNavCategoryLabel--Recents` ... `--Flags` | 4069-4104 | `Recently Used`, `Smileys & People`, `Animals & Nature`, `Food & Drink`, `Activities`, `Travel & Places`, `Objects`, `Symbols`, `Flags` | Task 5: the bar's entries |
+| `icu:FunPanelEmojis__SectionTitle--SearchResults` / `--ThisMessage` / `--Recents` | 4125-4136 | `Search Results`, `This Message`, `Recently Used` | Task 5: section titles |
+| `icu:FunPanelEmojis__SectionTitle--SmileysAndPeople` ... `--Flags` | 4137-4168 | `Smileys & People`, `Animals & Nature`, `Food & Drink`, `Travel & Places`, `Activities`, `Objects`, `Symbols`, `Flags` | Task 5: section titles (each section's grid is labelled by its title) |
+| `icu:FunPanelEmojis__SearchResults__EmptyHeading` | 4105-4108 | `No emoji found` | Task 5: no search result, followed by 🙁 (presentation) |
+| `icu:FunPanelEmojis__SkinTonePicker__SelectSkinToneForSelectedEmoji` | 4109-4112 | `Select skin tone for {emojiName}` | Task 5: the per-emoji tone list's (hidden) title; `{emojiName}` is the short name, FSI/PDI-isolated as Desktop's i18n |
+| `icu:FunPanelEmojis__ChangeSkinToneButtonLabel` | 4113-4116 | `Change Skin Tone Preference` | Task 5: the Smileys & People header's button |
+| `icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription` | 4117-4120 | `Long press to select skin tone` | Task 5: `aria-description` of a cell (here only of one with skin tones: DIFFERS, Desktop sets it on every cell) |
+| `icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel` | 4121-4124 | `Choose your default skintone` | Task 5: the default tone list's title |
+| `icu:FunSkinTones__List` | 4301-4304 | `Skin tone` | Task 5: the tone list (a listbox) |
+| `icu:FunSkinTones__ListItem--None` / `--Light` / `--MediumLight` / `--Medium` / `--MediumDark` / `--Dark` | 4305-4328 | `None`, `Light skin tone`, `Medium-light skin tone`, `Medium skin tone`, `Medium-dark skin tone`, `Dark skin tone` | Task 5: its options |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3197,6 +3218,165 @@ signal-web, as built:
   shows once, as a polite status line: "Your device may keep notification text after you
   lock." (INFERRED, no Desktop string; owner sign-off); it goes when the default is chosen
   again and is not shown again that session.
+
+### 6.14 Emoji: the `:shortcode` completion and the emoji picker (startup speed, Task 5)
+
+Owner 2026-12-22 13:57: "I'm missing the signal desktop way of writing emojis with :something
+and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
+`ts/quill/emoji/completion.dom.tsx`, `ts/components/CompositionInput.dom.tsx`,
+`ts/components/CompositionArea.dom.tsx`, `ts/components/fun/*`,
+`ts/components/conversation/ReactionPicker.dom.tsx`, `packages/emoji/src/*`,
+`ts/state/ducks/emojis.dom.ts`, `ts/state/selectors/items.dom.ts`; strings in 6.9).
+
+**Data.**
+- **CONFIRMED** Desktop's names, emoticons, categories and skin tones come from the same file as
+  the table (`packages/emoji/scripts/generateEmojiData.mts` L185-243): `shortName` =
+  `short_name`, `shortNameAlts` = the other `short_names`, `emoticon` = `text`, `emoticonAlts` =
+  the other `texts`, `skinTones` = the five one-tone variants (`skin_variations[t] ??
+  skin_variations[t-t]`), categories in the `categories` object's order (L146-155:
+  Smileys & People (Smileys & Emotion and People & Body merged), Animals & Nature, Food & Drink,
+  Travel & Places, Activities, Objects, Symbols, Flags), each in `sort_order`. A parent's default
+  rank is its position in that order (`_internal/emojiData.std.ts` L37-45).
+- **signal-web:** `core/tools/gen_emoji.py --table` / `--names` write `ui/src/emoji-table.ts`
+  (each parent's code points and its tone templates; the generator asserts that they expand to
+  exactly the core's variants) and `ui/src/renderer/emoji-names.ts` from the pinned datasource
+  (commit `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, SHA-256 `0f4bf05a…747be3`, checked first),
+  ASCII only, deterministic (a UI test runs the generator twice and compares with the checked-in
+  files when `EMOJI_DATASOURCE` points at the file). Static data in the signed bundle; nothing
+  is fetched. The table module is shared by the shell, the worker and the renderer (protocol
+  checks); the names are inlined in the renderer only. Size added to the shipped UI files
+  (measured on the built `ui/build`, against 17f88ac): +145 KB raw, +40 KB gzip, +31 KB brotli
+  (the renderer bundle +112 KB / +31 KB / +24 KB of that).
+- **DIFFERS, localized names:** Desktop also loads `emoji-index-<locale>.json` (tags and ranks)
+  as an optional downloaded resource (`ts/services/localizedEmojiListLoader.dom.ts` L6-17,
+  `ts/windows/context.sandbox.ts` L81-95, `getOptionalResourceData`); without it Desktop uses
+  the datasource's names (`_internal/emojiLocale.std.ts` L117-127). signal-web fetches nothing:
+  the datasource's English names always.
+- **DIFFERS, rendering:** Desktop draws emoji from its Apple image sprites (`FunStaticEmoji`);
+  signal-web shows them as text in the system's emoji font. No sprite is bundled.
+
+**Search** (`packages/emoji/src/EmojiSearch.std.ts` L84-142, `_internal/completion.std.ts` L5-36).
+- **CONFIRMED** The query is trimmed; empty gives nothing. Names are compared lower-cased, with
+  `/(?<!^)[\s,_-]+/g` as a space, and also without diacritics (NFD, `\p{Diacritic}` removed). The
+  score (lower first, a stable sort): the primary name starts with the query (with diacritics,
+  `1 - q/len`), the same without diacritics (`2 - …`), another name starts with it (`3 - …`,
+  `4 - …`), else Fuse's match of the names and emoticons (`4 + score + rank/size`; threshold 0.2,
+  exact under two characters). The picker shows up to 200 results (L86).
+- **DIFFERS:** no Fuse.js: the last tier is "the query occurs in a name or an emoticon" (at its
+  start for a one-character query), ordered by rank. No typo tolerance.
+
+**`:shortcode` completion** (`quill/emoji/completion.dom.tsx`).
+- **CONFIRMED trigger** (L140-217): the text before the caret matches
+  `(?<=^|\s):([-+0-9\p{Alpha}_]*)(:?)$` (Unicode, case ignored): ":" at the start or after
+  white space. A closing ":" (or ":" typed now: the key bindings L82-96) on a name that is some
+  emoji's **primary** short name (`Emoji.matchShortName`, `Emoji.std.ts` L92-99: the primary
+  name only, so `:thumbsup:` is not 👍) replaces ":name:" (or ":name", the typed ":" not
+  inserted) by the emoji in the default skin tone, no space after it (L165-177, L259-296). The
+  caret inside ":na|me:" with the rest matching `^([-+0-9\p{Alpha}_]*):` does the same for the
+  whole token (L182-196). Otherwise **two or more** name characters (L198-201) show up to **10**
+  results (`EmojiSearch.search(leftTokenText, 10)`, L203), keeping the selected index where it
+  fits (L207).
+- **CONFIRMED keys:** ArrowUp / ArrowDown move the selection, wrapping (L69-80, L117-120);
+  ArrowLeft / ArrowRight close the list (L79-81); Enter (no Shift) and Tab pick
+  (`CompositionInput.dom.tsx` L503-533, L535-559: the emoji list before the mention list);
+  Escape closes it (L561-585); any other caret move closes it (L135-138). A click on a result
+  picks it (L394-397).
+- **CONFIRMED insertion** (`completeEmoji`, L228-257): ":token" before the caret is replaced by
+  the selected result in the default skin tone **and a space**, the caret after the space. Every
+  insertion counts as a use for the recents (`onSelectEmoji`, L291-293).
+- **CONFIRMED list:** a `listbox` of `option` rows (L374-413), each the emoji (presentation) and
+  `:label:` (`Emoji.getCompletionLabel`: the short name lower-cased, separators as `_`); the
+  editor keeps focus and points at the selected option (`setActiveCompletionOption`).
+- **signal-web:** the same rules on the textarea (`renderer/emoji.ts` `emojiAction`,
+  `completionRange`; `main.ts` `emojiKey`); the replacement goes through `Mentions.replace`, so
+  mention ranges after it move by the emoji's UTF-16 length, one it touches becomes plain text,
+  and an edit's kept ranges (`keep: [{start, from}]`) follow. **DIFFERS:** no 100 ms debounce
+  (L98-104): the list follows each `input` event; a caret move closes it when the caret leaves
+  the place the list was made for (`selectionchange`), and on click, Home, End, PageUp, PageDown
+  and blur.
+
+**Picker** (`components/fun/panels/FunPanelEmojis.dom.tsx`; `FunEmojiPicker.dom.tsx`;
+`FunPicker.dom.tsx`; `base/FunPopover.dom.tsx`; `base/FunGrid.dom.tsx`;
+`keyboard/GridKeyboardDelegate.dom.tsx`).
+- **CONFIRMED layout:** a search field (autofocused, `base/FunSearch.dom.tsx` L35-56), the
+  category bar (a single-select listbox, hidden while searching, L357-435), then the sections:
+  This Message (only for a message's reactions), Recently Used (if any), then
+  `FunEmojisSectionOrder` (`constants.dom.tsx` L66-79: Smileys & People, Animals & Nature, Food &
+  Drink, **Activities, Travel & Places**, Objects, Symbols, Flags). A search shows one section,
+  Search Results, or "No emoji found 🙁" (L443-454). The initial bar entry is Recently Used when
+  there are recents, else Smileys & People (L131-143); a bar entry clears the search and scrolls
+  to its section (L276-287); scrolling and keyboard focus move the bar's selection (L289-306).
+  Recents and This Message do not change while the picker is open (L182-184). 8 columns
+  (L104). Each section is its own `grid` labelled by its title (`FunGrid.dom.tsx` L197-215),
+  `row`s and `gridcell`s with their indexes; the tab stops are the focused cell, else each
+  section's first cell (L552-555). A cell is a button named by the short name, with a `:label:`
+  tooltip (L673-700). The popover is labelled by the button that opened it (`FunPopover.dom.tsx` L80-84)
+  and Escape closes it without reaching the composer (L66-69).
+- **CONFIRMED keys** (`keyboard/FunKeyboard.dom.tsx` L137-148, `GridKeyboardDelegate.dom.tsx`
+  L76-256): ArrowLeft / ArrowRight the previous / next cell in reading order across rows and
+  sections; ArrowUp / ArrowDown the same column in the previous / next row, else in the
+  previous section's last / next section's first row with that column; Home / End the row's
+  first / last; Ctrl(Cmd)+Home / End the first / last cell; PageUp / PageDown by a viewport.
+- **CONFIRMED pick** (L308-318, L619-633): the picked emoji goes to the caller and counts as a
+  use. The composer's picker stays open after a click (`FunPicker.dom.tsx` L146-151,
+  `closeOnSelect={false}`) and closes after a keyboard pick without Ctrl/Cmd; then the composer
+  is focused (`CompositionArea.dom.tsx` L706-714). It inserts at the selection it had (replacing
+  it), the caret after the emoji, no space (`CompositionInput.dom.tsx` L317-341).
+- **signal-web:** `renderer/picker.ts`, opened by the composer's button (`icu:FunButton__Label--EmojiPicker`)
+  in a modal overlay (the rest inert, Tab kept inside, Escape or a click on the backdrop close
+  it, focus back in the composer), inserting at the selection the composer had when it opened,
+  then after each inserted emoji, through `Mentions.replace` as above. 44 px targets
+  (Desktop 40 px), the focus ring `--accent`, colours from the measured palette pairs; the only
+  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. **DIFFERS:** no
+  virtualisation (all ~1,900 cells are built); the bar shows an emoji per entry where Desktop
+  draws icons (hidden from screen readers; the entries are named by Desktop's labels); PageUp /
+  PageDown are not handled; no sticker or GIF tabs (and so the composer's button is the emoji
+  picker's, not the Fun picker's); no "Customize reactions" button (signal-web stores no
+  preferred reactions, 6.6); the search field takes at most 64 characters.
+
+**Skin tones.**
+- **CONFIRMED default:** `emojiSkinToneDefault` is unset (`null`) until chosen
+  (`state/selectors/items.dom.ts` L118-121); the completion and the picker use it, `None` while
+  unset (completion L266, FunPanelEmojis L199). Choosing a tone stores it
+  (`state/ducks/items.preload.ts` L95-99).
+- **CONFIRMED per emoji:** with no default, a click on an emoji that has skin tones opens its
+  tone list ("Select skin tone for {emojiName}", six options from None to Dark) instead of
+  picking (L619-627); a long press or a right click opens it too (L635-650). Picking a tone there
+  **sets the default** and picks that variant, closing the picker (L652-663). The Smileys &
+  People header's "Change Skin Tone Preference" opens "Choose your default skintone" with ✋ in
+  each tone (L775-810): it sets the default only. There is no separate per-emoji memory.
+- **signal-web:** the same; a click outside an open tone list or Escape closes it (focus back on
+  what opened it). Long press is the browser's `contextmenu` (touch browsers raise it on a long
+  press; UNVERIFIED on every browser).
+
+**Recents.**
+- **CONFIRMED** (`state/ducks/emojis.dom.ts` L38-85, `services/recentEmojisLoader.dom.ts` L10,
+  `sql/Server.node.ts` L8010-8033): every use stores the emoji's **parent** with the time; the
+  list is the most recent first, each once, **32** at most; the reducer moves a used parent to
+  the front.
+- **signal-web:** the vault record `settings/emoji` (`EmojiRecord::V1`, beside
+  `settings/notify`): `Option<SkinTone>` and at most 32 parents, most recent first, each once.
+  `Client::use_emoji` (any emoji of the table; its parent goes first), `set_emoji_skin_tone`,
+  `get_emoji_prefs`; wasm `useEmoji` / `setEmojiSkinTone` / `getEmojiPrefs` answer JSON
+  `{skinTone, recents}`. Bounds are strict on read and write; a recent that is no parent of the
+  table is an error on write and left out on read (as reactions, 5.2); a record that does not
+  decode reads as none and the next write replaces it. Protocol: `useEmoji {emoji}` and
+  `setSkinTone {tone: 0..5}` (renderer -> shell -> worker, chats screen only, strictly parsed)
+  and `emojiPrefs {skinTone: null | 0..5, recents}` (worker -> shell -> renderer, recents parents
+  of the table, each once, at most 32). The worker reads the record at unlock, posts it with the
+  other settings and runs writes one at a time; the shell keeps the last report for a remount and
+  forgets it on lock; the renderer holds it in memory only and drops it on lock. **DIFFERS:** no
+  use time is stored (the order is the record).
+
+**Reactions.**
+- **CONFIRMED** (`ReactionPicker.dom.tsx` L79-84, L89-143): after the six, the last slot is
+  either our current reaction when it is not one of them (its title "Remove reaction") or "More"
+  (`icu:Reactions--more`), which opens the emoji picker with `closeOnSelect` and This Message
+  (the message's reactions by variant, `TimelineMessage.dom.tsx` L310-316); a pick reacts with it
+  (picking ours takes it back, 6.6). Escape closes only the emoji picker while it is open
+  (L55-67).
+- **signal-web:** the same; the emoji picker takes the reaction picker's place in its overlay and
+  Escape brings the six back. A pick also counts as a use.
 
 ---
 

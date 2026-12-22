@@ -5931,8 +5931,11 @@ test("picker_search_categories_recents", () => {
       assert.equal(g.getAttribute("aria-colcount"), "8");
     }
     const cells = [...p.querySelectorAll(".emoji-cell")];
-    assert.equal(cells.filter((c) => c.getAttribute("tabindex") === "0").length, 1, "one tab stop");
+    // Desktop's tab stops: each section's first cell until one is focused, then that one only.
+    assert.equal(cells.filter((c) => c.getAttribute("tabindex") === "0").length, 9, "one per section");
     assert.equal(cells[0].getAttribute("tabindex"), "0");
+    cells[3].dispatchEvent(new r.document.defaultView.Event("focus"));
+    assert.deepEqual(cells.filter((c) => c.getAttribute("tabindex") === "0"), [cells[3]], "the focused one");
     assert.equal(cells[0].textContent, FIRE);
     assert.equal(cells.length, 1 + 1911, "every emoji of the table, and the recents");
     const smiley = cellOf(r.document, "\u{1F600}");
