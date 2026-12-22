@@ -5799,3 +5799,308 @@ test("setting_persists_in_vault_and_clears_on_lock", () => {
   choose(document, sel, "everything");
   assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [], "only the three values are sent");
 });
+
+// ---- Task 5: emoji :shortcode completion and picker (facts 6.14) ---------------------------
+
+const SMILE = "\u{1F604}";
+const emojiList = (d) => d.querySelector(".emoji-list");
+const emojiOpts = (d) => [...(emojiList(d)?.querySelectorAll("[role=option]") ?? [])];
+const emojiPicker = (d) => d.querySelector(".emoji-picker");
+const emojiButton = (d) => d.querySelector(".composer .emoji-btn");
+const sectionTitles = (d) => [...emojiPicker(d).querySelectorAll(".emoji-section-title")].map((t) => t.textContent);
+const cellOf = (d, emoji, section) => [...emojiPicker(d).querySelectorAll(section ? `[data-section="${section}"] .emoji-cell` : ".emoji-cell")]
+  .find((b) => b.textContent === emoji);
+const keyOn = (d, node, k, over = {}) => {
+  const ev = new d.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: k, ...over });
+  node.dispatchEvent(ev);
+  return ev;
+};
+const typeKey = (d, text) => {
+  // ":" typed at the end of `text` (Desktop's ":" key binding): the key comes before the character.
+  const t = ta(d);
+  t.value = text;
+  return keyOn(d, t, ":");
+};
+
+test("colon_two_chars_opens_completion", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  typeIn(r.document, ":s");
+  assert.equal(emojiList(r.document), null, "one character: nothing yet");
+  typeIn(r.document, ":sm");
+  const l = emojiList(r.document);
+  assert.ok(l, "two characters: the list");
+  assert.equal(l.getAttribute("role"), "listbox");
+  const opts = emojiOpts(r.document);
+  assert.ok(opts.length > 1 && opts.length <= 10, "at most ten");
+  assert.equal(opts[0].textContent, `${SMILE}:smile:`);
+  assert.equal(opts[0].querySelector("[aria-hidden=true]").textContent, SMILE, "the emoji is presentation");
+  assert.deepEqual(opts.map((o) => o.getAttribute("aria-selected")).slice(0, 2), ["true", "false"]);
+  assert.equal(ta(r.document).getAttribute("aria-controls"), l.id);
+  assert.equal(ta(r.document).getAttribute("aria-activedescendant"), opts[0].id);
+  assert.equal(ta(r.document).getAttribute("aria-autocomplete"), "list");
+  key(r.document, ta(r.document), "ArrowDown");
+  assert.deepEqual(emojiOpts(r.document).map((o) => o.getAttribute("aria-selected")).slice(0, 2), ["false", "true"]);
+  key(r.document, ta(r.document), "ArrowUp");
+  key(r.document, ta(r.document), "ArrowUp");
+  assert.equal(emojiOpts(r.document).at(-1).getAttribute("aria-selected"), "true", "wraps");
+  // Escape closes the list and leaves the text.
+  const ev = key(r.document, ta(r.document), "Escape");
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(emojiList(r.document), null);
+  assert.equal(ta(r.document).getAttribute("aria-activedescendant"), null);
+  assert.equal(ta(r.document).value, ":sm");
+  // ArrowLeft / ArrowRight close it too (the caret leaves the token).
+  typeIn(r.document, ":smi");
+  key(r.document, ta(r.document), "ArrowLeft");
+  assert.equal(emojiList(r.document), null);
+  // Not inside a word.
+  typeIn(r.document, "a:sm");
+  assert.equal(emojiList(r.document), null);
+  // A closed token that is an emoji's name becomes it (a paste, say).
+  typeIn(r.document, "hi :smile:");
+  assert.equal(ta(r.document).value, `hi ${SMILE}`);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: SMILE });
+  // ":" typed after a name: the emoji in place of ":name", the colon is not typed.
+  const k = typeKey(r.document, "ok :+1");
+  assert.equal(k.defaultPrevented, true);
+  assert.equal(ta(r.document).value, "ok \u{1F44D}");
+  const k2 = typeKey(r.document, "ok :nosuchname");
+  assert.equal(k2.defaultPrevented, false, "not a name: the colon is typed");
+  assert.equal(sentOf(r, "sendText").length, 0);
+});
+
+test("enter_or_tab_inserts_emoji_and_keeps_mentions", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now(), senderName: "Ana" })], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }] });
+  typeIn(r.document, "hi @");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(ta(r.document).value, "hi @Ana ");
+  typeIn(r.document, "hi @Ana :sm");
+  const ev = key(r.document, ta(r.document), "Enter");
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(ta(r.document).value, `hi @Ana ${SMILE} `, "the emoji, then a space");
+  assert.equal(emojiList(r.document), null);
+  assert.equal(sentOf(r, "sendText").length, 0, "Enter picked, it did not send");
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: SMILE });
+  typeIn(r.document, `hi @Ana ${SMILE} :hear`);
+  key(r.document, ta(r.document), "Tab");
+  assert.equal(ta(r.document).value, `hi @Ana ${SMILE} \u2764\uFE0F `);
+  key(r.document, ta(r.document), "Enter");
+  assert.deepEqual(sentOf(r, "sendText").map(noToken), [{
+    t: "sendText", convId: GROUP.id, text: `hi ${OBJ} ${SMILE} \u2764\uFE0F `, mentions: [{ start: 3, length: 1, member: HA }],
+  }]);
+  // A pick from the list by pointer: the same.
+  typeIn(r.document, ":sm");
+  const o = emojiOpts(r.document)[0];
+  click(r.document, o);
+  assert.equal(ta(r.document).value, `${SMILE} `);
+});
+
+test("picker_search_categories_recents", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    const b = emojiButton(r.document);
+    assert.ok(b, "the composer's emoji button");
+    assert.equal(b.getAttribute("aria-label"), "Add an Emoji", "icu:FunButton__Label--EmojiPicker");
+    assert.equal(b.getAttribute("aria-haspopup"), "dialog");
+    typeIn(r.document, "ab");
+    click(r.document, b);
+    const p = emojiPicker(r.document);
+    assert.ok(p);
+    assert.equal(p.getAttribute("role"), "dialog");
+    assert.equal(p.getAttribute("aria-label"), "Add an Emoji", "named by its button");
+    const search = p.querySelector("input.emoji-search");
+    assert.equal(f.last, search, "focus in the search field");
+    assert.equal(p.querySelector(`label[for="${search.id}"]`).textContent, "Search emoji");
+    assert.equal(search.getAttribute("placeholder"), "Search emoji");
+    const nav = p.querySelector(".emoji-nav");
+    assert.equal(nav.getAttribute("role"), "listbox");
+    assert.equal(nav.getAttribute("aria-label"), "Emoji Categories");
+    assert.deepEqual([...nav.querySelectorAll("[role=option]")].map((o) => o.getAttribute("aria-label")),
+      ["Recently Used", "Smileys & People", "Animals & Nature", "Food & Drink", "Activities", "Travel & Places", "Objects", "Symbols", "Flags"]);
+    assert.equal(nav.querySelector("[aria-selected=true]").getAttribute("aria-label"), "Recently Used", "recents first when there are some");
+    assert.deepEqual(sectionTitles(r.document),
+      ["Recently Used", "Smileys & People", "Animals & Nature", "Food & Drink", "Activities", "Travel & Places", "Objects", "Symbols", "Flags"]);
+    const grids = [...p.querySelectorAll("[role=grid]")];
+    assert.equal(grids.length, 9);
+    for (const g of grids) {
+      assert.equal(p.querySelector("#" + g.getAttribute("aria-labelledby")).className, "emoji-section-title");
+      assert.equal(g.getAttribute("aria-colcount"), "8");
+    }
+    const cells = [...p.querySelectorAll(".emoji-cell")];
+    assert.equal(cells.filter((c) => c.getAttribute("tabindex") === "0").length, 1, "one tab stop");
+    assert.equal(cells[0].getAttribute("tabindex"), "0");
+    assert.equal(cells[0].textContent, FIRE);
+    assert.equal(cells.length, 1 + 1911, "every emoji of the table, and the recents");
+    const smiley = cellOf(r.document, "\u{1F600}");
+    assert.equal(smiley.getAttribute("aria-label"), "grinning");
+    assert.equal(smiley.getAttribute("title"), ":grinning:");
+    assert.equal(smiley.closest("[role=gridcell]").getAttribute("aria-colindex"), "1");
+    assert.equal(smiley.closest("[role=row]").getAttribute("aria-rowindex"), "1");
+    // A click inserts at the caret (here the end) and the picker stays open (Desktop's composer picker).
+    click(r.document, cellOf(r.document, FIRE, "Recents"));
+    assert.equal(ta(r.document).value, `ab${FIRE}`);
+    assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: FIRE });
+    assert.ok(emojiPicker(r.document), "still open after a click");
+    // Recents do not change while it is open.
+    r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: ["\u{1F600}", FIRE] });
+    assert.equal(p.querySelectorAll('[data-section="Recents"] .emoji-cell').length, 1);
+    // Arrow keys move in the grid: Right, Down (same column, next row), Home / End of the row.
+    const first = cellOf(r.document, "\u{1F600}", "SMILIES_AND_PEOPLE");
+    keyOn(r.document, first, "ArrowRight");
+    assert.equal(f.last.textContent, "\u{1F603}");
+    keyOn(r.document, f.last, "ArrowDown");
+    const row2 = [...p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')][1];
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[1]);
+    keyOn(r.document, f.last, "End");
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[7]);
+    keyOn(r.document, f.last, "Home");
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[0]);
+    keyOn(r.document, first, "ArrowUp");
+    assert.equal(f.last, cellOf(r.document, FIRE, "Recents"), "up from the first row: the section before");
+    keyOn(r.document, first, "End", { ctrlKey: true });
+    assert.equal(f.last, [...p.querySelectorAll(".emoji-cell")].at(-1));
+    // Search: one section of results; the bar hides; nothing found says so.
+    search.value = "heart";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    assert.deepEqual(sectionTitles(r.document), ["Search Results"]);
+    assert.equal(p.querySelector(".emoji-cell").textContent, "\u2764\uFE0F");
+    assert.equal(nav.hidden, true);
+    search.value = "zzzqqq";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    assert.equal(p.querySelector(".emoji-empty").textContent, "No emoji found \u{1F641}");
+    search.value = "";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    // A category from the bar.
+    click(r.document, [...nav.querySelectorAll("[role=option]")][8]);
+    assert.equal(nav.querySelector("[aria-selected=true]").getAttribute("aria-label"), "Flags");
+    // Enter on a cell inserts it and closes the picker (a keyboard pick); focus back in the composer.
+    const ev = keyOn(r.document, cellOf(r.document, "\u{1F600}"), "Enter");
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(ta(r.document).value, `ab${FIRE}\u{1F600}`, "after the last insertion");
+    assert.equal(emojiPicker(r.document), null);
+    assert.equal(f.last, ta(r.document));
+    // Escape closes it; nothing is inserted; focus back in the composer.
+    click(r.document, b);
+    keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+    assert.equal(emojiPicker(r.document), null);
+    assert.equal(f.last, ta(r.document));
+    assert.equal(ta(r.document).value, `ab${FIRE}\u{1F600}`);
+    // Every text in it is a constant; every emoji one of the table.
+    assertInert(elements(r.document.body), "emoji picker");
+  } finally { f.restore(); }
+});
+
+test("skin_tone_applies", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: null, recents: [] });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  assert.deepEqual(sectionTitles(r.document)[0], "Smileys & People", "no recents: no section");
+  // No default yet: an emoji with skin tones asks for one (Desktop's FunPanelEmojis Cell).
+  const up = cellOf(r.document, UP);
+  assert.equal(up.getAttribute("aria-description"), "Long press to select skin tone");
+  click(r.document, up);
+  const pop = p.querySelector(".emoji-tones");
+  assert.ok(pop, "the tone list");
+  assert.equal(pop.getAttribute("role"), "dialog");
+  assert.equal(p.querySelector("#" + pop.getAttribute("aria-labelledby")).textContent, "Select skin tone for \u2068+1\u2069");
+  const list = pop.querySelector("[role=listbox]");
+  assert.equal(list.getAttribute("aria-label"), "Skin tone");
+  const opts = [...list.querySelectorAll("[role=option]")];
+  assert.deepEqual(opts.map((o) => o.getAttribute("aria-label")),
+    ["None", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone", "Dark skin tone"]);
+  assert.deepEqual(opts.map((o) => o.textContent), [UP, ...["\u{1F3FB}", "\u{1F3FC}", "\u{1F3FD}", "\u{1F3FE}", "\u{1F3FF}"].map((t) => UP + t)]);
+  assert.equal(sentOf(r, "useEmoji").length, 0, "nothing picked yet");
+  click(r.document, opts[3]);
+  assert.deepEqual(sentOf(r, "setSkinTone"), [{ t: "setSkinTone", tone: 3 }]);
+  assert.equal(ta(r.document).value, `${UP}\u{1F3FD}`);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: `${UP}\u{1F3FD}` });
+  assert.equal(emojiPicker(r.document), null, "a tone pick closes the picker");
+  // Stored: the picker and the completion use it.
+  r.h.apply({ t: "emojiPrefs", skinTone: 3, recents: [UP] });
+  click(r.document, emojiButton(r.document));
+  assert.ok(cellOf(r.document, `${UP}\u{1F3FD}`, "Recents"), "recents in the tone");
+  assert.ok(cellOf(r.document, `${UP}\u{1F3FD}`, "SMILIES_AND_PEOPLE"));
+  assert.equal(cellOf(r.document, UP), undefined);
+  assert.ok(cellOf(r.document, "\u{1F600}"), "an emoji without tones is itself");
+  // The header's button chooses the default (shown with ✋).
+  const hb = emojiPicker(r.document).querySelector('[data-section="SMILIES_AND_PEOPLE"] .emoji-tone-button');
+  assert.equal(hb.getAttribute("aria-label"), "Change Skin Tone Preference");
+  click(r.document, hb);
+  const pop2 = emojiPicker(r.document).querySelector(".emoji-tones");
+  assert.equal(pop2.querySelector(".emoji-tones-title").textContent, "Choose your default skintone");
+  assert.equal(pop2.querySelector("[role=option]").textContent, "\u270B");
+  click(r.document, pop2.querySelectorAll("[role=option]")[0]);
+  assert.deepEqual(sentOf(r, "setSkinTone").at(-1), { t: "setSkinTone", tone: 0 });
+  assert.ok(emojiPicker(r.document), "the default alone keeps the picker open");
+  assert.ok(cellOf(r.document, UP, "SMILIES_AND_PEOPLE"), "drawn in the new tone");
+  keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+  // The completion inserts the default tone.
+  r.h.apply({ t: "emojiPrefs", skinTone: 5, recents: [UP] });
+  typeIn(r.document, ":+1");
+  assert.equal(emojiOpts(r.document)[0].textContent, `${UP}\u{1F3FF}:+1:`);
+  key(r.document, ta(r.document), "Tab");
+  assert.equal(ta(r.document).value, `${UP}\u{1F3FF} `);
+});
+
+test("reaction_more_opens_picker_any_table_emoji", () => {
+  const reactions = { chips: [{ emoji: JOY, count: 1, mine: false }], by: [{ name: "Bo", emoji: JOY, group: 0 }], tabs: [0] };
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now(), reactions })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [] });
+  const open = () => {
+    click(r.document, r.document.querySelector(".msg-actions"));
+    click(r.document, menuItems(r.document).find((i) => i.textContent === "React"));
+    return pickerOf(r.document);
+  };
+  const p = open();
+  const more = p.querySelector("button.react-more");
+  assert.ok(more, "Desktop's More after the six");
+  assert.equal(more.getAttribute("aria-label"), "More", "icu:Reactions--more");
+  assert.equal(more.getAttribute("aria-haspopup"), "dialog");
+  key(r.document, [...p.querySelectorAll("button.react-emoji")][5], "ArrowRight");
+  click(r.document, more);
+  const ep = emojiPicker(r.document);
+  assert.ok(ep && pickerOf(r.document).contains(ep), "the emoji picker, in the reaction overlay");
+  assert.equal(ep.getAttribute("aria-label"), "More");
+  assert.equal(sectionTitles(r.document)[0], "This Message", "the message's reactions first");
+  assert.ok(cellOf(r.document, JOY, "ThisMessage"));
+  // Escape goes back to the six.
+  keyOn(r.document, ep.querySelector("input"), "Escape");
+  assert.equal(emojiPicker(r.document), null);
+  assert.ok(pickerOf(r.document).querySelector("button.react-more"));
+  // Any emoji of the table reacts; a click closes it.
+  click(r.document, pickerOf(r.document).querySelector("button.react-more"));
+  click(r.document, cellOf(r.document, FIRE));
+  assert.deepEqual(sentOf(r, "react"), [{ t: "react", convId: CONV.id, msgId: "a.1", emoji: FIRE, remove: false }]);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: FIRE });
+  assert.equal(pickerOf(r.document), null);
+  // Ours is not one of the six: its slot shows it to remove, no More (Desktop L118-127).
+  const mineFire = { chips: [{ emoji: FIRE, count: 1, mine: true }], by: [{ name: "You", emoji: FIRE, group: 0 }], tabs: [0] };
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [rich({ id: "a.1", body: "x", ts: Date.now(), reactions: mineFire })] });
+  assert.equal(open().querySelector("button.react-more"), null);
+});
+
+test("recents_persist_in_vault", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 2, recents: [FIRE, UP] });
+  click(r.document, emojiButton(r.document));
+  assert.deepEqual([...emojiPicker(r.document).querySelectorAll('[data-section="Recents"] .emoji-cell')].map((c) => c.textContent),
+    [FIRE, `${UP}\u{1F3FC}`]);
+  keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+  // A malformed update changes nothing (direct callers too).
+  r.h.apply({ t: "emojiPrefs", skinTone: 9, recents: ["lol"] });
+  click(r.document, emojiButton(r.document));
+  assert.equal(emojiPicker(r.document).querySelectorAll('[data-section="Recents"] .emoji-cell').length, 2);
+  // Lock: the picker goes, and so do the recents (the vault has them, the renderer keeps nothing).
+  r.h.apply({ t: "screen", screen: "pair" });
+  assert.equal(emojiPicker(r.document), null);
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV] });
+  click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+  click(r.document, emojiButton(r.document));
+  assert.equal(emojiPicker(r.document).querySelector('[data-section="Recents"]'), null);
+});

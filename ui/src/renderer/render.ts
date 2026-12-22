@@ -13,7 +13,7 @@ import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  REACTION_TEXT, SPOILER_LABEL,
+  EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -817,6 +817,7 @@ export function renderActionMenu(entries: readonly ActionEntry[], doc: Document 
  */
 export function renderReactionPicker(
   current: string | null, pick: (emoji: string, remove: boolean) => void, doc: Document = document,
+  more: (() => void) | null = null,
 ): HTMLDivElement {
   const box = el("div", "react-box", "", doc);
   const shown: string[] = [...DEFAULT_REACTIONS];
@@ -839,6 +840,23 @@ export function renderReactionPicker(
     });
     return b;
   });
+  // Desktop's "More" (icu:Reactions--more) in the last slot when ours is not shown there: it
+  // opens the emoji picker (ReactionPicker.dom.tsx L127-142, facts 6.14).
+  if (!extra && more) {
+    const b = el("button", "react-more", "", doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("aria-label", EMOJI_TEXT.more);
+    b.setAttribute("title", EMOJI_TEXT.more);
+    b.setAttribute("aria-haspopup", "dialog");
+    const g = el("span", "", "\u22EF", doc);
+    g.setAttribute("aria-hidden", "true");
+    b.appendChild(g);
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      more();
+    });
+    items.push(b);
+  }
   items.forEach((b, i) => b.addEventListener("keydown", (ev) => {
     if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowRight", prev: "ArrowLeft" })) ev.preventDefault();
   }));
@@ -950,6 +968,33 @@ export function renderEditBar(onDiscard: () => void, doc: Document = document): 
  * (text only, no ids: option ids are positions), `active` selected. A press picks (mousedown
  * keeps the composer's focus).
  */
+/**
+ * The `:shortcode` completion's list (Desktop's EmojiCompletion, quill/emoji/completion.dom.tsx
+ * L361-417): one option per result, its emoji (presentation) and `:label:`; the composer keeps
+ * focus and points at the selected option (aria-activedescendant).
+ */
+export function renderEmojiCompletion(
+  items: readonly { emoji: string; label: string }[], active: number, pick: (i: number) => void, doc: Document = document,
+): HTMLUListElement {
+  const list = el("ul", "emoji-list", "", doc);
+  list.id = "emoji-list";
+  list.setAttribute("role", "listbox");
+  items.forEach((m, i) => {
+    const li = el("li", "emoji-option", "", doc);
+    li.id = "emoji-opt-" + String(i);
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", i === active ? "true" : "false");
+    // The emoji and its label are table data (constants), shown as text.
+    const glyph = el("span", "emoji-glyph", m.emoji, doc);
+    glyph.setAttribute("aria-hidden", "true");
+    li.append(glyph, el("span", "emoji-label", `:${m.label}:`, doc));
+    li.addEventListener("mousedown", (ev) => ev.preventDefault());
+    li.addEventListener("click", () => pick(i));
+    list.appendChild(li);
+  });
+  return list;
+}
+
 export function renderMentionList(
   items: readonly MemberView[], active: number, pick: (i: number) => void, doc: Document = document,
 ): HTMLUListElement {

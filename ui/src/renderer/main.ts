@@ -23,6 +23,7 @@ import {
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
+  renderEmojiCompletion,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -31,12 +32,15 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
   sendErrorText,
 } from "./texts.js";
 import { formatSize } from "../bytes.js";
 import { loadingIndicator, setLoadingText } from "../loading.js";
 import { safeText } from "./text.js";
+import { isTableEmoji, variantOf, type SkinTone } from "../emoji-set.js";
+import { completionLabel, completionRange, emojiAction } from "./emoji.js";
+import { renderEmojiPicker, type EmojiPicker } from "./picker.js";
 
 const MAX_MESSAGES = 2000;
 /** While the media dialog waits for Signal's time: ask again this often, at most MEDIA_RETRIES times. */
@@ -85,6 +89,8 @@ interface RendererState {
   notifyNote: "none" | "blocked" | "unsupported";
   /** What notifications show, as the shell last reported it ("count" until it does). */
   notifyContent: NotifyContent;
+  /** The emoji settings the shell last reported (facts 6.14; none until it does, and after a lock). Memory only. */
+  emoji: { skinTone: SkinTone | null; recents: string[] };
   /** The OS warning: not yet shown, shown now, or shown once already this session. */
   notifyWarn: "never" | "shown" | "done";
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
@@ -288,6 +294,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     release: null, channel: null, signer: null, refused: null, connection: "connecting", listLoaded: false, msgsLoading: false,
     linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none", notifyContent: "count", notifyWarn: "never",
+    emoji: { skinTone: null, recents: [] },
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
@@ -444,6 +451,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
+    emojiBox?: HTMLElement; emojiBtn?: HTMLButtonElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -604,6 +612,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function revokeAll(): void {
     closeReactions("drop");
     closeAction("drop");
+    closeEmojiDialog(false);
     for (const key of [...st.tiles.keys()]) dropTile(key);
     refocusKey = null;
   }
@@ -1169,7 +1178,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaDialog = null;
     stopMediaTimer();
     d.node.remove();
-    if (!viewer) root.inert = false;
+    if (!viewer && !emojiDialog) root.inert = false;
     if (refocus) ui.mediaEntry?.focus?.();
   }
 
@@ -1603,7 +1612,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.mentionBox;
     delete ui.sendBtn;
     delete ui.attachBtn;
+    delete ui.emojiBox;
+    delete ui.emojiBtn;
     picker = null;
+    emojiComp = null;
+    closeEmojiDialog(false);
     if (state !== "ok") {
       // A chat that may not send has no composer: no reply or edit either.
       replyTo = null;
@@ -1661,6 +1674,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     bar.hidden = true;
     const mbox = el("div", "mention-box", "", doc);
     mbox.hidden = true;
+    // The `:shortcode` completion's list, and the emoji picker's button (facts 6.14).
+    const ebox = el("div", "emoji-box", "", doc);
+    ebox.hidden = true;
+    const emojiBtn = el("button", "emoji-btn", "", doc);
+    emojiBtn.setAttribute("type", "button");
+    emojiBtn.setAttribute("aria-label", EMOJI_TEXT.button);
+    emojiBtn.setAttribute("aria-haspopup", "dialog");
+    const face = el("span", "", "\u{1F642}", doc);
+    face.setAttribute("aria-hidden", "true");
+    emojiBtn.appendChild(face);
+    emojiBtn.addEventListener("click", () => {
+      if (st.current === convId && sendStateOf(st.convs.get(convId)) === "ok") openEmojiDialog(convId, ta, emojiBtn);
+    });
     const submit = (): void => {
       if (sendStateOf(st.convs.get(convId)) !== "ok") return;
       if (editing !== null) { sendEdit(convId, ta); return; }
@@ -1685,6 +1711,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       ta.value = "";
       mentions.reset("");
       closePicker();
+      resetEmoji();
       if (replyTo !== null) stopReply();
       pendingTexts.push(p);
       postPending(p);
@@ -1693,6 +1720,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
+      if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
       else if (e.key === "Escape" && (editing !== null || replyTo !== null)) {
@@ -1705,12 +1733,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ta.addEventListener("input", () => {
       mentions.sync(ta.value, caretOf(ta));
       pickerDismissed = null;
+      // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
+      updateEmoji(ta);
       updatePicker();
     });
-    ta.addEventListener("click", () => updatePicker());
-    // Caret moves by keyboard (arrows, Home, End) follow too.
-    ta.addEventListener("keyup", () => updatePicker());
-    ta.addEventListener("blur", () => { if (picker) closePicker(); });
+    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); });
+    // Caret moves by keyboard (arrows, Home, End) follow too; the emoji list closes on any of them.
+    ta.addEventListener("keyup", (e) => {
+      if (["Home", "End", "PageUp", "PageDown"].includes((e as KeyboardEvent).key)) resetEmoji();
+      updatePicker();
+    });
+    ta.addEventListener("blur", () => { if (picker) closePicker(); resetEmoji(); });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
@@ -1718,7 +1751,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       e.preventDefault();
       addFiles(convId, files);
     });
-    form.append(bar, strip, status, mbox, input, attach, ta, sendBtn);
+    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, ta, sendBtn);
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
@@ -1726,7 +1759,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.mentionBox = mbox;
     ui.sendBtn = sendBtn;
     ui.attachBtn = attach;
-    if (c?.kind === "group") ta.setAttribute("aria-autocomplete", "list");
+    ui.emojiBox = ebox;
+    ui.emojiBtn = emojiBtn;
+    // Every chat has the emoji completion; a group the member list too.
+    ta.setAttribute("aria-autocomplete", "list");
     // A rebuilt composer (a new title, a send state back to ok) keeps the mode: an edit gets its text again.
     const m = editing !== null ? st.msgs.get(editing) : undefined;
     if (m) fillEdit(m, ta);
@@ -2333,7 +2369,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
     reactors = null;
     v.node.remove();
-    if (!viewer && !mediaDialog) root.inert = false;
+    if (!viewer && !mediaDialog && !emojiDialog) root.inert = false;
     if (how === "drop" || (how === "gone" && !had)) return;
     const chips = msgEls.get(v.msgId)?.querySelectorAll<HTMLElement>(".reaction");
     const chip = how === "user" ? (chips?.[v.chip] ?? chips?.[0]) : undefined;
@@ -2454,7 +2490,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function busy(): boolean {
-    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null;
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null;
   }
 
   function openMenu(msgId: string): void {
@@ -2481,10 +2517,42 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const current = ourReaction(m);
     const box = renderReactionPicker(current, (emoji, remove) => {
       doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
-    }, doc);
+    }, doc, () => openMoreEmoji(msgId, current));
     const o = openOverlay("picker", msgId, box, "react-picker");
     const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
     (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
+  }
+
+  /**
+   * The reaction picker's "More" (Desktop's FunEmojiPicker with closeOnSelect and This
+   * Message): the emoji picker in the picker's place; a pick reacts with any emoji of the
+   * table (the one that is ours already takes it back), Escape goes back to the six.
+   */
+  function openMoreEmoji(msgId: string, current: string | null): void {
+    const v = action;
+    const m = st.msgs.get(msgId);
+    if (!v || v.kind !== "picker" || v.msgId !== msgId || !m) return;
+    const p = renderEmojiPicker({
+      label: EMOJI_TEXT.more,
+      skinTone: st.emoji.skinTone,
+      recents: [...st.emoji.recents],
+      messageEmojis: (m.reactions?.chips ?? []).map((c) => c.emoji),
+      closeOnSelect: true,
+      onSelect: (emoji) => {
+        if (action !== v) return;
+        if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+        doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove: emoji === current }));
+      },
+      onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
+      onClose: () => {
+        if (action !== v) return;
+        openPicker(msgId);
+        action?.node.querySelector<HTMLElement>(".react-more")?.focus?.();
+      },
+    }, doc);
+    v.node.setAttribute("aria-label", EMOJI_TEXT.more);
+    v.node.replaceChildren(p.node);
+    p.focus();
   }
 
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
@@ -2527,7 +2595,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
     action = null;
     v.node.remove();
-    if (!viewer && !mediaDialog && !reactors) root.inert = false;
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
     const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
@@ -2563,6 +2631,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     membersAsked = false;
     mentions.reset("");
     picker = null;
+    emojiComp = null;
   }
 
   /** The name a reply bar shows for `m`'s author: "You", the group sender, else the chat's title. */
@@ -2768,9 +2837,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ta.focus?.();
   }
 
-  // A caret moved by any means (keyboard, pointer, selection): the member list follows it.
+  // A caret moved by any means (keyboard, pointer, selection): the member list follows it; the
+  // emoji list closes when the caret leaves where it was opened (Desktop's onSelectionChange).
   doc.addEventListener("selectionchange", () => {
-    if (ui.composerText && doc.activeElement === ui.composerText) updatePicker();
+    const ta = ui.composerText;
+    if (!ta || doc.activeElement !== ta) return;
+    if (emojiComp && caretOf(ta) !== undefined && caretOf(ta) !== emojiComp.caret) resetEmoji();
+    updatePicker();
   });
 
   /** The member list's keys in the composer; true when the key was the list's. */
@@ -2789,6 +2862,170 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     } else return false;
     e.preventDefault();
     return true;
+  }
+
+  // ---- the `:shortcode` completion and the emoji picker (facts 6.14) ----------------------
+  // Desktop's quill emoji completion (quill/emoji/completion.dom.tsx) on the textarea, and its
+  // FunEmojiPicker. Memory only: the results go with the text; the picker closes on lock,
+  // screen and chat change. Recents and the skin tone are the shell's (the vault's).
+
+  /** The completion's results, the selected one, and the caret they were computed at. */
+  let emojiComp: { parents: string[]; active: number; caret: number } | null = null;
+
+  /** The default skin tone in force (Desktop: `emojiSkinToneDefault ?? SkinTone.None`). */
+  const toneNow = (): SkinTone => st.emoji.skinTone ?? 0;
+
+  function drawEmoji(): void {
+    const box = ui.emojiBox;
+    const ta = ui.composerText;
+    if (!box || !ta) return;
+    const c = emojiComp;
+    if (!c) {
+      if (box.hidden) return;
+      box.replaceChildren();
+      box.hidden = true;
+      if (ta.getAttribute("aria-controls") === "emoji-list") {
+        ta.removeAttribute("aria-controls");
+        ta.removeAttribute("aria-activedescendant");
+      }
+      return;
+    }
+    const items = c.parents.map((p) => ({ emoji: variantOf(p, toneNow()), label: completionLabel(p) }));
+    box.replaceChildren(renderEmojiCompletion(items, c.active, (i) => {
+      if (!emojiComp) return;
+      emojiComp.active = i;
+      completeEmoji(ta);
+    }, doc));
+    box.hidden = false;
+    ta.setAttribute("aria-controls", "emoji-list");
+    ta.setAttribute("aria-activedescendant", "emoji-opt-" + String(c.active));
+  }
+
+  function resetEmoji(): void {
+    if (!emojiComp) return;
+    emojiComp = null;
+    drawEmoji();
+  }
+
+  /**
+   * After a change of the text (`justPressedColon`: ":" is being typed): Desktop's
+   * onTextChange. True when it put an emoji in.
+   */
+  function updateEmoji(ta: HTMLTextAreaElement, justPressedColon = false): boolean {
+    const caret = caretOf(ta) ?? ta.value.length;
+    const a = emojiAction(ta.value, caret, justPressedColon);
+    if (a.kind === "insert") {
+      putEmoji(ta, a.at, a.end, variantOf(a.parent, toneNow()), false);
+      return true;
+    }
+    if (a.kind === "results") {
+      // Desktop keeps the selected index where it fits (L207).
+      const active = Math.min(a.parents.length - 1, emojiComp?.active ?? 0);
+      emojiComp = { parents: a.parents, active, caret };
+      if (picker) closePicker();
+      drawEmoji();
+      return false;
+    }
+    resetEmoji();
+    return false;
+  }
+
+  /** Put `emoji` in place of [at, end) of the composer (mentions follow), then the caret after it. */
+  function putEmoji(ta: HTMLTextAreaElement, at: number, end: number, emoji: string, space: boolean): void {
+    const r = mentions.replace(ta.value, at, end, space ? emoji + " " : emoji);
+    ta.value = r.value;
+    ta.setSelectionRange?.(r.caret, r.caret);
+    emojiComp = null;
+    drawEmoji();
+    // Desktop's onSelectEmoji: the emoji is used (recents).
+    if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+    pickerDismissed = null;
+    updatePicker();
+  }
+
+  /** Enter, Tab or a click on a result (Desktop's completeEmoji): it replaces ":token", then a space. */
+  function completeEmoji(ta: HTMLTextAreaElement): void {
+    const c = emojiComp;
+    const parent = c?.parents[c.active];
+    const range = completionRange(ta.value, caretOf(ta) ?? ta.value.length);
+    if (!c || parent === undefined || !range) { resetEmoji(); return; }
+    putEmoji(ta, range.at, range.end, variantOf(parent, toneNow()), true);
+    ta.focus?.();
+  }
+
+  /** The completion's keys in the composer (Desktop's bindings, L78-96 and CompositionInput L503-583); true when handled. */
+  function emojiKey(e: KeyboardEvent, ta: HTMLTextAreaElement): boolean {
+    if (e.key === ":" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const start = ta.selectionStart;
+      if (typeof start === "number" && start !== ta.selectionEnd) return false;
+      if (!updateEmoji(ta, true)) return false;
+      e.preventDefault(); // the colon is part of the shortcode, not typed
+      return true;
+    }
+    const c = emojiComp;
+    if (!c) return false;
+    const n = c.parents.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      c.active = (c.active + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      drawEmoji();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      resetEmoji();
+      return false; // the caret still moves
+    } else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+      completeEmoji(ta);
+    } else if (e.key === "Escape") {
+      resetEmoji();
+    } else return false;
+    e.preventDefault();
+    return true;
+  }
+
+  /** The composer's emoji picker (Desktop's FunPicker, emoji tab), or null. */
+  let emojiDialog: { node: HTMLElement; picker: EmojiPicker; convId: string } | null = null;
+
+  function openEmojiDialog(convId: string, ta: HTMLTextAreaElement, opener: HTMLElement): void {
+    if (busy() || emojiDialog) return;
+    // Where the emoji go: the selection when it opened (Desktop's lastSelectionRange), then after each.
+    let at = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
+    let end = typeof ta.selectionEnd === "number" ? ta.selectionEnd : at;
+    resetEmoji();
+    if (picker) closePicker();
+    const overlay = el("div", "emoji-overlay", "", doc);
+    const p = renderEmojiPicker({
+      label: opener.getAttribute("aria-label") ?? EMOJI_TEXT.button,
+      skinTone: st.emoji.skinTone,
+      recents: [...st.emoji.recents],
+      closeOnSelect: false,
+      onSelect: (emoji, close) => {
+        if (emojiDialog?.node !== overlay || st.current !== convId || ui.composerText !== ta) { closeEmojiDialog(false); return; }
+        const r = mentions.replace(ta.value, at, end, emoji);
+        ta.value = r.value;
+        at = end = r.caret;
+        ta.setSelectionRange?.(r.caret, r.caret);
+        if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+        if (close) closeEmojiDialog(true);
+      },
+      onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
+      onClose: () => closeEmojiDialog(true),
+    }, doc);
+    // The backdrop closes it; a click inside does not.
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeEmojiDialog(true); });
+    modalKeys(overlay, () => closeEmojiDialog(true));
+    overlay.appendChild(p.node);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    emojiDialog = { node: overlay, picker: p, convId };
+    p.focus();
+  }
+
+  /** Close the composer's picker; `refocus`: back to the composer (Desktop's setComposerFocus). */
+  function closeEmojiDialog(refocus: boolean): void {
+    const d = emojiDialog;
+    if (!d) return;
+    emojiDialog = null;
+    d.node.remove();
+    if (!viewer && !mediaDialog && !reactors && !action) root.inert = false;
+    if (refocus && st.current === d.convId) ui.composerText?.focus?.();
   }
 
   function richFor(m: Message): RichHandlers {
@@ -2911,6 +3148,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
   function resetSession(): void {
     revokeAll();
+    st.emoji = { skinTone: null, recents: [] };
     queue.clearAll();
     drafts.clearAll();
     st.capNotice = "none";
@@ -3221,6 +3459,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.on) st.notifyNote = "none";
         refreshNotify();
         return;
+      case "emojiPrefs": {
+        // Parsed already on the port; checked again for direct callers. An open picker keeps
+        // what it showed (Desktop freezes the recents while it is open).
+        const v = parseViewUpdate(u);
+        if (v?.t !== "emojiPrefs") return;
+        st.emoji = { skinTone: v.skinTone, recents: [...v.recents] };
+        if (emojiComp) drawEmoji();
+        return;
+      }
       case "notifyContent":
         // Parsed already on the port; checked again for direct callers.
         if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;

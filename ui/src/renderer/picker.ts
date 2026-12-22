@@ -111,21 +111,21 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       b.setAttribute("aria-label", EMOJI_TEXT.nav[sid]);
       b.setAttribute("title", EMOJI_TEXT.nav[sid]);
       b.setAttribute("aria-selected", sid === selected ? "true" : "false");
-      b.tabIndex = sid === selected ? 0 : -1;
+      b.setAttribute("tabindex", sid === selected ? "0" : "-1");
       const g = el("span", "", NAV_GLYPH[sid], doc);
       g.setAttribute("aria-hidden", "true");
       b.appendChild(g);
       b.addEventListener("click", () => goTo(sid));
       return b;
     });
-    if (!opts.some((b) => b.tabIndex === 0) && opts[0]) opts[0].tabIndex = 0;
+    if (!opts.some((b) => b.getAttribute("tabindex") === "0")) opts[0]?.setAttribute("tabindex", "0");
     opts.forEach((b, i) => b.addEventListener("keydown", (e) => {
       const k = (e as KeyboardEvent).key;
       const n = opts.length;
       const to = k === "ArrowRight" ? (i + 1) % n : k === "ArrowLeft" ? (i - 1 + n) % n : k === "Home" ? 0 : k === "End" ? n - 1 : -1;
       if (to >= 0) {
         e.preventDefault();
-        opts.forEach((x, j) => { x.tabIndex = j === to ? 0 : -1; });
+        opts.forEach((x, j) => x.setAttribute("tabindex", j === to ? "0" : "-1"));
         opts[to]?.focus?.();
       } else if (k === "Enter" || k === " ") {
         e.preventDefault();
@@ -160,7 +160,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     const parent = parentOf(emoji) ?? emoji;
     const toned = hasSkinTones(parent);
     if (toned) b.setAttribute("aria-description", EMOJI_TEXT.longPress);
-    b.tabIndex = -1;
+    b.setAttribute("tabindex", "-1");
     const pick = (keyboard: boolean, mod: boolean): void => {
       // Desktop: an emoji with skin tones and no default tone asks for one first.
       if (toned && tone === null) { openTones(b, parent, displayLabel(emoji)); return; }
@@ -177,7 +177,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     b.addEventListener("focus", () => {
       if (focusedKey === key) return;
       focusedKey = key;
-      for (const c of cells) c.button.tabIndex = c.button === b ? 0 : -1;
+      for (const c of cells) c.button.setAttribute("tabindex", c.button === b ? "0" : "-1");
       const sid = sectionsShown[sectionIndex]?.id;
       if (sid && sid !== "SearchResults" && sid !== "ThisMessage" && sid !== selected) { selected = sid; drawNav(); }
     });
@@ -283,7 +283,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     body.replaceChildren(...parts);
     // One tab stop in the grid: the focused cell if it is still shown, else the first (Desktop's isTabbable).
     const keep = cells.find((c) => c.button.getAttribute("data-key") === focusedKey) ?? cells[0];
-    if (keep) keep.button.tabIndex = 0;
+    keep?.button.setAttribute("tabindex", "0");
   }
 
   /** The Smileys & People header's button: choose the default skin tone (Desktop's SectionSkinToneHeaderPopover). */
@@ -320,7 +320,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       it.setAttribute("role", "option");
       it.setAttribute("aria-label", EMOJI_TEXT.tones[t]);
       it.setAttribute("aria-selected", "false");
-      it.tabIndex = t === 0 ? 0 : -1;
+      it.setAttribute("tabindex", t === 0 ? "0" : "-1");
       const choose = (): void => {
         closeTones(name === null);
         o.onSkinTone(t);
@@ -334,7 +334,7 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
         const to = k === "ArrowRight" ? (t + 1) % 6 : k === "ArrowLeft" ? (t + 5) % 6 : k === "Home" ? 0 : k === "End" ? 5 : -1;
         if (to >= 0) {
           e.preventDefault();
-          items.forEach((x, j) => { x.tabIndex = j === to ? 0 : -1; });
+          items.forEach((x, j) => x.setAttribute("tabindex", j === to ? "0" : "-1"));
           items[to]?.focus?.();
         } else if (k === "Enter" || k === " ") {
           e.preventDefault();
