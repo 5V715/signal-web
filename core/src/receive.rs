@@ -184,7 +184,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 2048;
 const TRUNCATED_MARKER: &str = "… [text shortened]";
 /// Body of a view-once message (after any real body, on its own line): its
 /// media is never stored, so it can only be opened on the phone.
-const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
+pub(crate) const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
 
 /// Attachment pointer strings: a longer content type drops the pointer; a
 /// longer blur hash is ignored. File name and caption share the body limit
@@ -262,7 +262,7 @@ pub(crate) async fn put_message<B: KvBackend + Clone>(
 pub(crate) const NS_SENTIN: &str = "sentin";
 
 /// The `sentin` flag of `conv` (`None`: none, or unreadable).
-async fn sent_flag<B: KvBackend + Clone>(
+pub(crate) async fn sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv: &str,
 ) -> Result<Option<bool>, CoreError> {

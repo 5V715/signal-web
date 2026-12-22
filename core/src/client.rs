@@ -228,7 +228,8 @@ use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, Me
 use crate::model::{
     AttachmentRef, BodyRange, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_RANGES, Message, MessageStatus, MessageView, NotKept,
-    NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
+    NotifyContent, NotifyContentRecord, NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue,
+    ThemeMode, ThemeRecord,
 };
 use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
@@ -303,6 +304,8 @@ const NS_SETTINGS: &str = "settings";
 const K_THEME: &str = "theme";
 /// [`NotifyRecord`].
 const K_NOTIFY: &str = "notify";
+/// [`NotifyContentRecord`] (beside [`K_NOTIFY`]).
+const K_NOTIFY_CONTENT: &str = "notify-content";
 
 /// What the user types to confirm [`Client::reset_data`].
 pub const RESET_CONFIRM: &str = "RESET";
@@ -3277,6 +3280,136 @@ where
         let bytes = NotifyRecord::V1 { on }.encode()?;
         store.put_encoded(NS_SETTINGS, K_NOTIFY, &bytes).await?;
         self.inner.commit_then(&store, || {}).await
+    }
+
+    /// What notifications show (`settings/notify-content`,
+    /// [`NotifyContentRecord`]): [`NotifyContent::NoNameOrMessage`] when
+    /// none was set. Fails when locked or when the stored record cannot be
+    /// decoded (it is not read as a choice).
+    pub async fn get_notify_content(&self) -> Result<NotifyContent, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_NOTIFY_CONTENT, NotifyContentRecord::decode)
+            .await?;
+        Ok(rec.map_or(NotifyContent::NoNameOrMessage, NotifyContentRecord::content))
+    }
+
+    /// Store what notifications show as `settings/notify-content`
+    /// ([`NotifyContentRecord::V1`]), beside `settings/notify`, and commit
+    /// it (through the receiver's commit gate when linked). Fails when
+    /// locked.
+    pub async fn set_notify_content(&self, content: NotifyContent) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let bytes = NotifyContentRecord::V1 { content }.encode()?;
+        store
+            .put_encoded(NS_SETTINGS, K_NOTIFY_CONTENT, &bytes)
+            .await?;
+        self.inner.commit_then(&store, || {}).await
+    }
+
+    /// The text of the notification for message `msg_id` of `conv_id`, by
+    /// the stored setting and Desktop's rules ([`crate::notify`], facts
+    /// 5.14), from the vault only. `reaction`: for the newest reaction from
+    /// someone else to that message (ours); else for the incoming message
+    /// itself. `None`: the setting is "No name or content" (or unreadable),
+    /// or there is nothing to notify for (missing, deleted, not incoming;
+    /// for a reaction, not ours or no reaction from someone else): the
+    /// shell's fixed text. Reads only (no lock, no write). Fails when
+    /// locked.
+    pub async fn notification_text(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        reaction: bool,
+    ) -> Result<Option<crate::notify::NotificationText>, CoreError> {
+        let store = self.store()?;
+        // Unreadable: the fixed text, never more.
+        let content = self
+            .get_notify_content()
+            .await
+            .unwrap_or(NotifyContent::NoNameOrMessage);
+        if content == NotifyContent::NoNameOrMessage {
+            return Ok(None);
+        }
+        let Some(conv) = crate::receive::get_conversation(&store, conv_id).await? else {
+            return Ok(None);
+        };
+        let Some(m) = crate::receive::get_message(&store, conv_id, msg_id).await? else {
+            return Ok(None);
+        };
+        if m.deleted || m.conv_id != conv.id || m.outgoing != reaction {
+            return Ok(None);
+        }
+        let me = self.inner.own_aci();
+        let react = if reaction {
+            let Some(r) = m
+                .reactions
+                .iter()
+                .filter(|r| me.as_deref() != Some(r.reactor.as_str()))
+                .max_by_key(|r| r.sent_ts)
+            else {
+                return Ok(None);
+            };
+            Some((r.reactor.clone(), r.emoji.clone()))
+        } else {
+            None
+        };
+        let sender_id = react.as_ref().map_or(m.sender.as_str(), |r| r.0.as_str());
+        // A record that cannot be read counts as no name (display only).
+        let contact = crate::receive::get_contact(&store, sender_id)
+            .await
+            .ok()
+            .flatten();
+        let sender = contact.as_ref().and_then(names::contact_name);
+        let group = if conv.kind == crate::model::ConversationKind::Group {
+            let info = crate::receive::get_group(&store, conv_id)
+                .await
+                .ok()
+                .flatten();
+            Some(info.as_ref().and_then(names::group_name))
+        } else {
+            None
+        };
+        let accepted = me.as_deref() == Some(conv_id)
+            || match crate::receive::sent_flag(&store, conv_id).await? {
+                Some(v) => v,
+                None => crate::receive::list_messages(&store, conv_id)
+                    .await
+                    .map(|l| l.iter().any(|x| x.outgoing))
+                    .unwrap_or(false),
+            }
+            || (group.is_none()
+                && contact.as_ref().is_some_and(|c| {
+                    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
+                    named(&c.system_given) || named(&c.system_family)
+                }));
+        let view = crate::receive::with_member_names(
+            &store,
+            &m,
+            MessageView::from(&m),
+            &mut crate::receive::MemberNames::for_account(me.as_deref()),
+        )
+        .await;
+        let marker = crate::receive::VIEW_ONCE_MARKER;
+        let view_once = m.body == marker
+            || m.body
+                .strip_suffix(marker)
+                .is_some_and(|b| b.ends_with('\n'));
+        let text = zeroize::Zeroizing::new(crate::notify::message_text(&crate::notify::Source {
+            accepted,
+            body: &view.body,
+            ranges: &view.ranges,
+            attachments: &m.attachments,
+            view_once,
+        }));
+        Ok(crate::notify::build(&crate::notify::Notice {
+            content,
+            sender: sender.as_deref(),
+            group: group.as_ref().map(Option::as_deref),
+            text: &text,
+            reaction: react.as_ref().map(|r| r.1.as_str()),
+            expiring: m.expires_in_ms.is_some_and(|t| t > 0),
+        }))
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and

@@ -33,6 +33,7 @@
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
+//! | [`NotifyContentRecord`] (`settings/notify-content`) | `V1` (one [`NotifyContent`] byte: 0 no name or content, 1 name only, 2 name, content, and actions) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
@@ -3282,6 +3283,75 @@ impl NotifyRecord {
     pub fn on(self) -> bool {
         let Self::V1 { on } = self;
         on
+    }
+}
+
+/// What a notification shows (`settings/notify-content`,
+/// [`NotifyContentRecord`]; Desktop's `NotificationSetting`,
+/// `services/notifications.dom.ts` L125-130, without `Off`, which is the
+/// separate switch [`NotifyRecord`]). The UI names each by Desktop's stored
+/// value ([`Self::as_str`]). Holds no secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotifyContent {
+    /// "No name or content" (`count`): the fixed text only. The default.
+    NoNameOrMessage,
+    /// "Name only" (`name`): the sender (and group) as the title.
+    NameOnly,
+    /// "Name, content, and actions" (`message`): the title and the
+    /// message's text by Desktop's rules ([`crate::notify`]).
+    NameAndMessage,
+}
+
+impl NotifyContent {
+    /// Desktop's stored value (`NotificationSetting`): what the UI sees.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNameOrMessage => "count",
+            Self::NameOnly => "name",
+            Self::NameAndMessage => "message",
+        }
+    }
+
+    /// Exactly `"count"`, `"name"` or `"message"`; anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "count" => Some(Self::NoNameOrMessage),
+            "name" => Some(Self::NameOnly),
+            "message" => Some(Self::NameAndMessage),
+            _ => None,
+        }
+    }
+}
+
+/// The stored notification content setting (`settings/notify-content`).
+/// `V1` is postcard discriminant 1 followed by the [`NotifyContent`]
+/// variant index (0, 1 or 2). A missing record means
+/// [`NotifyContent::NoNameOrMessage`]. There is no M1 layout: any other
+/// first byte, an unknown variant and trailing bytes are errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyContentRecord {
+    V1 { content: NotifyContent },
+}
+
+impl NotifyContentRecord {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1 { content } = self;
+        encode_tagged("notify content", V1, content)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => {
+                exact("notify content", &bytes[1..]).map(|content| Self::V1 { content })
+            }
+            Layout::Version(tag) => Err(unknown_version("notify content", tag)),
+            Layout::M1 => Err(record_err("notify content", "not a versioned record")),
+        }
+    }
+
+    pub fn content(self) -> NotifyContent {
+        let Self::V1 { content } = self;
+        content
     }
 }
 
