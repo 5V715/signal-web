@@ -911,7 +911,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote, notifyStatus);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -935,7 +935,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
+    // The bell's status line sits under the list: showing it moves neither the header nor the rows.
+    aside.append(head, searchWrap, pill, history, media, listStatus, list, notifyStatus, foot);
     const pane = el("main", "pane", "", doc);
     // Files dropped on the open chat (messages or composer) become drafts. A file drag is
     // always swallowed (the frame never navigates to a dropped file); other drags are not.
@@ -979,7 +980,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** A bell click: ask for the next state (off, count, name, message, off). */
   function cycleNotify(): void {
-    if (notifyWaits.size > 0) return;
+    if (notifyKnown.size < 2 || notifyWaits.size > 0) return;
     const from = notifyState();
     notifyFrom = from;
     st.notifyNote = "none";
@@ -1135,6 +1136,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const notifyWaits = new Set<"setting" | "content">();
   /** The state at that click, to name the new one once it is reported. */
   let notifyFrom: "off" | NotifyContent | null = null;
+  /**
+   * What the shell has reported this session; clicks wait for both, or that first report
+   * would pass for a click's answer (the protocol has no request ids).
+   */
+  const notifyKnown = new Set<"setting" | "content">();
   let notifyStatusTimer: number | null = null;
 
   function askBacklog(): void {
@@ -3281,6 +3287,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (screen !== "chats") {
       notifyWaits.clear();
       notifyFrom = null;
+      notifyKnown.clear();
     }
     clearNotifyStatus();
     revokeAll();
@@ -3556,6 +3563,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "notifySetting":
         st.notify = u.on;
         if (u.on) st.notifyNote = "none";
+        notifyKnown.add("setting");
         notifyAnswered("setting");
         return;
       case "emojiPrefs": {
@@ -3571,6 +3579,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Parsed already on the port; checked again for direct callers.
         if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;
         st.notifyContent = u.content;
+        notifyKnown.add("content");
         notifyAnswered("content");
         return;
       case "notifyBlocked":

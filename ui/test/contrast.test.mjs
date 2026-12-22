@@ -209,6 +209,7 @@ test("the notifications and theme toggles share one rule", () => {
   assert.ok(!css.includes("\n.notify-toggle:focus-visible {"), "no duplicate focus rule");
   assert.ok(css.includes('.notify-toggle:not([data-state="off"]) { color: var(--accent); }'), "accent when on");
   assert.ok(!css.includes("notify-content"), "no dropdown styles left");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.notify-status \{ animation: none; \}\s*\}/);
 });
 
 // The sender-name colours (renderer.css) as text on the incoming bubble (surface), both themes.

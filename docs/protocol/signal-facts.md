@@ -2857,9 +2857,9 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
 | `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12; its use for this state INFERRED) |
 | `icu:Preferences__Notifications__Show__Label` | 8987-8990 | `Show` | startup-speed Task 4: Desktop's label of the notification content select; signal-web has no select (6.13) |
-| `icu:nameAndMessage` | 3084-3087 | `Name, content, and actions` | Task 4: option `message` (6.13; signal-web has no actions, DIFFERS) |
-| `icu:nameOnly` | 3092-3095 | `Name only` | Task 4: option `name` |
-| `icu:noNameOrMessage` | 3088-3091 | `No name or content` | Task 4: option `count`, the default |
+| `icu:nameAndMessage` | 3084-3087 | `Name, content, and actions` | Task 4: Desktop's label of option `message`; not shown, the bell's hover text paraphrases it (DIFFERS, 6.13; signal-web has no actions) |
+| `icu:nameOnly` | 3092-3095 | `Name only` | Task 4: Desktop's label of option `name`; not shown, paraphrased (DIFFERS, 6.13) |
+| `icu:noNameOrMessage` | 3088-3091 | `No name or content` | Task 4: Desktop's label of option `count`, the default; not shown, paraphrased (DIFFERS, 6.13) |
 | `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | Task 4: a group notification's title (core `notify::sender_in_group`) |
 | `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | Task 4: a reaction's body under `message` |
 | `icu:unknownContact` | 214-217 | `Unknown contact` | Task 4: a sender without a name |
@@ -3252,12 +3252,15 @@ signal-web, as built:
   one bell button in the chats header, no dropdown. A click cycles off → No name or content →
   Name only → Name, content, and actions → off; turning on always starts at `count`
   (`setNotifyContent count`, then `setNotify on`; the worker switches on only once that content
-  is stored, not at all if storing it failed), and turning off leaves the stored content.
+  is stored, not at all if storing it failed), and turning off leaves the stored content. A
+  declined switch-on ("Not now", cooldown, denied, unsupported) has still stored `count`.
   Each state has its own icon, a hover text (also the `aria-label`) that says what the mode does
   and that the OS can see and store what is shown, and the accent colour when on. After a click
-  that changed the state the same text shows for 2 s in a `role="status"` line (touch has no
-  hover). Not optimistic (the bell shows what the shell last reported) and clicks are ignored
-  until the click's answers are in. The renderer sends only the value, parsed strictly at every
+  that changed the state the same text shows for 2 s in a `role="status"` line above the side
+  column's footer (touch has no hover). Not optimistic (the bell shows what the shell last
+  reported); clicks are ignored until the session's first report and then until the click's
+  answers are in (answers carry no request id, so an unrelated report of the same kind can end
+  that wait early; the bell still shows only what was reported). The renderer sends only the value, parsed strictly at every
   hop (`count` / `name` / `message`). Choosing one applies it, with no warning dialog (same as
   Desktop): what the OS is shown is the user's choice, and "No name or content" is the private
   one (owner ruling 2026-12-22).

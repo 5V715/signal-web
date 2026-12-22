@@ -1675,12 +1675,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             // A later setNotify (off) wins over this waiting one.
             if (gen !== generation || nth !== notifyWrites) return;
             if (!stored) {
-              post({ t: "notifySetting", on: notifySetting });
+              // Fail closed: on already (the shell may show off) is switched off.
+              if (notifySetting) {
+                notifySetting = false;
+                await c.setNotify(false);
+                if (gen !== generation || nth !== notifyWrites) return;
+              }
+              post({ t: "notifySetting", on: false });
               return;
             }
           }
           await c.setNotify(cmd.on);
-          if (gen !== generation) return;
+          // Superseded: the later setNotify reports.
+          if (gen !== generation || nth !== notifyWrites) return;
           notifySetting = cmd.on;
         } catch (e) {
           if (gen !== generation) return;
@@ -1694,7 +1701,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         const gen = generation;
         notifyContentWrites++;
-        const write = c.setNotifyContent(cmd.content);
+        // Called at once; a synchronous throw (a wasm trap) becomes a rejection.
+        const write = new Promise<void>((res, rej) => { c.setNotifyContent(cmd.content).then(res, rej); });
         contentWrite = write.then(() => true, () => false);
         try {
           await write;

@@ -3484,7 +3484,7 @@ const BELL = {
 };
 
 /** Chats screen with fake timeouts: `run(ms)` fires the pending ones of that delay. */
-function bellRenderer() {
+function bellRenderer({ fresh = false } = {}) {
   const { document, window } = installDom();
   const parent = {};
   let onMsg = null;
@@ -3498,13 +3498,16 @@ function bellRenderer() {
   const sent = [];
   onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
   h.apply({ t: "screen", screen: "chats" });
+  // The shell's first report of the session: the bell takes clicks from here on.
+  const known = () => { h.apply({ t: "notifySetting", on: false }); h.apply({ t: "notifyContent", content: "count" }); };
+  if (!fresh) known();
   const bell = () => {
     const all = [...document.querySelectorAll(".notify-toggle")];
     assert.equal(all.length, 1, "one bell");
     return all[0];
   };
   return {
-    h, document, bell,
+    h, document, bell, known,
     click: () => bell().dispatchEvent(new window.Event("click")),
     run: (ms) => { for (const t of timers.filter((x) => x.ms === ms && x.fn)) { const f = t.fn; t.fn = null; f(); } },
     status: () => document.querySelector(".notify-status").textContent,
@@ -3629,6 +3632,9 @@ test("leaving the chats screen drops a pending answer and the status line", () =
   r.h.apply({ t: "screen", screen: "link" });
   r.h.apply({ t: "screen", screen: "chats" });
   r.click();
+  assert.equal(r.acts().length, 2, "a new session: not before its first report");
+  r.known();
+  r.click();
   assert.equal(r.acts().length, 4);
   r.report("count");
   r.h.apply({ t: "screen", screen: "link" });
@@ -3636,11 +3642,28 @@ test("leaving the chats screen drops a pending answer and the status line", () =
   assert.equal(r.status(), "");
 });
 
+test("clicks are ignored until the shell has reported both the switch and the content", () => {
+  // Otherwise that first report would pass for the click's answer (no request ids).
+  for (const first of [{ t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }]) {
+    const r = bellRenderer({ fresh: true });
+    r.click();
+    r.h.apply(first);
+    r.click();
+    assert.deepEqual(r.acts(), [], first.t);
+    r.known();
+    r.click();
+    assert.equal(r.acts().length, 2, first.t);
+  }
+});
+
 test("the status line is a live region that exists before it is filled", () => {
   const r = bellRenderer();
   const n = r.document.querySelector(".notify-status");
   assert.equal(n.getAttribute("role"), "status");
-  assert.ok(n.closest(".side-head"));
+  // Between the list and the footer: showing it moves neither the header nor the rows.
+  assert.ok(!n.closest(".side-head"), "not in the header");
+  assert.ok(n.previousElementSibling.classList.contains("list"));
+  assert.ok(n.nextElementSibling.classList.contains("side-foot"));
   r.report("name");
   assert.equal(r.status(), "", "a report nobody clicked for says nothing");
 });
@@ -3663,6 +3686,7 @@ for (const [type, text] of [["notifyBlocked", "Notifications are blocked in this
     r.h.apply({ t: "screen", screen: "link" });
     r.h.apply({ t: "screen", screen: "chats" });
     assert.equal(note().length, 1, "kept across a screen rebuild");
+    r.known();
     r.click();
     assert.equal(note().length, 0, "gone on a click");
     assert.equal(r.acts().length, 4);

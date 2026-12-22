@@ -67,7 +67,8 @@ export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGEl
 
 /**
  * The notification bell's icon, 20 px, currentColor, one path: the bell, plus a slash
- * ("bell-off"), a person ("bell-name") or text lines ("bell-message"). Built element by element.
+ * ("bell-off"), a dot for the person ("bell-name") or two text lines ("bell-message"); kept
+ * this simple so they stay apart at 20 px. Built element by element.
  */
 export function bellIcon(kind: BellKind, doc: Document = document): SVGElement {
   const svg = svgEl("svg", {
@@ -85,8 +86,8 @@ export type BellKind = "bell" | "bell-off" | "bell-name" | "bell-message";
 const BELL_MARK: Record<BellKind, string> = {
   bell: "",
   "bell-off": "M3 3l18 18",
-  "bell-name": "M12 6.5a1.75 1.75 0 1 0 0 3.5a1.75 1.75 0 1 0 0-3.5M9 14a3 2 0 0 1 6 0",
-  "bell-message": "M10 7.5h4M9.5 10.5h5M9.5 13.5h3",
+  "bell-name": "M12 9a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0-3",
+  "bell-message": "M10 8.5h4M10 12.5h4",
 };
 
 const STATUS_LABEL: Record<MessageStatus, string> = {
