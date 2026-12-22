@@ -2817,17 +2817,17 @@ test("the_lock_button_forgets_reply_targets_and_handles_at_once", async () => {
   w.emit({ t: "members", convId: "g:abc", items: [{ handle: HA, name: "Ana" }] });
   r.act({ t: "lock" });
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
-  // Before the worker reports the lock, nothing of the old targets is usable.
+  // Before the worker reports the lock, nothing of the old targets is usable: the renderer
+  // that held them is retired at once (fix round 3 ruling), so it is not even heard, and a
+  // file it sends is zero-filled.
   w.sent.length = 0;
-  let n = r.got.length;
+  const n = r.got.length;
   r.act({ t: "sendText", convId: "g:abc", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] });
-  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad mention" }]);
-  n = r.got.length;
   r.act({ t: "sendText", convId: "g:abc", text: "yes", replyTo: "a.1" });
-  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad reply target" }]);
-  n = r.got.length;
-  r.act(sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" }));
-  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "g:abc", error: "bad reply target", notSaved: false }]);
+  const a = sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" });
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(r.got.slice(n), []);
   assert.deepEqual(w.sent, []);
 });
 
@@ -3042,4 +3042,62 @@ test("an_unlink_whose_lock_hangs_is_terminated_after_the_grace", async () => {
   const fresh = env.renderers.at(-1);
   assert.ok(lockedShown(fresh));
   assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "unlinked"), "the unlink is still explained");
+});
+
+// ---- the screen clears at once; "locked" only once the keys are gone (round 3 ruling) ----
+/** The renderer that showed the session is wiped and hidden now; a fresh one shows nothing yet. */
+function clearedNow(env, r) {
+  assert.ok(r.got.some((u) => u.t === "wipe"), "wiped at once");
+  assert.equal(r.hidden, true, "hidden at once");
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r, "a fresh renderer");
+  assert.equal(screens(fresh).length, 0, "no screen yet: it shows its neutral Loading...");
+  assert.ok(!fresh.got.some((u) => u.t === "pairState" || u.t === "conversations" || u.t === "messages"));
+  assert.deepEqual(fresh.got.filter((u) => u.t === "theme"), [{ t: "theme", mode: "dark" }], "no account setting");
+  return fresh;
+}
+
+function confirmLocked(env, w, fresh) {
+  const n = env.renderers.length;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "locked" });
+  assert.equal(env.renderers.length, n, "no second remount");
+  assert.deepEqual(screens(fresh), ["pair"]);
+  assert.ok(lockedShown(fresh), "the locked view only after the core confirmed");
+}
+
+test("lock_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  const fresh = clearedNow(env, r);
+  assert.notEqual(h.screen, "chats");
+  // Nothing the cleared renderer or the fresh one asks reaches the worker as the session's.
+  const sent = w.sent.length;
+  fresh.act({ t: "openConversation", id: "c" });
+  assert.equal(w.sent.length, sent);
+  confirmLocked(env, w, fresh);
+  assert.equal(w.terminated, false);
+});
+
+test("unlinked_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "unlinked" });
+  const fresh = clearedNow(env, r);
+  confirmLocked(env, w, fresh);
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "unlinked"));
+});
+
+test("reset_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "reset", ok: true });
+  const fresh = clearedNow(env, r);
+  confirmLocked(env, w, fresh);
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "reset"));
 });

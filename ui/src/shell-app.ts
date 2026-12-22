@@ -1202,17 +1202,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         shownContent = true; // force a fresh renderer for the next screen
         pendingNotice = "unlinked";
         forgetSession();
-        armLockTimer(); // the worker locks next
+        clearForLock(); // the worker locks next
         return;
       case "reset": {
         const notice: Notice = e.ok ? "reset" : "resetFailed";
         forgetSession();
-        armLockTimer(); // the worker locks next (unless the session closed already)
         // The vault session may already have closed (pair screen shown): tell it now.
         if (screen === "pair") renderer?.post({ t: "notice", notice });
         else {
           shownContent = true;
           pendingNotice = notice;
+          clearForLock(); // the worker locks next
         }
         return;
       }
@@ -1450,7 +1450,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     worker.post({ t: "lock" });
+    clearForLock();
+  }
+
+  /**
+   * The worker is locking (a user lock, unlink, reset): nothing of the account stays on screen
+   * meanwhile. The renderer that showed it is wiped and replaced at once by a fresh one, which
+   * shows its neutral "Loading..." (no screen) until the worker confirms the lock with the pair
+   * screen, or forceLock terminates it: "locked" is never shown while the keys may remain.
+   */
+  function clearForLock(): void {
+    if (screen !== "chats" && screen !== "link") return;
     armLockTimer();
+    closeDialog();
+    forgetSession();
+    theme = "dark"; // the account's setting goes with it
+    screen = null;
+    mount(); // retires (wipes) the old renderer
   }
 
   /** The worker is locking (a user lock, unlink, reset): it must report the pair screen in time. */
