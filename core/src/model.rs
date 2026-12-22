@@ -35,7 +35,7 @@
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
-//! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V3`: the `V2` entries + `sync_owed` (a transcript to our own devices is still owed), `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
+//! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
@@ -1816,7 +1816,7 @@ pub(crate) const V2: u8 = 2;
 /// Version tag of `V3` records (postcard discriminant 3).
 pub(crate) const V3: u8 = 3;
 /// Version tag of `V4` records (postcard discriminant 4).
-const V4: u8 = 4;
+pub(crate) const V4: u8 = 4;
 /// Version tag of `V5` records (postcard discriminant 5).
 const V5: u8 = 5;
 /// Version tag of `V6` records (postcard discriminant 6).

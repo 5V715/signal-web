@@ -1055,7 +1055,7 @@ fn a_newer_queue_record_is_never_touched_and_actions_fail_closed() {
     let mut c = offline();
     let m = c.ours(T0 - 1000);
     let b = c.theirs(T0 - 900);
-    let newer = [crate::model::V3 + 1, 0x01, 0x02, 0x03];
+    let newer = [crate::model::V4 + 1, 0x01, 0x02, 0x03];
     put_record(&mut c, "action-queue", &newer);
     let before = c.stored(&m);
     for r in [
@@ -1090,6 +1090,38 @@ fn a_newer_queue_record_is_never_touched_and_actions_fail_closed() {
             .requests_to("PUT", &format!("/v1/messages/{}", c.bob))
             .is_empty(),
         "nothing sent"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// V4 ruling: a `V3` queue record as shipped (fe4c949's encoder; the
+/// fixture of `send::queue::tests`) is read, never quarantined: its
+/// entries stay queued next to a new action, which writes the record as
+/// `V4`.
+#[test]
+fn a_shipped_v3_queue_is_kept_not_quarantined() {
+    let mut c = offline();
+    let fixture = "030204673a61620a0103612e3101050209010101010101010101010101010101010101010104673a61620b0003612e310104f09f918d0000060100000100";
+    let bytes: Vec<u8> = (0..fixture.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&fixture[i..i + 2], 16).unwrap())
+        .collect();
+    put_record(&mut c, "action-queue", &bytes);
+    let b = c.theirs(T0 - 500);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    );
+    assert_eq!(c.client.actions_quarantined(), 0);
+    assert!(plain_record(&mut c, "action-queue.quarantine.0").is_none());
+    let q = c.queue();
+    let ts: Vec<u64> = q.entries.iter().map(|e| e.ts).collect();
+    assert!(ts.starts_with(&[10, 11]), "{ts:?}");
+    assert!(q.entries[0].sync_owed && !q.entries[0].synced);
+    assert_eq!(
+        plain_record(&mut c, "action-queue").unwrap()[0],
+        4,
+        "written as V4"
     );
     c.pool.run_until(c.client.lock());
 }

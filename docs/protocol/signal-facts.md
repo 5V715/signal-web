@@ -2304,7 +2304,7 @@ what Desktop **sends** and when.
   existing send paths (no new network path). What each kind does on final failure is in its
   subsection.
 - **signal-web queue (Task 2, built):** `client/action-queue` (`send/queue.rs`, `ActionQueue`
-  `V3`; `V2` (Task 3, receipts) and `V1` (Task 2) still read, strictly), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
+  `V4`; `V3`, `V2` (Task 3, receipts) and `V1` (Task 2) still read, strictly), at most **512** entries (Desktop has no count bound; 512 is far above a day of one
   person's offline actions and keeps the record near the read sync queue's ~100 KB; a new
   action over it is refused, `send queue full`, before anything is stored). An entry holds
   references only (conversation, the action's own timestamp, target id and timestamp; a
@@ -2320,12 +2320,13 @@ what Desktop **sends** and when.
   (encrypt, PUT, transcript) runs under the ACI lock, by the send paths' existing convention,
   and no other lock; the certificate fetch and group refresh run before it, outside every lock.
 - **signal-web, final fix wave (built):** a failed sync transcript keeps the entry
-  (`sync_owed`, record `V3`), as Desktop fails the job when the sync message fails
+  (`sync_owed`, record `V3`; `V4` adds who has it), as Desktop fails the job when the sync message fails
   (`util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient has it, the retry
   sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock
   (stricter than Desktop, which resends to the recipients too; their dedupe makes that a
   no-op). As Desktop's `sendSyncMessage` (`messages/send.preload.ts` L365-389), every group
-  transcript lists every member reached so far in `unidentifiedStatus` (the entry keeps them,
+  transcript lists every member reached so far in `unidentifiedStatus` (the entry keeps them, record `V4`;
+  `V3` still reads, as before, with none kept;
   `delivered`, at most 1001, as a group's member list), and is a recipient update once our devices have a transcript of
   it (`isUpdate = synced`; the entry's `synced`): a full transcript owed after a partial send
   lists them all, and a failed recipient update is retried as an update. The 24 h give-up applies as to any entry. A damaged queue record
@@ -2754,7 +2755,7 @@ what Desktop **sends** and when.
   (**DIFFERS**; the sender sees the original as read, not the edit). Not cheap here: it needs a
   per-version read state in the message record, a record bump and its own receipt path.
 - **signal-web (Task 3, built):** receipts are `ActionKind::Receipt` entries of `client/action-queue`
-  (record `V3` now; `V2` and `V1` still read, `V1` never with a receipt), queued in the **read** conversation (Desktop's
+  (record `V4` now; `V3`, `V2` and `V1` still read, `V1` never with a receipt), queued in the **read** conversation (Desktop's
   `Receipts` job of `conversationJobQueue`, `markConversationRead` L263-270), one per sender and chunk
   of 100, at most 128 receipt entries (receipts over it are not queued), committed with the read marks
   and read syncs; the unread -> read transition in the message record is the at-most-once marker. The
