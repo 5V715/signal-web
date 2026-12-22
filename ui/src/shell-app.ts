@@ -613,7 +613,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * Whatever "Allow" brings, no further dialog opens for this switch click.
    */
   function confirmNotify(): void {
-    if (dialog) return;
+    if (dialog) {
+      reportNotify();
+      return;
+    }
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
     const box = doc.createElement("div");
@@ -638,6 +641,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       if (dialog !== overlay) return;
       notNowAt = notifyEnv.now();
       closeDialog();
+      reportNotify();
     };
     cancel.addEventListener("click", notNow);
     allow.addEventListener("click", () => {
@@ -696,6 +700,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer?.post({ t: "notifySetting", on: false });
   }
 
+  /** A switch-on that ends here: the bell waits for an answer, so give it the setting in force. */
+  function reportNotify(): void {
+    renderer?.post({ t: "notifySetting", on: notifyOn ?? false });
+  }
+
   /** Notifications switched on: send it once the permission is granted, else say why not. */
   function enableNotify(): void {
     // A stale "on" the browser no longer allows: fail closed first.
@@ -711,11 +720,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     // Just declined, or asking already: ignored, and the renderer told the setting in force,
-    // so its switch never waits for an answer. A renderer cannot reopen the dialog in a loop.
+    // so its bell never waits for an answer. A renderer cannot reopen the dialog in a loop.
     // A clock set back (negative age) is no cooldown.
     const d = notNowAt === null ? -1 : notifyEnv.now() - notNowAt;
     if (notifyAsking || (d >= 0 && d < NOTIFY_NOT_NOW_COOLDOWN_MS)) {
-      renderer?.post({ t: "notifySetting", on: notifyOn ?? false });
+      reportNotify();
       return;
     }
     const p = notifyEnv.permission();
@@ -745,8 +754,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       askTimer = null;
       notifyAsk++; // its late answer is dropped
       notifyAsking = false;
-      // The switch stops waiting.
-      if (!stopped && screen === "chats") renderer?.post({ t: "notifySetting", on: notifyOn ?? false });
+      // The bell stops waiting.
+      if (!stopped && screen === "chats") reportNotify();
     }, NOTIFY_ASK_TIMEOUT_MS);
     askTimer = timeout;
     const settle = (r: "default" | "granted" | "denied" | null): void => {
@@ -758,6 +767,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       if (r === "granted") toWorker({ t: "setNotify", on: true });
       else if (r === "denied") renderer?.post({ t: "notifyBlocked" });
       else if (dialogNext) confirmNotify();
+      else reportNotify();
     };
     let req: Promise<"default" | "granted" | "denied">;
     try {

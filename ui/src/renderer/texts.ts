@@ -98,28 +98,21 @@ export const DRAFT_TEXT = Object.freeze({
   file: "File",
 });
 
-/** The notifications switch: its two labels and the note shown when the browser blocks them. */
+/** The notes under the notification bell when the browser blocks or cannot show notifications. */
 export const NOTIFY_TEXT = Object.freeze({
-  on: "Turn on notifications",
-  off: "Turn off notifications",
   blocked: "Notifications are blocked in this browser.",
   unsupported: "Notifications can't be shown in this browser.",
 });
 
 /**
- * What notifications show (facts 6.13): Desktop's select under Preferences > Notifications,
- * right under "Enable notifications" (`Preferences.dom.tsx` L1534-1561), its label and three
- * options in Desktop's order (`_locales/en/messages.json`).
+ * The notification bell's four states (facts 6.13): its hover text, aria-label and status line.
+ * DIFFERS from Desktop's "Show" select (owner ruling 2026-12-22).
  */
-export const NOTIFY_CONTENT_TEXT = Object.freeze({
-  /** `icu:Preferences__Notifications__Show__Label` (L8987-8990). */
-  label: "Show",
-  /** `icu:nameAndMessage` (L3084-3087). */
-  message: "Name, content, and actions",
-  /** `icu:nameOnly` (L3092-3095). */
-  name: "Name only",
-  /** `icu:noNameOrMessage` (L3088-3091). */
-  count: "No name or content",
+export const NOTIFY_STATE_TEXT = Object.freeze({
+  off: "Notifications off",
+  count: "Notifications: no name or content. Your device only learns that a message arrived.",
+  name: "Notifications: name only. Your device's system can see and store the sender's name, outside the encrypted vault.",
+  message: "Notifications: name and content. Your device's system can see and store the sender's name and the message text, outside the encrypted vault.",
 });
 
 /** The meta-line marker of an edited message. */

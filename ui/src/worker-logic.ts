@@ -491,6 +491,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // The old session's notification texts are dropped; one hanging never holds up the next.
     notifyQueue = [];
     notifyRunning = false;
+    contentWrite = Promise.resolve(true);
     // The old session's text sends (even one that never answers) hold up nothing now.
     textSends.clear();
     return ++generation;
@@ -527,6 +528,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifyContent: NotifyContent = "count";
   /** Bumped by every setNotifyContent: a read that started before one is stale. */
   let notifyContentWrites = 0;
+  /**
+   * The latest setNotifyContent (false: it could not be stored). Switching on waits for it, so
+   * notifications are never on with the content the bell just replaced.
+   */
+  let contentWrite: Promise<boolean> = Promise.resolve(true);
   /** The emoji settings of the open session, as last reported (none until read). */
   let emojiPrefs: EmojiPrefs = NO_EMOJI_PREFS;
   /** Bumped by every emoji write: a read that started before one is stale. */
@@ -1661,10 +1667,27 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         const gen = generation;
-        notifyWrites++;
+        const nth = ++notifyWrites;
         try {
+          // Off is never held back.
+          if (cmd.on) {
+            const stored = await contentWrite;
+            // A later setNotify (off) wins over this waiting one.
+            if (gen !== generation || nth !== notifyWrites) return;
+            if (!stored) {
+              // Fail closed: on already (the shell may show off) is switched off.
+              if (notifySetting) {
+                notifySetting = false;
+                await c.setNotify(false);
+                if (gen !== generation || nth !== notifyWrites) return;
+              }
+              post({ t: "notifySetting", on: false });
+              return;
+            }
+          }
           await c.setNotify(cmd.on);
-          if (gen !== generation) return;
+          // Superseded: the later setNotify reports.
+          if (gen !== generation || nth !== notifyWrites) return;
           notifySetting = cmd.on;
         } catch (e) {
           if (gen !== generation) return;
@@ -1678,8 +1701,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         const gen = generation;
         notifyContentWrites++;
+        // Called at once; a synchronous throw (a wasm trap) becomes a rejection.
+        const write = new Promise<void>((res, rej) => { c.setNotifyContent(cmd.content).then(res, rej); });
+        contentWrite = write.then(() => true, () => false);
         try {
-          await c.setNotifyContent(cmd.content);
+          await write;
           if (gen !== generation) return;
           notifyContent = cmd.content;
         } catch (e) {

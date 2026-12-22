@@ -207,6 +207,16 @@ test("the notifications and theme toggles share one rule", () => {
   assert.ok(css.includes("\n.theme-toggle:focus-visible, .notify-toggle:focus-visible {"), "one focus rule");
   assert.ok(!css.includes("\n.notify-toggle {"), "no duplicate size rule");
   assert.ok(!css.includes("\n.notify-toggle:focus-visible {"), "no duplicate focus rule");
+  assert.ok(css.includes('.notify-toggle:not([data-state="off"]) { color: var(--accent); }'), "accent when on");
+  assert.ok(!css.includes("notify-content"), "no dropdown styles left");
+  const rule = (sel) => css.slice(css.indexOf("\n" + sel + " {"), css.indexOf("}", css.indexOf("\n" + sel + " {")));
+  // The status line overlays what is under the buttons: nothing moves, clicks go through.
+  assert.match(rule(".side-actions"), /position: relative;/);
+  for (const decl of [/position: absolute;/, /z-index: 1;/, /top: calc\(100% \+ 4px\);/, /left: 0;/, /right: 0;/, /pointer-events: none;/,
+    /background: var\(--surface\);/, /border: 1px solid var\(--border-strong\);/, /color: var\(--text\);/, /animation: notify-fade 2s forwards;/]) {
+    assert.match(rule(".notify-status"), decl);
+  }
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.notify-status \{ animation: none; \}\s*\}/);
 });
 
 // The sender-name colours (renderer.css) as text on the incoming bubble (surface), both themes.

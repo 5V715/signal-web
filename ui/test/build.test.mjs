@@ -103,7 +103,7 @@ test("renderer_srcdoc_runs_and_renders_payloads_as_text", async () => {
     assert.equal(clip.parentElement.children.length, 1, "nothing else in the Attach button");
     assert.deepEqual([...clip.children].map((c) => c.tagName.toLowerCase()), ["path"]);
     assert.equal(clip.children[0].children.length, 0);
-    const bells = all.filter((s) => ["bell", "bell-off"].includes(s.getAttribute("data-icon")));
+    const bells = all.filter((s) => ["bell", "bell-off", "bell-name", "bell-message"].includes(s.getAttribute("data-icon")));
     assert.equal(bells.length, 1, "one bell icon");
     const [bell] = bells;
     assert.equal(bell.parentElement, r.document.querySelector(".side-head .notify-toggle"), "the switch's own child");

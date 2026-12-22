@@ -32,7 +32,7 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
   actionErrorText,
   sendErrorText,
 } from "./texts.js";
@@ -85,8 +85,7 @@ interface RendererState {
   theme: ThemeMode;
   /** The notifications setting as the shell last reported it (off until it does). */
   notify: boolean;
-  /** The browser blocks notifications (shown as a note until they are reported on). */
-  /** The note under the switch: the browser blocks notifications, or cannot show them. */
+  /** The note under the bell: the browser blocks notifications, or cannot show them. */
   notifyNote: "none" | "blocked" | "unsupported";
   /** What notifications show, as the shell last reported it ("count" until it does). */
   notifyContent: NotifyContent;
@@ -144,6 +143,10 @@ const NEAR_BOTTOM_PX = 80;
 const FLASH_MS = 1500;
 /** How long a quote toast's text stays in the (visually hidden) status region before it is emptied (ms). */
 const TOAST_MS = 4000;
+/** How long the line naming the notification state stays after a bell click (ms). */
+const NOTIFY_STATUS_MS = 2000;
+/** The bell's drawing for each notification state. */
+const BELL_ICON = Object.freeze({ off: "bell-off", count: "bell", name: "bell-name", message: "bell-message" });
 
 /** Edits and deletes for everyone: within this long of the sent time (Desktop's DAY; facts 6.4, 6.5). */
 const ACTION_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -446,7 +449,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
-    notifyContent?: HTMLSelectElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    notifyStatus?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
@@ -885,40 +888,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const themeToggle = el("button", "ghost theme-toggle", "", doc);
     themeToggle.setAttribute("type", "button");
     themeToggle.addEventListener("click", () => { send({ t: "setTheme", mode: st.theme === "dark" ? "light" : "dark" }); });
-    // Shows only what the shell last reported (notifySetting / notifyBlocked): never
-    // optimistic and never pending, since "Not now" in the shell's dialog answers nothing.
+    // One button for off and the three contents (facts 6.13). It shows only what the shell
+    // last reported: a click only asks, and further clicks wait for the answers.
     const notifyToggle = el("button", "ghost notify-toggle", "", doc);
     notifyToggle.setAttribute("type", "button");
-    notifyToggle.addEventListener("click", () => {
-      st.notifyNote = "none";
-      refreshNotify();
-      send({ t: "setNotify", on: !st.notify });
-    });
+    notifyToggle.addEventListener("click", () => cycleNotify());
     const notifyNote = el("div", "notify-note", "", doc);
     notifyNote.setAttribute("role", "status");
     notifyNote.hidden = true;
-    // What notifications show (Desktop's "Show" select): the value only goes to the shell,
-    // never optimistic (refreshNotify puts back the stored value until the shell answers).
-    const contentRow = el("div", "notify-content-row", "", doc);
-    const contentLabel = el("label", "", NOTIFY_CONTENT_TEXT.label, doc);
-    contentLabel.setAttribute("for", "notify-content");
-    const notifyContent = el("select", "notify-content", "", doc) as HTMLSelectElement;
-    notifyContent.id = "notify-content";
-    for (const v of ["message", "name", "count"] as const) {
-      const o = el("option", "", NOTIFY_CONTENT_TEXT[v], doc) as HTMLOptionElement;
-      o.value = v;
-      notifyContent.appendChild(o);
-    }
-    notifyContent.addEventListener("change", () => {
-      const v = notifyContent.value;
-      if (!(NOTIFY_CONTENTS as readonly string[]).includes(v)) {
-        refreshNotify();
-        return;
-      }
-      send({ t: "setNotifyContent", content: v as NotifyContent });
-      refreshNotify();
-    });
-    contentRow.append(contentLabel, notifyContent);
+    // Names the state a click led to (touch has no hover); in the DOM before it is filled.
+    const notifyStatus = el("div", "notify-status", "", doc);
+    notifyStatus.setAttribute("role", "status");
     const reset = el("button", "ghost", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
@@ -930,8 +910,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
-    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote, contentRow);
+    // The bell's status line hangs under the buttons as an overlay (renderer.css).
+    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, notifyStatus);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -972,7 +953,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyContent, history, media, mediaEntry };
+    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry };
     refreshTheme();
     refreshNotify();
     refreshPill();
@@ -992,26 +973,69 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     b.replaceChildren(themeIcon(dark ? "sun" : "moon", doc));
   }
 
+  /** Off, or what notifications show, as the shell last reported. */
+  function notifyState(): "off" | NotifyContent {
+    return st.notify ? st.notifyContent : "off";
+  }
+
+  /** A bell click: ask for the next state (off, count, name, message, off). */
+  function cycleNotify(): void {
+    if (notifyKnown.size < 2 || notifyWaits.size > 0) return;
+    const from = notifyState();
+    notifyFrom = from;
+    st.notifyNote = "none";
+    clearNotifyStatus();
+    refreshNotify();
+    if (from === "off") {
+      // Turning on always starts at the most private content, whatever is stored.
+      notifyWaits.add("setting").add("content");
+      // Content first: the worker stores it before it turns notifications on.
+      send({ t: "setNotifyContent", content: "count" });
+      send({ t: "setNotify", on: true });
+    } else if (from === "message") {
+      notifyWaits.add("setting");
+      send({ t: "setNotify", on: false });
+    } else {
+      notifyWaits.add("content");
+      send({ t: "setNotifyContent", content: from === "count" ? "name" : "message" });
+    }
+  }
+
+  /** The shell reported `answer`; once a click has all its answers, name a changed state. */
+  function notifyAnswered(answer: "setting" | "content"): void {
+    notifyWaits.delete(answer);
+    refreshNotify();
+    if (notifyWaits.size > 0 || notifyFrom === null) return;
+    const state = notifyState();
+    const changed = state !== notifyFrom;
+    notifyFrom = null;
+    const n = ui.notifyStatus;
+    // A blocked or unsupported note says it: no overlay over that.
+    if (!changed || !n || st.notifyNote !== "none") return;
+    clearNotifyStatus();
+    n.textContent = NOTIFY_STATE_TEXT[state];
+    notifyStatusTimer = win.setTimeout?.(clearNotifyStatus, NOTIFY_STATUS_MS) ?? null;
+  }
+
+  function clearNotifyStatus(): void {
+    if (notifyStatusTimer !== null) win.clearTimeout?.(notifyStatusTimer);
+    notifyStatusTimer = null;
+    if (ui.notifyStatus) ui.notifyStatus.textContent = "";
+  }
+
   function refreshNotify(): void {
     const b = ui.notifyToggle;
     if (b) {
-      b.setAttribute("aria-label", st.notify ? NOTIFY_TEXT.off : NOTIFY_TEXT.on);
-      b.setAttribute("aria-pressed", st.notify ? "true" : "false");
-      b.replaceChildren(bellIcon(st.notify ? "bell" : "bell-off", doc));
+      const state = notifyState();
+      b.setAttribute("title", NOTIFY_STATE_TEXT[state]);
+      b.setAttribute("aria-label", NOTIFY_STATE_TEXT[state]);
+      b.setAttribute("data-state", state);
+      b.replaceChildren(bellIcon(BELL_ICON[state], doc));
     }
     const n = ui.notifyNote;
     if (n) {
       n.textContent = st.notifyNote === "none" ? "" : NOTIFY_TEXT[st.notifyNote];
       n.hidden = st.notifyNote === "none";
-    }
-    const c = ui.notifyContent;
-    if (c) {
-      // Through the options (works where `value` is read-only, as in tests' DOMs).
-      const opts = Array.from(c.querySelectorAll("option"));
-      for (const o of opts) o.selected = false;
-      for (const o of opts) if (o.value === st.notifyContent) o.selected = true;
-      // As Desktop: only with notifications on.
-      c.disabled = !st.notify;
     }
   }
 
@@ -1109,6 +1133,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let mediaTimer: number | null = null;
   /** A mediaBacklog request was sent and its answer has not arrived (retries wait for it). */
   let backlogInFlight = false;
+  /** The answers the last bell click still waits for; further clicks are ignored meanwhile. */
+  const notifyWaits = new Set<"setting" | "content">();
+  /** The state at that click, to name the new one once it is reported. */
+  let notifyFrom: "off" | NotifyContent | null = null;
+  /**
+   * What the shell has reported this session; clicks wait for both, or that first report
+   * would pass for a click's answer (the protocol has no request ids).
+   */
+  const notifyKnown = new Set<"setting" | "content">();
+  let notifyStatusTimer: number | null = null;
 
   function askBacklog(): void {
     backlogInFlight = true;
@@ -3251,6 +3285,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     closeMediaDialog(false);
     // The shell forgets requests in flight off the chats screen.
     if (screen !== "chats") backlogInFlight = false;
+    if (screen !== "chats") {
+      notifyWaits.clear();
+      notifyFrom = null;
+      notifyKnown.clear();
+    }
+    clearNotifyStatus();
     revokeAll();
     tileEls.clear();
     // Off the chats screen the session (and its uploads) ended: nothing of the queue stays.
@@ -3524,7 +3564,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "notifySetting":
         st.notify = u.on;
         if (u.on) st.notifyNote = "none";
-        refreshNotify();
+        notifyKnown.add("setting");
+        notifyAnswered("setting");
         return;
       case "emojiPrefs": {
         // Parsed already on the port; checked again for direct callers. An open picker keeps
@@ -3539,13 +3580,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Parsed already on the port; checked again for direct callers.
         if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;
         st.notifyContent = u.content;
-        refreshNotify();
+        notifyKnown.add("content");
+        notifyAnswered("content");
         return;
       case "notifyBlocked":
       case "notifyUnsupported":
         st.notify = false;
         st.notifyNote = u.t === "notifyBlocked" ? "blocked" : "unsupported";
-        refreshNotify();
+        clearNotifyStatus(); // the shell's "off" may have come first and named it
+        notifyAnswered("setting");
         return;
       case "openChat":
         // The shell posts it for a known conversation only; opened as a row click does.
