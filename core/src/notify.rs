@@ -69,21 +69,82 @@ const FLAG_VOICE_MESSAGE: u32 = 1;
 /// `AttachmentPointer.Flags.GIF` (L930).
 const FLAG_GIF: u32 = 8;
 
-/// `icu:notificationSenderInGroup` (L3100-3103): `{sender} in {group}`.
+const LRE: char = '\u{202A}';
+const RLE: char = '\u{202B}';
+const PDF: char = '\u{202C}';
+const LRO: char = '\u{202D}';
+const RLO: char = '\u{202E}';
+const LRI: char = '\u{2066}';
+const RLI: char = '\u{2067}';
+const FSI: char = '\u{2068}';
+const PDI: char = '\u{2069}';
+
+/// Desktop's `balanceUnicodeDirControlChars` (`util/unicodeBidi.std.ts`
+/// L136-196): a closing control without its opener is dropped, and every
+/// opener left open is closed at the end (PDFs, then PDIs).
+fn balance_bidi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    let (mut formatting, mut isolates) = (0usize, 0usize);
+    for c in input.chars() {
+        match c {
+            LRE | RLE | LRO | RLO => {
+                formatting += 1;
+                out.push(c);
+            }
+            PDF if formatting > 0 => {
+                formatting -= 1;
+                out.push(c);
+            }
+            LRI | RLI | FSI => {
+                isolates += 1;
+                out.push(c);
+            }
+            PDI if isolates > 0 => {
+                isolates -= 1;
+                out.push(c);
+            }
+            PDF | PDI => {}
+            _ => out.push(c),
+        }
+    }
+    out.extend(std::iter::repeat_n(PDF, formatting));
+    out.extend(std::iter::repeat_n(PDI, isolates));
+    out
+}
+
+/// Desktop's `bidiIsolate` (`util/unicodeBidi.std.ts` L202-224), which its
+/// i18n applies to every string substitution (`util/setupI18nMain.std.ts`
+/// L86-92): FSI, the balanced text, PDI. A name or title with direction
+/// controls cannot reorder the rest of the notification.
+pub fn bidi_isolate(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    out.push(FSI);
+    out.push_str(&balance_bidi(text));
+    out.push(PDI);
+    out
+}
+
+/// `icu:notificationSenderInGroup` (L3100-3103): `{sender} in {group}`,
+/// each isolated.
 pub fn sender_in_group(sender: &str, group: &str) -> String {
-    format!("{sender} in {group}")
+    format!("{} in {}", bidi_isolate(sender), bidi_isolate(group))
 }
 
 /// `icu:notificationReactionMessage` (L3104-3106):
-/// `{sender} reacted {emoji} to: {message}`.
+/// `{sender} reacted {emoji} to: {message}`, each isolated.
 pub fn reaction_message(sender: &str, emoji: &str, message: &str) -> String {
-    format!("{sender} reacted {emoji} to: {message}")
+    format!(
+        "{} reacted {} to: {}",
+        bidi_isolate(sender),
+        bidi_isolate(emoji),
+        bidi_isolate(message)
+    )
 }
 
 /// `icu:message--getNotificationText--text-with-emoji` (L3697-3700):
-/// `{emoji} {text}`.
+/// `{emoji} {text}`, each isolated.
 fn with_emoji(emoji: &str, text: &str) -> String {
-    format!("{emoji} {text}")
+    format!("{} {}", bidi_isolate(emoji), bidi_isolate(text))
 }
 
 /// A notification's title and body. `Debug` redacts both; both are wiped
@@ -124,6 +185,30 @@ fn cut(mut s: String, max: usize) -> String {
         tail.zeroize();
     }
     s
+}
+
+/// `s` within `max` UTF-16 units ([`cut`]); a cut one is balanced again
+/// ([`balance_bidi`]), so a cut never leaves an isolate open, and cut
+/// shorter if the closers would not fit.
+fn fit(s: String, max: usize) -> String {
+    if s.encode_utf16().count() <= max {
+        return s;
+    }
+    let mut limit = max;
+    let mut s = s;
+    loop {
+        let mut short = cut(s.clone(), limit);
+        let balanced = balance_bidi(&short);
+        short.zeroize();
+        let units = balanced.encode_utf16().count();
+        if units <= max || limit == 0 {
+            s.zeroize();
+            return balanced;
+        }
+        let mut b = balanced;
+        b.zeroize();
+        limit = limit.saturating_sub(units - max);
+    }
 }
 
 /// Everything a notification is built from (all of it stored data).
@@ -167,8 +252,8 @@ pub(crate) fn build(n: &Notice<'_>) -> Option<NotificationText> {
         },
     };
     Some(NotificationText {
-        title: cut(title, MAX_TITLE_UNITS),
-        body: cut(body, MAX_BODY_UNITS),
+        title: fit(title, MAX_TITLE_UNITS),
+        body: fit(body, MAX_BODY_UNITS),
     })
 }
 
@@ -430,6 +515,39 @@ mod tests {
         );
         // Astral characters count two units.
         assert_eq!(apply_ranges("😀 secret", &[spoiler(3, 6)]), "😀 ■■■■");
+    }
+
+    #[test]
+    fn bidi_as_desktop() {
+        // `unicodeBidi.std.ts` L136-224, the cases of Desktop's own tests.
+        assert_eq!(bidi_isolate("Hello"), "\u{2068}Hello\u{2069}");
+        assert_eq!(bidi_isolate(""), "\u{2068}\u{2069}");
+        assert_eq!(balance_bidi("a\u{202E}b"), "a\u{202E}b\u{202C}");
+        assert_eq!(balance_bidi("a\u{202C}\u{2069}b"), "ab");
+        assert_eq!(
+            balance_bidi("\u{2067}\u{202B}x"),
+            "\u{2067}\u{202B}x\u{202C}\u{2069}"
+        );
+        assert_eq!(
+            balance_bidi("\u{2066}x\u{2069}\u{2069}"),
+            "\u{2066}x\u{2069}"
+        );
+    }
+
+    #[test]
+    fn a_cut_keeps_the_isolates_balanced() {
+        let long = reaction_message("Bob", "👍", &"x".repeat(MAX_BODY_UNITS));
+        let got = fit(long, MAX_BODY_UNITS);
+        assert!(got.encode_utf16().count() <= MAX_BODY_UNITS);
+        assert_eq!(got, balance_bidi(&got), "balanced");
+        assert!(got.ends_with('\u{2069}'), "the open isolate is closed");
+        // Uncut text is left as it is (Desktop does not balance a body).
+        assert_eq!(fit("a\u{202E}b".into(), 10), "a\u{202E}b");
+        // Many openers: still within the bound.
+        let opens = "\u{2068}".repeat(MAX_TITLE_UNITS + 5);
+        let got = fit(opens, MAX_TITLE_UNITS);
+        assert!(got.encode_utf16().count() <= MAX_TITLE_UNITS);
+        assert_eq!(got, balance_bidi(&got));
     }
 
     #[test]

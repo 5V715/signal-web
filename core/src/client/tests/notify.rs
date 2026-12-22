@@ -16,6 +16,21 @@ use crate::notify::NotificationText;
 
 const K_NOTIFY_CONTENT: &str = "notify-content";
 
+/// Desktop's `bidiIsolate` of one substitution (FSI ... PDI).
+fn i(s: &str) -> String {
+    format!("\u{2068}{s}\u{2069}")
+}
+
+/// `{emoji} {text}`, both isolated.
+fn emo(e: &str, t: &str) -> String {
+    format!("{} {}", i(e), i(t))
+}
+
+/// `{sender} in {group}`, both isolated.
+fn sig(sender: &str, group: &str) -> String {
+    format!("{} in {}", i(sender), i(group))
+}
+
 fn raw_content(pool: &mut LocalPool, client: &C) -> Option<Vec<u8>> {
     let store = client.store().unwrap();
     pool.run_until(store.get_with(NS_SETTINGS, K_NOTIFY_CONTENT, |b| Ok(b.to_vec())))
@@ -140,18 +155,18 @@ fn name_only_shows_sender_and_group() {
     // The group has no title yet: Desktop's "Unknown group".
     assert_eq!(
         shown(&mut pool, &client, &g),
-        Some(("Bob in Unknown group".into(), "New message".into()))
+        Some((sig("Bob", "Unknown group"), "New message".into()))
     );
     retitle(&mut pool, &client, &gid, Some("Book club"));
     assert_eq!(
         shown(&mut pool, &client, &g),
-        Some(("Bob in Book club".into(), "New message".into()))
+        Some((sig("Bob", "Book club"), "New message".into()))
     );
     let g2 = msg(&gid, &carol.service_id_string(), T0 - 700, "y", false);
     put_msg(&mut pool, &client, &g2, ConversationKind::Group);
     assert_eq!(
         shown(&mut pool, &client, &g2).unwrap().0,
-        "Unknown contact in Book club"
+        sig("Unknown contact", "Book club")
     );
     // Never for our own messages, deleted ones or unknown ids.
     let ours = msg(&bob_id, &me, T0 - 600, "mine", true);
@@ -202,24 +217,30 @@ fn name_and_content_shows_text_per_desktop_rules() {
         a.flags = flags;
         a
     };
-    let cases: Vec<(crate::model::AttachmentRef, &str)> = vec![
-        (one("image/jpeg", None, 0), "📷 Photo"),
-        (one("image/png", Some("p.png"), 0), "📷 Photo"),
-        (one("image/gif", None, 0), "🎡 GIF"),
-        (one("video/mp4", None, 8), "🎡 GIF"),
-        (one("video/mp4", None, 0), "🎥 Video"),
-        (one("video/quicktime", None, 0), "📎 File"),
-        (one("audio/aac", None, 0), "🎤 Voice Message"),
-        (one("audio/mpeg", Some("song.mp3"), 1), "🎤 Voice Message"),
-        (one("audio/mpeg", Some("song.mp3"), 0), "🔈 Audio Message"),
-        (one("audio/aiff", Some("a.aiff"), 0), "📎 File"),
-        (one("application/pdf", Some("x.pdf"), 0), "📎 File"),
-        (one("image/svg+xml", Some("x.svg"), 0), "📎 File"),
+    let cases: Vec<(crate::model::AttachmentRef, (&str, &str))> = vec![
+        (one("image/jpeg", None, 0), ("📷", "Photo")),
+        (one("image/png", Some("p.png"), 0), ("📷", "Photo")),
+        (one("image/gif", None, 0), ("🎡", "GIF")),
+        (one("video/mp4", None, 8), ("🎡", "GIF")),
+        (one("video/mp4", None, 0), ("🎥", "Video")),
+        (one("video/quicktime", None, 0), ("📎", "File")),
+        (one("audio/aac", None, 0), ("🎤", "Voice Message")),
+        (
+            one("audio/mpeg", Some("song.mp3"), 1),
+            ("🎤", "Voice Message"),
+        ),
+        (
+            one("audio/mpeg", Some("song.mp3"), 0),
+            ("🔈", "Audio Message"),
+        ),
+        (one("audio/aiff", Some("a.aiff"), 0), ("📎", "File")),
+        (one("application/pdf", Some("x.pdf"), 0), ("📎", "File")),
+        (one("image/svg+xml", Some("x.svg"), 0), ("📎", "File")),
     ];
     for (a, want) in cases {
         let ct = a.content_type.clone();
         let got = body_of(&mut pool, &|m| m.attachments = vec![a.clone()]);
-        assert_eq!(got, want, "{ct}");
+        assert_eq!(got, emo(want.0, want.1), "{ct}");
     }
     let photo = one("image/jpeg", None, 0);
     assert_eq!(
@@ -227,7 +248,7 @@ fn name_and_content_shows_text_per_desktop_rules() {
             m.body = "look at this".into();
             m.attachments = vec![photo.clone()];
         }),
-        "📷 look at this"
+        emo("📷", "look at this")
     );
     // Mentions as @Name (applyRangesToText, replaceMentions).
     let carol_c = carol.clone();
@@ -387,7 +408,7 @@ fn spoiler_and_view_once_never_shown() {
     put_msg(&mut pool, &client, &m, ConversationKind::Direct);
     assert_eq!(
         text(&mut pool, &client, &m, false).unwrap().body,
-        "📷 pin ■■■■"
+        emo("📷", "pin ■■■■")
     );
     // View-once (stored as its marker, with or without the real text): never
     // the text; Desktop's tap-to-view fallback with no known media type.
@@ -399,7 +420,7 @@ fn spoiler_and_view_once_never_shown() {
         v.ranges = vec![];
         put_msg(&mut pool, &client, &v, ConversationKind::Direct);
         let t = text(&mut pool, &client, &v, false).unwrap();
-        assert_eq!(t.body, "📎 Media Message", "{body}");
+        assert_eq!(t.body, emo("📎", "Media Message"), "{body}");
         assert!(!t.body.contains("secret") && !t.title.contains("secret"));
     }
     // Name only: no text at all, spoiler or not.
@@ -521,7 +542,10 @@ fn reaction_notifications_follow_the_setting() {
     let t = text(&mut pool, &client, &ours, true).unwrap();
     assert_eq!(
         (t.title.as_str(), t.body.as_str()),
-        ("Bob", "Bob reacted 👍 to: lunch ■■■■?")
+        (
+            "Bob",
+            format!("{} reacted {} to: {}", i("Bob"), i("👍"), i("lunch ■■■■?")).as_str()
+        )
     );
     // In a group: "{sender} in {group}" as the title, and the same title as
     // the reaction's `{sender}` (Desktop passes `senderTitle`,
@@ -542,7 +566,16 @@ fn reaction_notifications_follow_the_setting() {
     let t = text(&mut pool, &client, &gm, true).unwrap();
     assert_eq!(
         (t.title.as_str(), t.body.as_str()),
-        ("Bob in Team", "Bob in Team reacted 😂 to: 📷 Photo")
+        (
+            sig("Bob", "Team").as_str(),
+            format!(
+                "{} reacted {} to: {}",
+                i(&sig("Bob", "Team")),
+                i("😂"),
+                i(&emo("📷", "Photo"))
+            )
+            .as_str()
+        )
     );
     // A disappearing target: "New message".
     let mut exp = msg(&bob_id, &me, T0 - 900, "soon gone", true);
@@ -565,5 +598,51 @@ fn reaction_notifications_follow_the_setting() {
     // Back to the default: none again.
     set(&mut pool, &client, NotifyContent::NoNameOrMessage);
     assert!(text(&mut pool, &client, &ours, true).is_none());
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn names_are_bidi_isolated_as_desktop() {
+    // Desktop's i18n wraps every string substitution in FSI ... PDI, its
+    // direction controls balanced (`util/setupI18nMain.std.ts` L86-92,
+    // `util/unicodeBidi.std.ts` L136-224): an RLO in a name or a group title
+    // cannot reverse the rest of the notification.
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let eve = random_aci();
+    let eve_id = eve.service_id_string();
+    name(&mut pool, &client, &eve_id, "Eve\u{202E}gnp.exe");
+    let gid = put_group_with(
+        &mut pool,
+        &client,
+        [7; 32],
+        phone.aci,
+        &[eve],
+        &[Some("Eve\u{202E}gnp.exe")],
+    );
+    retitle(
+        &mut pool,
+        &client,
+        &gid,
+        Some("\u{202E}Team\u{2069}\u{2069}"),
+    );
+    let g = msg(&gid, &eve_id, T0 - 100, "hello", false);
+    put_msg(&mut pool, &client, &g, ConversationKind::Group);
+    let t = text(&mut pool, &client, &g, false).unwrap();
+    // The RLO is closed with a PDF inside its isolate; a stray PDI is dropped.
+    assert_eq!(
+        t.title,
+        "\u{2068}Eve\u{202E}gnp.exe\u{202C}\u{2069} in \u{2068}\u{202E}Team\u{202C}\u{2069}"
+    );
+    // A direct chat's title is the name alone (no i18n in Desktop).
+    let me = phone.aci.service_id_string();
+    accepted_direct(&mut pool, &client, &eve_id, &me);
+    let d = msg(&eve_id, &eve_id, T0 - 50, "hi", false);
+    put_msg(&mut pool, &client, &d, ConversationKind::Direct);
+    assert_eq!(
+        text(&mut pool, &client, &d, false).unwrap().title,
+        "Eve\u{202E}gnp.exe"
+    );
     pool.run_until(client.lock());
 }

@@ -3123,6 +3123,15 @@ message". Desktop (Signal-Desktop checkout; `services/notifications.dom.ts`,
   (`snapSpanToEdgesOfReplacement`, L511-567). Quotes are not part of the text. No truncation
   (the OS cuts). Edits never notify (no `maybeNotify` on an edit); a delete for everyone removes
   the message's notification (`util/deleteForEveryone.preload.ts` L114-115, `removeBy`).
+- **Bidi isolation, CONFIRMED.** Desktop's i18n wraps every string substitution in FSI ...
+  PDI with its direction controls balanced (`util/setupI18nMain.std.ts` L86-92 via
+  `util/setupI18n.dom.tsx` L29-38; `util/unicodeBidi.std.ts` L136-224 `bidiIsolate`: a PDF or
+  PDI without its opener is dropped, every opener left open is closed at the end, PDFs then
+  PDIs). So `{sender}`, `{group}`, `{emoji}`, `{message}` and `{text}` are each isolated; a
+  direct chat's title (the name alone) and a plain text body are not (no i18n). signal-web
+  does the same (`notify::bidi_isolate`): an RLO in a name or group title cannot reorder the
+  rest of the notification. A text cut at the bound is balanced again (and cut shorter if the
+  closers would not fit), so a cut never leaves an isolate open.
 - **"Actions", DIFFERS.** Desktop's notifications carry reply and mark-read actions
   (Windows toasts); signal-web's carry none (title, body, the one tag). The label is kept.
 
