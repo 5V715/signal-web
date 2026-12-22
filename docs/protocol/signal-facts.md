@@ -2876,7 +2876,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
 | `icu:newMessage` | 3096-3099 | `New Message` | Task 4: NOT used verbatim: signal-web keeps its existing `New message` (DIFFERS, case; owner sign-off) |
 | (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
-| `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here) |
+| `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here; DIFFERS: the picker is a modal overlay, Desktop's an anchored FunPopover) |
 | `icu:Reactions--more` | 4753-4756 | `More` | Task 5: the reaction picker's More button, and the name of the picker it opens |
 | `icu:FunPanelEmojis__SearchLabel` | 4057-4060 | `Search emoji` | Task 5: the search field's label |
 | `icu:FunPanelEmojis__SearchPlaceholder` | 4061-4064 | `Search emoji` | Task 5: its placeholder |
@@ -2887,7 +2887,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:FunPanelEmojis__SearchResults__EmptyHeading` | 4105-4108 | `No emoji found` | Task 5: no search result, followed by 🙁 (presentation) |
 | `icu:FunPanelEmojis__SkinTonePicker__SelectSkinToneForSelectedEmoji` | 4109-4112 | `Select skin tone for {emojiName}` | Task 5: the per-emoji tone list's (hidden) title; `{emojiName}` is the short name, FSI/PDI-isolated as Desktop's i18n |
 | `icu:FunPanelEmojis__ChangeSkinToneButtonLabel` | 4113-4116 | `Change Skin Tone Preference` | Task 5: the Smileys & People header's button |
-| `icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription` | 4117-4120 | `Long press to select skin tone` | Task 5: `aria-description` of a cell (here only of one with skin tones: DIFFERS, Desktop sets it on every cell) |
+| `icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription` | 4117-4120 | `Long press to select skin tone` | Task 5: `aria-description` of a cell (here only of one with skin tones: DIFFERS, Desktop sets it on every cell, where a long press on an emoji without tones does nothing, L635-639; it would tell a screen reader user of an action that is not there) |
 | `icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel` | 4121-4124 | `Choose your default skintone` | Task 5: the default tone list's title |
 | `icu:FunSkinTones__List` | 4301-4304 | `Skin tone` | Task 5: the tone list (a listbox) |
 | `icu:FunSkinTones__ListItem--None` / `--Light` / `--MediumLight` / `--Medium` / `--MediumDark` / `--Dark` | 4305-4328 | `None`, `Light skin tone`, `Medium-light skin tone`, `Medium skin tone`, `Medium-dark skin tone`, `Dark skin tone` | Task 5: its options |
@@ -3242,7 +3242,8 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   exactly the core's variants) and `ui/src/renderer/emoji-names.ts` from the pinned datasource
   (commit `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, SHA-256 `0f4bf05a…747be3`, checked first),
   ASCII only, deterministic (a UI test runs the generator twice and compares with the checked-in
-  files when `EMOJI_DATASOURCE` points at the file). Static data in the signed bundle; nothing
+  files when `EMOJI_DATASOURCE` points at the file; skipped otherwise, as in CI, which has no
+  Desktop checkout: a release check, `ui/README.md`). Static data in the signed bundle; nothing
   is fetched. The table module is shared by the shell, the worker and the renderer (protocol
   checks); the names are inlined in the renderer only. Size added to the shipped UI files
   (measured on the built `ui/build`, against 17f88ac): +145 KB raw, +40 KB gzip, +31 KB brotli
@@ -3324,13 +3325,19 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   it), the caret after the emoji, no space (`CompositionInput.dom.tsx` L317-341).
 - **signal-web:** `renderer/picker.ts`, opened by the composer's button (`icu:FunButton__Label--EmojiPicker`)
   in a modal overlay (the rest inert, Tab kept inside, Escape or a click on the backdrop close
-  it, focus back in the composer), inserting at the selection the composer had when it opened,
+  it, focus back in the composer; **DIFFERS:** Desktop's FunPopover is a popover anchored at its
+  button (`FunPopover.dom.tsx` L80-101), not a full-window overlay; ours is centred low on the
+  screen like the other renderer dialogs, which are rebuilt with the message list and have no
+  anchor to keep), inserting at the selection the composer had when it opened,
   then after each inserted emoji, through `Mentions.replace` as above. 44 px targets
   (Desktop 40 px), the focus ring `--accent`, colours from the measured palette pairs; the only
-  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. **DIFFERS:** no
-  virtualisation (all ~1,900 cells are built); the bar shows an emoji per entry where Desktop
-  draws icons (hidden from screen readers; the entries are named by Desktop's labels); PageUp /
-  PageDown are not handled; no sticker or GIF tabs (and so the composer's button is the emoji
+  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. PageUp / PageDown move by
+  the rows that fit the scroll area (its height / 44 px, at least one), in the same column, across
+  sections, to the nearest cell with that column (Desktop measures the viewport the same way, with
+  a small margin, L158-210). **DIFFERS:** no virtualisation (all ~1,900 cells are built; sections
+  out of view skip layout and paint with `content-visibility: auto`, still focusable and
+  announced); the bar shows an emoji per entry where Desktop draws icons (hidden from screen
+  readers; the entries are named by Desktop's labels); no sticker or GIF tabs (and so the composer's button is the emoji
   picker's, not the Fun picker's); no "Customize reactions" button (signal-web stores no
   preferred reactions, 6.6); the search field takes at most 64 characters.
 
@@ -3345,7 +3352,10 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   **sets the default** and picks that variant, closing the picker (L652-663). The Smileys &
   People header's "Change Skin Tone Preference" opens "Choose your default skintone" with ✋ in
   each tone (L775-810): it sets the default only. There is no separate per-emoji memory.
-- **signal-web:** the same; a click outside an open tone list or Escape closes it (focus back on
+- **signal-web:** the same, but the long-press hint (`aria-description`) is set only on cells
+  with skin tones (DIFFERS: Desktop sets it on every cell, where a long press on an emoji without
+  tones does nothing, L635-639, so the hint would announce an action that is not there); a click
+  outside an open tone list or Escape closes it (focus back on
   what opened it). Long press is the browser's `contextmenu` (touch browsers raise it on a long
   press; UNVERIFIED on every browser).
 

@@ -964,11 +964,6 @@ export function renderEditBar(onDiscard: () => void, doc: Document = document): 
 }
 
 /**
- * The mention picker (Desktop's completion list, facts 6.3): a listbox of the members' names
- * (text only, no ids: option ids are positions), `active` selected. A press picks (mousedown
- * keeps the composer's focus).
- */
-/**
  * The `:shortcode` completion's list (Desktop's EmojiCompletion, quill/emoji/completion.dom.tsx
  * L361-417): one option per result, its emoji (presentation) and `:label:`; the composer keeps
  * focus and points at the selected option (aria-activedescendant).
@@ -995,6 +990,11 @@ export function renderEmojiCompletion(
   return list;
 }
 
+/**
+ * The mention picker (Desktop's completion list, facts 6.3): a listbox of the members' names
+ * (text only, no ids: option ids are positions), `active` selected. A press picks (mousedown
+ * keeps the composer's focus).
+ */
 export function renderMentionList(
   items: readonly MemberView[], active: number, pick: (i: number) => void, doc: Document = document,
 ): HTMLUListElement {
