@@ -8046,7 +8046,10 @@ fn sent_attachment_can_be_saved() {
         .unwrap();
     assert!(o.bytes[..] == plain[..], "decrypted from our own upload");
     assert_eq!(o.content_type, "image/png");
-    assert_eq!(*e.world.cdn_paths.borrow(), vec![format!("/attachments/{key}")]);
+    assert_eq!(
+        *e.world.cdn_paths.borrow(),
+        vec![format!("/attachments/{key}")]
+    );
 }
 
 #[test]
