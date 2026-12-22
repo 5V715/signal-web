@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Static file serving for the signed bundle. No listing, no traversal.
+//!
+//! Every file response carries a strong `ETag` (SHA-256 of the bytes sent)
+//! with `cache-control: no-cache`; a matching `If-None-Match` gets a 304
+//! without a body. A client that accepts `br` or `gzip` gets the file's
+//! precompressed sibling (`<file>.br` / `<file>.gz`, written at image build
+//! time by tools/precompress, which checks that each decodes to the original)
+//! with `Content-Encoding`; every other client gets the original. Siblings are
+//! never served under their own names. Hashes in the signed manifest are over
+//! the decoded bytes, which is what a browser hands to the service worker.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::SeekFrom;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -9,17 +23,24 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode};
-use tokio::io::AsyncReadExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub const HEADERS_FILE: &str = ".headers.json";
 
 /// Headers the bundle's `.headers.json` may not override.
-const PROTECTED: [&str; 4] = [
+const PROTECTED: [&str; 7] = [
     "content-type",
     "content-length",
     "cache-control",
     "x-content-type-options",
+    "content-encoding",
+    "etag",
+    "vary",
 ];
+
+/// Precompressed sibling suffixes, in order of preference, with their coding.
+const SIBLINGS: [(&str, &str); 2] = [("br", "br"), ("gz", "gzip")];
 
 pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 pub type Resp = Response<Body>;
@@ -120,6 +141,15 @@ fn relative_path(req_path: &str) -> Resolved {
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Resolved::Bad;
     }
+    // A precompressed sibling is only ever a representation of its original
+    // (the bundle itself holds no .br/.gz file: scripts/bundle.sh refuses one).
+    if rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SIBLINGS.iter().any(|(s, _)| e.eq_ignore_ascii_case(s)))
+    {
+        return Resolved::NotFound;
+    }
     Resolved::File(rel)
 }
 
@@ -165,7 +195,151 @@ async fn bundle_headers(root: &Path) -> Vec<(HeaderName, HeaderValue)> {
         .collect()
 }
 
-pub async fn serve(root: &Path, method: &Method, req_path: &str) -> Resp {
+/// The codings the client accepts (`Accept-Encoding`, all header lines), in
+/// the order to try: highest q first, `br` before `gzip` on a tie. Only `br`,
+/// `gzip` and `x-gzip` are recognised; `*`, an absent header and anything
+/// unparsable select nothing (the original is always acceptable to us).
+fn accepted_codings(headers: &hyper::HeaderMap) -> Vec<&'static str> {
+    let mut q = [0u16; SIBLINGS.len()];
+    for v in headers.get_all(hyper::header::ACCEPT_ENCODING) {
+        let Ok(v) = v.to_str() else { continue };
+        for item in v.split(',') {
+            let mut parts = item.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let idx = if name.eq_ignore_ascii_case("br") {
+                0
+            } else if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
+                1
+            } else {
+                continue;
+            };
+            let mut weight = Some(1000);
+            for p in parts {
+                let p = p.trim();
+                if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                    weight = parse_qvalue(val.trim());
+                }
+            }
+            if let Some(w) = weight {
+                q[idx] = q[idx].max(w);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..SIBLINGS.len()).filter(|&i| q[i] > 0).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(q[i])); // stable: br first on a tie
+    order.into_iter().map(|i| SIBLINGS[i].0).collect()
+}
+
+/// RFC 9110 qvalue in thousandths: `0`, `1`, `0.d{0,3}` or `1.0{0,3}`.
+fn parse_qvalue(s: &str) -> Option<u16> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let f: u16 = format!("{frac:0<3}").parse().ok()?;
+    match int {
+        "0" => Some(f),
+        "1" if f == 0 => Some(1000),
+        _ => None,
+    }
+}
+
+/// Does `If-None-Match` match `etag` (weak comparison, RFC 9110 13.1.2)?
+fn none_match(headers: &hyper::HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(hyper::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|t| {
+            t == "*"
+                || t.strip_prefix("W/")
+                    .or_else(|| t.strip_prefix("w/"))
+                    .unwrap_or(t)
+                    == etag
+        })
+}
+
+/// ETag cache, keyed by canonical path and the open file's length and mtime,
+/// so a file's bytes are hashed once (the image's bundle never changes).
+type TagKey = (PathBuf, u64, Option<SystemTime>);
+static TAGS: OnceLock<Mutex<HashMap<TagKey, String>>> = OnceLock::new();
+const MAX_TAGS: usize = 4096;
+
+/// The strong ETag of an open file: a quoted SHA-256 hex of its bytes.
+/// Leaves the file positioned at its start.
+async fn etag(
+    path: &Path,
+    file: &mut tokio::fs::File,
+    meta: &std::fs::Metadata,
+) -> std::io::Result<String> {
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let tags = TAGS.get_or_init(Default::default);
+    if let Some(t) = tags.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(t.clone());
+    }
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::Start(0)).await?;
+    let tag: String = std::iter::once('"')
+        .chain(h.finalize().iter().flat_map(|b| {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            [
+                HEX[(b >> 4) as usize] as char,
+                HEX[(b & 15) as usize] as char,
+            ]
+        }))
+        .chain(std::iter::once('"'))
+        .collect();
+    let mut map = tags.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_TAGS {
+        map.clear();
+    }
+    map.insert(key, tag.clone());
+    Ok(tag)
+}
+
+/// Open a regular file; `None` for anything else.
+async fn open_file(path: &Path) -> Option<(tokio::fs::File, std::fs::Metadata)> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    match file.metadata().await {
+        Ok(m) if m.is_file() => Some((file, m)),
+        _ => None,
+    }
+}
+
+/// The precompressed sibling `<canon>.<suffix>`, if it is a regular file
+/// right beside the original: not a symlink, not a directory.
+async fn open_sibling(
+    canon: &Path,
+    suffix: &str,
+) -> Option<(PathBuf, tokio::fs::File, std::fs::Metadata)> {
+    let mut name = OsString::from(canon.as_os_str());
+    name.push(".");
+    name.push(suffix);
+    let path = PathBuf::from(name);
+    let lmeta = tokio::fs::symlink_metadata(&path).await.ok()?;
+    if !lmeta.file_type().is_file() {
+        return None;
+    }
+    let (file, meta) = open_file(&path).await?;
+    Some((path, file, meta))
+}
+
+pub async fn serve(
+    root: &Path,
+    method: &Method,
+    req_path: &str,
+    headers: &hyper::HeaderMap,
+) -> Resp {
     let head = method == Method::HEAD;
     if method != Method::GET && !head {
         let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -188,25 +362,49 @@ pub async fn serve(root: &Path, method: &Method, req_path: &str) -> Resp {
     if !canon.starts_with(&canon_root) {
         return not_found();
     }
-    let Ok(file) = tokio::fs::File::open(&canon).await else {
+    let Some((file, meta)) = open_file(&canon).await else {
         return not_found();
     };
-    let len = match file.metadata().await {
-        Ok(m) if m.is_file() => m.len(),
-        _ => return not_found(),
+    // The representation: the first accepted sibling that exists, else the original.
+    let mut chosen = (canon.clone(), file, meta, None);
+    for suffix in accepted_codings(headers) {
+        if let Some((p, f, m)) = open_sibling(&canon, suffix).await {
+            let coding = SIBLINGS.iter().find(|(s, _)| *s == suffix).map(|(_, c)| *c);
+            chosen = (p, f, m, coding);
+            break;
+        }
+    }
+    let (path, mut file, meta, coding) = chosen;
+    let Ok(tag) = etag(&path, &mut file, &meta).await else {
+        return not_found();
     };
-    let mut r = Response::new(if head {
-        full(Bytes::new())
+    let tag_value = HeaderValue::from_str(&tag).expect("hex etag is a valid header value");
+    let len = meta.len();
+    let mut r = if none_match(headers, &tag) {
+        let mut r = Response::new(full(Bytes::new()));
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
     } else {
-        file_body(file, len)
-    });
-    let h = r.headers_mut();
-    h.insert(
-        "content-type",
-        HeaderValue::from_static(content_type(&canon)),
-    );
-    h.insert("content-length", HeaderValue::from(len));
+        let mut r = Response::new(if head {
+            full(Bytes::new())
+        } else {
+            file_body(file, len)
+        });
+        let h = r.headers_mut();
+        h.insert(
+            "content-type",
+            HeaderValue::from_static(content_type(&canon)),
+        );
+        h.insert("content-length", HeaderValue::from(len));
+        if let Some(c) = coding {
+            h.insert("content-encoding", HeaderValue::from_static(c));
+        }
+        r
+    };
     apply_base_headers(&mut r);
+    let h = r.headers_mut();
+    h.insert("etag", tag_value);
+    h.insert("vary", HeaderValue::from_static("accept-encoding"));
     for (k, v) in bundle_headers(&canon_root).await {
         r.headers_mut().insert(k, v);
     }

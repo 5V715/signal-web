@@ -198,7 +198,7 @@ async fn route(
         (_, p) if p.starts_with("/mailbox/") => {
             text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
-        (m, p) => static_files::serve(&state.cfg.static_dir, m, p).await,
+        (m, p) => static_files::serve(&state.cfg.static_dir, m, p, req.headers()).await,
     })
 }
 
