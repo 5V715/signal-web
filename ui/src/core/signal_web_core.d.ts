@@ -102,7 +102,9 @@ export class Client {
    * `mentions`: null/absent, or JSON `[{"start","length","member"}]` (UTF-16 offset of a
    * U+FFFC placeholder, `length` 1, `member` a handle from groupMembers). A bad target
    * rejects with "bad reply target", a malformed, forged or stale mention with "bad mention";
-   * nothing is stored or sent then.
+   * nothing is stored or sent then. A send that stored a `Failed` record (and emitted it)
+   * rejects with an Error that also has `recordId` (string): that record's message id, the
+   * same opaque id its message view carries; the message text stays the fixed one.
    */
   sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null): Promise<string>;
   /**

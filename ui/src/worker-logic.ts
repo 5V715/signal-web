@@ -27,6 +27,7 @@ export interface CoreClient {
    * with "protocol error: bad mention"; nothing is stored or sent then.
    */
   sendText(convId: string, text: string, replyTo: string | null, mentions: string | null): Promise<string>;
+  // A rejection that stored a Failed record has `recordId` on its Error (see recordIdOf).
   /**
    * React to `msgId` with `emoji`, or with `remove` take our reaction `emoji` back; JSON
    * `{"status":"sent"|"queued"}`. Rejects with exactly one of ACTION_ERRORS.
@@ -288,6 +289,17 @@ function wipeOwnCopy(u: unknown): void {
 }
 
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
+/**
+ * The id of the Failed record a rejected core sendText names (its Error's own data property
+ * `recordId`: a message id of 1..LIMITS.id code units), else null. No getter is run.
+ */
+export function recordIdOf(e: unknown): string | null {
+  if (!(e instanceof Error)) return null;
+  const d = Object.getOwnPropertyDescriptor(e, "recordId");
+  const v: unknown = d && "value" in d ? d.value : undefined;
+  return typeof v === "string" && v.length >= 1 && v.length <= LIMITS.id ? v : null;
+}
+
 export function toMessage(x: unknown): Message | null {
   if (typeof x === "object" && x !== null && typeof (x as { body?: unknown }).body === "string") {
     const body = (x as { body: string }).body;
@@ -986,9 +998,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         failed(code, "");
         return;
       }
-      // A recorded failure: the core emitted the Failed record (our text, no attachments)
-      // while it ran; it replaces the bubble with the answer.
-      const record = hold?.held.find((x) => x.status === "failed" && x.attachments.length === 0 && x.body === cmd.text);
+      // A recorded failure: the core emitted the Failed record while it ran and names it
+      // (recordId); it replaces the bubble with the answer. Matched by that id only.
+      const id = recordIdOf(e);
+      const record = id === null ? undefined : hold?.held.find((x) => x.id === id && x.outgoing && x.status === "failed");
       release((x) => x === record);
       const message = sendFailureText(e);
       if (record && token !== undefined) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });

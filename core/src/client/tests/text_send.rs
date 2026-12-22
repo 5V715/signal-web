@@ -101,3 +101,48 @@ fn a_retry_of_a_failed_direct_text_sends_the_same_message_again() {
     assert!(again.is_err());
     c.pool.run_until(c.client.lock());
 }
+
+/// Two identical texts sent quickly, both failing: each error names its own stored record
+/// (the same opaque id its message view carries), never the other's.
+#[test]
+fn each_failed_text_names_its_own_record() {
+    let mut c = connected();
+    c.e.world.unregistered.borrow_mut().insert(c.bob.clone());
+    let before = c.events.borrow().len();
+    let a = c
+        .pool
+        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .unwrap_err();
+    let mid = c.events.borrow().len();
+    let b = c
+        .pool
+        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .unwrap_err();
+    let ida = a.record_id.clone().expect("first record");
+    let idb = b.record_id.clone().expect("second record");
+    assert_ne!(ida, idb);
+    assert_eq!(
+        failed_events(&c.events, before)[0]["message"]["id"],
+        ida.as_str()
+    );
+    assert_eq!(
+        failed_events(&c.events, mid)[0]["message"]["id"],
+        idb.as_str()
+    );
+    // The fixed error text is unchanged and carries no id.
+    assert!(!a.error.to_string().contains(&ida), "{}", a.error);
+    // A refusal stores nothing and names nothing.
+    let r = c
+        .pool
+        .run_until(c.client.send_text_with_record(&c.bob, "", None, &[]))
+        .unwrap_err();
+    assert!(r.record_id.is_none());
+    // A failed commit emits nothing, so it names nothing either.
+    c.e.backend.fail_flush.set(true);
+    let f = c
+        .pool
+        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .unwrap_err();
+    c.e.backend.fail_flush.set(false);
+    assert!(f.record_id.is_none());
+}

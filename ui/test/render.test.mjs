@@ -5659,3 +5659,16 @@ test("a_retry_after_a_network_failure_shows_one_message", () => {
   assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
   assert.equal(r.document.body.textContent.includes("Not sent"), false);
 });
+
+test("two_identical_failed_texts_each_become_their_own_record", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "same");
+  const b = sendNow(r, "same");
+  const rec = (x, id, ts) => stored(x, id, { status: "failed", ts, canReact: undefined, canEdit: undefined, canDelete: undefined });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: b.token, code: "failed", message: "network error", record: rec(b, "me.2", Date.now() + 1) });
+  assert.equal(pendingEls(r.document).length, 1, "only b's bubble went");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", record: rec(a, "me.1", Date.now()) });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["same", "same"], "two messages, none lost or doubled");
+  assert.equal([...r.document.querySelectorAll(".msg .send-status")].length, 2);
+});

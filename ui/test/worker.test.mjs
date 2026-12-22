@@ -2398,7 +2398,7 @@ test("a_recorded_failure_answers_with_its_stored_record", async () => {
   const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "offline" });
   core.client.sendText = async () => {
     core.emit({ type: "messageAdded", message: rec });
-    throw new Error("network error: relay gone");
+    throw Object.assign(new Error("network error: relay gone"), { recordId: "me.6" });
   };
   const n = out.length;
   await h({ t: "sendText", convId: "aci:1", text: "offline", token: TKN });
@@ -2418,4 +2418,53 @@ test("held_core_events_are_dropped_by_a_lock", async () => {
   await a;
   for (let i = 0; i < 4; i++) await tick();
   assert.equal(out.slice(n).some((e) => e.t === "messages" || e.t === "textSendDone"), false);
+});
+
+test("two_identical_texts_that_both_fail_each_get_their_own_record_by_id", async () => {
+  const { core, out, h } = await boot();
+  const rec = (id) => msg({ id, outgoing: true, status: "failed", body: "same" });
+  let n = 0;
+  core.client.sendText = async () => {
+    n += 1;
+    const id = "me." + (10 + n);
+    // A same-looking record that is not this send's comes first (e.g. one being retried).
+    core.emit({ type: "messageAdded", message: rec("me.0" + n) });
+    core.emit({ type: "messageAdded", message: rec(id) });
+    throw Object.assign(new Error("network error: x"), { recordId: id });
+  };
+  const t1 = TKN, t2 = TKN.replace("0", "1");
+  const start = out.length;
+  await Promise.all([
+    h({ t: "sendText", convId: "aci:1", text: "same", token: t1 }),
+    h({ t: "sendText", convId: "aci:1", text: "same", token: t2 }),
+  ]);
+  const answers = out.slice(start).filter((e) => e.t === "textSendFailed");
+  assert.deepEqual(answers.map((e) => [e.token, e.record?.id]), [[t1, "me.11"], [t2, "me.12"]]);
+  // The others are shown as the core's events; nothing twice.
+  const shown = out.slice(start).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id));
+  assert.deepEqual(shown, ["me.01", "me.02"]);
+});
+
+test("a_record_id_is_parsed_strictly", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  for (const bad of [1, "", "x".repeat(LIMITS.id + 1), null, { id: "me.6" }]) {
+    core.client.sendText = async () => {
+      core.emit({ type: "messageAdded", message: rec });
+      throw Object.assign(new Error("network error: x"), { recordId: bad });
+    };
+    const n = out.length;
+    await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+    const a = out.slice(n).find((e) => e.t === "textSendFailed");
+    assert.equal(a.record, undefined, JSON.stringify(bad));
+  }
+  // A getter is never run.
+  let ran = false;
+  core.client.sendText = async () => {
+    const e = new Error("network error: x");
+    Object.defineProperty(e, "recordId", { get: () => { ran = true; return "me.6"; } });
+    throw e;
+  };
+  await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+  assert.equal(ran, false);
 });

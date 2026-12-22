@@ -3046,7 +3046,10 @@ signal-web, as built:
   message are never shown together; other held events go out just before the answer.
 - A text that fails after the network attempt (fix round): the core commits its `Failed`
   record and emits it before the error (as an attachment send does; a failed commit is noted
-  on the error and emits nothing). The answer `textSendFailed` carries it (`record`) and it
+  on the error and emits nothing). Its rejection names the record (`recordId` on the Error,
+  the same opaque id its message view carries; the text stays fixed) and the worker takes
+  exactly that held event, so two identical texts never swap records. The answer
+  `textSendFailed` carries it (`record`) and it
   replaces the bubble: "Not sent" with Retry (the same message sent again in place,
   `retryGroupSend` on a direct chat: same id and timestamp) and Remove. One message either way.
 

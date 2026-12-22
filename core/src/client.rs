@@ -882,6 +882,40 @@ pub fn remove_failed_error_text(e: &CoreError) -> &'static str {
 /// be saved (see [`Client::send_attachment`]).
 const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
 
+/// A text send's error ([`Client::send_text_with_record`]): `error` as
+/// [`Client::send_text`] reports it, and `record_id` the opaque message id
+/// of the `Failed` record the send stored and emitted (the same id its
+/// message view carries), if it did.
+#[derive(Debug)]
+pub struct TextSendError {
+    pub error: CoreError,
+    pub record_id: Option<String>,
+}
+
+impl From<CoreError> for TextSendError {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            record_id: None,
+        }
+    }
+}
+
+/// The id of the `Failed` message a failed send recorded (its event), if any.
+fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
+    if !f.recorded {
+        return None;
+    }
+    f.events.iter().find_map(|e| match e {
+        Event::MessageAdded { message } | Event::MessageUpdated { message }
+            if message.outgoing && message.status == MessageStatus::Failed =>
+        {
+            Some(message.id.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
 const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
@@ -3256,6 +3290,21 @@ where
         reply_to: Option<&str>,
         mentions: &[MentionIn],
     ) -> Result<String, CoreError> {
+        self.send_text_with_record(conv_id, text, reply_to, mentions)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// [`Self::send_text`] whose error also names the `Failed` record it
+    /// stored and emitted ([`TextSendError::record_id`]); the result's
+    /// `message.id` names the stored message on success.
+    pub async fn send_text_with_record(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<String, TextSendError> {
         let session = self.session()?;
         // The reply's quote and the mentions are resolved in the vault
         // first: a bad target or handle sends and stores nothing.
@@ -3275,7 +3324,13 @@ where
         .await
         {
             Ok(out) => out,
-            Err(f) => return Err(self.failed_send(&session, f).await),
+            Err(f) => {
+                let record_id = failed_record_id(&f);
+                let (error, emitted) = self.failed_send_emitted(&session, f).await;
+                // Named only when its event went out (a failed commit emits none).
+                let record_id = record_id.filter(|_| emitted);
+                return Err(TextSendError { error, record_id });
+            }
         };
         let not_delivered = conv_id
             .starts_with("g:")
@@ -3393,18 +3448,28 @@ where
     /// noted on the error (never dropped) and emits nothing. Called with
     /// no send lock held (as every send's commit).
     async fn failed_send(&self, session: &Session<B>, f: crate::send::SendFailure) -> CoreError {
+        self.failed_send_emitted(session, f).await.0
+    }
+
+    /// [`Self::failed_send`], and whether its events were emitted.
+    async fn failed_send_emitted(
+        &self,
+        session: &Session<B>,
+        f: crate::send::SendFailure,
+    ) -> (CoreError, bool) {
         match session.receiver.commit().await {
             Ok(()) => {
                 let sink = self.inner.sink.borrow().clone();
+                let emitted = sink.is_some();
                 if let Some(sink) = sink {
                     for e in &f.events {
                         emit(&sink, e);
                     }
                 }
-                f.error
+                (f.error, emitted)
             }
-            Err(_) if f.recorded => crate::send::with_note(f.error, NOTE_NOT_SAVED),
-            Err(_) => f.error,
+            Err(_) if f.recorded => (crate::send::with_note(f.error, NOTE_NOT_SAVED), false),
+            Err(_) => (f.error, false),
         }
     }
 

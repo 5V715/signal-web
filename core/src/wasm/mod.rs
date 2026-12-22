@@ -298,6 +298,8 @@ impl JsClient {
     /// placeholder, `length` 1, `member` a handle from `groupMembers`).
     /// A bad target rejects with `bad reply target`, a malformed, forged or
     /// stale mention with `bad mention`; nothing is stored or sent then.
+    /// A send that stored a `Failed` record (and emitted it) rejects with
+    /// an `Error` that also has `recordId`: that record's message id.
     #[wasm_bindgen(js_name = sendText)]
     pub fn send_text(
         &self,
@@ -313,9 +315,21 @@ impl JsClient {
                 Some(j) => parse_mentions(j).map_err(js_err)?,
             };
             let json = core
-                .send_text(&conv_id, &text, reply_to.as_deref(), &mentions)
+                .send_text_with_record(&conv_id, &text, reply_to.as_deref(), &mentions)
                 .await
-                .map_err(send_err)?;
+                .map_err(|e| {
+                    // The fixed text as before; the stored record's id (the same
+                    // opaque id its message view carries) in its own field.
+                    let err = send_err(e.error);
+                    if let Some(id) = e.record_id {
+                        let _ = Reflect::set(
+                            &err,
+                            &JsValue::from_str("recordId"),
+                            &JsValue::from_str(&id),
+                        );
+                    }
+                    err
+                })?;
             Ok(JsValue::from_str(&json))
         })
     }
