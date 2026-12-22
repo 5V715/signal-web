@@ -2590,7 +2590,7 @@ test("message_actions_are_forwarded_only_for_shown_messages_of_the_open_chat", a
     assert.deepEqual(r.got.slice(n), [failedAnswer(a, "bad target")], JSON.stringify(a));
   }
   // Malformed: dropped by the parser.
-  r.act({ ...acts[0], emoji: "\u{1F525}" });
+  r.act({ ...acts[0], emoji: "\u2764" }); // not in the table (no U+FE0F)
   r.act({ ...acts[2], extra: 1 });
   assert.deepEqual(w.sent, []);
   // A removed message is no target any more: answered "bad target".

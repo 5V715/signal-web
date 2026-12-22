@@ -1544,9 +1544,9 @@ test("action_commands_are_strict_on_both_hops", async () => {
   for (const parse of [parseRendererAction, parseShellCommand]) {
     for (const a of ok) assert.deepEqual(parse(a), a, JSON.stringify(a));
     for (const bad of [
-      // A new reaction is one of the six only; "❤" without U+FE0F is not Desktop's heart.
-      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}", remove: false },
+      // A new reaction is an emoji of the table (facts 6.14); "❤" without U+FE0F is not Desktop's heart.
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u2764", remove: false },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}\u{1F525}", remove: false },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "", remove: true },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "a b", remove: true },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u202E", remove: true },
@@ -1904,4 +1904,65 @@ test("reaction_notifications_follow_the_setting", () => {
     { type: "reactionNotify", convId: "g:1", messageId: "m", reactor: "aci" },
     { type: "reactionNotify", messageId: "m" },
   ]) assert.equal(parseCoreReactionNotify(bad), null, JSON.stringify(bad));
+});
+
+test("protocol_rejects_non_table_emoji", async () => {
+  const { allTableEmoji } = await import("../build/emoji-set.js");
+  const all = allTableEmoji();
+  const react = (emoji, remove = false) => ({ t: "react", convId: "g:1", msgId: "a.1", emoji, remove });
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    // Any emoji of the core's table: parents, one-tone and two-tone variants (Desktop's "More").
+    for (const e of ["\u{1F525}", "\u{1F44D}\u{1F3FD}", "\u{1FAF1}\u{1F3FB}\u200D\u{1FAF2}\u{1F3FF}", "\u{1F1E9}\u{1F1EA}", all[0], all[all.length - 1]]) {
+      assert.deepEqual(parse(react(e)), react(e), JSON.stringify(e));
+    }
+    for (const e of all) assert.ok(parse(react(e)), JSON.stringify(e));
+    // Anything else is refused for a new reaction: text, a heart without its selector, two
+    // emoji, a stray tone, an emoji with a space, a bidi control.
+    for (const e of ["\u2764", "lol", "a", "\u{1F44D}\u{1F44D}", "\u{1F3FD}", "\u{1F44D} ", "\u202E", "\u{1F44D}\u200D", "constructor", "__proto__"]) {
+      assert.equal(parse(react(e)), null, JSON.stringify(e));
+    }
+    // A removal still names ours, whatever it is (the core checks it is ours).
+    assert.deepEqual(parse(react("\u2764", true)), react("\u2764", true));
+  }
+});
+
+test("emoji_prefs_messages_are_strict", async () => {
+  const { LIMITS } = await import("../build/protocol.js");
+  assert.equal(LIMITS.emojiRecents, 32);
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" }), { t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+    for (const tone of [0, 1, 2, 3, 4, 5]) assert.deepEqual(parse({ t: "setSkinTone", tone }), { t: "setSkinTone", tone });
+    for (const bad of [
+      { t: "useEmoji", emoji: "\u2764" }, { t: "useEmoji", emoji: "lol" }, { t: "useEmoji" }, { t: "useEmoji", emoji: "\u{1F44D}", x: 1 },
+      { t: "useEmoji", emoji: ["\u{1F44D}"] },
+      { t: "setSkinTone", tone: 6 }, { t: "setSkinTone", tone: -1 }, { t: "setSkinTone", tone: 1.5 }, { t: "setSkinTone", tone: "1" },
+      { t: "setSkinTone", tone: null }, { t: "setSkinTone" }, { t: "setSkinTone", tone: 1, x: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  const many = ["\u{1F600}", "\u{1F603}", "\u{1F604}", "\u{1F601}", "\u{1F606}", "\u{1F605}", "\u{1F923}", "\u{1F602}",
+    "\u{1F642}", "\u{1F643}", "\u{1FAE0}", "\u{1F609}", "\u{1F60A}", "\u{1F607}", "\u{1F970}", "\u{1F60D}", "\u{1F929}",
+    "\u{1F618}", "\u{1F617}", "\u263A\uFE0F", "\u{1F61A}", "\u{1F619}", "\u{1F972}", "\u{1F60B}", "\u{1F61B}", "\u{1F61C}",
+    "\u{1F92A}", "\u{1F61D}", "\u{1F911}", "\u{1F917}", "\u{1F92D}", "\u{1FAE2}", "\u{1FAE3}"];
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const ok = [
+      { t: "emojiPrefs", skinTone: null, recents: [] },
+      { t: "emojiPrefs", skinTone: 0, recents: ["\u{1F44D}", "\u2764\uFE0F"] },
+      { t: "emojiPrefs", skinTone: 5, recents: many.slice(0, 32) },
+    ];
+    for (const e of ok) assert.deepEqual(parse(e), e, JSON.stringify(e));
+    for (const bad of [
+      { t: "emojiPrefs", skinTone: null, recents: many },
+      { t: "emojiPrefs", skinTone: 6, recents: [] },
+      { t: "emojiPrefs", skinTone: "1F3FB", recents: [] },
+      { t: "emojiPrefs", recents: [] },
+      { t: "emojiPrefs", skinTone: null },
+      { t: "emojiPrefs", skinTone: null, recents: "\u{1F44D}" },
+      // Parents of the table only, each once: a variant, text or a repeat is refused.
+      { t: "emojiPrefs", skinTone: null, recents: ["\u{1F44D}\u{1F3FD}"] },
+      { t: "emojiPrefs", skinTone: null, recents: ["\u2764"] },
+      { t: "emojiPrefs", skinTone: null, recents: ["\u{1F44D}", "\u{1F44D}"] },
+      { t: "emojiPrefs", skinTone: null, recents: [5] },
+      { t: "emojiPrefs", skinTone: null, recents: [], x: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
 });

@@ -8,7 +8,9 @@
 // function first. Parsers return a fresh object holding only known fields
 // (or null): nothing else of the input survives, inherited properties are
 // ignored. This file is inlined into the renderer, so it must stay
-// dependency-free.
+// dependency-free, but for the generated emoji table (emoji-set.ts, static data).
+
+import { SKIN_TONES, isTableEmoji, parentOf, type SkinTone } from "./emoji-set.js";
 
 export type Screen = "pair" | "link" | "chats" | "otherTab" | "integrityAlert";
 export type CoreState = "pair" | "link" | "chats";
@@ -191,9 +193,21 @@ export interface MemberView {
 
 /**
  * The reaction picker's emoji: Desktop's six defaults in order (facts 6.6; core
- * `client::DEFAULT_REACTIONS`). A new reaction is one of these; a removal names ours.
+ * `client::DEFAULT_REACTIONS`). Its "More" opens the emoji picker: a new reaction is any
+ * emoji of the core's table (facts 6.14, `isTableEmoji`); a removal names ours.
  */
 export const DEFAULT_REACTIONS = ["\u2764\uFE0F", "\u{1F44D}", "\u{1F44E}", "\u{1F602}", "\u{1F62E}", "\u{1F622}"] as const;
+
+/**
+ * The stored emoji settings (facts 6.14; core `settings/emoji`): Desktop's
+ * `emojiSkinToneDefault` (null until one is chosen: an emoji with skin tones then asks for one)
+ * and its recent emoji (parents, most recent first, at most LIMITS.emojiRecents, each once).
+ */
+export interface EmojiPrefs {
+  t: "emojiPrefs";
+  skinTone: SkinTone | null;
+  recents: string[];
+}
 
 /** An action on a shown message: a reaction, an edit, a delete for everyone, a retry of a failed one. */
 export type ActionKind = "react" | "edit" | "delete" | "retry";
@@ -301,7 +315,7 @@ export interface SendText {
 /**
  * The actions on a shown message of the open chat `convId` (renderer -> shell -> worker; the
  * same rules at both hops), each answered with "actionDone" or "actionFailed":
- * - react: `emoji` one of DEFAULT_REACTIONS, or with `remove` our current emoji (any emoji);
+ * - react: `emoji` an emoji of the core's table (facts 6.14), or with `remove` our current emoji (any emoji);
  * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions;
  * - delete: our message for everyone;
  * - retry: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete.
@@ -364,6 +378,13 @@ export type RendererAction =
    * "notifyContent" once stored.
    */
   | { t: "setNotifyContent"; content: NotifyContent }
+  /**
+   * An emoji was picked or completed (facts 6.14; Desktop's `onUseEmoji`): its parent goes
+   * first in the recents. Any emoji of the table; the shell answers with "emojiPrefs".
+   */
+  | { t: "useEmoji"; emoji: string }
+  /** Store the default skin tone (Desktop's `emojiSkinToneDefault`); answered with "emojiPrefs". */
+  | { t: "setSkinTone"; tone: SkinTone }
   /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
   | { t: "mediaBacklog" }
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
@@ -620,6 +641,8 @@ export type ViewUpdate =
   | { t: "notifySetting"; on: boolean }
   /** Shell-issued: what notifications show, as stored in this session (chats screen). */
   | { t: "notifyContent"; content: NotifyContent }
+  /** Shell-issued: the stored emoji recents and default skin tone of this session (chats screen). */
+  | EmojiPrefs
   /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
   | { t: "notifyBlocked" }
   /** Shell-issued: this browser could not show a notification (e.g. Android); the setting stays off. */
@@ -745,6 +768,8 @@ export type WorkerEvent =
   | { t: "notifySetting"; on: boolean }
   /** What notifications show in the open vault session (after unlock and after each change); "count" by default. */
   | { t: "notifyContent"; content: NotifyContent }
+  /** The emoji recents and default skin tone of the open vault session (after unlock and after each change). */
+  | EmojiPrefs
   /**
    * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
    * "messages"), or someone else added a reaction to our message there (core reactionNotify,
@@ -792,6 +817,10 @@ export type ShellCommand =
   | { t: "setNotify"; on: boolean }
   /** Store what notifications show. */
   | { t: "setNotifyContent"; content: NotifyContent }
+  /** An emoji was used (picker or completion): its parent goes first in the stored recents. */
+  | { t: "useEmoji"; emoji: string }
+  /** Store the default skin tone. */
+  | { t: "setSkinTone"; tone: SkinTone }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
@@ -867,6 +896,8 @@ export const LIMITS = Object.freeze({
   members: 1001,
   /** Text sends with a token in flight (renderer and shell): a renderer cannot grow either's memory. */
   pendingTexts: 32,
+  /** Recent emoji kept (Desktop's reducer and `getRecentEmojis(32)`; core `MAX_EMOJI_RECENTS`). */
+  emojiRecents: 32,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -1305,8 +1336,9 @@ function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; 
       const emoji = emojiOf(o, "emoji");
       const remove = bool(o, "remove");
       if (emoji === null || remove === null) return null;
-      // A new reaction is one of the picker's six; a removal names ours (the core checks it).
-      if (!remove && !(DEFAULT_REACTIONS as readonly string[]).includes(emoji)) return null;
+      // A new reaction is an emoji of the core's table (the six or the picker's "More"); a
+      // removal names ours (the core checks it is ours, and the table again).
+      if (!remove && !isTableEmoji(emoji)) return null;
       return { t, convId, msgId, emoji, remove };
     }
     case "edit": {
@@ -1609,6 +1641,27 @@ const EMOJI_BAD = /[\p{Cc}\p{Zs}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069\u200E\u20
 function emojiOf(o: Rec, k: string): string | null {
   const e = str(o, k, LIMITS.emoji);
   return e !== null && !EMOJI_BAD.test(e) ? e : null;
+}
+
+/** A skin tone 0..5 (SKIN_TONES), else null. */
+function skinToneOf(v: unknown): SkinTone | null {
+  return (SKIN_TONES as readonly unknown[]).includes(v) ? (v as SkinTone) : null;
+}
+
+/** An "emojiPrefs" (EmojiPrefs), strictly: a tone or null, recents parents of the table, each once. */
+function parseEmojiPrefs(o: Rec): EmojiPrefs | null {
+  if (!exactKeys(o, ["skinTone", "recents"])) return null;
+  const tone = own(o, "skinTone");
+  const skinTone = tone === null ? null : skinToneOf(tone);
+  if (tone !== null && skinTone === null) return null;
+  const list = own(o, "recents");
+  if (!Array.isArray(list) || list.length > LIMITS.emojiRecents) return null;
+  const recents: string[] = [];
+  for (const e of list) {
+    if (typeof e !== "string" || !isTableEmoji(e) || parentOf(e) !== e || recents.includes(e)) return null;
+    recents.push(e);
+  }
+  return { t: "emojiPrefs", skinTone, recents };
 }
 
 /** A count 1..LIMITS.reactions. */
@@ -2156,6 +2209,16 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const content = oneOf(o, "content", NOTIFY_CONTENTS);
       return content ? { t, content } : null;
     }
+    case "useEmoji": {
+      if (!exactKeys(o, ["emoji"])) return null;
+      const emoji = emojiOf(o, "emoji");
+      return emoji !== null && isTableEmoji(emoji) ? { t, emoji } : null;
+    }
+    case "setSkinTone": {
+      if (!exactKeys(o, ["tone"])) return null;
+      const tone = skinToneOf(own(o, "tone"));
+      return tone === null ? null : { t, tone };
+    }
     case "mediaBacklog":
     case "stopMediaLoad":
       return exactKeys(o, []) ? { t } : null;
@@ -2318,6 +2381,7 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const content = oneOf(o, "content", NOTIFY_CONTENTS);
     return content ? { t, content } : null;
   }
+  if (t === "emojiPrefs") return parseEmojiPrefs(o);
   if (t === "incoming") {
     const convId = str(o, "convId", LIMITS.id);
     if (!convId) return null;
@@ -2383,6 +2447,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const content = oneOf(o, "content", NOTIFY_CONTENTS);
     return content ? { t, content } : null;
   }
+  if (t === "emojiPrefs") return parseEmojiPrefs(o);
   if (t === "openChat") {
     if (!exactKeys(o, ["convId"])) return null;
     const convId = str(o, "convId", LIMITS.id);
@@ -2481,6 +2546,16 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["content"])) return null;
       const content = oneOf(o, "content", NOTIFY_CONTENTS);
       return content ? { t, content } : null;
+    }
+    case "useEmoji": {
+      if (!exactKeys(o, ["emoji"])) return null;
+      const emoji = emojiOf(o, "emoji");
+      return emoji !== null && isTableEmoji(emoji) ? { t, emoji } : null;
+    }
+    case "setSkinTone": {
+      if (!exactKeys(o, ["tone"])) return null;
+      const tone = skinToneOf(own(o, "tone"));
+      return tone === null ? null : { t, tone };
     }
     case "mediaBacklog":
     case "stopMediaLoad":
