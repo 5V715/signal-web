@@ -10783,6 +10783,60 @@ fn the_import_clock_never_clobbers_the_live_one() {
     });
 }
 
+/// Task 2 (carried minor 2): a held reaction to one of our edits notifies
+/// when it is replayed, but a later held edit and a held delete for
+/// everyone of that message end it deleted within the same envelope.
+/// `finalize_deleted` puts the tombstone where the message's first event
+/// was, ahead of the notification; the batch filter still drops it (the
+/// deleted ids of the whole batch count, not only the later ones).
+#[test]
+fn a_notify_dropped_by_a_tombstone_placed_ahead_of_it() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        let (e1, e2) = (T0 + 10, T0 + 20);
+        // Held, before our message: her reaction to our first edit, our
+        // phone's two edits and its delete for everyone of the second.
+        deliver(&rx, &us, &a, &react(&me, e1, THUMB, T0 + 30), T0 + 30).await;
+        deliver(
+            &rx,
+            &us,
+            &ph,
+            &sync_edit(&a.aci(), edit_message(T0, "one", e1), None),
+            e1,
+        )
+        .await;
+        deliver(
+            &rx,
+            &us,
+            &ph,
+            &sync_edit(&a.aci(), edit_message(e1, "two", e2), None),
+            e2,
+        )
+        .await;
+        deliver(&rx, &us, &ph, &sync_delete(&a.aci(), e2, T0 + 40), T0 + 40).await;
+        let mut ev = deliver(&rx, &us, &ph, &sync_text(&a.aci(), "zero", T0, None), T0).await;
+        assert!(stored(&us, &a.aci(), &me, T0).await.deleted, "{ev:?}");
+        let tomb = ev.iter().position(|e| {
+            matches!(e, Event::MessageAdded { message } | Event::MessageUpdated { message } if message.deleted)
+        });
+        let notify = ev
+            .iter()
+            .position(|e| matches!(e, Event::ReactionNotify { .. }));
+        assert!(
+            matches!((tomb, notify), (Some(t), Some(n)) if t < n),
+            "the scenario: tombstone ahead of the notify: {ev:?}"
+        );
+        crate::receive::drop_taken_back(&mut ev);
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+    });
+}
+
 /// Fix round 1 (minor 2): the batch filter drops a notification only when
 /// a *later* event takes all its reactions back or tombstones its message;
 /// an add after the take-back stays; take-backs are never left.

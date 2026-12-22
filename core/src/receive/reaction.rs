@@ -747,24 +747,32 @@ impl Replayed {
 
 /// Before a batch's events are emitted: drop each
 /// [`Event::ReactionNotify`] whose reactions a later event of the batch
-/// took back ([`Event::ReactionTakenBack`]) or whose message a later event
-/// shows deleted for everyone (Desktop `Reactions.preload.ts` L482-490,
-/// `deleteForEveryone.preload.ts` L114-115), and every take-back (never
-/// emitted). A notification goes only when none of its reactions is left.
+/// took back ([`Event::ReactionTakenBack`]) or whose message any event of
+/// the batch shows deleted for everyone (Desktop `Reactions.preload.ts`
+/// L482-490, `deleteForEveryone.preload.ts` L114-115), and every take-back
+/// (never emitted). A notification goes only when none of its reactions is
+/// left. Deletes count wherever they stand: [`super::delete::finalize_deleted`]
+/// moves a tombstone to its message's first event, which may come before
+/// the notification (and a tombstone takes no reaction after it).
 pub(crate) fn drop_taken_back(events: &mut Vec<Event>) {
     let mut taken: Vec<(String, String)> = vec![];
-    let mut deleted: Vec<String> = vec![];
+    let deleted: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::MessageAdded { message } | Event::MessageUpdated { message }
+                if message.deleted =>
+            {
+                Some(message.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
     let mut keep = vec![true; events.len()];
     for (i, e) in events.iter_mut().enumerate().rev() {
         match e {
             Event::ReactionTakenBack { keys } => {
                 taken.append(&mut keys.0);
                 keep[i] = false;
-            }
-            Event::MessageAdded { message } | Event::MessageUpdated { message }
-                if message.deleted =>
-            {
-                deleted.push(message.id.clone());
             }
             Event::ReactionNotify { keys, .. } => {
                 keys.0
