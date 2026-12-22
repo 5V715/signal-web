@@ -1658,7 +1658,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen !== "chats") return;
         // Its stored message is shown as a "messages" one is (a reply, retry or remove may name it).
         const m = e.t === "textSendDone" ? e.message : e.record;
-        if (m && e.convId === openConv) noteShown(e.convId, [m], false);
+        if (e.convId !== openConv) {
+          // Not the open chat: the bubble's answer only, nothing of the stored message (the
+          // chat loads it from the core when it is opened again).
+          if (e.t === "textSendDone") renderer?.post({ t: "textSendDone", convId: e.convId, token: e.token });
+          else renderer?.post({ t: "textSendFailed", convId: e.convId, token: e.token, code: e.code, message: e.message });
+          return;
+        }
+        if (m) noteShown(e.convId, [m], false);
         renderer?.post(e);
         return;
       }

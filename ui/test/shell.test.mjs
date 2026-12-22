@@ -3910,3 +3910,19 @@ test("a_failed_save_all_frees_its_slot", async () => {
   for (const index of [1, 2, 3, 4]) r.act({ t: "openAttachment", msgId: "m1", index });
   assert.equal(opens().length, 9);
 });
+
+// ---- Final review M8 ---------------------------------------------------------------------
+test("an_answer_for_a_chat_not_open_carries_no_message_or_record", async () => {
+  const { w, r } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  r.act({ t: "sendText", convId: "c", text: "ho", token: TK(2) });
+  r.act({ t: "openConversation", id: "d" });
+  const m = { id: "me.7", convId: "c", sender: "me", ts: 7, body: "hi", outgoing: true, status: "sent", attachments: [] };
+  const rec = { ...m, id: "me.8", body: "ho", status: "failed" };
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1), message: m });
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(2), code: "failed", message: "network error", record: rec });
+  assert.deepEqual(answers(r), [
+    { t: "textSendDone", convId: "c", token: TK(1) },
+    { t: "textSendFailed", convId: "c", token: TK(2), code: "failed", message: "network error" },
+  ]);
+});
