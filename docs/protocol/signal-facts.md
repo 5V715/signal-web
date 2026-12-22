@@ -2328,7 +2328,10 @@ what Desktop **sends** and when.
   (a version this build knows, or none, that does not decode) no longer blocks every action:
   its bytes move unchanged to a quarantine key (`client/action-queue.quarantine.<n>`, at most
   8; with all taken it stays and actions are refused, `send failed`) and an empty queue starts
-  (counted, `actions_quarantined`). A record of a version newer than the build (a newer build's,
+  (counted, `actions_quarantined`). The slot's bytes go once their entries' 24 h life is over,
+  as the record's own `created_ms` tell (read leniently; the newest counts, never later than the
+  quarantine), or 24 h after the quarantine when they tell nothing (its time is kept beside
+  the slot, `.at`); the connection's worker drops them when due, and a reset wipes them. A record of a version newer than the build (a newer build's,
   read after a downgrade) is not damaged: it is never quarantined, rewritten or deleted, and
   actions are refused (`send failed`) while it is there, so a downgrade never loses its entries.
 

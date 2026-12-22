@@ -216,6 +216,24 @@ fn quarantine_key(i: usize) -> String {
     format!("{K_ACTIONS}.quarantine.{i}")
 }
 
+/// Key of the time (local clock, ms) slot `i` was filled; the slot itself
+/// holds the record's bytes exactly as they were.
+fn quarantine_at_key(i: usize) -> String {
+    format!("{K_ACTIONS}.quarantine.{i}.at")
+}
+
+/// When the bytes in a quarantine slot filled at `at` go (local clock, as
+/// the entries' own 24 h, [`MAX_ACTION_AGE_MS`]): once the newest entry
+/// the record still tells of is a day old; a record that tells nothing,
+/// a day after the quarantine. An entry dated after the quarantine (a
+/// clock that went back) counts as quarantined then, so no slot is kept
+/// for more than a day after its quarantine.
+fn quarantine_ends(raw: &[u8], at: u64) -> u64 {
+    ActionQueue::newest_created(raw)
+        .map_or(at, |c| c.min(at))
+        .saturating_add(MAX_ACTION_AGE_MS)
+}
+
 /// The queued actions. An unreadable record is an error
 /// ([`CoreError::Decode`]): it is never written back.
 /// [`Inner::quarantine_actions`] moves it aside (bytes unchanged) before
@@ -1124,10 +1142,20 @@ where
             Box::pin(self.flush_conversation(s, &busy.conv, force)).await?;
         }
         let q = load_actions(&s.store).await?;
-        Ok(q.entries
+        let next = q
+            .entries
             .iter()
             .map(|e| e.due_ms.min(e.created_ms.saturating_add(MAX_ACTION_AGE_MS)))
-            .min())
+            .min();
+        // The connection's worker also drops quarantined bytes when due.
+        let swept = match only {
+            None => Box::pin(self.sweep_quarantine(s)).await?,
+            Some(_) => None,
+        };
+        Ok(match (next, swept) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     /// Flush conversation `conv`'s entries in order. A read receipt never
@@ -1266,25 +1294,108 @@ where
         if ActionQueue::is_newer(&raw) {
             return Err(CoreError::Decode(NEWER_QUEUE.into()));
         }
+        // Slots whose bytes are due to go free up first.
+        let now = self.clock.now_ms();
+        self.sweep_quarantine_locked(s, now).await?;
         let mut slot = None;
         for i in 0..MAX_QUARANTINED {
-            let k = quarantine_key(i);
-            if s.store.get_with(NS, &k, |_| Ok(())).await?.is_none() {
-                slot = Some(k);
+            if s.store
+                .get_with(NS, &quarantine_key(i), |_| Ok(()))
+                .await?
+                .is_none()
+            {
+                slot = Some(i);
                 break;
             }
         }
-        let Some(slot) = slot else {
+        let Some(i) = slot else {
             return Err(CoreError::Decode(
                 "action queue record: damaged, no quarantine slot left".into(),
             ));
         };
-        s.store.put_encoded(NS, &slot, &raw).await?;
-        let moved = s.store.delete(NS, K_ACTIONS).await;
+        s.store.put_encoded(NS, &quarantine_key(i), &raw).await?;
+        let moved = async {
+            s.store.put(NS, &quarantine_at_key(i), &now).await?;
+            s.store.delete(NS, K_ACTIONS).await
+        }
+        .await;
         self.or_end_uncommitted(s, moved)?;
+        let due = quarantine_ends(&raw, now);
+        s.quarantine_due.set(Some(Some(
+            s.quarantine_due.get().flatten().map_or(due, |d| d.min(due)),
+        )));
         self.actions_quarantined
             .set(self.actions_quarantined.get().saturating_add(1));
         Ok(())
+    }
+
+    /// Drop the quarantined bytes that are due to go ([`quarantine_ends`];
+    /// caller holds the persist lock and the commit gate, and commits):
+    /// slot and time go together. A slot without a time (filled by an
+    /// earlier build) gets the time now. Remembers when the next one is due
+    /// ([`Session::quarantine_due`]) and returns that. A write that fails
+    /// partway ends the session uncommitted.
+    async fn sweep_quarantine_locked(
+        &self,
+        s: &Session<B>,
+        now: u64,
+    ) -> Result<Option<u64>, CoreError> {
+        let mut next: Option<u64> = None;
+        let swept = async {
+            for i in 0..MAX_QUARANTINED {
+                let Some(raw) = s
+                    .store
+                    .get_with(NS, &quarantine_key(i), |b| {
+                        Ok(zeroize::Zeroizing::new(b.to_vec()))
+                    })
+                    .await?
+                else {
+                    continue;
+                };
+                let at = match s.store.get::<u64>(NS, &quarantine_at_key(i)).await {
+                    Ok(Some(at)) => at,
+                    Ok(None) | Err(CoreError::Decode(_)) => {
+                        s.store.put(NS, &quarantine_at_key(i), &now).await?;
+                        now
+                    }
+                    Err(e) => return Err(e),
+                };
+                let ends = quarantine_ends(&raw, at);
+                if now >= ends {
+                    s.store.delete(NS, &quarantine_key(i)).await?;
+                    s.store.delete(NS, &quarantine_at_key(i)).await?;
+                } else {
+                    next = Some(next.map_or(ends, |n| n.min(ends)));
+                }
+            }
+            Ok::<_, CoreError>(())
+        }
+        .await;
+        self.or_end_uncommitted(s, swept)?;
+        s.quarantine_due.set(Some(next));
+        Ok(next)
+    }
+
+    /// [`Self::sweep_quarantine_locked`] when a slot may be due (or none is
+    /// known yet), under the commit gate and the persist lock, committed.
+    /// When the next one is due.
+    async fn sweep_quarantine(&self, s: &Session<B>) -> Result<Option<u64>, CoreError> {
+        let now = self.clock.now_ms();
+        match s.quarantine_due.get() {
+            Some(None) => return Ok(None),
+            Some(Some(due)) if due > now => return Ok(Some(due)),
+            _ => {}
+        }
+        let gate = s.receiver.commit_gate().lock().await;
+        let next = {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return Err(crate::receive::wiped_err());
+            }
+            self.sweep_quarantine_locked(s, now).await?
+        };
+        s.receiver.commit_held(&gate).await?;
+        Ok(next)
     }
 
     /// [`Self::quarantine_actions`] under the commit gate, committed; the

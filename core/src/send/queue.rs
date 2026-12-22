@@ -281,6 +281,27 @@ impl ActionQueue {
         encode_tagged("action queue", V3, &self.entries)
     }
 
+    /// The newest `created_ms` among the entries of a record that does not
+    /// decode strictly (a quarantined one), read leniently: the layout of
+    /// its known version, trailing bytes and bounds ignored. `None` when
+    /// even that fails or there are no entries. Reads only; what it read
+    /// is wiped on drop.
+    pub fn newest_created(bytes: &[u8]) -> Option<u64> {
+        let rest = bytes.get(1..)?;
+        let created: Vec<u64> = match record_layout(bytes) {
+            Layout::Version(V1 | V2) => {
+                let (old, _): (Vec<LegacyEntry>, _) = postcard::take_from_bytes(rest).ok()?;
+                old.iter().map(|e| e.created_ms).collect()
+            }
+            Layout::Version(V3) => {
+                let (new, _): (Vec<ActionEntry>, _) = postcard::take_from_bytes(rest).ok()?;
+                new.iter().map(|e| e.created_ms).collect()
+            }
+            _ => return None,
+        };
+        created.into_iter().max()
+    }
+
     /// Whether `bytes` are a record of a version newer than this build
     /// knows (written by a newer build: never damaged, never touched).
     pub fn is_newer(bytes: &[u8]) -> bool {
@@ -614,6 +635,28 @@ mod tests {
         let mut v4 = bytes.to_vec();
         v4[0] = 4;
         assert!(ActionQueue::decode(&v4).is_err(), "unknown version");
+    }
+
+    #[test]
+    fn newest_created_reads_a_damaged_record_leniently() {
+        let mut a = reaction(10);
+        a.created_ms = 70;
+        let mut b = receipt(11, 2);
+        b.created_ms = 90;
+        let q = ActionQueue {
+            entries: vec![a, b],
+        };
+        let mut v3 = q.encode().unwrap().to_vec();
+        v3.push(0);
+        assert!(ActionQueue::decode(&v3).is_err());
+        assert_eq!(ActionQueue::newest_created(&v3), Some(90));
+        let v2 = encode_tagged("action queue", V2, &legacy(&q)).unwrap();
+        assert_eq!(ActionQueue::newest_created(&v2), Some(90));
+        for bad in [&[1u8, 0xff, 0xff][..], &[3, 0], &[], &[9, 1, 2], &[200, 1]] {
+            assert_eq!(ActionQueue::newest_created(bad), None, "{bad:?}");
+        }
+        assert!(ActionQueue::is_newer(&[V3 + 1]) && !ActionQueue::is_newer(&v3));
+        assert!(!ActionQueue::is_newer(&[200, 1]), "no version tag: damaged");
     }
 
     #[test]

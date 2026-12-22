@@ -1308,6 +1308,10 @@ struct Session<B: KvBackend + Clone> {
     /// ([`actions`]): one flush per conversation, so they go in order.
     /// Memory only.
     actions_busy: RefCell<HashSet<String>>,
+    /// When the next quarantined queue record is due to go
+    /// (`actions::sweep_quarantine`): `None` not known yet (read the
+    /// slots), `Some(None)` no slot is taken. Memory only.
+    quarantine_due: Cell<Option<Option<u64>>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1382,6 +1386,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             unauth,
             member_handles: RefCell::default(),
             actions_busy: RefCell::default(),
+            quarantine_due: Cell::new(None),
         })
     }
 }

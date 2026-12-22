@@ -1130,6 +1130,86 @@ fn all_quarantine_slots_full_fails_closed() {
     c.pool.run_until(c.client.lock());
 }
 
+/// Task 2 (item 2): quarantined queue bytes are dropped once their
+/// entries' 24 h life is over, which the record's own timestamps tell
+/// (the newest entry's `created_ms`); bytes that do not decode at all go
+/// 24 h after they were quarantined. The connection's worker wakes for it.
+/// A reset wipes them with everything else.
+#[test]
+fn quarantined_bytes_go_when_their_entries_life_is_over() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    let slot0 = "action-queue.quarantine.0";
+    let hour = 3_600_000;
+    // Damaged (a trailing byte), but its entries read: the newest was
+    // queued an hour before the quarantine.
+    let at = c.e.clock.now_ms();
+    let entry = |ts: u64, created_ms: u64| ActionEntry {
+        conv: m.conv_id.clone(),
+        ts,
+        kind: ActionKind::Delete {
+            target: "x.1".into(),
+            target_ts: 1,
+        },
+        created_ms,
+        attempts: 1,
+        due_ms: 0,
+        pending: None,
+        reached: false,
+        sync_owed: false,
+    };
+    let q = ActionQueue {
+        entries: vec![entry(1, at - 3 * hour), entry(2, at - hour)],
+    };
+    let mut readable = q.encode().unwrap().to_vec();
+    readable.push(0);
+    put_record(&mut c, "action-queue", &readable);
+    c.connect();
+    assert_eq!(c.client.actions_quarantined(), 1);
+    assert_eq!(plain_record(&mut c, slot0).as_deref(), Some(&readable[..]));
+    c.e.clock.advance(23 * hour - 1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, slot0).is_some(),
+        "an entry still lives"
+    );
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, slot0).is_none(),
+        "dropped at 24 h of the newest"
+    );
+    // Bytes that do not decode: 24 h after the quarantine.
+    let damaged = [1u8, 0xff, 0xff];
+    put_record(&mut c, "action-queue", &damaged);
+    let at = c.e.clock.now_ms();
+    assert_eq!(
+        status(c.pool.run_until(c.client.send_delete(&m.id))),
+        "sent"
+    );
+    assert_eq!(plain_record(&mut c, slot0).as_deref(), Some(&damaged[..]));
+    // Across a lock: the time of the quarantine is stored with it.
+    c.relock_and_connect();
+    c.connect();
+    c.e.clock.advance(24 * hour - 1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, slot0).is_some(), "kept until 24 h");
+    assert_eq!(c.e.clock.now_ms(), at + 24 * hour - 1);
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, slot0).is_none(), "dropped 24 h after");
+    // A reset wipes a quarantined record.
+    put_record(&mut c, "action-queue", &damaged);
+    let b = c.theirs(T0 - 500);
+    status(
+        c.pool
+            .run_until(c.client.send_reaction(&b.id, THUMBS, false)),
+    );
+    assert!(plain_record(&mut c, slot0).is_some());
+    c.pool.run_until(c.client.reset_data("RESET")).unwrap();
+    assert!(c.e.backend.inner.raw_entries().is_empty(), "wiped");
+}
+
 #[test]
 fn a_failing_entry_backs_off_and_blocks_its_conversation_only() {
     let mut c = connected();
