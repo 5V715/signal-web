@@ -1771,3 +1771,11 @@ test("lock_failed_is_worker_to_shell_only", () => {
   assert.equal(parseWorkerEvent({ t: "lockFailed", why: "x" }), null);
   assert.equal(parseViewUpdate({ t: "lockFailed" }), null, "never reaches the renderer");
 });
+
+test("locking_is_worker_to_shell_only", () => {
+  // Task 2 fix round 4 (e): the worker is about to lock its client (any path); the shell
+  // clears the screen and arms its grace.
+  assert.deepEqual(parseWorkerEvent({ t: "locking" }), { t: "locking" });
+  assert.equal(parseWorkerEvent({ t: "locking", why: "x" }), null);
+  assert.equal(parseViewUpdate({ t: "locking" }), null, "never reaches the renderer");
+});

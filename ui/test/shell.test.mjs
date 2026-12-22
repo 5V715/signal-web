@@ -225,6 +225,8 @@ test("invalid_worker_events_are_dropped", async () => {
   for (const bad of [null, { t: "state", state: "integrityAlert" }, { t: "screen", screen: "chats" }, { t: "messages" }]) w.emit(bad);
   assert.equal(r.got.length, before);
   assert.equal(h.screen, null);
+  // A valid one passes once a screen shows (before one, session data never does: round 4).
+  w.emit({ t: "state", state: "chats" });
   w.emit({ t: "conversations", items: [] });
   assert.deepEqual(r.got.at(-1), { t: "conversations", items: [] });
 });
@@ -2884,8 +2886,9 @@ test("shell_shows_loading_until_the_renderer_takes_over", async () => {
 test("worker_script_failure_reaches_the_renderer_as_a_core_error", async () => {
   // shell.ts calls the second spawnWorker callback on the worker's error and messageerror
   // events. Before a screen it is the fixed core-load error (shown in place of "Loading...");
-  // after one, a fixed "coreFailed" for the renderer, on any screen. Nothing is locked or
-  // wiped, and no browser detail (file name, line, message) is passed on.
+  // after one, a fixed "coreFailed" for the renderer. On chats nothing is locked or wiped (on
+  // the pair screen the worker is replaced: a_core_failure_on_the_pair_screen_...), and no
+  // browser detail (file name, line, message) is passed on.
   assert.deepEqual(S.WORKER_LOAD_FAILED, { t: "error", where: "core", code: "failed", message: "could not load the core" });
   const env = fakeEnv();
   await S.startShell(env);
@@ -2893,9 +2896,6 @@ test("worker_script_failure_reaches_the_renderer_as_a_core_error", async () => {
   const [r] = env.renderers;
   w.fail();
   assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
-  w.emit({ t: "state", state: "pair" });
-  w.fail();
-  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
   w.emit({ t: "state", state: "chats" });
   w.fail();
   assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
@@ -3100,4 +3100,203 @@ test("reset_clears_screen_before_lock_completes", async () => {
   const fresh = clearedNow(env, r);
   confirmLocked(env, w, fresh);
   assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "reset"));
+});
+
+// ---- Task 2 fix round 4 ------------------------------------------------------------------
+/** Everything a renderer got beyond the shell's own mount posts (release, theme, refusal). */
+const beyondMount = (r) => r.got.filter((u) => u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
+
+test("no_session_data_reaches_a_renderer_before_a_screen", async () => {
+  // (a) A lock is pending (no screen): the worker's late session events (sent before it
+  // handled the lock) never reach the fresh renderer, not even into its memory.
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false }] });
+  r.act({ t: "lock" });
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  const late = [
+    { t: "conversations", items: [{ id: "aci:2", kind: "direct", title: "Secret", lastTs: 5, unread: 0, autoKeep: false }], complete: true },
+    { t: "messages", convId: "aci:1", items: [], append: true, first: true },
+    { t: "historyProgress", phase: "waiting", done: 0, total: 3600000, detail: null },
+    { t: "historyAction", action: "skip", ok: true },
+    { t: "historyHalted" },
+    { t: "connection", state: "online" },
+    { t: "error", where: "send", code: "failed", message: "the title of a chat" },
+    { t: "error", where: "core", code: "failed", message: "x" },
+    { t: "identityChanged", convId: "aci:1" },
+    { t: "messageRemoved", convId: "aci:1", messageId: "m" },
+    { t: "keepCapReached" },
+    { t: "mediaBacklog", status: "ready", days: [{ daysBack: 1, count: 2, bytes: 300 }], remainingCapBytes: 1000, maxDays: 1 },
+    { t: "mediaBackfill", done: 1, total: 2 },
+    { t: "mediaLoadDone", kept: 1, failed: 0 },
+    { t: "linkStatus", status: "waiting" },
+    { t: "retryDone", convId: "aci:1", messageId: "m" },
+    { t: "incoming", convId: "aci:1" },
+    { t: "themeSetting", setting: "light" },
+    { t: "notifySetting", on: true },
+  ];
+  for (const e of late) w.emit(e);
+  const bytes = new Uint8Array([7, 7, 7]).buffer;
+  w.emit({ t: "attachment", msgId: "m", index: 0, contentType: "image/png", bytes, purpose: "view" });
+  assert.deepEqual(beyondMount(fresh), [], "nothing of the account");
+  assert.deepEqual([...new Uint8Array(bytes)], [0, 0, 0], "dropped bytes are zero-filled");
+  assert.equal(themeOf(env), "dark");
+  // The worker's confirmation still shows the locked view.
+  confirmLocked(env, w, fresh);
+});
+
+test("before_the_first_screen_only_a_core_load_error_passes", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "conversations", items: [], complete: true });
+  w.emit({ t: "connection", state: "connecting" });
+  w.emit({ t: "error", where: "send", code: "failed", message: "x" });
+  assert.deepEqual(beyondMount(r), []);
+  w.emit({ t: "error", where: "core", code: "failed", message: "could not load the core" });
+  assert.deepEqual(beyondMount(r), [{ t: "error", where: "core", code: "failed", message: "could not load the core" }]);
+});
+
+const closedFailed = (r) => r.got.some((u) => u.t === "pairState" && u.state === "closed" && u.reason === "failed");
+
+test("a_core_failure_on_the_pair_screen_replaces_the_worker_on_retry", async () => {
+  // (b) A trapped core (its error event) on the pair screen: terminated, the closed view offers
+  // "Connect again", and that starts a fresh worker instead of retrying the poisoned one.
+  const env = fakeEnv();
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "failed" });
+  w.fail();
+  assert.equal(w.terminated, true);
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  r.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 2, "a fresh worker");
+  assert.ok(!w.sent.some((c) => c.t === "pair"), "nothing to the poisoned one");
+  // Also while pairing was still running (no closed view yet): a retry is possible.
+  const w2 = env.workers[1];
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "pairState", state: "pairing" });
+  w2.fail();
+  assert.equal(w2.terminated, true);
+  assert.ok(closedFailed(r));
+  r.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 3);
+  assert.equal(h.screen, "pair");
+});
+
+test("a_retry_whose_worker_cannot_start_can_be_retried", async () => {
+  // (c) After a terminated worker, a retry whose spawn throws shows the core error and the
+  // closed view again; the next retry tries once more.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  await sleep(20);
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  const spawn = env.spawnWorker;
+  let tries = 0;
+  env.spawnWorker = () => { tries++; throw new Error("blocked"); };
+  fresh.got.length = 0;
+  fresh.act({ t: "retryPair" });
+  assert.equal(tries, 1);
+  assert.ok(fresh.got.some((u) => u.t === "coreFailed"), "the core error");
+  assert.ok(closedFailed(fresh), "Connect again is offered");
+  fresh.act({ t: "retryPair" });
+  assert.equal(tries, 2, "retried");
+  env.spawnWorker = spawn;
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "chats");
+});
+
+test("a_retried_worker_that_never_starts_can_be_retried", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  env.coreStartTimeoutMs = 10;
+  const { r } = await unlocked(env);
+  r.act({ t: "lock" });
+  await sleep(20);
+  const fresh = env.renderers.at(-1);
+  fresh.got.length = 0;
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  await sleep(30);
+  assert.equal(w2.terminated, true, "a silent worker is replaced");
+  assert.ok(closedFailed(fresh));
+  fresh.act({ t: "retryPair" });
+  assert.notEqual(env.workers.at(-1), w2);
+});
+
+test("a_lock_that_terminates_a_running_reset_says_it_may_have_failed", async () => {
+  // (d) The reset was sent and not answered when forceLock terminated the worker: the
+  // vault-side reset may be partial, so the pair view says resetFailed (fixed text).
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await unlocked(env);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  assert.deepEqual(w.sent.at(-1), { t: "resetData", confirm: "RESET" });
+  r.act({ t: "lock" });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  assert.deepEqual(fresh.got.filter((u) => u.t === "notice"), [{ t: "notice", notice: "resetFailed" }]);
+  // A later session's lock says nothing of it.
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  const r2 = env.renderers.at(-1);
+  r2.act({ t: "lock" });
+  await sleep(20);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notice"), []);
+});
+
+test("a_reset_answered_before_the_terminate_keeps_its_own_notice", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await unlocked(env);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  w.emit({ t: "reset", ok: true });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notice"), [{ t: "notice", notice: "reset" }]);
+});
+
+test("a_worker_initiated_lock_gets_the_same_grace", async () => {
+  // (e) The worker drops its client by itself (a protocol error while pairing): "locking"
+  // clears the screen at once and a lock() that hangs is terminated after the grace.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w, r } = await unlocked(env);
+  w.emit({ t: "locking" });
+  clearedNow(env, r);
+  assert.equal(h.screen, null);
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.ok(lockedShown(env.renderers.at(-1)));
+  assert.ok(!r.got.some((u) => u.t === "locking"));
+  // On the pair screen it changes nothing.
+  const env2 = fakeEnv();
+  env2.lockGraceMs = 5;
+  await S.startShell(env2);
+  env2.workers[0].emit({ t: "state", state: "pair" });
+  env2.workers[0].emit({ t: "locking" });
+  await sleep(20);
+  assert.equal(env2.workers[0].terminated, false);
+  assert.equal(env2.renderers.length, 1);
 });

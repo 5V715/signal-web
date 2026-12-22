@@ -168,6 +168,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refused: BuildRefusal | null = null; // an update was refused (and why)
   let signer = ""; // fingerprint of the installed build's signer
   let pairClosed = false; // the vault session ended: a retry is allowed
+  // A resetData went to the current worker and its "reset" answer has not come: a terminate
+  // meanwhile leaves the vault-side reset unknown (maybe partial), so it says resetFailed.
+  let resetInFlight = false;
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
   let comparing = false;
@@ -501,6 +504,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     reset.addEventListener("click", () => {
       if (dialog !== overlay || input.value !== RESET_CONFIRM || screen !== "chats") return;
       closeDialog();
+      if (!worker) return;
+      resetInFlight = true;
       toWorker({ t: "resetData", confirm: RESET_CONFIRM });
     });
     overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
@@ -835,9 +840,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "retryPair":
         if (screen === "pair" && pairClosed) {
           pairClosed = false;
-          // After a terminated worker: a fresh one (it starts pairing by itself).
-          if (worker === null) spawnCore();
-          else toWorker({ t: "pair" });
+          // After a terminated (or failed) worker: a fresh one (it starts pairing by itself).
+          // One that cannot be created ends as the closed view again (onWorkerFail).
+          if (worker === null || coreBroken) {
+            terminateWorker();
+            spawnCore();
+          } else toWorker({ t: "pair" });
         }
         return;
       case "confirmSas":
@@ -1158,7 +1166,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       applyTheme();
     }
     comparing = false;
-    if (state === "chats" || state === "link") shownContent = true;
+    if (state === "chats" || state === "link") {
+      shownContent = true;
+      resetInFlight = false; // a new session: an earlier reset is no longer this one's
+    }
     if (state !== "chats") {
       closeDialog();
       forgetSession();
@@ -1174,7 +1185,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
   }
 
+  /**
+   * Worker events heard while no screen is shown (at boot before the first state, or while a
+   * lock, unlink or reset waits for the worker): only these. Session data the worker sent
+   * before it handled the lock (titles, messages, progress) never reaches a renderer before a
+   * screen exists; before the first state a core-load error passes too.
+   */
+  const NO_SCREEN_EVENTS: ReadonlySet<WorkerEvent["t"]> = new Set(["state", "lockFailed", "locking", "unlinked", "reset"]);
+
+  /** A worker event that is not passed on: bytes it carries are zero-filled. */
+  function dropWorkerEvent(e: WorkerEvent): void {
+    if (e.t === "attachment") wipeSend(e.bytes);
+  }
+
   function onWorker(e: WorkerEvent): void {
+    if (screen === null && !NO_SCREEN_EVENTS.has(e.t) && !(e.t === "error" && e.where === "core" && !coreReady)) {
+      dropWorkerEvent(e);
+      return;
+    }
     switch (e.t) {
       case "state":
         coreReady = true;
@@ -1184,6 +1212,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "lockFailed":
         // The core could not lock: its keys may remain in the worker.
         forceLock();
+        return;
+      case "locking":
+        // The worker drops its client (any path, its own too): nothing of the account stays
+        // shown, and a lock() that hangs is terminated after the grace.
+        clearForLock();
         return;
       case "themeSetting":
         // Only an unlocked session has a stored setting.
@@ -1205,6 +1238,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         clearForLock(); // the worker locks next
         return;
       case "reset": {
+        resetInFlight = false;
         const notice: Notice = e.ok ? "reset" : "resetFailed";
         forgetSession();
         // The vault session may already have closed (pair screen shown): tell it now.
@@ -1393,7 +1427,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       forceLock();
       return;
     }
+    if (screen === "pair") {
+      pairBroken();
+      return;
+    }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
+  /**
+   * The worker failed (or never started) on the pair screen: no session is shown, so it is
+   * terminated (a trapped instance is never asked to pair again) and the closed view offers
+   * "Connect again", which starts a fresh worker.
+   */
+  function pairBroken(): void {
+    terminateWorker();
+    comparing = false;
+    pairClosed = true;
+    renderer?.post({ t: "pairState", state: "closed", reason: "failed" });
+    renderer?.post({ t: "coreFailed" });
   }
 
   // ---- the core worker's life ------------------------------------------------------
@@ -1433,6 +1484,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     const started = setTimeout(() => {
       if (stopped || gen !== workerGen || coreReady) return;
       coreBroken = true;
+      // A retry's worker (the pair screen shows): replaced on the next retry.
+      if (screen === "pair") {
+        pairBroken();
+        return;
+      }
       renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
     }, env.coreStartTimeoutMs ?? CORE_START_TIMEOUT_MS);
     unref(started);
@@ -1489,6 +1545,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function forceLock(): void {
     clearLockTimer();
     if (stopped) return;
+    terminateWorker();
+    showState("pair");
+    pairClosed = true;
+    renderer?.post({ t: "pairState", state: "closed", reason: "locked" });
+  }
+
+  /**
+   * Terminate the current worker (if any); its late events and errors are dropped. A reset it
+   * had not answered may have stopped half-way: the next pair view says resetFailed.
+   */
+  function terminateWorker(): void {
     const w = worker;
     worker = null;
     workerGen++;
@@ -1497,9 +1564,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     } catch {
       // Gone already.
     }
-    showState("pair");
-    pairClosed = true;
-    renderer?.post({ t: "pairState", state: "closed", reason: "locked" });
+    if (resetInFlight) {
+      resetInFlight = false;
+      if (screen === "pair") renderer?.post({ t: "notice", notice: "resetFailed" });
+      else pendingNotice = "resetFailed";
+    }
   }
 
   function onWorkerData(data: unknown): void {

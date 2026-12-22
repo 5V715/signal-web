@@ -368,6 +368,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     reported.add(e as object);
     onTrap(e);
   };
+  // The module-level calls (pair, qrMatrix) are watched for traps too, like the client's.
+  core = guardTraps(core, trapped);
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     // Conversation updates still pending go first: nothing overtakes them.
@@ -451,6 +453,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
+    // Every path that drops a client: the shell clears the screen and arms its grace now.
+    post({ t: "locking" });
     if (client === c) client = null;
     themeSetting = "dark";
     notifySetting = false;

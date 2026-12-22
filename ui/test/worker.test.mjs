@@ -137,7 +137,7 @@ test("unlinked_reports_the_pair_screen_only_after_the_lock", async () => {
   core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
   core.emit({ type: "unlinked" });
   await tick();
-  assert.deepEqual(out.at(-1), { t: "unlinked" });
+  assert.deepEqual(out.slice(-2), [{ t: "unlinked" }, { t: "locking" }]);
   assert.ok(core.calls.some((c) => c[0] === "lock"), "lock requested");
   release();
   await tick();
@@ -347,8 +347,9 @@ test("unlinked_locks_the_session_and_returns_to_pair", async () => {
   core.emit({ type: "unlinked" });
   await tick();
   assert.ok(core.calls.some((c) => c[0] === "lock"), "vault session closed");
-  assert.deepEqual(out.slice(-3), [
+  assert.deepEqual(out.slice(-4), [
     { t: "unlinked" },
+    { t: "locking" },
     { t: "state", state: "pair" },
     { t: "pairState", state: "closed", reason: "locked" },
   ]);
@@ -833,7 +834,7 @@ test("reset_needs_the_exact_text_reports_the_outcome_and_ends_the_session", asyn
   assert.deepEqual(core.calls.filter((c) => c[0] === "resetData"), [["resetData", "RESET"]]);
   const i = out.findIndex((e) => e.t === "reset");
   assert.deepEqual(out[i], { t: "reset", ok: true });
-  assert.deepEqual(out.slice(i + 1, i + 3), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+  assert.deepEqual(out.slice(i + 1, i + 4), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
   assert.ok(core.calls.some((c) => c[0] === "lock"));
 
   const b = await boot();
@@ -2178,10 +2179,10 @@ test("locked_is_reported_only_after_the_core_locked", async () => {
   const n = out.length;
   const p = h({ t: "lock" });
   await tick();
-  assert.deepEqual(out.slice(n), [], "nothing reported while the keys may still be in memory");
+  assert.deepEqual(out.slice(n), [{ t: "locking" }], "no locked state while the keys may still be in memory");
   release();
   await p;
-  assert.deepEqual(out.slice(n), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
 });
 
 test("a_lock_that_throws_reports_lockFailed_not_locked", async () => {
@@ -2189,7 +2190,7 @@ test("a_lock_that_throws_reports_lockFailed_not_locked", async () => {
   core.client.lock = async () => { throw new WebAssembly.RuntimeError("unreachable"); };
   const n = out.length;
   await h({ t: "lock" });
-  assert.deepEqual(out.slice(n), [{ t: "lockFailed" }]);
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "lockFailed" }]);
 });
 
 test("wasm_traps_in_core_calls_are_reported_ordinary_rejections_are_not", async () => {
@@ -2213,4 +2214,73 @@ test("wasm_traps_in_core_calls_are_reported_ordinary_rejections_are_not", async 
   core.client.markConversationRead = () => { throw t2; };
   await h({ t: "markRead", convId: "aci:1" }).catch(() => {});
   assert.deepEqual(traps, [trap, t2]);
+});
+
+// ---- Task 2 fix round 4 -------------------------------------------------------------
+test("traps_in_the_module_level_core_calls_are_reported", async () => {
+  // (b) core.pair and core.qrMatrix are watched too: a trap there reaches onTrap (worker.ts
+  // makes it the shell's coreFailed), and is handled as before (closed "failed").
+  const trap = new WebAssembly.RuntimeError("unreachable");
+  const core = fakeCore();
+  core.pair = async () => { throw trap; };
+  const out = [];
+  const traps = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e), (e) => traps.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(traps, [trap]);
+  assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "failed" });
+
+  const sync = new WebAssembly.RuntimeError("stack overflow");
+  const core2 = fakeCore();
+  core2.pair = () => { throw sync; };
+  const traps2 = [];
+  startWorker(core2, "wss://relay.example", "https://app.example", () => {}, (e) => traps2.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(traps2, [sync], "a synchronous trap too");
+
+  const qrTrap = new WebAssembly.RuntimeError("memory access out of bounds");
+  const core3 = fakeCore({ approve: false });
+  core3.qrMatrix = async () => { throw qrTrap; };
+  const traps3 = [];
+  startWorker(core3, "wss://relay.example", "https://app.example", () => {}, (e) => traps3.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual(traps3, [qrTrap]);
+
+  const core4 = fakeCore({ approve: false });
+  core4.qrMatrix = async () => { throw new Error("bad text"); };
+  const traps4 = [];
+  startWorker(core4, "wss://relay.example", "https://app.example", () => {}, (e) => traps4.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual(traps4, [], "an ordinary rejection is no trap");
+});
+
+test("every_client_drop_says_locking_first", async () => {
+  // (e) Whatever drops the client (the user's lock, unlink, reset, a protocol error while
+  // pairing), the shell hears "locking" before the core's lock() runs, so it clears the
+  // screen and arms its grace.
+  const { core, out, h } = await boot();
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
+  const n = out.length;
+  const p = h({ t: "lock" });
+  await tick();
+  assert.deepEqual(out.slice(n), [{ t: "locking" }]);
+  release();
+  await p;
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+
+  // A malformed code after the session became the client (worker-initiated closeBy).
+  const b = await boot();
+  const m = b.out.length;
+  b.core.sasNow("not-a-code");
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(b.out.slice(m).map((e) => e.t), ["locking", "state", "pairState"]);
+  assert.deepEqual(b.out.at(-1), { t: "pairState", state: "closed", reason: "failed" });
+
+  // Unlinked: its own event, then locking.
+  const u = await boot();
+  const k = u.out.length;
+  u.core.emit({ type: "unlinked" });
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(u.out.slice(k).map((e) => e.t).slice(0, 2), ["unlinked", "locking"]);
 });

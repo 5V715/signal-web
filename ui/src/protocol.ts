@@ -698,6 +698,12 @@ export type WorkerEvent =
    * itself. For the shell only; never forwarded to the renderer.
    */
   | { t: "lockFailed" }
+  /**
+   * The worker is about to lock its client (the user's lock, unlink, reset, or a protocol error
+   * while pairing): the shell clears the screen at once and terminates the worker if the pair
+   * screen does not follow within its grace. For the shell only; never forwarded.
+   */
+  | { t: "locking" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
   /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
@@ -2169,7 +2175,7 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return state ? { t, state } : null;
   }
   if (t === "unlinked") return { t };
-  if (t === "lockFailed") return exactKeys(o, []) ? { t } : null;
+  if (t === "lockFailed" || t === "locking") return exactKeys(o, []) ? { t } : null;
   if (t === "themeSetting") {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
