@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { startWorker, qrRows, PAGE_SIZE } from "../build/worker-logic.js";
+import { startWorker, qrRows, PAGE_SIZE, EMOJI_WRITE_MS } from "../build/worker-logic.js";
 import { LIMITS, MAX_ATTACHMENT_BYTES, MAX_SEND_ATTACHMENT_BYTES as MAX_SEND } from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -51,6 +51,15 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
       return JSON.stringify(client.emoji);
     },
     setEmojiSkinTone: async (t) => { calls.push(["setEmojiSkinTone", t]); client.emoji = { ...client.emoji, skinTone: t }; return JSON.stringify(client.emoji); },
+    updateEmoji: async (uses, tone) => {
+      calls.push(["updateEmoji", JSON.parse(uses), tone]);
+      for (const e of JSON.parse(uses)) {
+        const p = e.codePointAt(0) === 0x1f44d ? "\u{1F44D}" : e;
+        client.emoji = { ...client.emoji, recents: [p, ...client.emoji.recents.filter((x) => x !== p)].slice(0, 32) };
+      }
+      if (tone !== undefined) client.emoji = { ...client.emoji, skinTone: tone };
+      return JSON.stringify(client.emoji);
+    },
     text: null,
     notificationText: async (c, m, r) => { calls.push(["notificationText", c, m, r]); return typeof client.text === "function" ? client.text(c, m, r) : client.text; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
@@ -2603,6 +2612,7 @@ test("a_held_record_removed_meanwhile_leaves_a_plain_not_sent", async () => {
 
 // ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 const settle = async (n = 6) => { for (let i = 0; i < n; i++) await tick(); };
 
 test("default_is_no_name_or_content", async () => {
@@ -2771,29 +2781,17 @@ test("recents_persist_in_vault", async () => {
   await settle();
   // Read from the vault at unlock and posted with the other settings.
   assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: 3, recents: ["\u{1F525}"] }]);
-  // A use goes to the core, which answers the new settings.
+  // A use goes to the core (at once: no write before it), which answers the new settings.
   await h({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
-  await settle();
-  assert.deepEqual(core.calls.filter((c) => c[0] === "useEmoji"), [["useEmoji", "\u{1F44D}\u{1F3FD}"]]);
+  assert.deepEqual(core.calls.filter((c) => c[0] === "updateEmoji"), [["updateEmoji", ["\u{1F44D}\u{1F3FD}"], undefined]]);
   assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 3, recents: ["\u{1F44D}", "\u{1F525}"] });
   await h({ t: "setSkinTone", tone: 0 });
-  await settle();
-  assert.deepEqual(core.calls.at(-1), ["setEmojiSkinTone", 0]);
+  assert.deepEqual(core.calls.at(-1), ["updateEmoji", [], 0]);
   assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 0, recents: ["\u{1F44D}", "\u{1F525}"] });
-  // Uses are stored one at a time, in order (each reads what the one before wrote).
-  const order = [];
-  const slow = core.client.useEmoji;
-  core.client.useEmoji = async (e) => { order.push("start " + e); await settle(2); const r = await slow(e); order.push("end " + e); return r; };
-  void h({ t: "useEmoji", emoji: "\u{1F600}" });
-  void h({ t: "useEmoji", emoji: "\u{1F603}" });
-  await settle(20);
-  assert.deepEqual(order, ["start \u{1F600}", "end \u{1F600}", "start \u{1F603}", "end \u{1F603}"]);
-  assert.deepEqual(out.at(-1).recents.slice(0, 2), ["\u{1F603}", "\u{1F600}"]);
   // A refused write reports the error and the settings as they were.
-  core.client.useEmoji = async () => { throw new Error("vault write failed"); };
+  core.client.updateEmoji = async () => { throw new Error("vault write failed"); };
   const before = out.filter((e) => e.t === "emojiPrefs").at(-1);
   await h({ t: "useEmoji", emoji: "\u{1F602}" });
-  await settle();
   assert.equal(out.at(-2).t, "error");
   assert.deepEqual(out.at(-1), before);
   // Locked: nothing stored, nothing reported.
@@ -2819,23 +2817,50 @@ test("unreadable_emoji_prefs_read_as_none", async () => {
   }
 });
 
-test("emoji_writes_are_capped_while_queued", async () => {
+// Final review M6: at most one core write per EMOJI_WRITE_MS, the window's writes coalesced.
+test("emoji_writes_are_rate_limited_and_coalesced_in_order", async () => {
+  const { core, out, h } = await boot();
+  const writes = () => core.calls.filter((c) => c[0] === "updateEmoji");
+  // The first write goes at once.
+  const t0 = Date.now();
+  await h({ t: "useEmoji", emoji: "\u{1F600}" });
+  assert.ok(Date.now() - t0 < EMOJI_WRITE_MS / 2);
+  // A burst within the window: one more write, its uses in order (each once), the newest tone.
+  const rest = [];
+  for (const e of ["\u{1F603}", "\u{1F604}", "\u{1F603}", "\u{1F44D}\u{1F3FD}"]) rest.push(h({ t: "useEmoji", emoji: e }));
+  rest.push(h({ t: "setSkinTone", tone: 1 }), h({ t: "setSkinTone", tone: 4 }));
+  assert.equal(writes().length, 1, "nothing more until the window ends");
+  await Promise.all(rest);
+  assert.ok(Date.now() - t0 >= EMOJI_WRITE_MS - 20, "the second write waited for the window");
+  assert.deepEqual(writes(), [
+    ["updateEmoji", ["\u{1F600}"], undefined],
+    ["updateEmoji", ["\u{1F604}", "\u{1F603}", "\u{1F44D}\u{1F3FD}"], 4],
+  ]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 4, recents: ["\u{1F44D}", "\u{1F603}", "\u{1F604}", "\u{1F600}"] });
+  // Many distinct uses in one window: the newest 32 only (the rest would fall off anyway).
+  const many = [...Array(40).keys()].map((i) => String.fromCodePoint(0x1f600 + i));
+  await Promise.all(many.map((emoji) => h({ t: "useEmoji", emoji })));
+  const last = writes().at(-1)[1];
+  assert.deepEqual(last, many.slice(-32));
+});
+
+test("emoji_writes_wait_bounded_while_one_hangs", async () => {
   const { core, out, h } = await boot();
   const release = [];
-  core.client.useEmoji = (e) => { core.calls.push(["useEmoji", e]); return new Promise((res) => release.push(() => res(JSON.stringify({ skinTone: null, recents: [] })))); };
+  core.client.updateEmoji = (u, t) => { core.calls.push(["updateEmoji", JSON.parse(u), t]); return new Promise((res) => release.push(() => res(JSON.stringify({ skinTone: null, recents: [] })))); };
+  void h({ t: "useEmoji", emoji: "\u{1F600}" });
+  await sleep(10);
   for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
   void h({ t: "setSkinTone", tone: 1 });
+  await sleep(EMOJI_WRITE_MS + 50);
+  // One runs; everything after it waits as one write.
+  assert.equal(core.calls.filter((c) => c[0] === "updateEmoji").length, 1);
+  release.shift()();
+  await sleep(EMOJI_WRITE_MS + 50);
+  assert.deepEqual(core.calls.filter((c) => c[0] === "updateEmoji").at(-1), ["updateEmoji", ["\u{1F525}"], 1]);
+  release.shift()();
   await settle();
-  // One runs, 31 wait: 32 pending; the other 9 and the tone are dropped.
-  for (let i = 0; i < 60 && release.length > 0; i++) { release.shift()(); await settle(); }
-  assert.equal(core.calls.filter((c) => c[0] === "useEmoji").length, 32);
-  assert.equal(core.calls.filter((c) => c[0] === "setEmojiSkinTone").length, 0);
-  assert.equal(out.filter((e) => e.t === "emojiPrefs").length, 1 + 32);
-  // Room again: the next write runs.
-  core.client.useEmoji = async (e) => { core.calls.push(["useEmoji", e]); return JSON.stringify({ skinTone: null, recents: [e] }); };
-  await h({ t: "useEmoji", emoji: "\u{1F600}" });
-  await settle();
-  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: null, recents: ["\u{1F600}"] });
+  assert.equal(out.filter((e) => e.t === "emojiPrefs").length, 1 + 2);
 });
 
 test("an_emoji_write_that_never_answers_does_not_hold_up_the_next_session", async () => {
@@ -2843,12 +2868,12 @@ test("an_emoji_write_that_never_answers_does_not_hold_up_the_next_session", asyn
   const out = [];
   const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
   await settle();
-  const hung = core.client.useEmoji;
-  core.client.useEmoji = () => new Promise(() => {}); // never answers
+  const hung = core.client.updateEmoji;
+  core.client.updateEmoji = () => new Promise(() => {}); // never answers
   for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
   await settle();
   await h({ t: "lock" });
-  core.client.useEmoji = hung;
+  core.client.updateEmoji = hung;
   const paired = h({ t: "pair" });
   await settle();
   const n = out.length;

@@ -3427,14 +3427,17 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
 - **signal-web:** the vault record `settings/emoji` (`EmojiRecord::V1`, beside
   `settings/notify`): `Option<SkinTone>` and at most 32 parents, most recent first, each once.
   `Client::use_emoji` (any emoji of the table; its parent goes first), `set_emoji_skin_tone`,
-  `get_emoji_prefs`; wasm `useEmoji` / `setEmojiSkinTone` / `getEmojiPrefs` answer JSON
+  `get_emoji_prefs`, and `update_emoji` (several uses in order and a tone as one write); wasm
+  `useEmoji` / `setEmojiSkinTone` / `updateEmoji` / `getEmojiPrefs` answer JSON
   `{skinTone, recents}`. Bounds are strict on read and write; a recent that is no parent of the
   table is an error on write and left out on read (as reactions, 5.2); a record that does not
   decode reads as none and the next write replaces it. Protocol: `useEmoji {emoji}` and
   `setSkinTone {tone: 0..5}` (renderer -> shell -> worker, chats screen only, strictly parsed)
   and `emojiPrefs {skinTone: null | 0..5, recents}` (worker -> shell -> renderer, recents parents
   of the table, each once, at most 32). The worker reads the record at unlock, posts it with the
-  other settings and runs writes one at a time; the shell keeps the last report for a remount and
+  other settings and writes at most once per 250 ms (`EMOJI_WRITE_MS`): the uses of a window,
+  in order and each once (at most 32), and its newest tone go as one `updateEmoji`, one at a
+  time; at most 32 writes wait for it (the cap is on writes waiting, not per session); the shell keeps the last report for a remount and
   forgets it on lock; the renderer holds it in memory only and drops it on lock. **DIFFERS:** no
   use time is stored (the order is the record).
 

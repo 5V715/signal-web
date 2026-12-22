@@ -866,3 +866,21 @@ fn name_only_builds_no_message_text() {
     assert_eq!(listings(), before, "no listing for a fixed body");
     pool.run_until(client.lock());
 }
+
+#[test]
+fn reset_data_wipes_the_notify_content_setting() {
+    // Review M7: settings/notify-content goes with a reset like the other settings.
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let key = kept_key(&client, NS_SETTINGS, K_NOTIFY_CONTENT);
+    assert!(raw_has(&e, &key), "stored before the reset");
+    pool.run_until(client.reset_data(crate::client::RESET_CONFIRM))
+        .unwrap();
+    assert!(!raw_has(&e, &key), "gone with the reset");
+    let fresh = pool.run_until(e.create());
+    assert_eq!(
+        pool.run_until(fresh.get_notify_content()).unwrap(),
+        NotifyContent::NoNameOrMessage
+    );
+}

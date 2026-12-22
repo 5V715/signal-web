@@ -274,6 +274,12 @@ export class Client {
   getEmojiPrefs(): Promise<string>;
   /** An emoji was used: its parent goes first in the recents; answers like getEmojiPrefs. Rejects for a non-emoji or when locked. */
   useEmoji(emoji: string): Promise<string>;
+  /**
+   * Several uses (a JSON array of emoji, applied in order as useEmoji) and the newest skin tone
+   * (absent: none) as one write; answers like getEmojiPrefs. Rejects for no change, more than 32
+   * uses, any non-emoji or tone, or when locked.
+   */
+  updateEmoji(uses: string, tone?: number): Promise<string>;
   /** Store the default skin tone (0..5); answers like getEmojiPrefs. Rejects for any other number or when locked. */
   setEmojiSkinTone(tone: number): Promise<string>;
   /**

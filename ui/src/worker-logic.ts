@@ -97,6 +97,11 @@ export interface CoreClient {
   getEmojiPrefs(): Promise<string>;
   /** An emoji was used: its parent goes first in the recents; answers like getEmojiPrefs. */
   useEmoji(emoji: string): Promise<string>;
+  /**
+   * Several uses (a JSON array of emoji, applied in order as useEmoji) and the newest skin
+   * tone (absent: none) as one write; answers like getEmojiPrefs.
+   */
+  updateEmoji(uses: string, tone?: number): Promise<string>;
   /** Store the default skin tone (0..5); answers like getEmojiPrefs. */
   setEmojiSkinTone(tone: number): Promise<string>;
   /**
@@ -162,8 +167,15 @@ export interface CoreModule {
 
 /** Device name shown on the phone for the pairing. */
 const DEVICE_NAME = "signal-web (browser)";
-/** Emoji writes (useEmoji, setSkinTone) queued at most: a renderer cannot grow the worker's queue. */
+/** Emoji writes (useEmoji, setSkinTone) waiting at most: a renderer cannot grow the worker's queue. */
 const EMOJI_WRITES_MAX = 32;
+/**
+ * At most one emoji write per this many ms: the uses (and the newest tone) of a window are
+ * coalesced into one core write (review M6). Only the newest recents state is kept anyway.
+ */
+export const EMOJI_WRITE_MS = 250;
+/** Uses one coalesced write carries at most (Desktop keeps 32 recents; older ones fall off). */
+const EMOJI_USES_MAX = 32;
 /** Chats with a notification waiting behind the one being built; past it the oldest goes. */
 const NOTIFY_QUEUE_MAX = 32;
 /** No skin tone chosen, no recents: before the vault is read, after a lock, for an unreadable record. */
@@ -515,12 +527,26 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifyContentWrites = 0;
   /** The emoji settings of the open session, as last reported (none until read). */
   let emojiPrefs: EmojiPrefs = NO_EMOJI_PREFS;
-  /** Emoji writes run one at a time (each reads what the one before wrote), in order. */
-  let emojiChain: Promise<void> = Promise.resolve();
   /** Bumped by every emoji write: a read that started before one is stale. */
   let emojiWrites = 0;
-  /** Emoji writes queued or running; past EMOJI_WRITES_MAX a new one is dropped. */
-  let emojiPending = 0;
+  /** The emoji writes waiting for the next core write (one window's, coalesced). */
+  let emojiBatch: { c: CoreClient; gen: number; uses: string[]; tone: number | null; done: (() => void)[] } | null = null;
+  /** The next core write is due (EMOJI_WRITE_MS after the last one). */
+  let emojiTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A core write of this session runs (one at a time: each reads what the one before wrote). */
+  let emojiRunning = false;
+  /** When the last core write started (Date.now()). */
+  let emojiLastAt = Number.NEGATIVE_INFINITY;
+  /** A session ended: its waiting emoji writes are dropped, and one that never answers holds up nothing. */
+  const resetEmojiWrites = (): void => {
+    if (emojiTimer !== null) clearTimeout(emojiTimer);
+    emojiTimer = null;
+    const b = emojiBatch;
+    emojiBatch = null;
+    for (const d of b?.done ?? []) d();
+    emojiRunning = false;
+    emojiLastAt = Number.NEGATIVE_INFINITY;
+  };
   /**
    * Notifications waiting behind the one being built, in arrival order, at most one per chat
    * (the newest: the notifier shows only the latest per window, as Desktop's single
@@ -550,8 +576,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     notifyContent = "count";
     emojiPrefs = NO_EMOJI_PREFS;
     // A write of the ended session (even one that never answers) holds up nothing now.
-    emojiChain = Promise.resolve();
-    emojiPending = 0;
+    resetEmojiWrites();
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
@@ -994,29 +1019,65 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   }
 
   /**
-   * An emoji write (`useEmoji`, `setSkinTone`) after the ones before it; the core answers the
-   * new settings, which are reported. A failure reports the error and the settings as they were.
+   * An emoji write: `use` an emoji, or set the default skin `tone`. The writes of a window
+   * are coalesced (uses in order, each once, at most EMOJI_USES_MAX; the newest tone) into
+   * one core write at most every EMOJI_WRITE_MS, after the one before it; the core answers
+   * the new settings, which are reported. A failure reports the error and the settings as
+   * they were. Resolves once its write ended (or at once past EMOJI_WRITES_MAX waiting).
    */
-  function emojiWrite(write: (c: CoreClient) => Promise<string>): Promise<void> {
+  function emojiWrite(use: string | null, tone: number | null): Promise<void> {
     const c = client;
-    if (!c || emojiPending >= EMOJI_WRITES_MAX) return Promise.resolve();
-    const gen = generation;
+    if (!c) return Promise.resolve();
     emojiWrites++;
-    emojiPending++;
-    const run = emojiChain.then(async () => {
-      if (gen !== generation || client !== c) return;
+    if (emojiBatch === null || emojiBatch.c !== c || emojiBatch.gen !== generation) {
+      emojiBatch = { c, gen: generation, uses: [], tone: null, done: [] };
+    }
+    const b = emojiBatch;
+    if (use !== null) {
+      b.uses = b.uses.filter((x) => x !== use);
+      b.uses.push(use);
+      if (b.uses.length > EMOJI_USES_MAX) b.uses.shift();
+    }
+    if (tone !== null) b.tone = tone;
+    scheduleEmoji();
+    if (b.done.length >= EMOJI_WRITES_MAX) return Promise.resolve();
+    return new Promise((res) => { b.done.push(res); });
+  }
+
+  /** The next coalesced write, EMOJI_WRITE_MS after the last one began (none while one runs). */
+  function scheduleEmoji(): void {
+    if (emojiTimer !== null || emojiRunning || emojiBatch === null) return;
+    emojiTimer = setTimeout(flushEmoji, Math.max(0, emojiLastAt + EMOJI_WRITE_MS - Date.now()));
+  }
+
+  function flushEmoji(): void {
+    emojiTimer = null;
+    const b = emojiBatch;
+    if (b === null || emojiRunning) return;
+    emojiBatch = null;
+    emojiRunning = true;
+    emojiLastAt = Date.now();
+    const gen = b.gen;
+    void (async () => {
       try {
-        const p = parseCoreEmojiPrefs(await write(c));
-        if (gen !== generation) return;
-        if (p) emojiPrefs = p;
-      } catch (e) {
-        if (gen !== generation) return;
-        fail("core", e);
+        if (gen !== generation || client !== b.c) return;
+        try {
+          const p = parseCoreEmojiPrefs(await b.c.updateEmoji(JSON.stringify(b.uses), b.tone ?? undefined));
+          if (gen !== generation) return;
+          if (p) emojiPrefs = p;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post(emojiPrefs);
+      } finally {
+        for (const d of b.done) d();
+        if (gen === generation) {
+          emojiRunning = false;
+          scheduleEmoji();
+        }
       }
-      post(emojiPrefs);
-    }).finally(() => { if (gen === generation) emojiPending--; });
-    emojiChain = run.catch(() => {});
-    return run;
+    })();
   }
 
   /**
@@ -1256,8 +1317,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   notifyContent = "count";
                   emojiPrefs = NO_EMOJI_PREFS;
                   // A write of the ended session (even one that never answers) holds up nothing now.
-                  emojiChain = Promise.resolve();
-                  emojiPending = 0;
+                  resetEmojiWrites();
                   bumpGeneration();
                   linkingGen = null;
                   // The core is still running this callback: free the handle only once it
@@ -1296,8 +1356,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             notifyContent = "count";
             emojiPrefs = NO_EMOJI_PREFS;
             // A write of the ended session (even one that never answers) holds up nothing now.
-            emojiChain = Promise.resolve();
-            emojiPending = 0;
+            resetEmojiWrites();
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -1621,12 +1680,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "useEmoji": {
         const emoji = cmd.emoji;
-        await emojiWrite((c) => c.useEmoji(emoji));
+        await emojiWrite(emoji, null);
         return;
       }
       case "setSkinTone": {
         const tone = cmd.tone;
-        await emojiWrite((c) => c.setEmojiSkinTone(tone));
+        await emojiWrite(null, tone);
         return;
       }
       case "skipHistory":

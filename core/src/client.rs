@@ -3371,6 +3371,37 @@ where
         .await
     }
 
+    /// Several uses and the newest skin tone at once (review M6: the worker
+    /// coalesces the writes of a short window): each of `uses` as
+    /// [`Self::use_emoji`], in order, then `tone` if any, as one write and
+    /// one commit. Refused, with nothing stored, for no change at all, more
+    /// than [`MAX_EMOJI_RECENTS`] uses (only that many can count) or any use
+    /// that is not an emoji of the table. The new settings.
+    pub async fn update_emoji(
+        &self,
+        uses: &[String],
+        tone: Option<SkinTone>,
+    ) -> Result<EmojiPrefs, CoreError> {
+        if (uses.is_empty() && tone.is_none()) || uses.len() > MAX_EMOJI_RECENTS {
+            return Err(perr(ERR_BAD_EMOJI));
+        }
+        let parents = uses
+            .iter()
+            .map(|e| crate::emoji::parent(e).ok_or_else(|| perr(ERR_BAD_EMOJI)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.update_emoji_prefs(|p| {
+            for parent in parents {
+                p.recents.retain(|e| e != parent);
+                p.recents.insert(0, parent.to_owned());
+            }
+            p.recents.truncate(MAX_EMOJI_RECENTS);
+            if let Some(t) = tone {
+                p.skin_tone = Some(t);
+            }
+        })
+        .await
+    }
+
     /// Store the default skin tone (Desktop's `setEmojiSkinToneDefault`,
     /// `state/ducks/items.preload.ts` L95-99) beside the recents and commit
     /// it. The new settings. Fails when locked.

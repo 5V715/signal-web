@@ -231,3 +231,51 @@ fn reset_data_wipes_the_emoji_settings() {
     let p = pool.run_until(fresh.get_emoji_prefs()).unwrap();
     assert_eq!((p.skin_tone, p.recents.len()), (None, 0));
 }
+
+#[test]
+fn several_uses_and_a_tone_are_one_write() {
+    // Review M6: the worker coalesces the uses of a short window (and the newest tone) into
+    // one write; applied in order, as one use after the other would be.
+    let (mut pool, e) = env();
+    let client = pool.run_until(e.create());
+    pool.run_until(client.use_emoji("\u{1F525}")).unwrap();
+    e.backend.ops.borrow_mut().clear();
+    let uses: Vec<String> = ["\u{1F44D}\u{1F3FD}", "\u{2764}\u{FE0F}"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let p = pool
+        .run_until(client.update_emoji(&uses, Some(SkinTone::Type2)))
+        .unwrap();
+    assert_eq!(
+        p.recents,
+        vec![
+            "\u{2764}\u{FE0F}".to_owned(),
+            "\u{1F44D}".to_owned(),
+            "\u{1F525}".to_owned()
+        ]
+    );
+    assert_eq!(p.skin_tone, Some(SkinTone::Type2));
+    let key = kept_key(&client, NS_SETTINGS, K_EMOJI);
+    assert_eq!(
+        *e.backend.ops.borrow(),
+        vec![("put", key), ("flush", vec![])],
+        "one write, one commit"
+    );
+    // One bad emoji: nothing stored. Too many, or nothing at all: refused.
+    let bad = vec!["\u{1F600}".to_owned(), "lol".to_owned()];
+    assert!(pool.run_until(client.update_emoji(&bad, None)).is_err());
+    let p = pool.run_until(client.get_emoji_prefs()).unwrap();
+    assert_eq!(p.recents.len(), 3);
+    let many: Vec<String> = crate::emoji::all_parents()
+        .take(MAX_EMOJI_RECENTS + 1)
+        .map(str::to_owned)
+        .collect();
+    assert!(pool.run_until(client.update_emoji(&many, None)).is_err());
+    assert!(pool.run_until(client.update_emoji(&[], None)).is_err());
+    // A tone alone.
+    let p = pool
+        .run_until(client.update_emoji(&[], Some(SkinTone::Type5)))
+        .unwrap();
+    assert_eq!(p.skin_tone, Some(SkinTone::Type5));
+}

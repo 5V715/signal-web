@@ -905,6 +905,26 @@ impl JsClient {
         })
     }
 
+    /// Several uses (a JSON array of emoji strings, applied in order as
+    /// `useEmoji` would) and the newest skin tone (`tone`, as
+    /// `setEmojiSkinTone`; absent for none) as one write
+    /// ([`Client::update_emoji`]). Answers the new settings as
+    /// `getEmojiPrefs` does. Rejects for anything else, or when locked.
+    #[wasm_bindgen(js_name = updateEmoji)]
+    pub fn update_emoji(&self, uses: String, tone: Option<f64>) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let uses: Vec<String> = serde_json::from_str(&uses)
+                .map_err(|_| JsValue::from(js_sys::Error::new("bad emoji list")))?;
+            let tone = match tone {
+                None => None,
+                Some(v) => Some(skin_tone_of(v)?),
+            };
+            let p = core.update_emoji(&uses, tone).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
     /// Store the default skin tone `tone` (0 None .. 5, Desktop's
     /// `SKIN_TONE_ORDER`). Answers the new settings as `getEmojiPrefs`
     /// does. Rejects for any other number (a JS number is taken as `f64`,
@@ -913,12 +933,7 @@ impl JsClient {
     pub fn set_emoji_skin_tone(&self, tone: f64) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
-            let t = (0.0..=5.0)
-                .contains(&tone)
-                .then_some(tone)
-                .filter(|v| v.fract() == 0.0)
-                .and_then(|v| SkinTone::from_index(v as u8))
-                .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown skin tone")))?;
+            let t = skin_tone_of(tone)?;
             let p = core.set_emoji_skin_tone(t).await.map_err(js_err)?;
             Ok(JsValue::from_str(&p.to_json()))
         })
@@ -1003,4 +1018,15 @@ pub fn qr_matrix(text: String) -> Promise {
         )?;
         Ok(o.into())
     })
+}
+
+/// A JS number as a skin tone (0 None .. 5): taken as `f64`, so 261 or 5.5
+/// is not wrapped to a tone.
+fn skin_tone_of(tone: f64) -> Result<SkinTone, JsValue> {
+    (0.0..=5.0)
+        .contains(&tone)
+        .then_some(tone)
+        .filter(|v| v.fract() == 0.0)
+        .and_then(|v| SkinTone::from_index(v as u8))
+        .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown skin tone")))
 }
