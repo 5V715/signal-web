@@ -5,7 +5,7 @@
 
 import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreReactionNotify, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
   type WorkerEvent,
@@ -533,6 +533,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // shell's notifier needs nothing else; updates (keep, edit, receipts) never count.
         // A message that arrives already deleted for everyone (a tombstone) never notifies.
         if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) post({ t: "incoming", convId: m.convId });
+        return;
+      }
+      case "reactionNotify": {
+        // Someone else added a reaction to our message (facts 5.11; the core emits it after
+        // the commit, never for a removal, our own, a sync or the history import): the same
+        // content-free incoming post as a new message, so the shell's notifier shows its one
+        // fixed notification under the same setting, visibility and rate window.
+        const id = parseCoreReactionNotify(e);
+        if (id !== null) post({ t: "incoming", convId: id });
         return;
       }
       case "identityChanged":

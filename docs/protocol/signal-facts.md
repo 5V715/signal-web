@@ -2154,9 +2154,38 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   `{sender} in {group}` (`icu:notificationSenderInGroup`, L202-205); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
   {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
   `{message}` is truncated).
-- **signal-web: DIFFERS (not in this PR).** The views and events of PR 3 carry no reaction
-  notification; whether a later PR adds one is the owner's call (there is only one notification switch,
-  `NotifyRecord`). The strings are listed so the owner can decide.
+- **CONFIRMED** (held reactions). Desktop keeps an early reaction (`reactionCache`, its envelope
+  stays in the receiver cache, `Reactions.preload.ts` L76-80, L242-262) and replays it when the
+  target is stored through the same `handleReaction` (`util/modifyTargetMessage.preload.ts`
+  L305-327, `shouldPersist: false`), whose rule at L533-542 notifies: a replayed early reaction
+  notifies like a live one. Desktop has no hold for a group's state; such a reaction would have
+  been applied, and notified, on arrival. Desktop's backup import is not in the checkout:
+  **UNVERIFIED** whether it notifies (signal-web never does, below).
+- **signal-web: as Desktop, content-free** (the owner's "Anonymous only"). The core emits
+  `{"type":"reactionNotify","convId"}` (`receive/reaction.rs`) only for an **added** reaction from
+  **someone else** (a live envelope, not a sync transcript, and not our own ACI) to **our outgoing**,
+  non-deleted message, after its `messageUpdated`, and every caller emits it only after the commit
+  that stored the reaction (the receive batch, the group refresh). Held reactions (memory only, this
+  session, 5.13) notify when replayed: at the target's arrival (also an edit's), and after the
+  group refresh for one held for the state; one replay gives at most one event, and a removal by
+  the same reactor later in the same replay takes it back (Desktop's `removeBy` within the replay).
+  Never: a removal, our own (sync or live), someone else's message, a deleted or failed target (the
+  reaction is not applied, 5.3, 5.5), the history import (archive reactions, and held reactions the
+  import applies: `settle_imported` keeps only the updates). The worker posts the existing
+  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New message", one
+  tag) under the same switch (`settings/notify`), the same tab-hidden or other-chat rule, the same
+  5 s window and the same "importing" pause as for messages. None of the 5.12 notification strings
+  are used; nothing of the reaction (emoji, name, text, id) reaches the OS.
+- **signal-web: DIFFERS.**
+  - No `reaction-notification` setting: the one switch covers messages and reactions (the owner
+    approved no new setting).
+  - No mute and no notification profiles: signal-web stores neither, for messages either, so
+    Desktop's `isAllowedByConversation` and profile checks (`maybeNotify.preload.ts` L144-164,
+    L339-363) have nothing to apply to.
+  - A shown notification is never taken back: the shell has one fixed notification, not one per
+    reactor or message, so a later removal (Desktop `removeBy`, L482-490) or a delete for everyone
+    (`deleteForEveryone.preload.ts` L114-115) in a later envelope leaves it shown, as a message's
+    notification stays after its delete.
 
 ### 5.12 English strings (`_locales/en/messages.json`, Desktop 8.42.0-alpha.1)
 
@@ -2174,11 +2203,11 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
-| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used in PR 3) |
-| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used in PR 3) |
-| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used in PR 3) |
-| `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used in PR 3) |
-| `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used in PR 3) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used: the notification is content-free) |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used: content-free, 5.11) |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used: content-free, 5.11) |
+| `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used: one switch, 5.11) |
+| `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used: one switch, 5.11) |
 
 Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) and a chip's count.
 "Unknown member" is signal-web's existing `names::UNKNOWN_MEMBER`, not a Desktop string; "You" is
@@ -2209,7 +2238,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Own sync reaction | reactor us, no membership check, timestamp rules | CONFIRMED |
 | Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
 | Replay order | arrival | CONFIRMED |
-| Notifications | Desktop: added reaction from others to our message, default on; signal-web: none in PR 3 | CONFIRMED / DIFFERS |
+| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted message, also when a held one is replayed; never the import; after the commit; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, never taken back) |
 | Chip groups | by parent emoji (skin tones merged, `emoji::parent`); unknown emoji skipped; count desc, then first's `sent_ts` desc | CONFIRMED |
 | Chip emoji | mine first, else newest | CONFIRMED |
 | Chip count | shown above 1 | CONFIRMED |

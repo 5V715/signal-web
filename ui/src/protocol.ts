@@ -684,7 +684,9 @@ export type WorkerEvent =
   | { t: "notifySetting"; on: boolean }
   /**
    * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
-   * "messages"). For the shell's notifier only; never forwarded to the renderer.
+   * "messages"), or someone else added a reaction to our message there (core reactionNotify,
+   * after its "messages" update). For the shell's notifier only; never forwarded to the
+   * renderer.
    */
   | { t: "incoming"; convId: string }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
@@ -2079,6 +2081,22 @@ export function parseCoreSenderNamesChanged(x: unknown): string | null {
   const keys = Reflect.ownKeys(o);
   if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convId")) return null;
   if (own(o, "type") !== "senderNamesChanged") return null;
+  const id = own(o, "convId");
+  return typeof id === "string" && id.length >= 1 && id.length <= LIMITS.id ? id : null;
+}
+
+/**
+ * The core's `reactionNotify` event (someone else added a reaction to our message in this
+ * conversation; after the commit that stored it), as the worker reads it: exactly `type` and
+ * `convId` (own data properties), the id of 1..LIMITS.id code units. Anything else: null. It
+ * never crosses to the shell; the worker posts `incoming` for it.
+ */
+export function parseCoreReactionNotify(x: unknown): string | null {
+  const o = rec(x);
+  if (!o) return null;
+  const keys = Reflect.ownKeys(o);
+  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convId")) return null;
+  if (own(o, "type") !== "reactionNotify") return null;
   const id = own(o, "convId");
   return typeof id === "string" && id.length >= 1 && id.length <= LIMITS.id ? id : null;
 }
