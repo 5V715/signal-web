@@ -311,7 +311,7 @@ function wipeOwnCopy(u: unknown): void {
 }
 
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
-/** A tokened text send's held core events (see `textHold` in startWorker). */
+/** A tokened text send's held core events (see `textHolds` in startWorker). */
 interface TextHold {
   convId: string;
   gen: number;
@@ -475,7 +475,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   const bumpGeneration = (): number => {
     progressAt.clear();
     pictureLatest.clear();
-    textHold = null; // held core events of the old session's text send go with it
+    textHolds.clear(); // held core events of the old session's text sends go with them
     // The old session's notification texts are dropped; one hanging never holds up the next.
     notifyQueue = [];
     notifyRunning = false;
@@ -490,7 +490,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * oldest is passed on to make room (`passed`). A held or passed message the core removes
    * meanwhile is never brought back by the answer (`removed`). Dropped with the session (bumpGeneration).
    */
-  let textHold: TextHold | null = null;
+  /** The running tokened text send's hold, per chat (one send runs per chat at a time). */
+  const textHolds = new Map<string, TextHold>();
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -695,8 +696,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageUpdated": {
         const m = toMessage(e.message);
         if (!m) return;
-        const hold = textHold;
-        if (hold !== null && hold.gen === generation && m.convId === hold.convId) {
+        const hold = textHolds.get(m.convId);
+        if (hold !== undefined && hold.gen === generation) {
           // A later event of a held message: the newest copy is the one held.
           if (hold.held.has(m.id)) { hold.held.set(m.id, m); return; }
           if (e.type === "messageAdded" && couldBeRecord(m, hold.text)) {
@@ -744,8 +745,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // A held message removed meanwhile (its timer ran out, a removal): dropped, never
         // brought back by its send's answer. The removal still goes on (harmless for ids
         // nobody holds).
-        const hold = textHold;
-        if (hold !== null && hold.gen === generation && e.convId === hold.convId && typeof e.messageId === "string" &&
+        const hold = typeof e.convId === "string" ? textHolds.get(e.convId) : undefined;
+        if (hold !== undefined && hold.gen === generation && typeof e.messageId === "string" &&
           (hold.held.delete(e.messageId) || hold.passed.has(e.messageId))) hold.removed.add(e.messageId);
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
@@ -1126,8 +1127,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     post({ t: "attachmentError", msgId, index, code, purpose });
   }
 
-  /** The text sends' queue: each waits for the one before it (settled either way). */
-  let textSends: Promise<void> = Promise.resolve();
+  /** The text sends' queues, per chat: each waits for the one before it in its chat (settled either way). */
+  const textSends = new Map<string, Promise<void>>();
 
   /**
    * Send one text. With a token, exactly one textSendDone (carrying its stored message) or
@@ -1143,10 +1144,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (!c) { failed("failed", "locked"); return; }
     const hold: TextHold | null = token !== undefined ?
       { convId: cmd.convId, gen, text: cmd.text, held: new Map(), removed: new Set(), passed: new Set() } : null;
-    textHold = hold;
+    if (hold) textHolds.set(cmd.convId, hold);
     /** The held messages (newest copies) but `except`, posted as the core's events (session still current). */
     const release = (except: (m: Message) => boolean): void => {
-      if (textHold === hold) textHold = null;
+      if (hold && textHolds.get(cmd.convId) === hold) textHolds.delete(cmd.convId);
       if (!hold || gen !== generation) return;
       // As additions, not `update: true`: none of them reached the renderer or the shell yet
       // (their messageAdded was held), and both drop an update of a message they do not hold.
@@ -1373,12 +1374,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return;
       }
       case "sendText": {
-        // One at a time, in the order they came: the core stores them in the order typed.
-        // The session is the one it came in (a lock meanwhile drops it).
+        // One at a time per chat, in the order they came: the core stores them in the order
+        // typed; a slow send in one chat never holds up another. The session is the one it
+        // came in (a lock meanwhile drops it).
         const c = client;
         const gen = generation;
-        const run = textSends.then(() => sendText(cmd, c, gen));
-        textSends = run.catch(() => {});
+        const run = (textSends.get(cmd.convId) ?? Promise.resolve()).then(() => sendText(cmd, c, gen));
+        const tail = run.catch(() => {});
+        textSends.set(cmd.convId, tail);
+        void tail.then(() => { if (textSends.get(cmd.convId) === tail) textSends.delete(cmd.convId); });
         await run;
         return;
       }

@@ -2937,3 +2937,25 @@ test("a_burst_builds_a_bounded_number_of_texts_and_keeps_order", async () => {
   assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["b.0", "o.1", "b.50"],
     "the first in flight, then the newest of each chat in arrival order");
 });
+
+// ---- Final review M2 ---------------------------------------------------------------------
+test("a_slow_text_send_in_one_chat_does_not_delay_another_chat", async () => {
+  const { core, out, h } = await boot();
+  const T2 = "b".repeat(32);
+  let finishA;
+  core.client.sendText = (c, t) => {
+    core.calls.push(["sendText", c, t]);
+    if (c === "aci:1" && t === "slow") return new Promise((res) => { finishA = () => res(JSON.stringify({ message: msg({ id: "me.a", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null })); });
+    return Promise.resolve(JSON.stringify({ message: msg({ id: "me.b", convId: c, outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }));
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "slow", token: TKN });
+  const a2 = h({ t: "sendText", convId: "aci:1", text: "after slow", token: "c".repeat(32) });
+  const b = h({ t: "sendText", convId: "aci:2", text: "fast", token: T2 });
+  await b;
+  assert.deepEqual(out.filter((e) => e.t === "textSendDone").map((e) => e.token), [T2], "chat B answered while A still sends");
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["slow", "fast"], "A's second waits for A's first");
+  finishA();
+  await a;
+  await a2;
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["slow", "fast", "after slow"]);
+});

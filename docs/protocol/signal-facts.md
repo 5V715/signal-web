@@ -3113,7 +3113,8 @@ signal-web, as built:
   message inside it (`message`, when it is still there to show), or `textSendFailed` (the fixed code and text an `error` where "send"
   would carry, in its place). The shell forwards only the answer for a token it forwarded, for
   its chat, once; at most 32 tokens are in flight (renderer and shell); the worker sends texts to
-  the core one at a time, in the order they came.
+  the core one at a time per chat, in the order they came (a slow send in one chat never holds up
+  another).
 - Failed: the bubble shows the existing "Not sent" with the fixed reason, Retry (the same
   text, reply and mentions under a new token) and Remove (drops it; nothing is sent). DIFFERS:
   Desktop's "Send failed". Refusals the shell makes itself (rate limit, a bad reply or mention,
