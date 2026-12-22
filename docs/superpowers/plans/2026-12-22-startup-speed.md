@@ -182,3 +182,42 @@ Mirror Desktop, `ts/components/CompositionArea.dom.tsx` L536-558 and L976-995:
   - `arrow_up_with_draft_or_overlay_or_ime_does_nothing`
   - `arrow_up_skips_non_editable`
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
+
+### Task 7: Every sent and received media item and file can be saved to disk
+
+Owner, 2026-12-22 17:01: "All media and files send/received should be exportable - download to disk".
+
+Today attachment tiles have Save (`saveAttachment` → the shell's `confirmSave` dialog → `saveBytes`), and the bytes never reach the renderer. Close every gap against Desktop.
+
+- **Audit every place media appears:**
+  - received and sent images, video, voice, audio, files and stickers;
+  - albums;
+  - the full-screen viewer;
+  - quotes' thumbnails;
+  - our own sent attachments, including ones not kept and still in the send queue or failed;
+  - attachments from history import.
+
+  Each one must offer Save where Desktop does.
+- **Desktop entry points** (pin with cites):
+  - the message menu "Download" (`icu:MessageContextMenu__download`, L1633), which saves every attachment of the message;
+  - the lightbox's save button (`icu:save` L2145 or the lightbox's own key);
+  - `icu:downloadAttachment` (L1333);
+  - view-once media and expired or deleted messages are never saveable, as in Desktop.
+- **Sent attachments:**
+  - Can the core open our own sent attachment from its CDN pointer, or from the kept vault copy? If a sent, not-kept attachment's bytes are gone and its pointer is ours, download and decrypt it from the CDN as for received ones.
+  - Record any case that can't be saved as DIFFERS.
+- **Security:**
+  - Saving is the only path that writes outside the vault, and it always goes through the shell's confirm dialog. The dialog's click has user activation, and the renderer can't click it.
+  - File names are sanitized (`saveFileName`), with no path from the sender.
+  - Never auto-save.
+  - "Save all" for a message asks once and saves each file through the same path, bounded in count and bytes.
+- **Accessibility:** buttons are labelled, and the menu entry is keyboard-reachable.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `every_attachment_kind_offers_save`
+  - `sent_attachment_can_be_saved`
+  - `viewer_has_save`
+  - `message_menu_download_saves_all_after_one_confirm`
+  - `view_once_and_deleted_cannot_be_saved`
+  - `renderer_cannot_trigger_save_without_shell_confirm`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the full core, ui and web checks. **Step 5: Commit**
