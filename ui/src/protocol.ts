@@ -786,13 +786,21 @@ export type WorkerEvent =
   | { t: "incoming"; convId: string; msgId?: string; title?: string; body?: string }
   /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
   | { t: "reset"; ok: boolean }
-  /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
-  | (AttachmentBytes & { purpose: AttachmentPurpose })
+  /**
+   * Opened bytes, what they were opened for and the open's `seq` (the shell's request it
+   * answers); neither is forwarded to the renderer.
+   */
+  | (AttachmentBytes & { purpose: AttachmentPurpose; seq: number })
   /**
    * An open's failure, with what it was opened for (a keep's or unkeep's failure is the
    * Forwarded "attachmentError" without a purpose). The purpose is not forwarded.
    */
-  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode; purpose: AttachmentPurpose }
+  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode; purpose: AttachmentPurpose; seq: number }
+  /**
+   * A keepAttachment or unkeepAttachment of the attachment ended (done or failed; a failure's
+   * "attachmentError" comes first). For the shell's in-flight count only; never forwarded.
+   */
+  | { t: "keepDone"; msgId: string; index: number }
   /** The attachment send events (attachmentSendStarted and the rest) come in Forwarded. */
   | Forwarded;
 
@@ -816,7 +824,8 @@ export type ShellCommand =
   /** The open group's members a mention can name; answered with "members". */
   | { t: "members"; convId: string }
   | { t: "lock" }
-  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose }
+  /** `seq`: the shell's number for this request, echoed in its answer (the bytes or the tagged error). */
+  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose; seq: number }
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
@@ -2426,16 +2435,24 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return ok === null ? null : { t, ok };
   }
   if (t === "attachment") {
+    if (!exactKeys(o, ["msgId", "index", "contentType", "bytes", "purpose", "seq"])) return null;
     const a = parseAttachmentBytes(o);
     const purpose = oneOf(o, "purpose", PURPOSES);
-    return a && purpose ? { ...a, purpose } : null;
+    const seq = ts(o, "seq");
+    return a && purpose && seq !== null ? { ...a, purpose, seq } : null;
   }
   if (t === "attachmentError" && Object.prototype.hasOwnProperty.call(o, "purpose")) {
-    if (!exactKeys(o, ["msgId", "index", "code", "purpose"])) return null;
+    if (!exactKeys(o, ["msgId", "index", "code", "purpose", "seq"])) return null;
     const ref = attRef(o);
     const code = oneOf(o, "code", ATTACHMENT_CODES);
     const purpose = oneOf(o, "purpose", PURPOSES);
-    return ref && code && purpose ? { t, msgId: ref.msgId, index: ref.index, code, purpose } : null;
+    const seq = ts(o, "seq");
+    return ref && code && purpose && seq !== null ? { t, msgId: ref.msgId, index: ref.index, code, purpose, seq } : null;
+  }
+  if (t === "keepDone") {
+    if (!exactKeys(o, ["msgId", "index"])) return null;
+    const ref = attRef(o);
+    return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
   }
   return parseForwarded(o, t);
 }
@@ -2543,9 +2560,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "lock":
       return { t };
     case "openAttachment": {
+      if (!exactKeys(o, ["msgId", "index", "purpose", "seq"])) return null;
       const ref = attRef(o);
       const purpose = oneOf(o, "purpose", PURPOSES);
-      return ref && purpose ? { t, msgId: ref.msgId, index: ref.index, purpose } : null;
+      const seq = ts(o, "seq");
+      return ref && purpose && seq !== null ? { t, msgId: ref.msgId, index: ref.index, purpose, seq } : null;
     }
     case "keepAttachment":
     case "unkeepAttachment": {

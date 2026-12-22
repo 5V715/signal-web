@@ -1106,7 +1106,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   }
 
   async function openAttachment(c: CoreClient, gen: number, msgId: string, index: number,
-    purpose: AttachmentPurpose): Promise<void> {
+    purpose: AttachmentPurpose, seq: number): Promise<void> {
     let code: AttachmentCode;
     try {
       const r = await c.openAttachment(msgId, index) as unknown as { bytes?: unknown; contentType?: unknown } | null;
@@ -1117,14 +1117,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         code = "tooLarge";
       } else {
         const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
-        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose, seq });
         return;
       }
     } catch (e) {
       if (gen !== generation) return;
       code = attachmentCode(e);
     }
-    post({ t: "attachmentError", msgId, index, code, purpose });
+    post({ t: "attachmentError", msgId, index, code, purpose, seq });
   }
 
   /** The text sends' queues, per chat: each waits for the one before it in its chat (settled either way). */
@@ -1536,15 +1536,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "openAttachment": {
         const c = client;
         // No session: answer anyway, so the shell's in-flight slot is released.
-        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network", purpose: cmd.purpose });
-        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
+        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network", purpose: cmd.purpose, seq: cmd.seq });
+        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose, cmd.seq);
         return;
       }
       case "keepAttachment":
       case "unkeepAttachment": {
+        // Always answered (keepDone, after a failure's error), so the shell's in-flight
+        // count goes down; an old session's answer is dropped (the shell forgot it).
         const c = client;
+        const done = { t: "keepDone", msgId: cmd.msgId, index: cmd.index } as const;
         if (!c) {
           post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+          post(done);
           return;
         }
         const gen = generation;
@@ -1553,6 +1557,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch (e) {
           if (gen === generation) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: attachmentCode(e) });
         }
+        if (gen === generation) post(done);
         return;
       }
       case "setAutoKeep": {

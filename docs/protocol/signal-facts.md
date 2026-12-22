@@ -3493,7 +3493,10 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   and its one click saves every file from the shell page. A lock, a failure, Cancel or opening
   another conversation wipes every buffer (single saves in flight are dropped on a chat switch
   too; a dropped save keeps its slot of `MAX_ATTACHMENTS_IN_FLIGHT` until the worker answers it,
-  which tags an open's failure with its purpose so a keep's failure frees none). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
+  which tags an open's failure with its purpose so a keep's failure frees none, and echoes the
+  shell's request number `seq` in every open's answer, so the answer of a dropped request never
+  counts for a later request of the same key; keeps and unkeeps are counted the same way, at
+  most `MAX_ATTACHMENTS_IN_FLIGHT`, until the worker's `keepDone`). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
   renderer cannot keep one up.
 - Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
   downloaded and decrypted (`Client::open_attachment`; core test

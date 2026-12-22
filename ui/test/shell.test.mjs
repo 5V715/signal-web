@@ -24,7 +24,26 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
     spawnWorker(onEvent, onFail) {
-      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), fail: () => onFail(), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
+      // Opens carry the shell's request number (`seq`): kept apart in `seqs` (per key, in
+      // order) so `sent` reads as before; an answer emitted without one gets the oldest
+      // unanswered request of its key, as the worker answers them in order.
+      const seqKey = (x) => `${x.msgId}/${x.index}`;
+      const withSeq = (e) => {
+        if (!e || typeof e !== "object" || (e.t !== "attachment" && e.t !== "attachmentError") || !("purpose" in e) || "seq" in e) return e;
+        const q = w.seqs.get(seqKey(e));
+        return q && q.length > 0 ? { ...e, seq: q.shift() } : e;
+      };
+      const w = { sent: [], seqs: new Map(), transfers: [], terminated: false, emit: (e) => onEvent(withSeq(e)), fail: () => onFail(),
+        post: (c, transfer) => {
+          if (c && c.t === "openAttachment" && "seq" in c) {
+            const { seq, ...rest } = c;
+            if (!w.seqs.has(seqKey(c))) w.seqs.set(seqKey(c), []);
+            w.seqs.get(seqKey(c)).push(seq);
+            w.sent.push(rest);
+          } else w.sent.push(c);
+          w.transfers.push(transfer);
+        },
+        terminate: () => { w.terminated = true; } };
       env.workers.push(w);
       return w;
     },
@@ -3925,4 +3944,79 @@ test("an_answer_for_a_chat_not_open_carries_no_message_or_record", async () => {
     { t: "textSendDone", convId: "c", token: TK(1) },
     { t: "textSendFailed", convId: "c", token: TK(2), code: "failed", message: "network error" },
   ]);
+});
+
+// ---- Final review T7 ---------------------------------------------------------------------
+test("a_dropped_save_failing_late_does_not_end_a_new_save_all_of_the_same_key", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  const opens = () => w.sent.filter((c) => c.t === "openAttachment");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  const l = saveLoading(env);
+  click(env, l.querySelector("button.cancel"));
+  // Asked again for the same key while the dropped open still runs.
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.equal(opens().length, 2);
+  assert.ok(saveLoading(env) !== null, "the new save all runs");
+  // The dropped open fails now (its answer is the first of that key): the new one runs on.
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network", purpose: "save" });
+  assert.ok(saveLoading(env) !== null, "not ended by the old request's failure");
+  w.emit(bytesOf(0, 2));
+  assert.deepEqual(opens().at(-1), { t: "openAttachment", msgId: "m1", index: 1, purpose: "save" }, "on to the next file");
+  // The same for late bytes of a dropped request: wiped, the new request still waits.
+  const s2 = await chatWithAttachments("a.png");
+  s2.r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  s2.r.act({ t: "openConversation", id: "d" });
+  s2.r.act({ t: "openConversation", id: "c" });
+  s2.w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", att(0, "a.png"))], append: false });
+  s2.r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  const old = bytesOf(0, 2);
+  s2.w.emit(old);
+  assert.ok(new Uint8Array(old.bytes).every((x) => x === 0), "the dropped request's bytes are wiped");
+  assert.ok(saveDialog(s2.env) === null, "no dialog for them");
+  s2.w.emit(bytesOf(0, 2));
+  assert.ok(saveDialog(s2.env) !== null, "the new request's bytes are offered");
+});
+
+test("answers_must_carry_their_request_number", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  const seq = w.seqs.get("m1/0")[0];
+  assert.ok(Number.isSafeInteger(seq) && seq > 0);
+  // Another request's number, or a malformed one, answers nothing.
+  for (const bad of [seq + 1, -1, 1.5, "1"]) {
+    w.emit({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: new ArrayBuffer(1), purpose: "view", seq: bad });
+  }
+  assert.equal(r.got.filter((u) => u.t === "attachment").length, 0);
+  w.emit({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: new ArrayBuffer(1), purpose: "view", seq });
+  const got = r.got.filter((u) => u.t === "attachment");
+  assert.equal(got.length, 1);
+  assert.ok(!("seq" in got[0]) && !("purpose" in got[0]), "neither reaches the renderer");
+});
+
+// ---- Final review M5 ---------------------------------------------------------------------
+test("keeps_in_flight_are_bounded_until_the_worker_answers", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png", "c.png", "d.png", "e.png");
+  const keeps = () => w.sent.filter((c) => c.t === "keepAttachment" || c.t === "unkeepAttachment");
+  for (const index of [0, 1, 2, 3, 4]) r.act({ t: "keepAttachment", msgId: "m1", index });
+  r.act({ t: "unkeepAttachment", msgId: "m1", index: 0 });
+  assert.equal(keeps().length, S.MAX_ATTACHMENTS_IN_FLIGHT);
+  assert.deepEqual(r.got.filter((u) => u.t === "attachmentError").map((u) => [u.index, u.code]), [[4, "network"], [0, "network"]],
+    "refused as a network failure");
+  // An answer for a key not asked for frees nothing; one that was frees one.
+  w.emit({ t: "keepDone", msgId: "m1", index: 4 });
+  r.act({ t: "keepAttachment", msgId: "m1", index: 4 });
+  assert.equal(keeps().length, 4);
+  w.emit({ t: "keepDone", msgId: "m1", index: 0 });
+  r.act({ t: "keepAttachment", msgId: "m1", index: 4 });
+  assert.equal(keeps().length, 5);
+  // A lock forgets them.
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c", "d"));
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "openConversation", id: "c" });
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", ...[0, 1, 2, 3].map((i) => att(i, `f${i}.png`)))], append: false });
+  w.sent.length = 0;
+  for (const index of [0, 1, 2, 3]) fresh.act({ t: "keepAttachment", msgId: "m1", index });
+  assert.equal(keeps().length, 4);
 });

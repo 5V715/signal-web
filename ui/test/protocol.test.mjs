@@ -223,9 +223,14 @@ test("attachment_actions_and_commands_validate", () => {
 
   // Shell commands: no saveAttachment; a save is an open with purpose "save".
   for (const purpose of ["view", "save"]) {
-    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, x: 1 }),
-      { t: "openAttachment", msgId: "a.1", index: 2, purpose });
+    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, seq: 3 }),
+      { t: "openAttachment", msgId: "a.1", index: 2, purpose, seq: 3 });
   }
+  // The request number: required, a safe integer >= 0, and nothing else beside it.
+  for (const seq of [undefined, -1, 1.5, "3", null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "view", ...(seq === undefined ? {} : { seq }) }), null, String(seq));
+  }
+  assert.equal(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "view", seq: 3, x: 1 }), null);
   for (const t of ["keepAttachment", "unkeepAttachment"]) {
     assert.deepEqual(parseShellCommand({ t, msgId: "a.1", index: 3 }), { t, msgId: "a.1", index: 3 });
     assert.equal(parseShellCommand({ t, msgId: "a.1", index: 32 }), null);
@@ -243,11 +248,14 @@ test("attachment_events_validate", () => {
   const view = { t: "attachment", msgId: "a.1", index: 1, contentType: "image/png", bytes };
   // Worker -> shell carries the purpose; shell -> renderer does not.
   for (const purpose of ["view", "save"]) {
-    const e = parseWorkerEvent({ ...view, purpose, x: 1 });
-    assert.deepEqual(e, { ...view, purpose });
+    const e = parseWorkerEvent({ ...view, purpose, seq: 5 });
+    assert.deepEqual(e, { ...view, purpose, seq: 5 });
     assert.equal(e.bytes, bytes, "the buffer itself, not a copy");
+    assert.equal(parseWorkerEvent({ ...view, purpose, seq: 5, x: 1 }), null, "nothing else");
+    for (const seq of [-1, 1.5, "5", null]) assert.equal(parseWorkerEvent({ ...view, purpose, seq }), null, String(seq));
   }
   assert.equal(parseWorkerEvent(view), null, "the worker names the purpose");
+  assert.equal(parseWorkerEvent({ ...view, purpose: "view" }), null, "and the request");
   const u = parseViewUpdate({ ...view, purpose: "save" });
   assert.deepEqual(u, view);
   assert.equal(u.bytes, bytes);
@@ -266,28 +274,28 @@ test("attachment_events_validate", () => {
     { byteLength: 4 }, Buffer.from("ab"), new SharedArrayBuffer(4), new Blob(["x"])];
   const bad = [
     // bytes not an ArrayBuffer
-    ...notBuffers.map((b) => ({ ...view, purpose: "view", bytes: b })),
+    ...notBuffers.map((b) => ({ ...view, purpose: "view", seq: 1, seq: 1, bytes: b })),
     // oversized
-    { ...view, purpose: "view", bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
-    { ...view, purpose: "view", contentType: "x".repeat(256) },
-    { ...view, purpose: "view", msgId: "x".repeat(LIMITS.id + 1) },
-    { ...view, purpose: "view", index: 32 },
+    { ...view, purpose: "view", seq: 1, bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
+    { ...view, purpose: "view", seq: 1, contentType: "x".repeat(256) },
+    { ...view, purpose: "view", seq: 1, msgId: "x".repeat(LIMITS.id + 1) },
+    { ...view, purpose: "view", seq: 1, index: 32 },
     // junk
-    { ...view, purpose: "view", msgId: "" }, { ...view, purpose: "view", contentType: 3 },
-    { ...view, purpose: "view", index: -1 }, { ...view, purpose: "view", index: "1" },
+    { ...view, purpose: "view", seq: 1, msgId: "" }, { ...view, purpose: "view", seq: 1, contentType: 3 },
+    { ...view, purpose: "view", seq: 1, index: -1 }, { ...view, purpose: "view", seq: 1, index: "1" },
     // unknown code
     ...["", "failed", "Gone", "gone ", "<b>x</b>", 1, null, ["gone"]].map((code) => ({ t: "attachmentError", msgId: "a.1", index: 0, code })),
     { t: "attachmentError", msgId: "a.1", code: "gone" }, { t: "attachmentError", index: 0, code: "gone" },
   ];
   for (const b of bad) {
     assert.equal(parseWorkerEvent(b), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
-    const { purpose: _p, ...v } = b;
+    const { purpose: _p, seq: _s, ...v } = b;
     assert.equal(parseViewUpdate(v), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
   }
   const inherited = Object.create({ bytes });
   Object.assign(inherited, { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png" });
   assert.equal(parseViewUpdate(inherited), null, "an inherited buffer is not an own field");
-  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view" };
+  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view", seq: 1 };
   const getter = Object.defineProperty({ ...fields }, "bytes", { get: () => bytes, enumerable: true });
   assert.equal(parseViewUpdate(getter), null, "a buffer behind a getter is not read");
   assert.equal(parseWorkerEvent(getter), null);
@@ -1977,11 +1985,17 @@ test("emoji_prefs_messages_are_strict", async () => {
 test("worker_attachment_errors_carry_an_optional_strict_purpose", () => {
   const base = { t: "attachmentError", msgId: "a.1", index: 0, code: "gone" };
   assert.deepEqual(parseWorkerEvent(base), base, "a keep's error: no purpose");
-  for (const purpose of ["view", "save"]) assert.deepEqual(parseWorkerEvent({ ...base, purpose }), { ...base, purpose });
-  for (const bad of [{ ...base, purpose: "print" }, { ...base, purpose: null }, { ...base, purpose: "save", x: 1 },
-    { ...base, purpose: ["save"] }]) {
+  for (const purpose of ["view", "save"]) assert.deepEqual(parseWorkerEvent({ ...base, purpose, seq: 2 }), { ...base, purpose, seq: 2 });
+  for (const bad of [{ ...base, purpose: "print", seq: 2 }, { ...base, purpose: null, seq: 2 }, { ...base, purpose: "save", seq: 2, x: 1 },
+    { ...base, purpose: ["save"], seq: 2 }, { ...base, purpose: "save" }, { ...base, purpose: "save", seq: -2 }, { ...base, purpose: "save", seq: "2" }]) {
     assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
   }
   // The renderer never sees a purpose.
   assert.deepEqual(parseViewUpdate({ ...base, purpose: "save" }), base);
+  // keepDone: the shell's only (strict), never the renderer's.
+  assert.deepEqual(parseWorkerEvent({ t: "keepDone", msgId: "a.1", index: 0 }), { t: "keepDone", msgId: "a.1", index: 0 });
+  for (const bad of [{ t: "keepDone", msgId: "a.1" }, { t: "keepDone", msgId: "a.1", index: 0, x: 1 }, { t: "keepDone", msgId: "a.1", index: 99 }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseViewUpdate({ t: "keepDone", msgId: "a.1", index: 0 }), null);
 });

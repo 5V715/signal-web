@@ -10,7 +10,7 @@
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type EmojiPrefs, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
+  type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
@@ -226,31 +226,35 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let membersAsked = false;
   let membersTimer: ReturnType<typeof setTimeout> | null = null;
   let membersWaiting: string | null = null;
-  // Saves asked for and not yet answered: key(msgId, index) -> file name. Opening another
-  // conversation, a lock or an unlink forgets them (their late bytes are wiped).
-  const pendingSaves = new Map<string, string | null>();
-  // Displays asked for and not yet answered: key(msgId, index).
-  const pendingViews = new Set<string>();
-  // Saves dropped (a chat switch, a cancelled "save all") whose open the worker still runs:
-  // key -> how many. Each keeps its slot until the worker answers it (bytes, or an error
-  // tagged "save"); a lock forgets them (the worker answers nothing of an old session).
-  const droppedSaves = new Map<string, number>();
-  let droppedCount = 0;
-  const inFlight = (): number => pendingSaves.size + pendingViews.size + droppedCount;
+  // Every open the shell asks of the worker has its own number (`seq`), echoed in its answer:
+  // an answer belongs to the request that caused it, never to a later one for the same key.
+  let openSeq = 0;
+  // Saves asked for and not yet answered: key(msgId, index) -> file name and request. Opening
+  // another conversation, a lock or an unlink forgets them (their late bytes are wiped).
+  const pendingSaves = new Map<string, { name: string | null; seq: number }>();
+  // Displays asked for and not yet answered: key(msgId, index) -> request.
+  const pendingViews = new Map<string, number>();
+  // Saves dropped (a chat switch, a cancelled "save all") whose open the worker still runs, by
+  // request. Each keeps its slot until the worker answers it (bytes, or an error tagged
+  // "save"); a lock forgets them (the worker answers nothing of an old session).
+  const droppedSaves = new Set<number>();
+  // Keeps and unkeeps forwarded and not answered yet (keepDone): key -> how many. At most
+  // MAX_ATTACHMENTS_IN_FLIGHT in all (a renderer cannot queue up downloads in the core).
+  const pendingKeeps = new Map<string, number>();
+  let keepCount = 0;
+  const inFlight = (): number => pendingSaves.size + pendingViews.size + droppedSaves.size;
   /** Stop waiting for the save of `key` (if asked): its slot stays taken until the answer. */
   const dropSave = (key: string): void => {
-    if (!pendingSaves.delete(key)) return;
-    droppedSaves.set(key, (droppedSaves.get(key) ?? 0) + 1);
-    droppedCount++;
+    const p = pendingSaves.get(key);
+    if (p === undefined) return;
+    pendingSaves.delete(key);
+    droppedSaves.add(p.seq);
   };
-  /** The worker answered a save of `key` that was dropped: true if one was waiting. */
-  const answerDropped = (key: string): boolean => {
-    const n = droppedSaves.get(key);
-    if (n === undefined) return false;
-    if (n > 1) droppedSaves.set(key, n - 1);
-    else droppedSaves.delete(key);
-    droppedCount--;
-    return true;
+  /** Ask the worker to open attachment `index` of `msgId` for `purpose`; returns its request. */
+  const askOpen = (msgId: string, index: number, purpose: AttachmentPurpose): number => {
+    const seq = ++openSeq;
+    toWorker({ t: "openAttachment", msgId, index, purpose, seq });
+    return seq;
   };
   // Media picker requests forwarded and not answered yet: at most one of each kind in
   // flight (a renderer cannot queue up work in the core).
@@ -353,7 +357,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     pendingSaves.clear();
     dropSaveAll();
     droppedSaves.clear();
-    droppedCount = 0;
+    pendingKeeps.clear();
+    keepCount = 0;
     for (const u of saveUrls) objectUrls.revoke(u);
     saveUrls.clear();
     pendingViews.clear();
@@ -1039,8 +1044,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       dropSaveAll();
       return;
     }
-    pendingSaves.set(attKey(job.msgId, item.index), item.name);
-    toWorker({ t: "openAttachment", msgId: job.msgId, index: item.index, purpose: "save" });
+    pendingSaves.set(attKey(job.msgId, item.index), { name: item.name, seq: askOpen(job.msgId, item.index, "save") });
   }
 
   /** The running "save all" ends: every buffer it holds is wiped. */
@@ -1103,8 +1107,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     if (!takeSlot(msgId, index)) return;
-    pendingSaves.set(attKey(msgId, index), name);
-    toWorker({ t: "openAttachment", msgId, index, purpose: "save" });
+    pendingSaves.set(attKey(msgId, index), { name, seq: askOpen(msgId, index, "save") });
   }
 
   /**
@@ -1288,15 +1291,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         const key = attKey(a.msgId, a.index);
         if (shownAttachment(a.msgId, a.index) === undefined || pendingViews.has(key)) return;
         if (!takeSlot(a.msgId, a.index)) return;
-        pendingViews.add(key);
-        toWorker({ t: a.t, msgId: a.msgId, index: a.index, purpose: "view" });
+        pendingViews.set(key, askOpen(a.msgId, a.index, "view"));
         return;
       }
       case "keepAttachment":
-      case "unkeepAttachment":
+      case "unkeepAttachment": {
         if (shownAttachment(a.msgId, a.index) === undefined) return;
+        // Counted until the worker answers (keepDone); no room: the keep fails as a network
+        // error would (the renderer may try again).
+        if (keepCount >= MAX_ATTACHMENTS_IN_FLIGHT) {
+          renderer?.post({ t: "attachmentError", msgId: a.msgId, index: a.index, code: "network" });
+          return;
+        }
+        const key = attKey(a.msgId, a.index);
+        pendingKeeps.set(key, (pendingKeeps.get(key) ?? 0) + 1);
+        keepCount++;
         toWorker({ t: a.t, msgId: a.msgId, index: a.index });
         return;
+      }
       case "saveAttachment":
         // One save at a time: none while one is in flight or its dialog is open.
         startSave(a.msgId, a.index);
@@ -1713,12 +1725,23 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing",
           e.msgId ?? null, allowedShellText(e.title, e.body));
         return;
+      case "keepDone": {
+        const key = attKey(e.msgId, e.index);
+        const n = pendingKeeps.get(key);
+        if (n === undefined) return; // not asked for (or forgotten by a lock)
+        if (n > 1) pendingKeeps.set(key, n - 1);
+        else pendingKeeps.delete(key);
+        keepCount--;
+        return;
+      }
       case "attachment": {
-        const { purpose, ...u } = e;
+        const { purpose, seq, ...u } = e;
         const key = attKey(e.msgId, e.index);
         if (purpose === "save") {
-          if (!pendingSaves.has(key)) { answerDropped(key); wipe(e.bytes); return; }
-          const name = pendingSaves.get(key) ?? null;
+          const p = pendingSaves.get(key);
+          // Not this key's current request: a dropped one's answer frees its slot (wiped).
+          if (p === undefined || p.seq !== seq) { droppedSaves.delete(seq); wipe(e.bytes); return; }
+          const name = p.name;
           pendingSaves.delete(key);
           const job = saveAll;
           if (job && job.msgId === e.msgId && job.items[job.got.length]?.index === e.index) {
@@ -1738,7 +1761,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           confirmSave(e.bytes, name);
           return;
         }
-        if (!pendingViews.delete(key)) return; // not asked for
+        if (pendingViews.get(key) !== seq) return; // not asked for (or not this request)
+        pendingViews.delete(key);
         // Display: only for a message of the conversation the renderer shows (it
         // cannot make a URL for a closed view); anything else is dropped.
         if (shownAttachment(e.msgId, e.index) === undefined) return;
@@ -1750,13 +1774,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Only an open's error (tagged with its purpose) answers an open; a keep's error for
         // the same attachment frees no slot.
         if ("purpose" in e) {
-          if (e.purpose === "view") pendingViews.delete(key);
-          else if (pendingSaves.has(key)) {
-            // Answered: not a dropped one. A "save all" stops at its first failure; what it
-            // fetched is wiped.
+          if (e.purpose === "view") {
+            if (pendingViews.get(key) === e.seq) pendingViews.delete(key);
+          } else if (pendingSaves.get(key)?.seq === e.seq) {
+            // Answered: this key's current request. A "save all" stops at its first failure;
+            // what it fetched is wiped.
             pendingSaves.delete(key);
             if (saveAll?.msgId === e.msgId) dropSaveAll();
-          } else answerDropped(key);
+          } else droppedSaves.delete(e.seq); // a dropped request's answer (the new one runs on)
         }
         if (shownAttachment(e.msgId, e.index) !== undefined) {
           renderer?.post({ t: "attachmentError", msgId: e.msgId, index: e.index, code: e.code });
@@ -1962,7 +1987,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   function onWorkerData(data: unknown): void {
     const e = parseWorkerEvent(data);
-    if (!e) return;
+    if (!e) {
+      // Dropped: any bytes it carries are zero-filled all the same.
+      const b = typeof data === "object" && data !== null ? Object.getOwnPropertyDescriptor(data, "bytes")?.value : undefined;
+      if (b instanceof ArrayBuffer) wipe(b);
+      return;
+    }
     if (e.t === "picture") {
       forwardPicture(e);
       return;
