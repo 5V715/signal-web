@@ -62,6 +62,8 @@ pub fn brotli(data: &[u8]) -> Vec<u8> {
     let params = brotli::enc::BrotliEncoderParams {
         quality: BROTLI_QUALITY,
         lgwin: BROTLI_LGWIN,
+        // A function of the input only, so the output stays deterministic.
+        size_hint: data.len(),
         ..Default::default()
     };
     let mut out = Vec::new();
@@ -161,11 +163,7 @@ struct Planned {
 fn plan(dir: &Path, rel: PathBuf) -> Result<Planned, Error> {
     let abs = dir.join(&rel);
     let data = std::fs::read(&abs).map_err(|e| Error::Io(abs.clone(), e))?;
-    let (br, gz) = std::thread::scope(|s| {
-        let br = s.spawn(|| brotli(&data));
-        let gz = gzip(&data);
-        (br.join().expect("brotli thread"), gz)
-    });
+    let (br, gz) = (brotli(&data), gzip(&data));
     if unbrotli(&br).as_deref() != Some(&data[..]) {
         return Err(Error::Refused(format!(
             "{}.br does not decode to the original",
@@ -206,9 +204,17 @@ fn sibling(path: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Write the siblings for every compressible file under `dir`. Everything is
-/// compressed and checked before the first sibling is written.
+/// Write the siblings for every compressible file under `dir`, on up to
+/// `available_parallelism()` threads. Everything is compressed and checked
+/// before the first sibling is written.
 pub fn precompress_dir(dir: &Path) -> Result<Vec<Written>, Error> {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    precompress_dir_with(dir, n)
+}
+
+/// [`precompress_dir`] on at most `threads` threads (0 counts as 1). The
+/// output does not depend on the thread count.
+pub fn precompress_dir_with(dir: &Path, threads: usize) -> Result<Vec<Written>, Error> {
     let files = walk(dir)?;
     let todo: Vec<PathBuf> = files
         .into_iter()
@@ -218,16 +224,29 @@ pub fn precompress_dir(dir: &Path) -> Result<Vec<Written>, Error> {
                 .is_some_and(compressible)
         })
         .collect();
-    let planned: Vec<Planned> = std::thread::scope(|s| {
-        let handles: Vec<_> = todo
-            .into_iter()
-            .map(|rel| s.spawn(move || plan(dir, rel)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("compression thread"))
-            .collect::<Result<_, _>>()
-    })?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<Planned, Error>>>> =
+        todo.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, todo.len().max(1)) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rel) = todo.get(i) else { break };
+                    let r = plan(dir, rel.clone());
+                    *results[i].lock().expect("result slot") = Some(r);
+                }
+            });
+        }
+    });
+    let planned: Vec<Planned> = results
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .expect("result slot")
+                .expect("every file planned")
+        })
+        .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(planned.len());
     for p in planned {
         let abs = dir.join(&p.rel);
@@ -376,6 +395,35 @@ mod tests {
         precompress_dir(a.path()).unwrap();
         precompress_dir(b.path()).unwrap();
         assert_eq!(files(a.path()), files(b.path()));
+    }
+
+    #[test]
+    fn output_is_identical_whatever_the_parallelism() {
+        let (a, b, c) = (tree(), tree(), tree());
+        let wa = precompress_dir_with(a.path(), 1).unwrap();
+        let wb = precompress_dir_with(b.path(), 3).unwrap();
+        let wc = precompress_dir(c.path()).unwrap();
+        assert_eq!(files(a.path()), files(b.path()));
+        assert_eq!(files(a.path()), files(c.path()));
+        assert_eq!((&wa, &wa), (&wb, &wc));
+        assert!(precompress_dir_with(tree().path(), 0).is_ok(), "0 means 1");
+    }
+
+    #[test]
+    fn brotli_uses_the_input_length_as_size_hint() {
+        // The hint is part of the fixed parameters: the output equals an
+        // encoder told the exact input length, every time.
+        let s = sample();
+        let params = brotli::enc::BrotliEncoderParams {
+            quality: BROTLI_QUALITY,
+            lgwin: BROTLI_LGWIN,
+            size_hint: s.len(),
+            ..Default::default()
+        };
+        let mut want = Vec::new();
+        brotli::BrotliCompress(&mut &s[..], &mut want, &params).unwrap();
+        assert_eq!(brotli(&s), want);
+        assert_eq!(brotli(&s), brotli(&s));
     }
 
     #[test]
