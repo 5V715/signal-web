@@ -66,3 +66,64 @@ test("the_renderer_table_is_the_cores_table", async () => {
     assert.equal(E.parentOf(bad), null, JSON.stringify(bad));
   }
 });
+
+test("colon_two_chars_opens_completion", async () => {
+  const E = await import("../build/renderer/emoji.js");
+  const at = (s) => [s.replace("|", ""), s.indexOf("|") < 0 ? s.length : s.indexOf("|")];
+  const act = (s, colon = false) => E.emojiAction(...at(s), colon);
+  // Desktop: ":" and at least two name characters, at the start or after a space.
+  assert.deepEqual(act(":"), { kind: "none" });
+  assert.deepEqual(act(":s"), { kind: "none" });
+  const r = act(":sm");
+  assert.equal(r.kind, "results");
+  assert.ok(r.parents.length > 1 && r.parents.length <= E.COMPLETION_RESULTS);
+  assert.equal(E.COMPLETION_RESULTS, 10);
+  assert.equal(r.parents[0], "\u{1F604}", "smile: the shortest name starting so, first in rank");
+  assert.deepEqual(act("a:sm"), { kind: "none" }, "not inside a word");
+  assert.equal(act("a :sm").kind, "results");
+  assert.equal(act("a\n:sm").kind, "results");
+  assert.deepEqual(act(":zzzqqq"), { kind: "none" }, "no match: nothing shown");
+  assert.deepEqual(act(":sm il"), { kind: "none" }, "a space ends the token");
+  // A closed token, or ":" typed after a name, that is an emoji's primary name: replaced at once.
+  assert.deepEqual(act("hi :smile:"), { kind: "insert", parent: "\u{1F604}", at: 3, end: 10 });
+  assert.deepEqual(act("hi :smile", true), { kind: "insert", parent: "\u{1F604}", at: 3, end: 9 });
+  assert.deepEqual(act(":+1", true), { kind: "insert", parent: "\u{1F44D}", at: 0, end: 3 });
+  assert.deepEqual(act(":SMILE:"), { kind: "insert", parent: "\u{1F604}", at: 0, end: 7 }, "case ignored");
+  // Only the primary name (Desktop's completionToParent): "thumbsup" is an alternative of 👍.
+  assert.deepEqual(act(":thumbsup:"), { kind: "none" });
+  assert.deepEqual(act(":smi|le:"), { kind: "insert", parent: "\u{1F604}", at: 0, end: 7 }, "the caret inside the token");
+  assert.deepEqual(act(":nosuchname", true), { kind: "none" });
+  // What the list shows and what Enter or Tab replaces.
+  assert.equal(E.completionLabel("\u{1F44D}\u{1F3FD}"), "+1");
+  assert.equal(E.displayLabel("\u{1F44D}\u{1F3FD}"), "+1");
+  assert.equal(E.completionLabel("\u{1F604}"), "smile");
+  assert.equal(E.toCompletionLabel("Face With Tears"), "face_with_tears");
+  assert.deepEqual(E.completionRange("hi :sm", 6), { at: 3, end: 6 });
+  assert.equal(E.completionRange("hi sm", 5), null);
+});
+
+test("picker_search_categories_recents", async () => {
+  const E = await import("../build/renderer/emoji.js");
+  const S = await import("../build/emoji-set.js");
+  // Desktop's picker order, and every parent in exactly one category.
+  assert.deepEqual([...E.PICKER_CATEGORIES], ["SMILIES_AND_PEOPLE", "ANIMALS_AND_NATURE", "FOOD_AND_DRINK", "ACTIVITIES",
+    "TRAVEL_AND_PLACES", "OBJECTS", "SYMBOLS", "FLAGS"]);
+  const all = E.PICKER_CATEGORIES.flatMap((c) => [...E.categoryParents(c)]);
+  assert.equal(all.length, 1911);
+  assert.equal(new Set(all).size, 1911);
+  assert.deepEqual(new Set(all), new Set(S.tableParents()));
+  assert.equal(E.categoryParents("SMILIES_AND_PEOPLE")[0], "\u{1F600}");
+  assert.equal(E.categoryParents("FLAGS").at(-1), "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}");
+  // Search: Desktop's ranking (primary name prefix first, shorter names first, then rank).
+  assert.deepEqual(E.searchEmoji(""), []);
+  assert.deepEqual(E.searchEmoji("   "), []);
+  assert.equal(E.searchEmoji("heart")[0], "\u2764\uFE0F");
+  assert.equal(E.searchEmoji("  Heart ")[0], "\u2764\uFE0F", "trimmed, case ignored");
+  assert.equal(E.searchEmoji("thumbsup")[0], "\u{1F44D}", "an alternative name");
+  assert.equal(E.searchEmoji("+1")[0], "\u{1F44D}");
+  assert.equal(E.searchEmoji("<3")[0], "\u2764\uFE0F", "an emoticon");
+  assert.ok(E.searchEmoji("cat").includes("\u{1F408}"));
+  assert.ok(E.searchEmoji("joy").indexOf("\u{1F602}") < E.searchEmoji("joy").indexOf("\u{1F639}"));
+  assert.deepEqual(E.searchEmoji("zzzqqq"), []);
+  assert.ok(E.searchEmoji("a").length <= 200);
+});

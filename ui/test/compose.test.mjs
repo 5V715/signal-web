@@ -927,3 +927,35 @@ test("an_edit_with_more_keeps_than_the_limit_is_refused_not_cut", () => {
   assert.equal(b.tooMany, true);
   assert.equal(b.keep.length, n, "nothing dropped silently");
 });
+
+// ---- Task 5: emoji inserted into the composer (facts 6.14) ---------------------------------
+
+test("enter_or_tab_inserts_emoji_and_keeps_mentions", () => {
+  const m = new C.Mentions();
+  // "@Ana :sm|" : the completion replaces ":sm" with 😄 and a space; the mention before it stays.
+  let v = m.insert("@", 0, 1, { handle: HA, name: "Ana" });
+  v = { value: v.value + ":sm", caret: v.value.length + 3 };
+  m.sync(v.value, v.caret);
+  let r = m.replace(v.value, 5, 8, "\u{1F604} ");
+  assert.deepEqual(r, { value: "@Ana \u{1F604} ", caret: 8 });
+  // Text before a mention: an emoji (two UTF-16 units) inserted before it moves it by two.
+  const n = new C.Mentions();
+  const w = n.insert("x @", 2, 3, { handle: HB, name: "Bo" });
+  r = n.replace(w.value, 0, 0, "\u{1F44D}");
+  assert.deepEqual(r, { value: "\u{1F44D}x @Bo ", caret: 2 });
+  assert.deepEqual(n.build(r.value).mentions, [{ start: 4, length: 1, member: HB }]);
+  // A selection over a mention is replaced: the mention is plain text no more, it is gone.
+  r = n.replace(r.value, 3, 7, "\u2764\uFE0F");
+  assert.equal(r.value, "\u{1F44D}x\u2764\uFE0F ");
+  assert.deepEqual(n.build(r.value).mentions, []);
+  // In an edit, the kept ranges follow the insertion (the core copies them from `from`).
+  const e = new C.Mentions();
+  e.edit("a @Bo secret", "a \uFFFC secret",
+    [{ start: 2, length: 1, kind: "mention" }, { start: 4, length: 6, kind: "spoiler" }],
+    [{ at: 2, text: "@Bo", from: 2, length: 1, keep: true }]);
+  r = e.replace("a @Bo secret", 0, 0, "\u{1F600}");
+  const b = e.build(r.value);
+  assert.equal(b.text, `\u{1F600}a ${OBJ} secret`);
+  assert.deepEqual(b.keep, [{ start: 4, from: 2 }, { start: 6, from: 4 }]);
+  assert.equal(b.lostSpoiler, false);
+});

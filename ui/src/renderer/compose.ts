@@ -879,6 +879,12 @@ export class Mentions {
       while (q < max - p && old[old.length - 1 - q] === next[next.length - 1 - q]) q++;
       oldEnd = old.length - q;
     }
+    this.shift(p, oldEnd, next);
+  }
+
+  /** `value`'s [p, oldEnd) became `next`'s [p, oldEnd + delta): what it touched goes, what follows moves. */
+  private shift(p: number, oldEnd: number, next: string): void {
+    const delta = next.length - this.value.length;
     const move = <T extends { start: number; end: number }>(xs: T[]): T[] => xs.flatMap((m) => {
       if (m.end <= p) return [m];
       if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
@@ -887,6 +893,21 @@ export class Mentions {
     this.list = move(this.list);
     this.styles = move(this.styles);
     this.value = next;
+  }
+
+  /**
+   * Put `text` in place of `value`'s [at, end) (an emoji from the picker or the completion,
+   * facts 6.14): mentions and an edit's kept ranges after it move by its length, one it
+   * touches is plain text from then on. The new value and where the caret goes (after `text`).
+   */
+  replace(value: string, at: number, end: number, text: string): { value: string; caret: number } {
+    this.sync(value);
+    const a = Math.max(0, Math.min(at, value.length));
+    const b = Math.max(a, Math.min(end, value.length));
+    const next = value.slice(0, a) + text + value.slice(b);
+    // Right before or after a mention it stays (as typing there does); inside it, it goes.
+    this.shift(a, b, next);
+    return { value: next, caret: a + text.length };
   }
 
   /**
