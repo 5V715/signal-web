@@ -29,12 +29,13 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub const HEADERS_FILE: &str = ".headers.json";
 
 /// Headers the bundle's `.headers.json` may not override.
-const PROTECTED: [&str; 7] = [
+const PROTECTED: [&str; 8] = [
     "content-type",
     "content-length",
     "cache-control",
     "x-content-type-options",
     "content-encoding",
+    "x-decoded-length",
     "etag",
     "vary",
 ];
@@ -407,6 +408,9 @@ pub async fn serve(
     let Some((file, meta)) = open_file(&canon).await else {
         return not_found();
     };
+    // The original's size: an encoded body announces it (X-Decoded-Length), so the service
+    // worker can show install progress in decoded bytes. Display only, never verified.
+    let decoded_len = meta.len();
     // The representation: the first accepted sibling that exists, else the original.
     let mut chosen = (canon.clone(), file, meta, None);
     for suffix in accepted_codings(headers) {
@@ -440,6 +444,7 @@ pub async fn serve(
         h.insert("content-length", HeaderValue::from(len));
         if let Some(c) = coding {
             h.insert("content-encoding", HeaderValue::from_static(c));
+            h.insert("x-decoded-length", HeaderValue::from(decoded_len));
         }
         r
     };

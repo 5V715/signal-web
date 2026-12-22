@@ -207,6 +207,13 @@ async fn serves_br_or_gz_when_accepted_else_identity() {
             Some(body.len().to_string()),
             "{hs:?}"
         );
+        // An encoded body also says its decoded size (the install's progress bar); a plain one
+        // has Content-Length for that.
+        assert_eq!(
+            r.header("x-decoded-length"),
+            enc.map(|_| JS.len().to_string()),
+            "{hs:?}"
+        );
         let tag = r.header("etag").unwrap();
         assert!(is_strong_etag(&tag));
         if let Some(prev) = tags.insert(enc.unwrap_or("identity"), tag.clone()) {
@@ -218,6 +225,10 @@ async fn serves_br_or_gz_when_accepted_else_identity() {
         assert!(h.body.is_empty());
         assert_eq!(h.header("content-encoding").as_deref(), *enc);
         assert_eq!(h.header("content-length"), Some(body.len().to_string()));
+        assert_eq!(
+            h.header("x-decoded-length"),
+            enc.map(|_| JS.len().to_string())
+        );
         assert_eq!(h.header("etag"), Some(tag));
     }
     // Every representation has its own strong tag.
@@ -236,6 +247,7 @@ async fn serves_br_or_gz_when_accepted_else_identity() {
     assert_eq!(r.status, 304);
     assert!(r.body.is_empty());
     assert_eq!(r.header("content-encoding"), None);
+    assert_eq!(r.header("x-decoded-length"), None);
 
     // Only a .br sibling: gzip-only clients get the original.
     let r = get(addr, "/only.js", &["Accept-Encoding: gzip"]).await;

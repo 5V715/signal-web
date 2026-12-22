@@ -275,7 +275,8 @@ WebSocket upgrades (`/tunnel`, `/mailbox/...`) and `Origin`.
 Each file also gets a strong `ETag` (the SHA-256 of the bytes sent), so a
 browser revalidating with `If-None-Match` gets a `304` without a body. A
 browser that accepts `br` or `gzip` gets the file precompressed
-(`Content-Encoding`, `Vary: Accept-Encoding`); the image build writes those
+(`Content-Encoding`, `Vary: Accept-Encoding`, and `X-Decoded-Length`, the
+original's size, which only sizes the first-load progress bar); the image build writes those
 `.br`/`.gz` siblings of the verified bundle and checks that each decodes back to
 its original. They are never served under their own names, and API and tunnel
 responses are never compressed. The service worker hashes the decoded bytes, so

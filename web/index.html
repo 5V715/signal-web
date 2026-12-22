@@ -14,6 +14,12 @@
   <main>
     <h1>signal-web</h1>
     <p id="status" role="status">Verifying and installing signed app code...</p>
+    <!-- Install progress (bootstrap.js): decoded bytes of the signed bundle's files, or
+         indeterminate while a size is unknown. Desktop's icu:loading label. -->
+    <div id="loading" hidden>
+      <label for="progress">Loading...</label>
+      <progress id="progress"></progress>
+    </div>
   </main>
   <script type="module" src="/bootstrap.js"></script>
 </body>
