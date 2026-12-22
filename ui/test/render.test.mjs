@@ -6160,3 +6160,118 @@ test("no_completion_while_an_ime_composes", () => {
   t.dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
   assert.ok(emojiList(r.document));
 });
+
+// ---- ArrowUp edits the last message (startup speed, Task 6; facts 6.9) ----------------------
+
+/** ArrowUp on the composer (`props`: modifiers, isComposing). */
+const arrowUp = (document, props = {}) => {
+  const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: "ArrowUp", ...props });
+  ta(document).dispatchEvent(ev);
+  return ev;
+};
+const editBarOf = (document) => document.querySelector(".compose-bar").textContent.includes("Edit message");
+/** Nothing happens: no edit, and the key keeps its default (the caret moves). */
+function noEdit(r, value, why) {
+  const ev = arrowUp(r.document);
+  assert.equal(ev.defaultPrevented, false, why);
+  assert.ok(!editBarOf(r.document), why);
+  assert.equal(ta(r.document).value, value, why);
+}
+
+test("arrow_up_in_empty_composer_edits_last_editable", () => {
+  const now = Date.now();
+  // Given out of order: the newest by sent time, not by arrival.
+  const r = actionChat([
+    mine({ id: "me.2", body: "newest", ts: now - 1000 }),
+    mine({ id: "me.1", body: "older", ts: now - 2000 }),
+    rich({ id: "a.9", body: "theirs, newer", ts: now - 500 }),
+  ]);
+  const ev = arrowUp(r.document);
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(ta(r.document).value, "newest");
+  assert.ok(editBarOf(r.document), "PR 4's edit mode");
+  assert.equal(r.document.querySelector(".send").getAttribute("aria-label"), "Send edited message");
+  // Already editing: ArrowUp moves the caret and keeps what was typed, also an emptied text.
+  typeIn(r.document, "changed");
+  assert.equal(arrowUp(r.document).defaultPrevented, false);
+  assert.equal(ta(r.document).value, "changed");
+  typeIn(r.document, "");
+  assert.equal(arrowUp(r.document).defaultPrevented, false);
+  assert.equal(ta(r.document).value, "");
+});
+
+test("arrow_up_with_draft_or_overlay_or_ime_does_nothing", () => {
+  const r = actionChat([mine()]);
+  for (const mod of ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+    assert.equal(arrowUp(r.document, { [mod]: true }).defaultPrevented, false, mod);
+    assert.equal(ta(r.document).value, "", mod);
+  }
+  assert.equal(arrowUp(r.document, { isComposing: true }).defaultPrevented, false, "IME");
+  assert.equal(ta(r.document).value, "", "IME");
+  // A draft: text (also only blanks), a quote.
+  for (const text of ["hi", " "]) {
+    typeIn(r.document, text);
+    noEdit(r, text, "text draft");
+    assert.equal(confirmOf(r.document), null, "no discard dialog, unlike the menu's Edit");
+  }
+  typeIn(r.document, "");
+  click(r.document, actionsBtn(r.document, "my text"));
+  // An overlay (the action menu) is open.
+  noEdit(r, "", "overlay");
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  noEdit(r, "", "quote draft");
+});
+
+test("arrow_up_with_a_file_draft_does_nothing", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine()] });
+  r.paste([new File([new Uint8Array([0x50, 0x4b, 3, 4])], "a.zip")]);
+  await new Promise((res) => setTimeout(res, 5));
+  assert.ok(r.document.querySelector(".drafts").childNodes.length > 0, "a file draft");
+  noEdit(r, "", "file draft");
+  // Without it the same key edits.
+  click(r.document, r.document.querySelector(".drafts button"));
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "my text");
+});
+
+test("arrow_up_skips_non_editable", () => {
+  const now = Date.now();
+  const r = actionChat([
+    mine({ id: "me.1", body: "editable", ts: now - 9000 }),
+    mine({ id: "me.2", body: "no flag", ts: now - 3000, canEdit: undefined }),
+    mine({ id: "me.3", body: "", ts: now - 2000, deleted: true }),
+    mine({ id: "me.4", body: "too old", ts: now - DAY - 60_000 }),
+    rich({ id: "a.1", body: "theirs", ts: now - 1000 }),
+  ]);
+  assert.equal(arrowUp(r.document).defaultPrevented, true);
+  assert.equal(ta(r.document).value, "editable");
+  // None editable: nothing.
+  noEdit(actionChat([mine({ canEdit: undefined }), rich({ id: "a.1", body: "x" })]), "", "no editable message");
+  // Note to Self: any time.
+  const self = actionChat([mine({ body: "note", ts: now - DAY - 60_000, editAnyTime: true })]);
+  assert.equal(arrowUp(self.document).defaultPrevented, true);
+  assert.equal(ta(self.document).value, "note");
+});
+
+test("arrow_up_waits_for_a_message_on_its_way", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "just sent");
+  key(r.document, ta(r.document), "Enter");
+  const a = sentOf(r, "sendText")[0];
+  noEdit(r, "", "the sent text is not stored yet: not the one before it");
+  const stored = mine({ id: "me.2", body: "just sent", ts: Date.now() });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "just sent");
+
+  // Files too: until the running send names its stored message.
+  const f = actionChat([mine({ body: "earlier" })]);
+  f.h.enqueue(CONV.id, [outItem()]);
+  noEdit(f, "", "a file being sent");
+  f.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  arrowUp(f.document);
+  assert.equal(ta(f.document).value, "earlier", "a file without a caption is not editable");
+});

@@ -2975,6 +2975,31 @@ UI string.
   (or expired) meanwhile goes with the quote wiped (author and id only), as the send-time check
   does; a text reply to it is still refused (the composer drops its bar first).
 
+**ArrowUp edits the last message** (startup speed, Task 6).
+
+- **CONFIRMED keys:** a window-level `ArrowUp` binding (`CompositionArea.dom.tsx` L1010-1021)
+  runs `onEditLastMessageShortcut` (L976-995): nothing with an overlay open, during an IME
+  composition (`event.isComposing`) or with the composer not focused; only when an edit starts
+  is the default prevented. `maybeEditMessage` (L536-558): nothing without a
+  `lastEditableMessageId` or with a draft (`hasDraft`: text, attachments, quote); no discard
+  dialog.
+- **CONFIRMED which message:** `getLastEditableMessageId`
+  (`state/selectors/conversations.dom.ts` L1603-1617): `findLast` over the conversation's loaded
+  `messageIds` of `isOutgoing && canEditMessage`. It leaves out the edit count (its comment,
+  L1603); `setMessageToEdit` (`state/ducks/conversations.preload.ts`, L2049) then shows
+  `icu:MessageMaxEditsModal__Title` for a message over it.
+- **signal-web:** `main.ts` `editLast`, in the composer's keydown after the emoji and mention
+  lists (they take the arrows while open); no modifiers; only loaded messages, as Desktop. The
+  message is the newest one the menu offers Edit for (`editable`).
+  - **DIFFERS:** a message without `canEdit` is passed over for an older one. That includes
+    cases Desktop would pick: over 10 edits (Desktop's modal; not built), reached nobody, and
+    ranges an edit could not keep (6.4).
+  - **DIFFERS:** nothing happens while a text is unanswered or a file of the chat is queued or
+    has no stored message yet: Desktop has stored it by then and would pick it, so an older one
+    is never edited in its place.
+  - Nothing happens while an edit is open, so the arrow never replaces what was typed. A
+    composer of blanks only counts as a draft (as the menu's Edit treats it).
+
 ### 6.10 Summary for the implementer
 
 | Rule | Value | Status |

@@ -1723,6 +1723,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+      // After the emoji and mention lists, which take the arrows while open.
+      else if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (editLast()) e.preventDefault();
+      }
       else if (e.key === "Escape" && (editing !== null || replyTo !== null)) {
         // Desktop: Escape leaves the edit (discard) or drops the reply.
         e.preventDefault();
@@ -2409,6 +2413,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return m.reactions?.chips.find((c) => c.mine)?.emoji ?? null;
   }
 
+  /** Edit is offered (canEditMessage: the core's flag and 24 h from the sent time; Note to Self: any time). */
+  function editable(m: Message, now: number): boolean {
+    return m.deleted !== true && m.outgoing && m.canEdit === true && (m.editAnyTime === true || now < m.ts + ACTION_WINDOW_MS);
+  }
+
   /**
    * The menu entries for `m` now, in Desktop's order (MessageContextMenu.dom.tsx): Reply
    * (canReply: a live message, not our own failed one, while the composer shows), React
@@ -2436,7 +2445,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     if (!m.outgoing || m.canReact === true) out.push({ label: ACTION_TEXT.react, act: () => openPicker(m.id) });
     // Note to Self has no window (editAnyTime; Desktop's canEditMessage).
-    if (composer && m.outgoing && m.canEdit === true && (m.editAnyTime === true || now < m.ts + ACTION_WINDOW_MS)) {
+    if (composer && editable(m, now)) {
       out.push({ label: ACTION_TEXT.edit, act: () => startEdit(m.id) });
     }
     if (m.outgoing && m.canDelete === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
@@ -2740,6 +2749,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       return;
     }
     beginEdit(msgId);
+  }
+
+  /**
+   * ArrowUp in the composer (Desktop's maybeEditMessage, facts 6.9): edit the newest loaded
+   * message Edit is offered for, unless there is a draft, an overlay or an edit already.
+   * Returns whether it did (else the key moves the caret).
+   */
+  function editLast(): boolean {
+    const convId = st.current;
+    if (convId === null || editing !== null || busy() || hasDraft()) return false;
+    // A message on its way is newer than any listed: never edit an older one in its place.
+    if (pendingTexts.some((p) => p.convId === convId && p.error === null)) return false;
+    if (queue.waiting(convId) > 0 || queue.running(convId)?.messageId === null) return false;
+    const now = Date.now();
+    const m = sortedMsgs().reverse().find((x) => x.convId === convId && editable(x, now));
+    if (!m) return false;
+    beginEdit(m.id);
+    return true;
   }
 
   function beginEdit(msgId: string): void {
