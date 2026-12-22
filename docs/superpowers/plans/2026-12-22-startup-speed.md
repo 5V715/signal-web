@@ -70,7 +70,19 @@ Record them in facts §6 and in the strings table.
 
 **Files:** `ui/src/shell-app.ts`, `ui/src/worker-logic.ts` (only if a state is missing), `ui/src/protocol.ts`, `ui/src/renderer/{main,render,texts}.ts`, `renderer.css`, `ui/README.md`, facts.
 
+Owner, 2026-12-22 13:23: "In the initial loading of the wasm show an indication of the loading state".
+
+The first-load view covers the service worker install and update fetches, the core wasm download, and the compile and instantiate step.
+- Show a determinate progress bar: bytes received of the manifest's known size. The signed manifest has sizes; otherwise use Content-Length.
+- During compile/instantiate, show an indeterminate state.
+- Use Desktop's "Loading..." (`icu:loading`) as the label.
+- Use a native `<progress>` or role=progressbar with aria-valuenow.
+- Show no ids, URLs or hashes.
+- Progress must not bypass or weaken verification: the bytes are still hashed before use.
+
 - [ ] **Step 1: Write the failing tests:**
+  - `first_load_shows_wasm_download_progress`
+  - `compile_step_shows_indeterminate_loading`
   - `startup_shows_loading_until_core_ready`
   - `connecting_shown_until_online` (Review Focus 5)
   - `chat_list_shows_loading_until_first_list`
