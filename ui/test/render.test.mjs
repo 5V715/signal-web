@@ -6255,21 +6255,31 @@ test("arrow_up_with_a_file_draft_does_nothing", async () => {
 
 test("arrow_up_skips_non_editable", () => {
   const now = Date.now();
+  // Desktop's selector passes over what canEditMessage refuses: deleted, no body, too old, theirs.
   const r = actionChat([
     mine({ id: "me.1", body: "editable", ts: now - 9000 }),
-    mine({ id: "me.2", body: "no flag", ts: now - 3000, canEdit: undefined }),
-    mine({ id: "me.3", body: "", ts: now - 2000, deleted: true }),
+    mine({ id: "me.2", body: "", ts: now - 3000, canEdit: undefined }),
+    mine({ id: "me.3", body: "", ts: now - 2000, deleted: true, canEdit: undefined, canReact: undefined, canDelete: undefined }),
     mine({ id: "me.4", body: "too old", ts: now - DAY - 60_000 }),
     rich({ id: "a.1", body: "theirs", ts: now - 1000 }),
   ]);
   assert.equal(arrowUp(r.document).defaultPrevented, true);
   assert.equal(ta(r.document).value, "editable");
-  // None editable: nothing.
-  noEdit(actionChat([mine({ canEdit: undefined }), rich({ id: "a.1", body: "x" })]), "", "no editable message");
-  // Note to Self: any time.
-  const self = actionChat([mine({ body: "note", ts: now - DAY - 60_000, editAnyTime: true })]);
+  noEdit(actionChat([rich({ id: "a.1", body: "x" })]), "", "no message of ours");
+  // The newest it picks takes no edit (ten edits; reached nobody): never an older one instead.
+  const older = mine({ id: "me.1", body: "older", ts: now - 9000 });
+  noEdit(actionChat([older, mine({ id: "me.2", body: "ten edits", ts: now - 100, canEdit: undefined })]), "", "over the limit");
+  noEdit(actionChat([older, mine({ id: "me.2", body: "reached nobody", ts: now - 100, status: "failed",
+    canEdit: undefined, canReact: undefined, canDelete: undefined })]), "", "reached nobody");
+  // Note to Self (the core's flags: react, never delete for everyone): no 24 h window.
+  const note = (over) => mine({ canDelete: undefined, ts: now - DAY - 60_000, ...over });
+  const self = actionChat([note({ body: "note", editAnyTime: true })]);
   assert.equal(arrowUp(self.document).defaultPrevented, true);
   assert.equal(ta(self.document).value, "note");
+  noEdit(actionChat([
+    note({ id: "me.1", body: "older note", ts: now - 3 * DAY, editAnyTime: true }),
+    note({ id: "me.2", body: "old, ten edits", ts: now - 2 * DAY, canEdit: undefined }),
+  ]), "", "Note to Self over the limit");
 });
 
 test("arrow_up_waits_for_a_message_on_its_way", () => {
@@ -6288,6 +6298,69 @@ test("arrow_up_waits_for_a_message_on_its_way", () => {
   f.h.enqueue(CONV.id, [outItem()]);
   noEdit(f, "", "a file being sent");
   f.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  noEdit(f, "", "named, but stored (and shown) only after the upload");
+  f.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ id: "me.9", body: "", ts: Date.now(), canEdit: undefined })] });
   arrowUp(f.document);
   assert.equal(ta(f.document).value, "earlier", "a file without a caption is not editable");
+});
+
+test("arrow_up_waits_after_a_chat_switch", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "on its way");
+  key(r.document, ta(r.document), "Enter");
+  const row = (c) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(c.title));
+  r.click(row(CONV2));
+  r.click(row(CONV));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ body: "earlier" })] });
+  noEdit(r, "", "the bubble went with the switch, the send is still unanswered");
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: sentOf(r, "sendText")[0].token });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier");
+});
+
+test("arrow_up_does_nothing_under_a_failed_bubble", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "lost");
+  key(r.document, ta(r.document), "Enter");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: sentOf(r, "sendText")[0].token, code: "failed", message: "send failed" });
+  assert.equal(pendingEls(r.document).length, 1, "nothing stored: the bubble says so");
+  noEdit(r, "", "the failed message is the newest");
+});
+
+test("arrow_up_is_not_held_by_a_retry_waiting_to_be_sent", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  // A failed file of this chat, kept for Retry.
+  r.h.enqueue(CONV.id, [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: CONV.id, error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [failedMsg({ ts: 2 })] });
+  // Another chat's upload holds the queue: the retry waits.
+  r.h.enqueue(CONV2.id, [outItem()]);
+  click(r.document, button(r.document, "Retry"));
+  assert.ok(r.document.body.textContent.includes("Cancel waiting"), "the retry is queued");
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier", "an old message sent again is no newer one");
+  // A new file behind it does hold.
+  const w = actionChat([mine({ body: "earlier" })]);
+  w.h.enqueue(CONV2.id, [outItem()]);
+  w.h.enqueue(CONV.id, [outItem()]);
+  noEdit(w, "", "a new file waits");
+});
+
+test("arrow_up_in_an_open_list_moves_the_list", () => {
+  const r = actionChat([mine()], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }] });
+  const selected = () => [...r.document.querySelectorAll("[role=option]")].map((o) => o.getAttribute("aria-selected"));
+  for (const [text, list] of [["@", ".mention-list"], [":sm", ".emoji-box [role=listbox]"]]) {
+    typeIn(r.document, text);
+    assert.ok(r.document.querySelector(list), list);
+    assert.equal(selected()[0], "true", list);
+    const ev = arrowUp(r.document);
+    assert.equal(ev.defaultPrevented, true, list);
+    assert.equal(selected().at(-1), "true", list + ": up from the first wraps to the last");
+    assert.ok(!editBarOf(r.document), list);
+    assert.equal(ta(r.document).value, text, list);
+    key(r.document, ta(r.document), "Escape");
+    typeIn(r.document, "");
+  }
 });

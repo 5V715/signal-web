@@ -256,6 +256,11 @@ export class SendQueue {
     return this.queue.filter((i) => i.convId === convId).length;
   }
 
+  /** Items of `convId` waiting that are new messages (not an old one being sent again). */
+  waitingNew(convId: string): number {
+    return this.queue.filter((i) => i.convId === convId && i.retryOf === null).length;
+  }
+
   /**
    * "Cancel waiting files": the items of `convId` waiting to be sent (not the running one,
    * which has its own Cancel) are dropped, zero-filled. A waiting retry goes too (its message

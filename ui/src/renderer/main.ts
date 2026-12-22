@@ -2752,19 +2752,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * ArrowUp in the composer (Desktop's maybeEditMessage, facts 6.9): edit the newest loaded
-   * message Edit is offered for, unless there is a draft, an overlay or an edit already.
-   * Returns whether it did (else the key moves the caret).
+   * ArrowUp in the composer (Desktop's maybeEditMessage, facts 6.9): edit the message
+   * Desktop's selector picks, if Edit is offered for it, unless there is a draft, an overlay
+   * or an edit already. Returns whether it did (else the key moves the caret).
    */
   function editLast(): boolean {
     const convId = st.current;
     if (convId === null || editing !== null || busy() || hasDraft()) return false;
-    // A message on its way is newer than any listed: never edit an older one in its place.
-    if (pendingTexts.some((p) => p.convId === convId && p.error === null)) return false;
-    if (queue.waiting(convId) > 0 || queue.running(convId)?.messageId === null) return false;
+    // A message on its way (or one that failed before it was stored) is newer than any
+    // listed: never edit an older one in its place. textRoutes outlives a chat switch.
+    if (pendingTexts.some((p) => p.convId === convId) || [...textRoutes.values()].includes(convId)) return false;
+    // A file's message is listed only after its upload, though it is named at the start.
+    const run = queue.running(convId);
+    if (queue.waitingNew(convId) > 0 || (run !== null && (run.messageId === null || !st.msgs.has(run.messageId)))) return false;
     const now = Date.now();
-    const m = sortedMsgs().reverse().find((x) => x.convId === convId && editable(x, now));
-    if (!m) return false;
+    const msgs = sortedMsgs().filter((x) => x.convId === convId && x.outgoing);
+    // Note to Self (no 24 h window): the core offers reactions there, never delete for everyone.
+    const self = msgs.some((x) => x.editAnyTime === true || (x.canReact === true && x.canDelete !== true));
+    // Desktop's getLastEditableMessageId: canEditMessage, which leaves the edit limit out.
+    const m = msgs.reverse().find((x) => x.deleted !== true && x.body !== "" && (self || now < x.ts + ACTION_WINDOW_MS));
+    if (!m || !editable(m, now)) return false;
     beginEdit(m.id);
     return true;
   }

@@ -2989,14 +2989,18 @@ UI string.
   L1603); `setMessageToEdit` (`state/ducks/conversations.preload.ts`, L2049) then shows
   `icu:MessageMaxEditsModal__Title` for a message over it.
 - **signal-web:** `main.ts` `editLast`, in the composer's keydown after the emoji and mention
-  lists (they take the arrows while open); no modifiers; only loaded messages, as Desktop. The
-  message is the newest one the menu offers Edit for (`editable`).
-  - **DIFFERS:** a message without `canEdit` is passed over for an older one. That includes
-    cases Desktop would pick: over 10 edits (Desktop's modal; not built), reached nobody, and
-    ranges an edit could not keep (6.4).
-  - **DIFFERS:** nothing happens while a text is unanswered or a file of the chat is queued or
-    has no stored message yet: Desktop has stored it by then and would pick it, so an older one
-    is never edited in its place.
+  lists (they take the arrows while open); no modifiers; only loaded messages, as Desktop. It
+  picks by Desktop's predicate (ours, not deleted, with a body, within 24 h except in Note to
+  Self) and edits that message only if the menu offers Edit for it (`editable`); else nothing
+  happens. Note to Self is read off the view's flags: `editAnyTime`, or a message of the chat
+  with `canReact` and no `canDelete` (the core's `MessageView` has that only there).
+  - **DIFFERS:** where the picked message takes no edit (over 10 edits, Desktop's modal, not
+    built; reached nobody, which Desktop edits; ranges an edit could not keep, 6.4), nothing
+    happens. No older message is edited in its place.
+  - **DIFFERS:** nothing happens while the chat has a pending bubble (also a failed one), an
+    unanswered text, a new file queued, or a running file whose message is not listed yet (the
+    core names it at the start and shows it after the upload): Desktop has stored it by then
+    and would pick it. A retry waiting in the queue does not hold the key.
   - Nothing happens while an edit is open, so the arrow never replaces what was typed. A
     composer of blanks only counts as a draft (as the menu's Edit treats it).
 
