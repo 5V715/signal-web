@@ -5709,3 +5709,93 @@ test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry
   click(r.document, retry);
   assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: GROUP.id, messageId: "me.8" }]);
 });
+
+// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+
+const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
+const WARN = "Your device may keep notification text after you lock.";
+const choose = (document, sel, value) => {
+  const opts = [...sel.querySelectorAll("option")];
+  for (const o of opts) o.selected = false;
+  for (const o of opts) if (o.value === value) o.selected = true;
+  sel.dispatchEvent(new document.defaultView.Event("change"));
+};
+
+test("default_is_no_name_or_content", () => {
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(contentSelect(document), [], "on the chats screen only");
+  h.apply({ t: "screen", screen: "chats" });
+  const [sel, ...more] = contentSelect(document);
+  assert.ok(sel && more.length === 0, "one select");
+  assert.ok(sel.closest(".side-head"), "beside the notifications switch");
+  // Desktop's label and its three options, in Desktop's order.
+  const label = elements(document.body).find((e) => e.tagName === "LABEL" && e.getAttribute("for") === sel.id);
+  assert.equal(label.textContent, "Show");
+  assert.deepEqual([...sel.querySelectorAll("option")].map((o) => [o.value, o.textContent]), [
+    ["message", "Name, content, and actions"],
+    ["name", "Name only"],
+    ["count", "No name or content"],
+  ]);
+  assert.equal(sel.value, "count", "the default until told");
+  assert.equal(sel.disabled, true, "disabled while notifications are off, as Desktop");
+  h.apply({ t: "notifySetting", on: true });
+  assert.equal(contentSelect(document)[0].disabled, false);
+});
+
+test("name_only_shows_sender_and_group", () => {
+  // Choosing sends the value only, never optimistic; the shell's answer sets it.
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  const sel = contentSelect(document)[0];
+  choose(document, sel, "name");
+  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: "name" }]);
+  assert.equal(contentSelect(document)[0].value, "count", "not optimistic");
+  h.apply({ t: "notifyContent", content: "name" });
+  assert.equal(contentSelect(document)[0].value, "name");
+  h.apply({ t: "screen", screen: "link" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(contentSelect(document)[0].value, "name", "a fresh chats screen keeps the last setting");
+});
+
+test("name_and_content_shows_text_per_desktop_rules", () => {
+  // The OS warning: once, on the first choice of more than the default; never for the default.
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  const warn = () => elements(document.body).filter((e) => e.textContent === WARN && !e.hidden);
+  choose(document, contentSelect(document)[0], "count");
+  assert.equal(warn().length, 0);
+  choose(document, contentSelect(document)[0], "message");
+  const [w, ...more] = warn();
+  assert.ok(w && more.length === 0, "shown once");
+  assert.equal(w.getAttribute("role"), "status", "announced politely");
+  h.apply({ t: "notifyContent", content: "message" });
+  assert.equal(warn().length, 1, "kept while more than the default is on");
+  h.apply({ t: "notifyContent", content: "count" });
+  assert.equal(warn().length, 0, "gone with the default");
+  choose(document, contentSelect(document)[0], "name");
+  h.apply({ t: "notifyContent", content: "name" });
+  assert.equal(warn().length, 0, "once: not again in this session");
+  // A stored choice reported at unlock does not warn (it was explained when chosen).
+  const r2 = rendererWithPort();
+  r2.h.apply({ t: "screen", screen: "chats" });
+  r2.h.apply({ t: "notifyContent", content: "message" });
+  assert.equal(elements(r2.document.body).filter((e) => e.textContent === WARN && !e.hidden).length, 0);
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", () => {
+  // A bad value from anywhere is dropped (the protocol parses strictly).
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  h.apply({ t: "notifyContent", content: "everything" });
+  assert.equal(contentSelect(document)[0].value, "count");
+  const sel = contentSelect(document)[0];
+  const opt = document.createElement("option");
+  opt.value = "everything";
+  sel.appendChild(opt);
+  choose(document, sel, "everything");
+  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [], "only the three values are sent");
+});

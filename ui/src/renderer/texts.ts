@@ -99,6 +99,25 @@ export const NOTIFY_TEXT = Object.freeze({
   unsupported: "Notifications can't be shown in this browser.",
 });
 
+/**
+ * What notifications show (facts 5.14): Desktop's select under Preferences > Notifications,
+ * right under "Enable notifications" (`Preferences.dom.tsx` L1534-1561), its label and three
+ * options in Desktop's order (`_locales/en/messages.json`). `warning` is no Desktop string
+ * (INFERRED, for the owner's sign-off): Desktop has none.
+ */
+export const NOTIFY_CONTENT_TEXT = Object.freeze({
+  /** `icu:Preferences__Notifications__Show__Label` (L8987-8990). */
+  label: "Show",
+  /** `icu:nameAndMessage` (L3084-3087). */
+  message: "Name, content, and actions",
+  /** `icu:nameOnly` (L3092-3095). */
+  name: "Name only",
+  /** `icu:noNameOrMessage` (L3088-3091). */
+  count: "No name or content",
+  /** INFERRED: shown once, on the first choice of more than the default. */
+  warning: "Your device may keep notification text after you lock.",
+});
+
 /** The meta-line marker of an edited message. */
 export const EDITED_TEXT = "Edited";
 

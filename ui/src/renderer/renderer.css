@@ -116,6 +116,14 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .theme-toggle:focus-visible, .notify-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .notify-toggle[aria-pressed="true"] { color: var(--accent); }
 .notify-note { flex-basis: 100%; margin-top: 8px; font-size: 12px; color: var(--warn-text); }
+/* What notifications show: Desktop's "Show" select, under the switch. */
+.notify-content-row { flex-basis: 100%; display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.notify-content {
+  min-height: 44px; border: 1px solid var(--border-strong); border-radius: 10px; padding: 0 8px; font-size: 14px;
+  background: var(--surface); color: var(--text);
+}
+.notify-content:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.notify-content:disabled { color: var(--text-2); }
 .ghost .lock-icon { margin-top: 6px; width: 10px; height: 7px; }
 .ghost .lock-icon::before { left: 1px; top: -8px; width: 4px; height: 5px; }
 .search {

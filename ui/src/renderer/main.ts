@@ -12,7 +12,7 @@ import {
   HISTORY_DAYS_DEFAULT, LIMITS, MAX_PICTURE_IDS, parseViewUpdate, type ErrorCode, type MentionOut,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
-  type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate,
+  type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -31,7 +31,7 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, LOAD_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
   sendErrorText,
 } from "./texts.js";
 import { formatSize } from "../bytes.js";
@@ -83,6 +83,10 @@ interface RendererState {
   /** The browser blocks notifications (shown as a note until they are reported on). */
   /** The note under the switch: the browser blocks notifications, or cannot show them. */
   notifyNote: "none" | "blocked" | "unsupported";
+  /** What notifications show, as the shell last reported it ("count" until it does). */
+  notifyContent: NotifyContent;
+  /** The OS warning: not yet shown, shown now, or shown once already this session. */
+  notifyWarn: "never" | "shown" | "done";
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
   history: { p: HistoryProgress; at: number } | null;
   /** Skip or Stop was pressed and its answer is pending. */
@@ -283,7 +287,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
     release: null, channel: null, signer: null, refused: null, connection: "connecting", listLoaded: false, msgsLoading: false,
     linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none", notifyContent: "count", notifyWarn: "never",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
@@ -435,7 +439,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
-    themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
+    notifyContent?: HTMLSelectElement; notifyWarn?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
@@ -871,6 +876,33 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const notifyNote = el("div", "notify-note", "", doc);
     notifyNote.setAttribute("role", "status");
     notifyNote.hidden = true;
+    // What notifications show (Desktop's "Show" select): the value only goes to the shell,
+    // never optimistic (refreshNotify puts back the stored value until the shell answers).
+    const contentRow = el("div", "notify-content-row", "", doc);
+    const contentLabel = el("label", "", NOTIFY_CONTENT_TEXT.label, doc);
+    contentLabel.setAttribute("for", "notify-content");
+    const notifyContent = el("select", "notify-content", "", doc) as HTMLSelectElement;
+    notifyContent.id = "notify-content";
+    for (const v of ["message", "name", "count"] as const) {
+      const o = el("option", "", NOTIFY_CONTENT_TEXT[v], doc) as HTMLOptionElement;
+      o.value = v;
+      notifyContent.appendChild(o);
+    }
+    notifyContent.addEventListener("change", () => {
+      const v = notifyContent.value;
+      if (!(NOTIFY_CONTENTS as readonly string[]).includes(v)) {
+        refreshNotify();
+        return;
+      }
+      // The OS may keep what a notification showed: said once, when more is first chosen.
+      if (v !== "count" && st.notifyWarn === "never") st.notifyWarn = "shown";
+      send({ t: "setNotifyContent", content: v as NotifyContent });
+      refreshNotify();
+    });
+    contentRow.append(contentLabel, notifyContent);
+    const notifyWarn = el("div", "notify-note", NOTIFY_CONTENT_TEXT.warning, doc);
+    notifyWarn.setAttribute("role", "status");
+    notifyWarn.hidden = true;
     const reset = el("button", "ghost", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
@@ -883,7 +915,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote, contentRow, notifyWarn);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -924,7 +956,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, history, media, mediaEntry };
+    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyContent, notifyWarn, history, media, mediaEntry };
     refreshTheme();
     refreshNotify();
     refreshPill();
@@ -956,6 +988,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       n.textContent = st.notifyNote === "none" ? "" : NOTIFY_TEXT[st.notifyNote];
       n.hidden = st.notifyNote === "none";
     }
+    const c = ui.notifyContent;
+    if (c) {
+      // Through the options (works where `value` is read-only, as in tests' DOMs).
+      const opts = Array.from(c.querySelectorAll("option"));
+      for (const o of opts) o.selected = false;
+      for (const o of opts) if (o.value === st.notifyContent) o.selected = true;
+      // As Desktop: only with notifications on.
+      c.disabled = !st.notify;
+    }
+    const w = ui.notifyWarn;
+    if (w) w.hidden = st.notifyWarn !== "shown";
   }
 
   /**
@@ -3176,6 +3219,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "notifySetting":
         st.notify = u.on;
         if (u.on) st.notifyNote = "none";
+        refreshNotify();
+        return;
+      case "notifyContent":
+        // Parsed already on the port; checked again for direct callers.
+        if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;
+        st.notifyContent = u.content;
+        // Back to the default: the warning goes, and is not shown again this session.
+        if (u.content === "count" && st.notifyWarn === "shown") st.notifyWarn = "done";
         refreshNotify();
         return;
       case "notifyBlocked":
