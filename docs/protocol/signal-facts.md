@@ -3360,7 +3360,10 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   panel never needs), and the bar keeps its height (no shrinking). The bar has no scrollbar and the
   wheel scrolls it sideways by deltaX + deltaY (`FunSubNav.scss` L81, `FunSubNav.dom.tsx` L72-83);
   the selected entry is scrolled into view inline "nearest" within the 100 px scroll padding
-  (L230-240, `FunSubNav.scss` L82), done on the bar's own scrollLeft.
+  (L230-240, `FunSubNav.scss` L82), done on the bar alone (`nav.scrollTo`), behavior `smooth` as
+  Desktop's (`instant` under `prefers-reduced-motion: reduce`), at CSSOM's "nearest" position for
+  the padding-inset region, which matches Chrome's `scrollIntoView` also on a bar narrower than
+  the padding (measured in headless Chrome at 120 to 300 px).
   Recents and This Message do not change while the picker is open (L182-184). 8 columns
   (L104). Each section is its own `grid` labelled by its title (`FunGrid.dom.tsx` L197-215),
   `row`s and `gridcell`s with their indexes; the tab stops are the focused cell, else each

@@ -154,8 +154,12 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
 
   /**
    * Desktop's FunSubNavListBoxItemButton (FunSubNav.dom.tsx L230-240): the selected entry is
-   * scrolled into view, inline "nearest", within the viewport's 100 px scroll padding. Done on the
-   * bar's scrollLeft alone, so no other scroll container moves (scrollIntoView would scroll all).
+   * scrolled into view, inline "nearest", behavior "smooth", within the viewport's 100 px scroll
+   * padding (FunSubNav.scss L82). Done on the bar alone (nav.scrollTo), so no other scroll
+   * container moves (scrollIntoView would scroll all). The position is CSSOM's "nearest" for the
+   * optimal viewing region (the bar inset by the padding, no narrower than nothing), which is
+   * what Chrome does, also on a bar too narrow for the padding (checked in Chrome at 120 to 300
+   * px). With prefers-reduced-motion: at once.
    */
   function navToSelected(): void {
     const w = nav.clientWidth || 0;
@@ -165,12 +169,22 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     const sl = nav.scrollLeft || 0;
     const left = r.left - (nav.getBoundingClientRect?.().left ?? 0) + sl;
     const right = left + r.width;
-    const pad = Math.max(0, Math.min(NAV_SCROLL_PADDING, (w - r.width) / 2));
+    // The optimal viewing region: [a, b], b never before a.
+    const a = sl + Math.min(NAV_SCROLL_PADDING, w);
+    const b = Math.max(a, sl + w - NAV_SCROLL_PADDING);
+    const outA = left < a;
+    const outB = right > b;
+    const wider = r.width > b - a;
     let to = sl;
-    if (left - pad < sl) to = left - pad;
-    else if (right + pad > sl + w) to = right + pad - w;
+    if (outA && outB) to = sl; // it covers the region: stays
+    else if ((outA && !wider) || (outB && wider)) to = sl + left - a;
+    else if (outA || outB) to = sl + right - b;
     to = Math.max(0, Math.min(to, Math.max(0, (nav.scrollWidth || 0) - w)));
-    if (to !== sl) nav.scrollLeft = to;
+    if (to === sl) return;
+    const reduced = doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
+    const behavior: ScrollBehavior = reduced ? "instant" : "smooth";
+    if (typeof nav.scrollTo === "function") nav.scrollTo({ left: to, behavior });
+    else nav.scrollLeft = to;
   }
 
   /** A section chosen in the bar: the search clears and the section is scrolled to (Desktop's handleSelectSection). */

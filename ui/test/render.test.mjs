@@ -6707,3 +6707,78 @@ test("arrow_up_is_not_held_by_a_running_retry_outside_the_loaded_window", () => 
   arrowUp(r.document);
   assert.equal(ta(r.document).value, "earlier", "an old message sent again keeps its place: never the newest");
 });
+
+// ---- Final review T5 ---------------------------------------------------------------------
+/** The picker's bar `w` px wide (9 entries of 44 px, 2 px apart), its scrollTo recorded. */
+function navAt(w, { reduced = false } = {}) {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const win = r.document.defaultView;
+  win.matchMedia = (q) => ({ matches: reduced && q === "(prefers-reduced-motion: reduce)", media: q });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  const nav = p.querySelector(".emoji-nav");
+  const n = nav.querySelectorAll(".emoji-nav-item").length;
+  Object.defineProperty(nav, "clientWidth", { value: w, configurable: true });
+  Object.defineProperty(nav, "scrollWidth", { value: n * 46 - 2, configurable: true });
+  Object.defineProperty(nav, "scrollLeft", { value: 0, writable: true, configurable: true });
+  const calls = [];
+  nav.scrollTo = (o) => { calls.push(o); nav.scrollLeft = o.left; };
+  // The entries are drawn again on each change: measured through the prototype.
+  const proto = win.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () {
+    if (this === nav) return { left: 0, right: w, width: w, top: 0, bottom: 44, height: 44 };
+    if (this.classList?.contains("emoji-nav-item")) {
+      const x = [...nav.children].indexOf(this) * 46 - nav.scrollLeft;
+      return { left: x, right: x + 44, width: 44, top: 0, bottom: 44, height: 44 };
+    }
+    return { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0 };
+  };
+  const done = () => { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; };
+  const SIDS = ["Recents", "SMILIES_AND_PEOPLE", "ANIMALS_AND_NATURE", "FOOD_AND_DRINK", "ACTIVITIES", "TRAVEL_AND_PLACES",
+    "OBJECTS", "SYMBOLS", "FLAGS"];
+  const select = (i) => {
+    p.querySelector(`[data-section="${SIDS[i]}"] .emoji-cell`).dispatchEvent(new win.Event("focus"));
+    return [...nav.children].indexOf(nav.querySelector("[aria-selected=true]"));
+  };
+  return { nav, calls, select, done };
+}
+
+test("picker_bar_scrolls_smoothly_unless_reduced_motion", () => {
+  const a = navAt(300);
+  try {
+    assert.equal(a.select(5), 5);
+    assert.deepEqual(a.calls.at(-1), { left: 74, behavior: "smooth" }, "Desktop's behavior: 'smooth'");
+  } finally { a.done(); }
+  const b = navAt(300, { reduced: true });
+  try {
+    b.select(5);
+    assert.deepEqual(b.calls.at(-1), { left: 74, behavior: "instant" });
+  } finally { b.done(); }
+});
+
+test("picker_bar_matches_chrome_scroll_into_view_nearest_when_narrow", () => {
+  // Measured in Chrome: scrollIntoView({ inline: "nearest" }) on a 200 px bar with
+  // scroll-padding 100px (the padding leaves no room: CSSOM's rules for an element larger than
+  // the optimal viewing region).
+  const chrome200 = [[0, 3, 38], [0, 4, 84], [0, 7, 212], [212, 2, 36], [212, 3, 82], [212, 5, 174], [212, 1, 0]];
+  for (const [from, idx, want] of chrome200) {
+    const t = navAt(200);
+    try {
+      t.nav.scrollLeft = from;
+      t.select(idx);
+      assert.equal(t.nav.scrollLeft, want, `from ${from} to entry ${idx}`);
+    } finally { t.done(); }
+  }
+  // 120 px (a phone-narrow window).
+  for (const [from, idx, want] of [[0, 6, 176], [292, 2, 36], [292, 8, 292]]) {
+    const t = navAt(120);
+    try {
+      t.nav.scrollLeft = from;
+      t.select(idx);
+      assert.equal(t.nav.scrollLeft, want, `120: from ${from} to entry ${idx}`);
+    } finally { t.done(); }
+  }
+});
