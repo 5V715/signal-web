@@ -1546,6 +1546,34 @@ fn changed_identity_member_excluded_from_payload() {
     });
 }
 
+/// A group text that fails after the recipients are known (startup-speed Task 3): the
+/// failure carries its `Failed` record's events, which the client commits and emits, and
+/// names that record.
+#[test]
+fn a_failed_group_text_carries_its_record_for_the_client() {
+    block_on(async {
+        let w = world(3, &[1]).await;
+        w.gs.multi_script
+            .borrow_mut()
+            .push_back((500, String::new()));
+        let f = w
+            .sender
+            .send_text_recorded(&w.conv, "server error", &Default::default(), T0)
+            .await
+            .unwrap_err();
+        assert!(f.recorded);
+        let stored = stored_messages(&w).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, MessageStatus::Failed);
+        assert!(f.events.iter().any(|e| matches!(e,
+            crate::model::Event::MessageAdded { message } if message.id == stored[0].id)));
+        assert_eq!(
+            crate::client::failed_record_id(&f),
+            Some(stored[0].id.clone())
+        );
+    });
+}
+
 #[test]
 fn error_after_recipients_known_stores_failed_with_not_delivered() {
     block_on(async {

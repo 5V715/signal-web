@@ -462,3 +462,33 @@ test("the new controls are 44 px targets and fade no measured pair", () => {
     }
   }
 });
+
+test("loading indicators use measured pairs and stop moving for reduced motion", () => {
+  // The bar's segment (--accent) and outline (--border-strong) are UI pairs measured on
+  // --surface and --bg above; the text is --muted, measured on both too.
+  for (const [f, b] of [["accent", "surface"], ["accent", "bg"], ["border-strong", "surface"], ["border-strong", "bg"]]) {
+    assert.ok(UI.some(([x, y]) => x === f && y === b), `${f} on ${b} is measured`);
+  }
+  assert.ok(TEXT.some(([x, y]) => x === "muted" && y === "surface") && TEXT.some(([x, y]) => x === "muted" && y === "bg"));
+  // One shared file, in both documents (ui/build.mjs); the two stylesheets keep no copy of it.
+  const LCSS = readFileSync(new URL("../src/loading.css", import.meta.url), "utf8");
+  const SCSS = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8");
+  for (const other of [RCSS, SCSS]) assert.ok(!/\.progress|@keyframes progress/.test(other), "no second copy");
+  const B = readFileSync(new URL("../build.mjs", import.meta.url), "utf8");
+  assert.match(B, /palette \+ loading \+ readFileSync\(join\(SRC, "renderer", "renderer\.css"\)/);
+  assert.match(B, /palette \+ loading \+ readFileSync\(join\(SRC, "shell\.css"\)/);
+  for (const css of [LCSS]) {
+    const rule = (sel) => {
+      const m = new RegExp("(?:^|\n)" + sel.replace(/[.[\]"()=:-]/g, "\\$&") + " \\{([^}]*)\\}").exec(css);
+      assert.ok(m, `rule ${sel}`);
+      return m[1];
+    };
+    assert.match(rule(".loading"), /color: var\(--muted\)/);
+    assert.match(rule(".progress"), /border: 1px solid var\(--border-strong\)/);
+    assert.match(rule(".progress-fill"), /background: var\(--accent\)/);
+    for (const m of css.matchAll(/([^{}]*\.(?:loading|progress)[^{}]*)\{([^{}]*)\}/g)) {
+      assert.ok(!/opacity|filter|rgba|transparent/.test(m[2]), `rule "${m[1].trim()}" fades a measured pair`);
+    }
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.progress\.indeterminate \{ display: none; \}\s*\}/);
+  }
+});

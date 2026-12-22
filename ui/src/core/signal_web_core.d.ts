@@ -72,7 +72,8 @@ export class Client {
   cancelAttachment(msgId: string, index: number): void;
   /**
    * Start the connection loop; `onEvent(json)` gets every event. Among them
-   * `{"type":"reactionNotify","convId"}` (content-free: no emoji, name or message id): someone
+   * `{"type":"reactionNotify","convId","messageId"}` (no emoji, name or reactor; `messageId` is
+   * our message, for notificationText): someone
    * else added a reaction to our outgoing message in `convId`, after the commit that stored it
    * and after its "messageUpdated" (facts 5.11; never for a removal, our own, a sync transcript
    * or the history import).
@@ -102,7 +103,9 @@ export class Client {
    * `mentions`: null/absent, or JSON `[{"start","length","member"}]` (UTF-16 offset of a
    * U+FFFC placeholder, `length` 1, `member` a handle from groupMembers). A bad target
    * rejects with "bad reply target", a malformed, forged or stale mention with "bad mention";
-   * nothing is stored or sent then.
+   * nothing is stored or sent then. A send that stored a `Failed` record (and emitted it)
+   * rejects with an Error that also has `recordId` (string): that record's message id, the
+   * same opaque id its message view carries; the message text stays the fixed one.
    */
   sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null): Promise<string>;
   /**
@@ -263,6 +266,29 @@ export class Client {
   getNotify(): Promise<boolean>;
   /** Store the notifications setting in the vault; rejects when locked. */
   setNotify(on: boolean): Promise<void>;
+  /** What notifications show: "count" (when none was set), "name" or "message"; rejects when locked or unreadable. */
+  getNotifyContent(): Promise<string>;
+  /** Store what notifications show; rejects for any other string or when locked. */
+  setNotifyContent(content: string): Promise<void>;
+  /** The emoji settings: JSON `{"skinTone": null | 0..5, "recents": [parent, ...]}`; rejects when locked or unreadable. */
+  getEmojiPrefs(): Promise<string>;
+  /** An emoji was used: its parent goes first in the recents; answers like getEmojiPrefs. Rejects for a non-emoji or when locked. */
+  useEmoji(emoji: string): Promise<string>;
+  /**
+   * Several uses (a JSON array of emoji, applied in order as useEmoji) and the newest skin tone
+   * (absent: none) as one write; answers like getEmojiPrefs. Rejects for no change, more than 32
+   * uses, any non-emoji or tone, or when locked.
+   */
+  updateEmoji(uses: string, tone?: number): Promise<string>;
+  /** Store the default skin tone (0..5); answers like getEmojiPrefs. Rejects for any other number or when locked. */
+  setEmojiSkinTone(tone: number): Promise<string>;
+  /**
+   * The notification's text for message `msgId` of `convId` (`reaction`: for the newest
+   * reaction from someone else to it) by the stored setting: JSON `{"title","body"}`, null
+   * for the fixed text, or false when there is nothing to notify for (gone, deleted, ours, no
+   * reaction left). Rejects when locked.
+   */
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null | false>;
   lock(): Promise<void>;
   free(): void;
 }

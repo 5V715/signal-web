@@ -25,7 +25,7 @@ use crate::client::{
     remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
-use crate::model::ThemeMode;
+use crate::model::{NotifyContent, SkinTone, ThemeMode};
 use crate::send::OutgoingAttachment;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
@@ -244,8 +244,9 @@ impl JsClient {
     }
 
     /// Start the connection loop in the background; `onEvent(json)` gets
-    /// every event. Among them `{"type":"reactionNotify","convId"}`
-    /// (content-free: no emoji, name or message id): someone else added a
+    /// every event. Among them `{"type":"reactionNotify","convId","messageId"}`
+    /// (no emoji, name or reactor; `messageId` names our message, for
+    /// `notificationText`): someone else added a
     /// reaction to our outgoing message in `convId`, after the commit that
     /// stored it and after its `messageUpdated` (facts 5.11; never for a
     /// removal, our own, a sync transcript or the history import).
@@ -298,6 +299,8 @@ impl JsClient {
     /// placeholder, `length` 1, `member` a handle from `groupMembers`).
     /// A bad target rejects with `bad reply target`, a malformed, forged or
     /// stale mention with `bad mention`; nothing is stored or sent then.
+    /// A send that stored a `Failed` record (and emitted it) rejects with
+    /// an `Error` that also has `recordId`: that record's message id.
     #[wasm_bindgen(js_name = sendText)]
     pub fn send_text(
         &self,
@@ -313,9 +316,21 @@ impl JsClient {
                 Some(j) => parse_mentions(j).map_err(js_err)?,
             };
             let json = core
-                .send_text(&conv_id, &text, reply_to.as_deref(), &mentions)
+                .send_text_with_record(&conv_id, &text, reply_to.as_deref(), &mentions)
                 .await
-                .map_err(send_err)?;
+                .map_err(|e| {
+                    // The fixed text as before; the stored record's id (the same
+                    // opaque id its message view carries) in its own field.
+                    let err = send_err(e.error);
+                    if let Some(id) = e.record_id {
+                        let _ = Reflect::set(
+                            &err,
+                            &JsValue::from_str("recordId"),
+                            &JsValue::from_str(&id),
+                        );
+                    }
+                    err
+                })?;
             Ok(JsValue::from_str(&json))
         })
     }
@@ -426,6 +441,8 @@ impl JsClient {
     /// not reach; resolves and rejects like `sendText` (`nothing to retry`
     /// when there is nothing left to resend; `retry in progress` while
     /// another retry of the message, or its `removeFailedMessage`, runs).
+    /// A direct `convId`: our failed text `messageId` is sent again in
+    /// place (same message and timestamp).
     #[wasm_bindgen(js_name = retryGroupSend)]
     pub fn retry_group_send(&self, conv_id: String, message_id: String) -> Promise {
         let core = self.core.clone();
@@ -837,6 +854,113 @@ impl JsClient {
         })
     }
 
+    /// What notifications show: `"count"` (no name or content, when none
+    /// was set), `"name"` or `"message"` (Desktop's stored values). Rejects
+    /// when locked or when the stored record is unreadable.
+    #[wasm_bindgen(js_name = getNotifyContent)]
+    pub fn get_notify_content(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let c = core.get_notify_content().await.map_err(js_err)?;
+            Ok(JsValue::from_str(c.as_str()))
+        })
+    }
+
+    /// Store what notifications show: exactly `"count"`, `"name"` or
+    /// `"message"`. Rejects for any other string, when locked, or if the
+    /// vault write failed.
+    #[wasm_bindgen(js_name = setNotifyContent)]
+    pub fn set_notify_content(&self, content: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let c = NotifyContent::parse(&content)
+                .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown notification content")))?;
+            core.set_notify_content(c).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The emoji settings (facts 6.14) as JSON `{"skinTone": null | 0..5,
+    /// "recents": [parent, ...]}` (no tone and no recents when none was
+    /// set). Rejects when locked or when the stored record is unreadable.
+    #[wasm_bindgen(js_name = getEmojiPrefs)]
+    pub fn get_emoji_prefs(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let p = core.get_emoji_prefs().await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// An emoji was picked or completed: its parent goes first in the
+    /// stored recents. Answers the new settings as `getEmojiPrefs` does.
+    /// Rejects for a string that is not an emoji of the table, or when
+    /// locked.
+    #[wasm_bindgen(js_name = useEmoji)]
+    pub fn use_emoji(&self, emoji: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let p = core.use_emoji(&emoji).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// Several uses (a JSON array of emoji strings, applied in order as
+    /// `useEmoji` would) and the newest skin tone (`tone`, as
+    /// `setEmojiSkinTone`; absent for none) as one write
+    /// ([`Client::update_emoji`]). Answers the new settings as
+    /// `getEmojiPrefs` does. Rejects for anything else, or when locked.
+    #[wasm_bindgen(js_name = updateEmoji)]
+    pub fn update_emoji(&self, uses: String, tone: Option<f64>) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let uses: Vec<String> = serde_json::from_str(&uses)
+                .map_err(|_| JsValue::from(js_sys::Error::new("bad emoji list")))?;
+            let tone = match tone {
+                None => None,
+                Some(v) => Some(skin_tone_of(v)?),
+            };
+            let p = core.update_emoji(&uses, tone).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// Store the default skin tone `tone` (0 None .. 5, Desktop's
+    /// `SKIN_TONE_ORDER`). Answers the new settings as `getEmojiPrefs`
+    /// does. Rejects for any other number (a JS number is taken as `f64`,
+    /// so 261 or 5.5 is not wrapped to a tone), or when locked.
+    #[wasm_bindgen(js_name = setEmojiSkinTone)]
+    pub fn set_emoji_skin_tone(&self, tone: f64) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let t = skin_tone_of(tone)?;
+            let p = core.set_emoji_skin_tone(t).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// The notification for message `msgId` of `convId` (`reaction`: for
+    /// the newest reaction from someone else to it), by the stored setting,
+    /// from the vault ([`Client::notification_outcome`]): `{"title","body"}`
+    /// as JSON, `null` for the fixed text, or `false` when there is nothing
+    /// to notify for (gone, deleted, ours, or no reaction left). Rejects
+    /// when locked.
+    #[wasm_bindgen(js_name = notificationText)]
+    pub fn notification_text(&self, conv_id: String, msg_id: String, reaction: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            match core
+                .notification_outcome(&conv_id, &msg_id, reaction)
+                .await
+                .map_err(js_err)?
+            {
+                crate::notify::NotifyOutcome::Text(t) => json(&t),
+                crate::notify::NotifyOutcome::Fixed => Ok(JsValue::NULL),
+                crate::notify::NotifyOutcome::Nothing => Ok(JsValue::from_bool(false)),
+            }
+        })
+    }
+
     /// The user saw conversation `convId`: mark its unread incoming messages
     /// read (one vault commit, events to `connect`'s `onEvent`) and send a
     /// read sync to our own devices; with the read receipt setting on, the
@@ -894,4 +1018,15 @@ pub fn qr_matrix(text: String) -> Promise {
         )?;
         Ok(o.into())
     })
+}
+
+/// A JS number as a skin tone (0 None .. 5): taken as `f64`, so 261 or 5.5
+/// is not wrapped to a tone.
+fn skin_tone_of(tone: f64) -> Result<SkinTone, JsValue> {
+    (0.0..=5.0)
+        .contains(&tone)
+        .then_some(tone)
+        .filter(|v| v.fract() == 0.0)
+        .and_then(|v| SkinTone::from_index(v as u8))
+        .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown skin tone")))
 }

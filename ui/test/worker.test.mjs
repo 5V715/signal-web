@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { startWorker, qrRows, PAGE_SIZE } from "../build/worker-logic.js";
+import { startWorker, qrRows, PAGE_SIZE, EMOJI_WRITE_MS } from "../build/worker-logic.js";
 import { LIMITS, MAX_ATTACHMENT_BYTES, MAX_SEND_ATTACHMENT_BYTES as MAX_SEND } from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -39,6 +39,29 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     notify: false,
     getNotify: async () => { calls.push(["getNotify"]); return client.notify; },
     setNotify: async (on) => { calls.push(["setNotify", on]); client.notify = on; },
+    content: "count",
+    getNotifyContent: async () => { calls.push(["getNotifyContent"]); return client.content; },
+    setNotifyContent: async (c) => { calls.push(["setNotifyContent", c]); client.content = c; },
+    emoji: { skinTone: null, recents: [] },
+    getEmojiPrefs: async () => { calls.push(["getEmojiPrefs"]); return typeof client.emoji === "string" ? client.emoji : JSON.stringify(client.emoji); },
+    useEmoji: async (e) => {
+      calls.push(["useEmoji", e]);
+      const p = e.codePointAt(0) === 0x1f44d ? "\u{1F44D}" : e; // the fake knows one variant's parent
+      client.emoji = { ...client.emoji, recents: [p, ...client.emoji.recents.filter((x) => x !== p)].slice(0, 32) };
+      return JSON.stringify(client.emoji);
+    },
+    setEmojiSkinTone: async (t) => { calls.push(["setEmojiSkinTone", t]); client.emoji = { ...client.emoji, skinTone: t }; return JSON.stringify(client.emoji); },
+    updateEmoji: async (uses, tone) => {
+      calls.push(["updateEmoji", JSON.parse(uses), tone]);
+      for (const e of JSON.parse(uses)) {
+        const p = e.codePointAt(0) === 0x1f44d ? "\u{1F44D}" : e;
+        client.emoji = { ...client.emoji, recents: [p, ...client.emoji.recents.filter((x) => x !== p)].slice(0, 32) };
+      }
+      if (tone !== undefined) client.emoji = { ...client.emoji, skinTone: tone };
+      return JSON.stringify(client.emoji);
+    },
+    text: null,
+    notificationText: async (c, m, r) => { calls.push(["notificationText", c, m, r]); return typeof client.text === "function" ? client.text(c, m, r) : client.text; },
     skipHistory: async () => { calls.push(["skipHistory"]); },
     stopHistory: async () => { calls.push(["stopHistory"]); },
     status: { running: false, progress: null },
@@ -129,17 +152,19 @@ test("pair_flow_events_in_order", async () => {
   assert.ok(!JSON.stringify(out).includes("vault-pair"), "offer text stays in the worker");
 });
 
-test("unlinked_clears_screen_before_lock_completes", async () => {
+test("unlinked_reports_the_pair_screen_only_after_the_lock", async () => {
+  // Fix round 3: the pair screen means the keys are gone, so it waits for the core's lock
+  // (a lock that hangs is the shell's: it terminates the worker after its grace).
   const { core, out } = await boot();
-  core.client.lock = () => { core.calls.push(["lock"]); return new Promise(() => {}); }; // never resolves
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
   core.emit({ type: "unlinked" });
   await tick();
-  assert.deepEqual(out.slice(-3), [
-    { t: "unlinked" },
-    { t: "state", state: "pair" },
-    { t: "pairState", state: "closed", reason: "locked" },
-  ]);
-  assert.ok(core.calls.some((c) => c[0] === "lock"), "lock still requested");
+  assert.deepEqual(out.slice(-2), [{ t: "unlinked" }, { t: "locking" }]);
+  assert.ok(core.calls.some((c) => c[0] === "lock"), "lock requested");
+  release();
+  await tick();
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
 });
 
 test("denied_pairing_is_reported", async () => {
@@ -250,14 +275,16 @@ test("connects_and_lists_after_approval", async () => {
     { t: "state", state: "chats" },
     { t: "themeSetting", setting: "dark" },
     { t: "notifySetting", on: false },
+    { t: "notifyContent", content: "count" },
+    { t: "emojiPrefs", skinTone: null, recents: [] },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
-    { t: "conversations", items: [conv] },
+    { t: "conversations", items: [conv], complete: true },
   ]);
   core.emit({ type: "messageAdded", message: msg({ body: "<b>x</b>" }) });
   assert.deepEqual(out.slice(-2), [
     { t: "messages", convId: "aci:1", items: [msg({ body: "<b>x</b>" })], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.1" },
   ]);
   core.emit({ type: "identityChanged", convId: "aci:1" });
   assert.deepEqual(out.at(-1), { t: "identityChanged", convId: "aci:1" });
@@ -280,7 +307,7 @@ test("messages_and_send", async () => {
   assert.deepEqual(core.calls.at(-1).slice(0, 2), ["messages", "aci:1"]);
   assert.ok(Number.isNaN(core.calls.at(-1)[2]), "newest page");
   assert.equal(core.calls.at(-1)[3], PAGE_SIZE);
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true }, "foreign conv filtered");
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, first: true }, "foreign conv filtered");
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.deepEqual(core.calls.at(-1), ["messages", "aci:1", 1, PAGE_SIZE]);
   assert.equal(out.at(-1).append, false);
@@ -296,7 +323,7 @@ test("oversized_body_is_truncated_not_dropped", async () => {
 
 test("linking_shows_qr_then_chats", async () => {
   const { core, out, h } = await boot({ linked: false });
-  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
+  assert.deepEqual(out.slice(-5), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }]);
   const p = h({ t: "startLinking", deviceName: "signal-web (Test)", withHistory: false, historyDays: 45 });
   await tick();
   assert.deepEqual(core.calls.at(-1), ["startLinking", "signal-web (Test)", false, 45]);
@@ -345,8 +372,9 @@ test("unlinked_locks_the_session_and_returns_to_pair", async () => {
   core.emit({ type: "unlinked" });
   await tick();
   assert.ok(core.calls.some((c) => c[0] === "lock"), "vault session closed");
-  assert.deepEqual(out.slice(-3), [
+  assert.deepEqual(out.slice(-4), [
     { t: "unlinked" },
+    { t: "locking" },
     { t: "state", state: "pair" },
     { t: "pairState", state: "closed", reason: "locked" },
   ]);
@@ -396,7 +424,7 @@ test("lock_during_linking_then_retry_can_link_again", async () => {
   assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "locked" });
   await h({ t: "pair" });
   for (let i = 0; i < 4; i++) await tick();
-  assert.deepEqual(out.slice(-3), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }]);
+  assert.deepEqual(out.slice(-5), [{ t: "state", state: "link" }, { t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }]);
   const second = h({ t: "startLinking", deviceName: "d", withHistory: false, historyDays: 45 });
   await tick();
   assert.equal(core.calls.filter((c) => c[0] === "startLinking").length, 2, "re-pair can link");
@@ -420,11 +448,11 @@ test("worker forwards openAttachment and transfers the buffer", async () => {
     core.calls.push(["openAttachment", m, i]);
     return { bytes: backing.subarray(2, 5), contentType: "image/jpeg" };
   };
-  await h({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "save" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "save", seq: 7 });
   assert.deepEqual(core.calls.at(-1), ["openAttachment", "a.1", 2]);
   const e = out.at(-1);
   assert.deepEqual({ ...e, bytes: [...new Uint8Array(e.bytes)] },
-    { t: "attachment", msgId: "a.1", index: 2, contentType: "image/jpeg", purpose: "save", bytes: [1, 2, 3] });
+    { t: "attachment", msgId: "a.1", index: 2, contentType: "image/jpeg", purpose: "save", seq: 7, bytes: [1, 2, 3] });
   assert.ok(e.bytes instanceof ArrayBuffer);
   assert.equal(e.bytes.byteLength, 3);
   assert.deepEqual(transfers.at(-1), [e.bytes], "the buffer is in the transfer list");
@@ -435,7 +463,7 @@ test("worker forwards openAttachment and transfers the buffer", async () => {
   const shared = new Uint8Array(new SharedArrayBuffer(2));
   shared.set([7, 8]);
   core.client.openAttachment = async () => ({ bytes: shared, contentType: "image/png" });
-  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
   assert.ok(out.at(-1).bytes instanceof ArrayBuffer);
   assert.deepEqual([...new Uint8Array(out.at(-1).bytes)], [7, 8]);
   assert.deepEqual([...shared], [7, 8]);
@@ -443,7 +471,7 @@ test("worker forwards openAttachment and transfers the buffer", async () => {
   // A view covering its whole buffer is transferred as is (no copy).
   const whole = Uint8Array.from([4, 5]);
   core.client.openAttachment = async () => ({ bytes: whole, contentType: "image/png" });
-  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", seq: 7 });
   assert.equal(out.at(-1).bytes, whole.buffer);
   assert.equal(out.at(-1).purpose, "view");
   assert.deepEqual(transfers.at(-1), [whole.buffer]);
@@ -458,26 +486,26 @@ test("attachment_errors_are_mapped_to_codes", async () => {
   const { core, out, h } = await boot();
   for (const code of ["gone", "network", "damaged", "tooLarge", "notFound"]) {
     core.client.openAttachment = async () => { throw new Error(code); };
-    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code });
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code, purpose: "view", seq: 7 });
   }
   // Core text that is not a code never crosses: a generic, retryable code.
   core.client.openAttachment = async () => { throw new Error("<b>panicked at src/x.rs</b>"); };
-  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network", purpose: "view", seq: 7 });
   // Malformed results from the core.
   for (const r of [null, { bytes: [1, 2], contentType: "image/png" }, { bytes: new Uint8Array(1) },
     { bytes: new Uint8Array(1), contentType: 5 }]) {
     core.client.openAttachment = async () => r;
-    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged" }, JSON.stringify(r));
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged", purpose: "view", seq: 7 }, JSON.stringify(r));
   }
   core.client.openAttachment = async () => ({ bytes: new Uint8Array(MAX_ATTACHMENT_BYTES + 1), contentType: "image/png" });
-  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge", purpose: "view", seq: 7 });
   // An overlong content type is not a reason to fail: it is replaced.
   core.client.openAttachment = async () => ({ bytes: new Uint8Array(1), contentType: "x".repeat(300) });
-  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view", seq: 7 });
   assert.equal(out.at(-1).contentType, "application/octet-stream");
 });
 
@@ -488,13 +516,14 @@ test("keep_unkeep_and_auto_keep_are_forwarded", async () => {
   await h({ t: "unkeepAttachment", msgId: "a.1", index: 3 });
   await h({ t: "setAutoKeep", convId: "aci:1", on: true });
   assert.deepEqual(core.calls.slice(-3), [["keepAttachment", "a.1", 0], ["unkeepAttachment", "a.1", 3], ["setAutoKeep", "aci:1", true]]);
-  assert.equal(out.length, n, "success is reported by the core's update events");
+  // Success is reported by the core's update events; keepDone only ends the shell's count.
+  assert.deepEqual(out.slice(n), [{ t: "keepDone", msgId: "a.1", index: 0 }, { t: "keepDone", msgId: "a.1", index: 3 }]);
   core.client.keepAttachment = async () => { throw new Error("capReached"); };
   await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "capReached" });
+  assert.deepEqual(out.slice(-2), [{ t: "attachmentError", msgId: "a.1", index: 0, code: "capReached" }, { t: "keepDone", msgId: "a.1", index: 0 }]);
   core.client.unkeepAttachment = async () => { throw new Error("notFound"); };
   await h({ t: "unkeepAttachment", msgId: "a.1", index: 0 });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "notFound" });
+  assert.deepEqual(out.slice(-2), [{ t: "attachmentError", msgId: "a.1", index: 0, code: "notFound" }, { t: "keepDone", msgId: "a.1", index: 0 }]);
   core.client.setAutoKeep = async () => { throw new Error("notFound"); };
   await h({ t: "setAutoKeep", convId: "aci:1", on: false });
   assert.equal(out.at(-1).t, "error");
@@ -507,7 +536,7 @@ test("attachment_results_after_lock_are_dropped", async () => {
   const { core, out, h } = await boot();
   let finish;
   core.client.openAttachment = () => new Promise((res) => { finish = res; });
-  const p = h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
+  const p = h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", seq: 7 });
   await h({ t: "lock" });
   const n = out.length;
   finish({ bytes: new Uint8Array(2), contentType: "image/png" });
@@ -515,10 +544,13 @@ test("attachment_results_after_lock_are_dropped", async () => {
   assert.equal(out.length, n, "bytes of a closed session are not posted");
   // No session: the request is answered, so the shell frees its slot.
   for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment"]) {
-    await h({ t, msgId: "a.1", index: 0, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network" }, t);
+    await h({ t, msgId: "a.1", index: 0, purpose: "view", seq: 7 });
+    const tag = t === "openAttachment" ? { purpose: "view", seq: 7 } : {};
+    const err = { t: "attachmentError", msgId: "a.1", index: 0, code: "network", ...tag };
+    if (t === "openAttachment") assert.deepEqual(out.at(-1), err, t);
+    else assert.deepEqual(out.slice(-2), [err, { t: "keepDone", msgId: "a.1", index: 0 }], t);
   }
-  assert.equal(out.length, n + 3);
+  assert.equal(out.length, n + 5);
 });
 
 test("theme_setting_is_read_after_unlock_and_stored_on_request", async () => {
@@ -559,7 +591,7 @@ test("theme_setting_on_the_link_screen_and_unreadable_record", async () => {
   for (let i = 0; i < 6; i++) await tick();
   const link = out.findIndex((e) => e.t === "state" && e.state === "link");
   assert.ok(link >= 0);
-  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }], "unreadable: dark");
+  assert.deepEqual(out.slice(link + 1), [{ t: "themeSetting", setting: "dark" }, { t: "notifySetting", on: false }, { t: "notifyContent", content: "count" }, { t: "emojiPrefs", skinTone: null, recents: [] }], "unreadable: dark");
 });
 
 test("stored system reads as dark", async () => {
@@ -806,7 +838,7 @@ test("mark_read_and_cancel_reach_the_core", async () => {
   // Strict commands: extra fields are refused.
   const n = core.calls.length;
   await h({ t: "markRead", convId: "aci:1", extra: 1 });
-  await h({ t: "cancelAttachment", msgId: "a.1", index: 2, purpose: "view" });
+  await h({ t: "cancelAttachment", msgId: "a.1", index: 2, purpose: "view", seq: 7 });
   assert.equal(core.calls.length, n);
 });
 
@@ -814,11 +846,11 @@ test("unavailable_and_cancelled_attachment_codes_cross", async () => {
   const { core, out, h } = await boot();
   for (const code of ["unavailable", "cancelled"]) {
     core.client.openAttachment = async () => { throw new Error(code); };
-    await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
+    await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", seq: 7 });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code, purpose: "view", seq: 7 });
     core.client.keepAttachment = async () => { throw new Error(code); };
     await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
+    assert.deepEqual(out.at(-2), { t: "attachmentError", msgId: "a.1", index: 0, code });
   }
 });
 
@@ -831,7 +863,7 @@ test("reset_needs_the_exact_text_reports_the_outcome_and_ends_the_session", asyn
   assert.deepEqual(core.calls.filter((c) => c[0] === "resetData"), [["resetData", "RESET"]]);
   const i = out.findIndex((e) => e.t === "reset");
   assert.deepEqual(out[i], { t: "reset", ok: true });
-  assert.deepEqual(out.slice(i + 1, i + 3), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+  assert.deepEqual(out.slice(i + 1, i + 4), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
   assert.ok(core.calls.some((c) => c[0] === "lock"));
 
   const b = await boot();
@@ -912,7 +944,7 @@ test("pending_conversation_updates_go_out_before_anything_else", async () => {
   assert.deepEqual(out.slice(n), [
     { t: "conversations", items: [conv] },
     { t: "messages", convId: "aci:1", items: [msg()], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.1" },
     { t: "conversations", items: [{ ...conv, unread: 3 }] },
   ]);
 });
@@ -1796,7 +1828,7 @@ test("incoming_is_posted_only_for_a_new_incoming_message", async () => {
   core.emit({ type: "messageAdded", message: msg({ id: "a.2" }) });
   assert.deepEqual(out.slice(-2), [
     { t: "messages", convId: "aci:1", items: [msg({ id: "a.2" })], append: true },
-    { t: "incoming", convId: "aci:1" },
+    { t: "incoming", convId: "aci:1", msgId: "a.2" },
   ]);
   assert.equal(incomings().length, 1);
 });
@@ -1810,7 +1842,7 @@ test("incoming_is_posted_in_core_order_before_the_conversation", async () => {
   await Promise.resolve();
   const kinds = out.slice(n).map((e) => e.t);
   assert.deepEqual(kinds.slice(0, 2), ["messages", "incoming"]);
-  assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9" });
+  assert.deepEqual(out.slice(n)[1], { t: "incoming", convId: "aci:9", msgId: "n.1" });
   assert.ok(kinds.includes("conversations"));
 });
 
@@ -1911,11 +1943,12 @@ test("reaction_notify_posts_incoming", async () => {
   const { core, out } = await boot();
   const incomings = () => out.filter((e) => e.t === "incoming");
   let n = out.length;
-  core.emit({ type: "reactionNotify", convId: "g:abc" });
-  assert.deepEqual(out.slice(n), [{ t: "incoming", convId: "g:abc" }]);
-  // Strict: exactly type and convId, the id 1..LIMITS.id code units. Anything else: nothing.
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  assert.deepEqual(out.slice(n), [{ t: "incoming", convId: "g:abc", msgId: "me.1" }]);
+  // Strict: exactly type, convId and messageId, the ids 1..LIMITS.id code units. Anything else: nothing.
   n = out.length;
-  core.emit({ type: "reactionNotify", convId: "g:abc", emoji: "x" });
+  core.emit({ type: "reactionNotify", convId: "g:abc" });
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1", emoji: "x" });
   core.emit({ type: "reactionNotify" });
   core.emit({ type: "reactionNotify", convId: 7 });
   core.emit({ type: "reactionNotify", convId: "" });
@@ -1923,8 +1956,8 @@ test("reaction_notify_posts_incoming", async () => {
   core.emit({ type: "reactionNotify", convId: "g:abc", message: msg() });
   assert.deepEqual(out.slice(n), []);
   // A burst: one post each; the shell's window collapses them (notifier tests).
-  core.emit({ type: "reactionNotify", convId: "aci:1" });
-  core.emit({ type: "reactionNotify", convId: "aci:1" });
+  core.emit({ type: "reactionNotify", convId: "aci:1", messageId: "me.2" });
+  core.emit({ type: "reactionNotify", convId: "aci:1", messageId: "me.2" });
   assert.equal(incomings().length, 3);
 });
 
@@ -2096,4 +2129,922 @@ test("a_session_closed_inside_the_core_callback_is_freed_after_it_returns_once",
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "terminated" }]);
   for (let i = 0; i < 3; i++) await tick();
   assert.deepEqual(frees, [false], "freed once, after the callback returned");
+});
+
+test("chat_list_shows_loading_until_first_list", async () => {
+  // The stored list's load ends with `complete: true`, even when it is empty, so the
+  // renderer knows when to stop showing "Loading..."; live updates never carry it.
+  const { core, out } = await boot();
+  assert.deepEqual(out.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [conv], complete: true }]);
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, title: "L" } });
+  await tick();
+  assert.deepEqual(out.filter((e) => e.t === "conversations").at(-1), { t: "conversations", items: [{ ...conv, title: "L" }] });
+
+  const empty = fakeCore();
+  empty.client.conversations = async () => "[]";
+  const got = [];
+  startWorker(empty, "wss://relay.example", "https://app.example", (e) => got.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(got.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [], complete: true }]);
+});
+
+test("messages_show_loading_until_first_page", async () => {
+  // Opening a chat always answers with a page, an empty one too, so the renderer knows when
+  // to stop showing "Loading..."; an older page that is empty posts nothing (as before).
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, first: true });
+  // A live message is not the answer: no marker.
+  core.emit({ type: "messageAdded", message: msg({ id: "a.9" }) });
+  assert.equal("first" in out.findLast((e) => e.t === "messages"), false);
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal("first" in out.at(-1), false, "an older page is not the answer either");
+  core.client.messages = async () => "[]";
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal(out.length, n);
+});
+
+test("a_failed_load_still_ends_the_loading", async () => {
+  // The list: an empty complete list, then the error. A chat: an empty page, then the error
+  // (in that order, so the chat keeps showing the error).
+  const core = fakeCore();
+  core.client.conversations = async () => { throw new Error("vault read failed"); };
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  const at = out.findIndex((e) => e.t === "conversations");
+  assert.deepEqual(out[at], { t: "conversations", items: [], complete: true });
+  assert.equal(out[at + 1].t, "error");
+  core.client.messages = async () => { throw new Error("vault read failed"); };
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.slice(-2).map((e) => e.t), ["messages", "error"]);
+  assert.deepEqual(out.at(-2), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.deepEqual(out.slice(n).map((e) => e.t), ["error"], "an older page that failed posts no page");
+});
+
+test("a_malformed_answer_still_ends_the_loading", async () => {
+  const core = fakeCore();
+  core.client.conversations = async () => JSON.stringify({ not: "a list" });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(out.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [], complete: true }]);
+  core.client.messages = async () => JSON.stringify({ not: "a list" });
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal(out.length, n);
+});
+
+test("locked_is_reported_only_after_the_core_locked", async () => {
+  const { core, out, h } = await boot();
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
+  const n = out.length;
+  const p = h({ t: "lock" });
+  await tick();
+  assert.deepEqual(out.slice(n), [{ t: "locking" }], "no locked state while the keys may still be in memory");
+  release();
+  await p;
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+});
+
+test("a_lock_that_throws_reports_lockFailed_not_locked", async () => {
+  const { core, out, h } = await boot();
+  core.client.lock = async () => { throw new WebAssembly.RuntimeError("unreachable"); };
+  const n = out.length;
+  await h({ t: "lock" });
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "lockFailed" }]);
+});
+
+test("wasm_traps_in_core_calls_are_reported_ordinary_rejections_are_not", async () => {
+  const core = fakeCore();
+  const out = [];
+  const traps = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e), (e) => traps.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  core.client.sendText = async () => { throw new Error("network"); };
+  await h({ t: "sendText", convId: "aci:1", text: "a" });
+  assert.equal(traps.length, 0, "an ordinary core rejection is not a trap");
+  assert.ok(out.some((e) => e.t === "error" && e.where === "send"), "and is handled as before");
+  const trap = new WebAssembly.RuntimeError("unreachable");
+  core.client.sendText = async () => { throw trap; };
+  await h({ t: "sendText", convId: "aci:1", text: "b" });
+  core.client.markConversationRead = () => { throw trap; }; // a synchronous trap too
+  // Uncaught by the command: rejects (worker.ts reports it again, deduplicated there too).
+  await h({ t: "markRead", convId: "aci:1" }).catch(() => {});
+  assert.deepEqual(traps, [trap], "reported once per trap");
+  const t2 = new WebAssembly.RuntimeError("memory access out of bounds");
+  core.client.markConversationRead = () => { throw t2; };
+  await h({ t: "markRead", convId: "aci:1" }).catch(() => {});
+  assert.deepEqual(traps, [trap, t2]);
+});
+
+// ---- Task 2 fix round 4 -------------------------------------------------------------
+test("traps_in_the_module_level_core_calls_are_reported", async () => {
+  // (b) core.pair and core.qrMatrix are watched too: a trap there reaches onTrap (worker.ts
+  // makes it the shell's coreFailed), and is handled as before (closed "failed").
+  const trap = new WebAssembly.RuntimeError("unreachable");
+  const core = fakeCore();
+  core.pair = async () => { throw trap; };
+  const out = [];
+  const traps = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e), (e) => traps.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(traps, [trap]);
+  assert.deepEqual(out.at(-1), { t: "pairState", state: "closed", reason: "failed" });
+
+  const sync = new WebAssembly.RuntimeError("stack overflow");
+  const core2 = fakeCore();
+  core2.pair = () => { throw sync; };
+  const traps2 = [];
+  startWorker(core2, "wss://relay.example", "https://app.example", () => {}, (e) => traps2.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(traps2, [sync], "a synchronous trap too");
+
+  const qrTrap = new WebAssembly.RuntimeError("memory access out of bounds");
+  const core3 = fakeCore({ approve: false });
+  core3.qrMatrix = async () => { throw qrTrap; };
+  const traps3 = [];
+  startWorker(core3, "wss://relay.example", "https://app.example", () => {}, (e) => traps3.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual(traps3, [qrTrap]);
+
+  const core4 = fakeCore({ approve: false });
+  core4.qrMatrix = async () => { throw new Error("bad text"); };
+  const traps4 = [];
+  startWorker(core4, "wss://relay.example", "https://app.example", () => {}, (e) => traps4.push(e));
+  for (let i = 0; i < 6; i++) await tick();
+  assert.deepEqual(traps4, [], "an ordinary rejection is no trap");
+});
+
+test("every_client_drop_says_locking_first", async () => {
+  // (e) Whatever drops the client (the user's lock, unlink, reset, a protocol error while
+  // pairing), the shell hears "locking" before the core's lock() runs, so it clears the
+  // screen and arms its grace.
+  const { core, out, h } = await boot();
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
+  const n = out.length;
+  const p = h({ t: "lock" });
+  await tick();
+  assert.deepEqual(out.slice(n), [{ t: "locking" }]);
+  release();
+  await p;
+  assert.deepEqual(out.slice(n), [{ t: "locking" }, { t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+
+  // A malformed code after the session became the client (worker-initiated closeBy).
+  const b = await boot();
+  const m = b.out.length;
+  b.core.sasNow("not-a-code");
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(b.out.slice(m).map((e) => e.t), ["locking", "state", "pairState"]);
+  assert.deepEqual(b.out.at(-1), { t: "pairState", state: "closed", reason: "failed" });
+
+  // Unlinked: its own event, then locking.
+  const u = await boot();
+  const k = u.out.length;
+  u.core.emit({ type: "unlinked" });
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(u.out.slice(k).map((e) => e.t).slice(0, 2), ["unlinked", "locking"]);
+});
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TKN = "0123456789abcdef0123456789abcdef";
+
+test("a_text_send_with_a_token_is_answered_after_its_message_and_the_token_never_reaches_the_core", async () => {
+  const { core, out, h } = await boot();
+  const n = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  // The stored message comes with the answer only (one render replaces the bubble).
+  assert.deepEqual(out.slice(n).map((e) => e.t), ["textSendDone"]);
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN,
+    message: msg({ id: "me.2", outgoing: true, status: "sent", body: "yo" }) });
+  const call = core.calls.find((c) => c[0] === "sendText");
+  assert.ok(!JSON.stringify(call).includes(TKN), "not passed to the core");
+  // Sent but not saved: still done (the note as before).
+  core.client.sendText = async () => JSON.stringify({ message: msg({ id: "me.3", outgoing: true, status: "sent" }), syncOk: true, persistError: "disk" });
+  const m = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  assert.deepEqual(out.slice(m).map((e) => e.t), ["error", "textSendDone"]);
+});
+
+test("a_failed_text_send_with_a_token_answers_failed_with_the_fixed_text_only", async () => {
+  const { core, out, h } = await boot();
+  const cases = [
+    [new Error("not-member"), "not-member", ""],
+    [new Error("network error: connect to relay.example failed"), "failed", "network error"],
+    [new Error("storage error: /secret/path"), "failed", "send failed"],
+  ];
+  for (const [err, code, message] of cases) {
+    core.client.sendText = async () => { throw err; };
+    const n = out.length;
+    await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+    assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code, message }], "no separate error");
+  }
+  // Without a token the old error stays.
+  core.client.sendText = async () => { throw new Error("not-member"); };
+  await h({ t: "sendText", convId: "aci:1", text: "x" });
+  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "not-member", message: "" });
+});
+
+test("text_sends_reach_the_core_one_at_a_time_in_order", async () => {
+  const { core, out, h } = await boot();
+  const started = [];
+  const finish = [];
+  core.client.sendText = (c, t) => {
+    started.push(t);
+    return new Promise((res) => finish.push(() => res(JSON.stringify({
+      message: msg({ id: "me." + t, outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }))));
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "1", token: TKN });
+  const b = h({ t: "sendText", convId: "aci:1", text: "2", token: TKN.replace("0", "1") });
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1"], "the second waits for the first");
+  finish[0]();
+  await a;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1", "2"]);
+  finish[1]();
+  await b;
+  assert.deepEqual(out.filter((e) => e.t === "textSendDone").map((e) => e.token), [TKN, TKN.replace("0", "1")]);
+});
+
+test("a_text_send_waiting_behind_another_is_dropped_by_a_lock", async () => {
+  const { core, out, h } = await boot();
+  const started = [];
+  let finish = null;
+  core.client.sendText = (c, t) => {
+    started.push(t);
+    return new Promise((res) => { finish = () => res(JSON.stringify({ message: msg({ id: "me.1", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null })); });
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "1", token: TKN });
+  const b = h({ t: "sendText", convId: "aci:1", text: "2", token: TKN.replace("0", "1") });
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  await h({ t: "lock" });
+  finish();
+  await a;
+  await b;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(started, ["1"], "the waiting one never reaches the core");
+  assert.equal(out.slice(n).some((e) => e.t === "textSendDone" || e.t === "textSendFailed" || e.t === "messages"), false);
+});
+
+test("the_core_event_of_a_tokened_send_is_held_and_comes_with_its_answer", async () => {
+  const { core, out, h } = await boot();
+  const ours = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const transcript = msg({ id: "me.4", outgoing: true, status: "sent", body: "from the phone" });
+  let finish = null;
+  core.client.sendText = () => new Promise((res) => { finish = res; });
+  const n = out.length;
+  const a = h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: ours });
+  core.emit({ type: "messageAdded", message: transcript });
+  // An incoming message and another chat's are not held.
+  core.emit({ type: "messageAdded", message: msg({ id: "b.1", body: "hi" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "me.9", convId: "aci:2", outgoing: true, status: "sent" }) });
+  const shown = out.slice(n).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id));
+  // Only what could be this send's record is held: a transcript of another text passes at once.
+  assert.deepEqual(shown, ["me.4", "b.1", "me.9"], "nothing of ours before the answer");
+  finish(JSON.stringify({ message: ours, syncOk: true, persistError: null }));
+  await a;
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN, message: ours }, "ours only in the answer");
+  assert.equal(out.filter((e) => e.t === "messages" && e.items.some((m) => m.id === "me.5")).length, 0);
+});
+
+test("a_recorded_failure_answers_with_its_stored_record", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "offline" });
+  core.client.sendText = async () => {
+    core.emit({ type: "messageAdded", message: rec });
+    throw Object.assign(new Error("network error: relay gone"), { recordId: "me.6" });
+  };
+  const n = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "offline", token: TKN });
+  assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error", record: rec }]);
+});
+
+test("held_core_events_are_dropped_by_a_lock", async () => {
+  const { core, out, h } = await boot();
+  let finish = null;
+  core.client.sendText = () => new Promise((res) => { finish = res; });
+  const a = h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" }) });
+  const n = out.length;
+  await h({ t: "lock" });
+  finish(JSON.stringify({ message: msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" }), syncOk: true, persistError: null }));
+  await a;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(out.slice(n).some((e) => e.t === "messages" || e.t === "textSendDone"), false);
+});
+
+test("two_identical_texts_that_both_fail_each_get_their_own_record_by_id", async () => {
+  const { core, out, h } = await boot();
+  const rec = (id) => msg({ id, outgoing: true, status: "failed", body: "same" });
+  let n = 0;
+  core.client.sendText = async () => {
+    n += 1;
+    const id = "me." + (10 + n);
+    // A same-looking record that is not this send's comes first (e.g. one being retried).
+    core.emit({ type: "messageAdded", message: rec("me.0" + n) });
+    core.emit({ type: "messageAdded", message: rec(id) });
+    throw Object.assign(new Error("network error: x"), { recordId: id });
+  };
+  const t1 = TKN, t2 = TKN.replace("0", "1");
+  const start = out.length;
+  await Promise.all([
+    h({ t: "sendText", convId: "aci:1", text: "same", token: t1 }),
+    h({ t: "sendText", convId: "aci:1", text: "same", token: t2 }),
+  ]);
+  const answers = out.slice(start).filter((e) => e.t === "textSendFailed");
+  assert.deepEqual(answers.map((e) => [e.token, e.record?.id]), [[t1, "me.11"], [t2, "me.12"]]);
+  // The others are shown as the core's events; nothing twice.
+  const shown = out.slice(start).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id));
+  assert.deepEqual(shown, ["me.01", "me.02"]);
+});
+
+test("a_record_id_is_parsed_strictly", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  for (const bad of [1, "", "x".repeat(LIMITS.id + 1), null, { id: "me.6" }]) {
+    core.client.sendText = async () => {
+      core.emit({ type: "messageAdded", message: rec });
+      throw Object.assign(new Error("network error: x"), { recordId: bad });
+    };
+    const n = out.length;
+    await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+    const a = out.slice(n).find((e) => e.t === "textSendFailed");
+    assert.equal(a.record, undefined, JSON.stringify(bad));
+  }
+  // A getter is never run.
+  let ran = false;
+  core.client.sendText = async () => {
+    const e = new Error("network error: x");
+    Object.defineProperty(e, "recordId", { get: () => { ran = true; return "me.6"; } });
+    throw e;
+  };
+  await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
+  assert.equal(ran, false);
+});
+
+// ---- Task 3 fix round 1 ------------------------------------------------------------------
+const held = (core, h, text, tail) => {
+  let finish = null;
+  core.client.sendText = () => new Promise((res, rej) => { finish = { res, rej }; });
+  const run = h({ t: "sendText", convId: "aci:1", text, token: TKN });
+  return { run, finish: () => finish, tail };
+};
+
+test("an_update_of_a_held_message_replaces_it_and_the_newest_copy_comes_with_done", async () => {
+  const { core, out, h } = await boot();
+  const added = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const updated = { ...added, status: "delivered" };
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: added });
+  core.emit({ type: "messageUpdated", message: updated });
+  assert.equal(out.slice(n).some((e) => e.t === "messages"), false, "the update of a held one is held too");
+  // The core's answer is older than the held update: the held copy wins.
+  s.finish().res(JSON.stringify({ message: added, syncOk: true, persistError: null }));
+  await s.run;
+  assert.deepEqual(out.slice(n), [{ t: "textSendDone", convId: "aci:1", token: TKN, message: updated }]);
+});
+
+test("an_update_of_a_held_record_replaces_it_on_the_failed_path", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  const newer = { ...rec, ts: 7 };
+  const s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: rec });
+  core.emit({ type: "messageUpdated", message: newer });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error",
+    record: newer }]);
+});
+
+test("records_that_cannot_be_this_send_pass_at_once", async () => {
+  const { core, out, h } = await boot();
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  const pass = [
+    msg({ id: "me.1", outgoing: true, status: "sent", body: "other text" }),
+    msg({ id: "me.2", outgoing: true, status: "failed", body: "yo", attachments: [{ index: 0, contentType: "image/png",
+      fileName: null, size: 1, width: 1, height: 1, blurHash: null, caption: null, kept: false }] }),
+    msg({ id: "me.3", outgoing: true, status: "delivered", body: "yo" }),
+  ];
+  for (const m of pass) core.emit({ type: "messageAdded", message: m });
+  // An update of a message not held passes too.
+  core.emit({ type: "messageUpdated", message: msg({ id: "me.4", outgoing: true, status: "read", body: "yo" }) });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id)), ["me.1", "me.2", "me.3", "me.4"]);
+  s.finish().res(JSON.stringify({ message: msg({ id: "me.9", outgoing: true, status: "sent", body: "yo" }), syncOk: true, persistError: null }));
+  await s.run;
+});
+
+test("an_overflowing_hold_passes_the_oldest_and_a_record_passed_already_drops_the_bubble", async () => {
+  const { core, out, h } = await boot();
+  const same = (id, status = "failed") => msg({ id, outgoing: true, status, body: "x" });
+  // 1: the record is the newest: still held although LIMITS.pendingTexts others came first.
+  let s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  let n = out.length;
+  for (let i = 0; i < LIMITS.pendingTexts + 3; i++) core.emit({ type: "messageAdded", message: same("d." + i, "sent") });
+  core.emit({ type: "messageAdded", message: same("me.6") });
+  assert.equal(out.slice(n).some((e) => e.t === "messages" && e.items[0].id === "me.6"), false);
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.equal(out.at(-1).record.id, "me.6");
+  assert.equal(out.filter((e) => e.t === "messages" && e.items[0].id.startsWith("d.")).length, LIMITS.pendingTexts + 3, "none lost");
+  // 2: the record came first and was passed on to make room: the answer says it was shown.
+  s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  n = out.length;
+  core.emit({ type: "messageAdded", message: same("me.7") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("e." + i, "sent") });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.7" }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error", recordShown: true });
+  assert.equal(out.slice(n).filter((e) => e.t === "messages" && e.items[0].id === "me.7").length, 1, "shown once");
+});
+
+// ---- Task 3 fix round 2 ------------------------------------------------------------------
+test("a_held_message_removed_meanwhile_is_not_brought_back_by_done", async () => {
+  const { core, out, h } = await boot();
+  const ours = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: ours });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.5" });
+  s.finish().res(JSON.stringify({ message: ours, syncOk: true, persistError: null }));
+  await s.run;
+  const after = out.slice(n);
+  assert.deepEqual(after.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN }, "done without the removed message");
+  assert.equal(after.some((e) => e.t === "messages"), false, "never posted");
+});
+
+test("a_held_record_removed_meanwhile_leaves_a_plain_not_sent", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  const s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: rec });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.6" });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.deepEqual(out.slice(n).at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
+  assert.equal(out.slice(n).some((e) => e.t === "messages"), false);
+});
+
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
+
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+const settle = async (n = 6) => { for (let i = 0; i < n; i++) await tick(); };
+
+test("default_is_no_name_or_content", async () => {
+  const { core, out } = await boot();
+  assert.deepEqual(out.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "count" }]);
+  core.client.text = JSON.stringify({ title: "Bob", body: "never asked" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.5" }) });
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "aci:1", msgId: "a.5" }, "at once, the fixed text");
+  await settle();
+  assert.ok(!core.calls.some((c) => c[0] === "notificationText"), "the core is not asked");
+  // Unreadable or not one of the three: the default.
+  for (const stored of ["unreadable", "Name", 1, null]) {
+    const c2 = fakeCore();
+    c2.client.getNotifyContent = async () => { if (stored === "unreadable") throw new Error("notify content record: unknown record version 2"); return stored; };
+    const o2 = [];
+    startWorker(c2, "wss://relay.example", "https://app.example", (e) => o2.push(e));
+    await settle();
+    assert.deepEqual(o2.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "count" }], String(stored));
+  }
+});
+
+test("name_and_content_shows_text_per_desktop_rules", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "notifyContent"), [{ t: "notifyContent", content: "message" }]);
+  // In order, even when the first answer is slower.
+  const answers = [];
+  core.client.text = (c, m) => new Promise((res) => answers.push(() => res(JSON.stringify({ title: "Bob", body: "text of " + m }))));
+  core.emit({ type: "messageAdded", message: msg({ id: "a.6" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.7" }) });
+  await settle();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText"), [["notificationText", "aci:1", "a.6", false]]);
+  answers.shift()();
+  await settle();
+  answers.shift()();
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [
+    { t: "incoming", convId: "aci:1", msgId: "a.6", title: "Bob", body: "text of a.6" },
+    { t: "incoming", convId: "aci:1", msgId: "a.7", title: "Bob", body: "text of a.7" },
+  ]);
+  // null, a bad answer or a failure: the fixed text (still notified).
+  for (const t of [null, "{bad", JSON.stringify({ title: "Bob" }), () => Promise.reject(new Error("locked"))]) {
+    core.client.text = t;
+    const n = out.length;
+    core.emit({ type: "messageAdded", message: msg({ id: "a.8" }) });
+    await settle();
+    assert.deepEqual(out.slice(n).filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.8" }], String(t));
+  }
+});
+
+test("reaction_notifications_follow_the_setting", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "setNotify", on: true });
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1" });
+  await h({ t: "setNotifyContent", content: "name" });
+  core.client.text = JSON.stringify({ title: "Bob in Team", body: "New Message" });
+  core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
+  await settle();
+  assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText").at(-1), ["notificationText", "g:abc", "me.1", true]);
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1", title: "Bob in Team", body: "New Message" });
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "setNotify", on: true });
+  await h({ t: "setNotifyContent", content: "message" });
+  assert.deepEqual(core.calls.at(-1), ["setNotifyContent", "message"]);
+  assert.deepEqual(out.at(-1), { t: "notifyContent", content: "message" });
+  // A failed write reports the stored value.
+  core.client.setNotifyContent = async () => { throw new Error("vault write failed"); };
+  await h({ t: "setNotifyContent", content: "name" });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), { t: "notifyContent", content: "message" });
+  // A text still being built when the session locks is never posted.
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.9" }) });
+  await settle(2);
+  await h({ t: "lock" });
+  const n = out.length;
+  finish(JSON.stringify({ title: "Bob", body: "after lock" }));
+  await settle();
+  assert.ok(!out.slice(n).some((e) => e.t === "incoming"), "dropped with the session");
+  // Locked: nothing stored, nothing reported.
+  const calls = core.calls.length;
+  await h({ t: "setNotifyContent", content: "name" });
+  assert.equal(core.calls.length, calls);
+  assert.ok(!out.slice(n).some((e) => e.t === "notifyContent"));
+});
+
+test("incoming_stays_in_order_when_the_setting_changes", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.10" }) });
+  await settle(2);
+  await h({ t: "setNotifyContent", content: "count" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.11" }) });
+  await settle();
+  finish(JSON.stringify({ title: "Bob", body: "slow" }));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.10", "a.11"],
+    "a fixed-text notification never overtakes one still being built");
+});
+
+test("a_text_that_never_answers_does_not_hold_up_the_next_session", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.client.text = () => new Promise(() => {}); // never answers
+  core.emit({ type: "messageAdded", message: msg({ id: "a.12" }) });
+  await settle(2);
+  await h({ t: "lock" });
+  core.client.content = "count";
+  const paired = h({ t: "pair" });
+  await settle();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.13" }) });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.13" }],
+    "at once, not behind the old session's text");
+  await paired;
+});
+
+test("nothing_to_notify_is_dropped_not_the_fixed_text", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  // Deleted while its text was queued: the core says there is nothing (false).
+  core.client.text = false;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.14" }) });
+  await settle();
+  assert.ok(!out.some((e) => e.t === "incoming"), "no notification at all");
+  // null stays the fixed text; any other non-string too.
+  core.client.text = null;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.15" }) });
+  core.client.text = 0;
+  await settle();
+  core.emit({ type: "messageAdded", message: msg({ id: "a.16" }) });
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.15", "a.16"]);
+});
+
+// ---- Task 5: emoji recents and skin tone (facts 6.14) --------------------------------------
+
+test("recents_persist_in_vault", async () => {
+  const core = fakeCore();
+  core.client.emoji = { skinTone: 3, recents: ["\u{1F525}"] };
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  // Read from the vault at unlock and posted with the other settings.
+  assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: 3, recents: ["\u{1F525}"] }]);
+  // A use goes to the core (at once: no write before it), which answers the new settings.
+  await h({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "updateEmoji"), [["updateEmoji", ["\u{1F44D}\u{1F3FD}"], undefined]]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 3, recents: ["\u{1F44D}", "\u{1F525}"] });
+  await h({ t: "setSkinTone", tone: 0 });
+  assert.deepEqual(core.calls.at(-1), ["updateEmoji", [], 0]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 0, recents: ["\u{1F44D}", "\u{1F525}"] });
+  // A refused write reports the error and the settings as they were.
+  core.client.updateEmoji = async () => { throw new Error("vault write failed"); };
+  const before = out.filter((e) => e.t === "emojiPrefs").at(-1);
+  await h({ t: "useEmoji", emoji: "\u{1F602}" });
+  assert.equal(out.at(-2).t, "error");
+  assert.deepEqual(out.at(-1), before);
+  // Locked: nothing stored, nothing reported.
+  await h({ t: "lock" });
+  await settle();
+  const calls = core.calls.length;
+  const n = out.length;
+  await h({ t: "useEmoji", emoji: "\u{1F602}" });
+  await h({ t: "setSkinTone", tone: 2 });
+  await settle();
+  assert.equal(core.calls.length, calls);
+  assert.ok(!out.slice(n).some((e) => e.t === "emojiPrefs"));
+});
+
+test("unreadable_emoji_prefs_read_as_none", async () => {
+  for (const stored of ["{bad", JSON.stringify({ skinTone: 9, recents: [] }), JSON.stringify({ skinTone: null, recents: ["lol"] }), null]) {
+    const core = fakeCore();
+    core.client.getEmojiPrefs = async () => { if (stored === null) throw new Error("emoji record: unknown record version 2"); return stored; };
+    const out = [];
+    startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+    await settle();
+    assert.deepEqual(out.filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: [] }], String(stored));
+  }
+});
+
+// Final review M6: at most one core write per EMOJI_WRITE_MS, the window's writes coalesced.
+test("emoji_writes_are_rate_limited_and_coalesced_in_order", async () => {
+  const { core, out, h } = await boot();
+  const writes = () => core.calls.filter((c) => c[0] === "updateEmoji");
+  // The first write goes at once.
+  const t0 = Date.now();
+  await h({ t: "useEmoji", emoji: "\u{1F600}" });
+  assert.ok(Date.now() - t0 < EMOJI_WRITE_MS / 2);
+  // A burst within the window: one more write, its uses in order (each once), the newest tone.
+  const rest = [];
+  for (const e of ["\u{1F603}", "\u{1F604}", "\u{1F603}", "\u{1F44D}\u{1F3FD}"]) rest.push(h({ t: "useEmoji", emoji: e }));
+  rest.push(h({ t: "setSkinTone", tone: 1 }), h({ t: "setSkinTone", tone: 4 }));
+  assert.equal(writes().length, 1, "nothing more until the window ends");
+  await Promise.all(rest);
+  assert.ok(Date.now() - t0 >= EMOJI_WRITE_MS - 20, "the second write waited for the window");
+  assert.deepEqual(writes(), [
+    ["updateEmoji", ["\u{1F600}"], undefined],
+    ["updateEmoji", ["\u{1F604}", "\u{1F603}", "\u{1F44D}\u{1F3FD}"], 4],
+  ]);
+  assert.deepEqual(out.at(-1), { t: "emojiPrefs", skinTone: 4, recents: ["\u{1F44D}", "\u{1F603}", "\u{1F604}", "\u{1F600}"] });
+  // Many distinct uses in one window: the newest 32 only (the rest would fall off anyway).
+  const many = [...Array(40).keys()].map((i) => String.fromCodePoint(0x1f600 + i));
+  await Promise.all(many.map((emoji) => h({ t: "useEmoji", emoji })));
+  const last = writes().at(-1)[1];
+  assert.deepEqual(last, many.slice(-32));
+});
+
+test("emoji_writes_wait_bounded_while_one_hangs", async () => {
+  const { core, out, h } = await boot();
+  const release = [];
+  core.client.updateEmoji = (u, t) => { core.calls.push(["updateEmoji", JSON.parse(u), t]); return new Promise((res) => release.push(() => res(JSON.stringify({ skinTone: null, recents: [] })))); };
+  void h({ t: "useEmoji", emoji: "\u{1F600}" });
+  await sleep(10);
+  for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
+  void h({ t: "setSkinTone", tone: 1 });
+  await sleep(EMOJI_WRITE_MS + 50);
+  // One runs; everything after it waits as one write.
+  assert.equal(core.calls.filter((c) => c[0] === "updateEmoji").length, 1);
+  release.shift()();
+  await sleep(EMOJI_WRITE_MS + 50);
+  assert.deepEqual(core.calls.filter((c) => c[0] === "updateEmoji").at(-1), ["updateEmoji", ["\u{1F525}"], 1]);
+  release.shift()();
+  await settle();
+  assert.equal(out.filter((e) => e.t === "emojiPrefs").length, 1 + 2);
+});
+
+test("an_emoji_write_that_never_answers_does_not_hold_up_the_next_session", async () => {
+  const core = fakeCore();
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const hung = core.client.updateEmoji;
+  core.client.updateEmoji = () => new Promise(() => {}); // never answers
+  for (let i = 0; i < 40; i++) void h({ t: "useEmoji", emoji: "\u{1F525}" });
+  await settle();
+  await h({ t: "lock" });
+  core.client.updateEmoji = hung;
+  const paired = h({ t: "pair" });
+  await settle();
+  const n = out.length;
+  await h({ t: "useEmoji", emoji: "\u{1F525}" });
+  await settle();
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: ["\u{1F525}"] }],
+    "the new session writes at once, not behind the old one's");
+  await paired;
+});
+
+test("open_errors_name_their_purpose_keep_errors_do_not", async () => {
+  const { core, out, h } = await boot();
+  for (const purpose of ["view", "save"]) {
+    core.client.openAttachment = async () => { throw new Error("gone"); };
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose, seq: 7 });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "gone", purpose, seq: 7 });
+  }
+  core.client.keepAttachment = async () => { throw new Error("gone"); };
+  await h({ t: "keepAttachment", msgId: "a.1", index: 1 });
+  assert.deepEqual(out.at(-2), { t: "attachmentError", msgId: "a.1", index: 1, code: "gone" });
+  // No session: the open's answer is tagged too.
+  await h({ t: "lock" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "save", seq: 7 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network", purpose: "save", seq: 7 });
+});
+
+// ---- Final review T3b --------------------------------------------------------------------
+test("a_message_passed_on_by_overflow_then_removed_is_not_brought_back", async () => {
+  const { core, out, h } = await boot();
+  const same = (id, status) => msg({ id, outgoing: true, status, body: "x" });
+  // Done path: the stored message came first, was passed on to make room, then removed.
+  let s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: same("me.7", "sent") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("f." + i, "sent") });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.7" });
+  s.finish().res(JSON.stringify({ message: same("me.7", "sent"), syncOk: true, persistError: null }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN }, "done without the removed message");
+  // Failed path: a plain "Not sent", not "shown".
+  s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: same("me.8", "failed") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("g." + i, "sent") });
+  core.emit({ type: "messageRemoved", convId: "aci:1", messageId: "me.8" });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.8" }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error" });
+});
+
+// ---- Final review I1 ---------------------------------------------------------------------
+const textCalls = (core) => core.calls.filter((c) => c[0] === "notificationText");
+
+test("no_notification_text_is_built_while_notifications_are_off", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = false;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.client.text = JSON.stringify({ title: "Bob", body: "never asked" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.20" }) });
+  await settle();
+  assert.equal(textCalls(core).length, 0, "the core is not asked");
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [{ t: "incoming", convId: "aci:1", msgId: "a.20" }]);
+  // Switched on: asked again.
+  await h({ t: "setNotify", on: true });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.21" }) });
+  await settle();
+  assert.equal(textCalls(core).length, 1);
+});
+
+test("a_burst_builds_a_bounded_number_of_texts_and_keeps_order", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const answers = [];
+  core.client.text = (c, m) => new Promise((res) => answers.push(() => res(JSON.stringify({ title: "Bob", body: "text of " + m }))));
+  for (let i = 0; i < 50; i++) core.emit({ type: "messageAdded", message: msg({ id: "b." + i }) });
+  // Another chat in between keeps its own slot (the shell may skip the open one).
+  core.emit({ type: "messageAdded", message: msg({ id: "o.1", convId: "aci:2" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "b.50" }) });
+  await settle();
+  while (answers.length > 0) { answers.shift()(); await settle(); }
+  assert.ok(textCalls(core).length <= 3, String(textCalls(core).length));
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["b.0", "o.1", "b.50"],
+    "the first in flight, then the newest of each chat in arrival order");
+});
+
+// ---- Final review M2 ---------------------------------------------------------------------
+test("a_slow_text_send_in_one_chat_does_not_delay_another_chat", async () => {
+  const { core, out, h } = await boot();
+  const T2 = "b".repeat(32);
+  let finishA;
+  core.client.sendText = (c, t) => {
+    core.calls.push(["sendText", c, t]);
+    if (c === "aci:1" && t === "slow") return new Promise((res) => { finishA = () => res(JSON.stringify({ message: msg({ id: "me.a", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null })); });
+    return Promise.resolve(JSON.stringify({ message: msg({ id: "me.b", convId: c, outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }));
+  };
+  const a = h({ t: "sendText", convId: "aci:1", text: "slow", token: TKN });
+  const a2 = h({ t: "sendText", convId: "aci:1", text: "after slow", token: "c".repeat(32) });
+  const b = h({ t: "sendText", convId: "aci:2", text: "fast", token: T2 });
+  await b;
+  assert.deepEqual(out.filter((e) => e.t === "textSendDone").map((e) => e.token), [T2], "chat B answered while A still sends");
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["slow", "fast"], "A's second waits for A's first");
+  finishA();
+  await a;
+  await a2;
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["slow", "fast", "after slow"]);
+});
+
+// ---- Final review T7 ---------------------------------------------------------------------
+test("an_open_echoes_its_request_number_and_one_without_is_refused", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", seq: 41 });
+  assert.equal(out.at(-1).seq, 41);
+  const calls = core.calls.length;
+  for (const seq of [undefined, -1, 1.5, "2"]) await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", ...(seq === undefined ? {} : { seq }) });
+  assert.equal(core.calls.length, calls, "refused before the core");
+});
+
+// ---- Re-review minors 3-5 ----------------------------------------------------------------
+test("an_old_sessions_running_send_does_not_delay_the_new_session", async () => {
+  const { core, out, h } = await boot();
+  core.client.sendText = () => new Promise(() => {}); // the old session's send never answers
+  void h({ t: "sendText", convId: "aci:1", text: "old", token: TKN });
+  await settle();
+  await h({ t: "lock" });
+  const paired = h({ t: "pair" });
+  await settle();
+  core.client.sendText = async (c, t) => { core.calls.push(["sendText", c, t]); return JSON.stringify({ message: msg({ id: "me.n", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }); };
+  await h({ t: "sendText", convId: "aci:1", text: "new", token: "d".repeat(32) });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["new"]);
+  assert.equal(out.at(-1).t, "textSendDone");
+  await paired;
+});
+
+test("a_reset_answered_after_its_session_ended_is_marked_late", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.resetData = () => new Promise((res) => { finish = res; });
+  const p = h({ t: "resetData", confirm: "RESET" });
+  await settle();
+  await h({ t: "lock" });
+  const n = out.length;
+  finish();
+  await p;
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "reset"), [{ t: "reset", ok: true, late: true }],
+    "the outcome, but not as the current session's");
+});
+
+test("a_fixed_notification_queued_for_a_removed_message_is_dropped", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.30" }) });
+  await settle(2);
+  await h({ t: "setNotifyContent", content: "count" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.31", convId: "aci:2" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.32", convId: "aci:3" }) });
+  core.emit({ type: "messageRemoved", convId: "aci:2", messageId: "a.31" });
+  core.emit({ type: "messageUpdated", message: msg({ id: "a.32", convId: "aci:3", body: "", deleted: true }) });
+  finish(JSON.stringify({ title: "Bob", body: "slow" }));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.30"]);
 });

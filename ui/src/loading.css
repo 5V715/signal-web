@@ -1,0 +1,19 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Loading indicators (src/loading.ts), shared by the shell page and the renderer: ui/build.mjs
+   puts this file, after palette.css, into both shell.css and the renderer's inlined style.
+   Muted text and an indeterminate bar, an --accent
+   segment in a --border-strong outline (both measured 3:1 on --surface and --bg in
+   test/contrast.test.mjs, no opacity). No animation under prefers-reduced-motion: the bar
+   is not shown and the text says it. */
+.loading { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px; color: var(--muted); font-size: 14px; }
+.loading[hidden] { display: none; }
+.progress {
+  position: relative; width: 160px; max-width: 100%; height: 6px; box-sizing: border-box;
+  border: 1px solid var(--border-strong); border-radius: 3px; overflow: hidden;
+}
+.progress-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 40%; background: var(--accent); }
+.progress.indeterminate .progress-fill { animation: progress-slide 1.2s ease-in-out infinite; }
+@keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) {
+  .progress.indeterminate { display: none; }
+}

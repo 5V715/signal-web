@@ -8,12 +8,14 @@
 // provides the browser implementation.
 
 import {
-  HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
-  type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type SendState, type ViewUpdate, type WorkerEvent,
+  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  type BuildRefusal, type EmojiPrefs, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
-import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission } from "./notifier.js";
+import { LOADING_TEXT, loadingIndicator } from "./loading.js";
+import { SAVE_TEXT, isFileDangerous } from "./save.js";
+import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -37,7 +39,11 @@ export interface ShellEnv {
   acquireLock(onLost: () => void): Promise<boolean>;
   /** Verified release info; rejects if the app is not served by the verifying SW. */
   checkIntegrity(onAlert: () => void, onRefused: (why: BuildRefusal) => void): Promise<{ version: number; channel: Channel; signer: string; refused?: BuildRefusal }>;
-  spawnWorker(onEvent: (data: unknown) => void): WorkerPort;
+  /**
+   * May throw (then the shell shows the core-load error). `onFail`: the worker's error or
+   * messageerror event (its script failed, an uncaught exception, an unreadable message).
+   */
+  spawnWorker(onEvent: (data: unknown) => void, onFail: () => void): WorkerPort;
   mountRenderer(onAction: (data: unknown) => void): RendererPort;
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
   openWindow(url: string): void;
@@ -48,11 +54,27 @@ export interface ShellEnv {
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
   /** The Notification API (default: none, so notifications stay off and show "blocked"). */
   notify?: NotifyEnv;
+  /** Test seam: CORE_START_TIMEOUT_MS. */
+  coreStartTimeoutMs?: number;
+  /** Test seam: LOCK_GRACE_MS for a user lock. */
+  lockGraceMs?: number;
 }
 
 export interface ShellHandle {
   readonly screen: Screen | null;
 }
+
+/**
+ * What the renderer is told when the core did not load: the worker could not be created, it
+ * failed before its first state (its error or messageerror event), or no state came within
+ * CORE_START_TIMEOUT_MS. A fixed core error, without the browser's details; the renderer
+ * shows it in place of the startup "Loading..." (and a state that still comes recovers).
+ */
+export const WORKER_LOAD_FAILED: Extract<ViewUpdate, { t: "error" }> = Object.freeze({
+  t: "error", where: "core", code: "failed", message: CORE_LOAD_FAILED_TEXT,
+});
+/** A core that has reported no state by then is shown as not loaded (it may still come). */
+export const CORE_START_TIMEOUT_MS = 60_000;
 
 /** How long to wait for the worker to confirm a lock before terminating it. */
 export const LOCK_GRACE_MS = 2000;
@@ -95,6 +117,16 @@ export const PICTURES_INTERVAL_MS = 250;
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
 /** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
 export const SAVE_REVOKE_MS = 1000;
+/**
+ * How long the URLs of a "save all" stay alive (a lock revokes them at once): a browser may
+ * hold the second and later downloads behind its "download multiple files?" question, and a
+ * URL revoked meanwhile would fail that download.
+ */
+export const SAVE_ALL_REVOKE_MS = 60_000;
+/** The most bytes (declared sizes, which the core checks on decrypt) a "save all" holds at once. */
+export const MAX_SAVE_ALL_BYTES = 256 * 1024 * 1024;
+/** After a save notice closes, no notice opens again for this long (a renderer cannot keep one up). */
+export const SAVE_NOTICE_COOLDOWN_MS = 1500;
 
 /** Longest saved file name (code points). */
 export const MAX_FILE_NAME = 120;
@@ -147,6 +179,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refused: BuildRefusal | null = null; // an update was refused (and why)
   let signer = ""; // fingerprint of the installed build's signer
   let pairClosed = false; // the vault session ended: a retry is allowed
+  // A resetData went to the current worker and its "reset" answer has not come. Lock and the
+  // reset's wipe are not serialised, so its end may leave the vault partly wiped: a terminate
+  // meanwhile says resetFailed at once; a session that ends (or starts) without the answer
+  // waits LOCK_GRACE_MS for it (`resetWait`), then says resetFailed. Said once.
+  let resetInFlight = false;
+  let resetWait: ReturnType<typeof setTimeout> | null = null;
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
   let comparing = false;
@@ -169,9 +207,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refreshAllowed = false;
   // Group messages with a retryGroupSend forwarded and not answered yet (retryDone).
   const retrying = new Set<string>();
-  // Messages of the open conversation the renderer was given: id -> file name per
-  // attachment index. Attachment actions may only name these.
-  const shownMsgs = new Map<string, Map<number, string | null>>();
+  // Text sends forwarded with a token and not answered yet: token -> conversation (at most
+  // LIMITS.pendingTexts). Only these answers reach the renderer, once each; forgotten with the
+  // renderer (retire) and the session.
+  const textTokens = new Map<string, string>();
+  // Messages of the open conversation the renderer was given: id -> file name and declared
+  // size per attachment index. Attachment actions may only name these.
+  const shownMsgs = new Map<string, Map<number, { name: string | null; size: number }>>();
+  // Those of them last shown as our failed message (a direct chat's Retry may name only these).
+  const shownFailed = new Set<string>();
   // Per chat (at most TARGET_CHATS, the latest used last): the message ids the renderer was
   // given while it was open (at most TARGET_IDS each), the only ids a reply may quote; and the
   // member handles of the latest "members" answer for it, the only handles a mention may name.
@@ -185,13 +229,36 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let membersAsked = false;
   let membersTimer: ReturnType<typeof setTimeout> | null = null;
   let membersWaiting: string | null = null;
-  // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
-  // started in one conversation may still finish after another was opened
-  // (deliberate: the user asked for it); a lock or unlink forgets it.
-  const pendingSaves = new Map<string, string | null>();
-  // Displays asked for and not yet answered: key(msgId, index).
-  const pendingViews = new Set<string>();
-  const inFlight = (): number => pendingSaves.size + pendingViews.size;
+  // Every open the shell asks of the worker has its own number (`seq`), echoed in its answer:
+  // an answer belongs to the request that caused it, never to a later one for the same key.
+  let openSeq = 0;
+  // Saves asked for and not yet answered: key(msgId, index) -> file name and request. Opening
+  // another conversation, a lock or an unlink forgets them (their late bytes are wiped).
+  const pendingSaves = new Map<string, { name: string | null; seq: number }>();
+  // Displays asked for and not yet answered: key(msgId, index) -> request.
+  const pendingViews = new Map<string, number>();
+  // Saves dropped (a chat switch, a cancelled "save all") whose open the worker still runs, by
+  // request. Each keeps its slot until the worker answers it (bytes, or an error tagged
+  // "save"); a lock forgets them (the worker answers nothing of an old session).
+  const droppedSaves = new Set<number>();
+  // Keeps and unkeeps forwarded and not answered yet (keepDone): key -> how many. At most
+  // MAX_ATTACHMENTS_IN_FLIGHT in all (a renderer cannot queue up downloads in the core).
+  const pendingKeeps = new Map<string, number>();
+  let keepCount = 0;
+  const inFlight = (): number => pendingSaves.size + pendingViews.size + droppedSaves.size;
+  /** Stop waiting for the save of `key` (if asked): its slot stays taken until the answer. */
+  const dropSave = (key: string): void => {
+    const p = pendingSaves.get(key);
+    if (p === undefined) return;
+    pendingSaves.delete(key);
+    droppedSaves.add(p.seq);
+  };
+  /** Ask the worker to open attachment `index` of `msgId` for `purpose`; returns its request. */
+  const askOpen = (msgId: string, index: number, purpose: AttachmentPurpose): number => {
+    const seq = ++openSeq;
+    toWorker({ t: "openAttachment", msgId, index, purpose, seq });
+    return seq;
+  };
   // Media picker requests forwarded and not answered yet: at most one of each kind in
   // flight (a renderer cannot queue up work in the core).
   let backlogPending = false;
@@ -207,8 +274,19 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // (filtered) waits in `picturesPending` until it closes.
   let picturesTimer: ReturnType<typeof setTimeout> | null = null;
   let picturesPending: { ids: string[]; open: boolean } | null = null;
-  // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
-  let saveOffer: ArrayBuffer | null = null;
+  // Bytes waiting in the save dialog for the user's click (dropped with the dialog): one
+  // file, or every file of a "save all".
+  let saveOffer: ArrayBuffer[] | null = null;
+  // A "save all" whose files are being fetched, one at a time, in index order; the files that
+  // arrived so far (sanitized names). Wiped on a failure, a lock or the end of the session.
+  let saveAll: { msgId: string; items: { index: number; name: string | null }[]; got: { name: string; bytes: ArrayBuffer }[] } | null = null;
+  // Blob URLs of a "save all" not revoked yet (a lock revokes them at once).
+  const saveUrls = new Set<string>();
+  // The open "save all" Loading... dialog, and the open save notice (both are `dialog` then);
+  // when a notice was last closed (none again within SAVE_NOTICE_COOLDOWN_MS).
+  let loadingDialog: HTMLElement | null = null;
+  let noticeDialog: HTMLElement | null = null;
+  let noticeClosedAt = -Infinity;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
   const objectUrls = env.objectUrls ?? {
     create: (b: Blob) => URL.createObjectURL(b),
@@ -232,6 +310,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }, () => openConv);
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
+  // What notifications show in this session (facts 6.13; "count" until the worker reports it).
+  // The shell enforces it on every text the worker hands over: nothing the setting does not
+  // allow reaches the OS.
+  let notifyContent: NotifyContent = "count";
+  let notifyContentReported = false;
+  // The emoji recents and default skin tone of this session (facts 6.14; null until reported).
+  let emojiPrefs: EmojiPrefs | null = null;
   // A permission request is in flight (one at a time); `notifyAsk` ties its answer to a session.
   let notifyAsking = false;
   let notifyAsk = 0;
@@ -248,6 +333,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     showFailed = false;
     notifier.clear();
     notifyOn = null;
+    notifyContent = "count";
+    notifyContentReported = false;
+    emojiPrefs = null;
     notifyAsking = false;
     notifyAsk++;
     if (askTimer !== null) notifyEnv.clearTimer(askTimer);
@@ -257,9 +345,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     known.clear();
     groups.clear();
     retrying.clear();
+    textTokens.clear();
     openConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
+    shownFailed.clear();
     replyIds.clear();
     handles.clear();
     membersPending.clear();
@@ -268,6 +358,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (membersTimer !== null) clearTimeout(membersTimer);
     membersTimer = null;
     pendingSaves.clear();
+    dropSaveAll();
+    droppedSaves.clear();
+    pendingKeeps.clear();
+    keepCount = 0;
+    for (const u of saveUrls) objectUrls.revoke(u);
+    saveUrls.clear();
     pendingViews.clear();
     backlogPending = false;
     loadPending = false;
@@ -345,6 +441,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     stopped = true;
+    clearLockTimer();
     retire();
     // Nothing of the session stays in the stopped shell (ids, pending pictures, timers).
     forgetSession();
@@ -371,10 +468,19 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function closeDialog(): void {
     if (dialog) renderer?.setInert(false);
     dialog?.remove();
+    const closed = dialog;
     dialog = null;
+    // A notice closed: none again for SAVE_NOTICE_COOLDOWN_MS (a renderer cannot keep one up).
+    if (closed !== null && closed === noticeDialog) noticeClosedAt = Date.now();
+    noticeDialog = null;
+    // The "save all" Loading... dialog closed (its Cancel, Escape, a lock): that save stops.
+    if (closed !== null && closed === loadingDialog) {
+      loadingDialog = null;
+      dropSaveAll();
+    }
     // Cancel, Escape, a lock or a stop: the bytes are wiped and dropped (Save
     // takes them first).
-    if (saveOffer) wipe(saveOffer);
+    if (saveOffer) for (const b of saveOffer) wipe(b);
     saveOffer = null;
   }
 
@@ -416,7 +522,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     cancel.addEventListener("click", closeDialog);
     save.addEventListener("click", () => {
       if (save.disabled || dialog !== overlay) return;
-      const b = saveOffer;
+      const b = saveOffer?.[0];
       saveOffer = null; // taken: closeDialog must not wipe them before the save
       closeDialog();
       if (b) saveBytes(b, name);
@@ -426,8 +532,91 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     box.append(h, what, note, row);
     overlay.appendChild(box);
     openDialog(overlay);
-    saveOffer = bytes;
+    saveOffer = [bytes];
     cancel.focus?.();
+  }
+
+  /**
+   * Ask once before a "save all": the count and the total, Save only after the same delay as
+   * a single save, and on its click every file is saved from this page (saveBytes), so the
+   * first download has the click's user activation. A browser may still ask whether this
+   * site may download several files, or block the later ones: that is its decision.
+   */
+  function confirmSaveAll(files: { name: string; bytes: ArrayBuffer }[]): void {
+    if (dialog) { for (const f of files) wipe(f.bytes); return; }
+    const total = files.reduce((n, f) => n + f.bytes.byteLength, 0);
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-all-title");
+    const h = doc.createElement("h2");
+    h.id = "save-all-title";
+    h.textContent = SAVE_TEXT.saveAll;
+    const what = doc.createElement("p");
+    what.className = "file";
+    what.textContent = `Save ${files.length} attachments (${formatSize(total)})?`;
+    const note = doc.createElement("p");
+    note.textContent = "They were sent in a message. Only open files you expect. " +
+      "Your browser may ask whether this site may download several files.";
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = SAVE_TEXT.cancel;
+    const save = doc.createElement("button");
+    save.setAttribute("type", "button");
+    save.className = "save";
+    save.textContent = SAVE_TEXT.save;
+    save.disabled = true;
+    setTimeout(() => { save.disabled = false; }, LINK_OPEN_DELAY_MS);
+    cancel.addEventListener("click", closeDialog);
+    save.addEventListener("click", () => {
+      if (save.disabled || dialog !== overlay) return;
+      const b = saveOffer;
+      saveOffer = null; // taken: closeDialog must not wipe them before the save
+      closeDialog();
+      if (b) files.forEach((f, i) => { if (b[i]) saveBytes(b[i]!, f.name, SAVE_ALL_REVOKE_MS); });
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, save);
+    box.append(h, what, note, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    saveOffer = files.map((f) => f.bytes);
+    cancel.focus?.();
+  }
+
+  /** A shell notice about a save that will not happen (fixed text only), with Close. */
+  function saveNotice(text: string): void {
+    if (dialog || Date.now() - noticeClosedAt < SAVE_NOTICE_COOLDOWN_MS) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "alertdialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-note-text");
+    const p = doc.createElement("p");
+    p.id = "save-note-text";
+    p.textContent = text;
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const close = doc.createElement("button");
+    close.setAttribute("type", "button");
+    close.className = "cancel";
+    close.textContent = SAVE_TEXT.close;
+    close.addEventListener("click", closeDialog);
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.appendChild(close);
+    box.append(p, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    noticeDialog = overlay;
+    close.focus?.();
   }
 
   /**
@@ -479,6 +668,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     reset.addEventListener("click", () => {
       if (dialog !== overlay || input.value !== RESET_CONFIRM || screen !== "chats") return;
       closeDialog();
+      if (!worker) return;
+      resetInFlight = true;
       toWorker({ t: "resetData", confirm: RESET_CONFIRM });
     });
     overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
@@ -533,6 +724,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     overlay.appendChild(box);
     openDialog(overlay);
     cancel.focus?.();
+  }
+
+  /**
+   * What the setting allows of the worker's text: nothing for "count" (the fixed text), the
+   * title with the fixed body for "name", both for "message". The notifier applies the
+   * setting in force again when it shows it (a stricter one may come meanwhile).
+   */
+  function allowedShellText(title: string | undefined, body: string | undefined): NotifyText | null {
+    if (title === undefined || body === undefined) return null;
+    return allowedText(notifyContent, { title, body });
   }
 
   /** The stored setting for the renderer; on but not allowed (revoked meanwhile): blocked too. */
@@ -697,6 +898,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    */
   function retire(): void {
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
+    textTokens.clear(); // a later answer is for a renderer that is gone
     const old = renderer;
     renderer = null;
     if (!old) return;
@@ -734,6 +936,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   function toWorker(cmd: ShellCommand): void {
     worker?.post(cmd);
+  }
+
+  /**
+   * Messages of the open chat `convId` given to the renderer: attachment actions, retries and
+   * removals may name them, replies quote them. An update of one it does not hold is dropped
+   * there; not recorded here.
+   */
+  function noteShown(convId: string, items: readonly Message[], update: boolean): void {
+    const ids = chatEntry(replyIds, convId);
+    for (const m of items) {
+      if (update && !shownMsgs.has(m.id)) continue;
+      shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, { name: x.fileName, size: x.size }])));
+      if (m.outgoing && m.status === "failed") shownFailed.add(m.id);
+      else shownFailed.delete(m.id);
+      ids.delete(m.id);
+      ids.add(m.id);
+      if (ids.size > TARGET_IDS) ids.delete(ids.values().next().value as string);
+    }
   }
 
   /** `map`'s entry for `convId`, made the latest; the oldest chat beyond TARGET_CHATS is dropped. */
@@ -778,18 +998,130 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /** The file name of attachment `index` of a shown message (undefined: not addressable). */
   function shownAttachment(msgId: string, index: number): string | null | undefined {
     if (screen !== "chats") return undefined;
-    const atts = shownMsgs.get(msgId);
-    return atts && atts.has(index) ? atts.get(index) : undefined;
+    const a = shownMsgs.get(msgId)?.get(index);
+    return a === undefined ? undefined : a.name;
+  }
+
+  /** A file name Desktop never saves (isFileDangerous), as the sender gave it or as it would be saved. */
+  const dangerous = (raw: string | null): boolean => isFileDangerous(raw ?? "") || isFileDangerous(saveFileName(raw));
+
+  /** No save may start: one is in flight, its bytes wait in a dialog, or another dialog is open. */
+  const saveBusy = (): boolean => pendingSaves.size > 0 || saveOffer !== null || saveAll !== null || dialog !== null;
+
+  /**
+   * The menu's Download of a shown message: one attachment saves as Save does; several are
+   * fetched one at a time (each as a single save is) within MAX_SAVE_ALL_BYTES, then the
+   * shell asks once (confirmSaveAll). Any dangerous file type: a notice, nothing fetched.
+   */
+  function startSaveAll(msgId: string): void {
+    const atts = screen === "chats" ? shownMsgs.get(msgId) : undefined;
+    if (!atts || atts.size === 0 || saveBusy()) return;
+    const items = [...atts.entries()].sort((x, y) => x[0] - y[0]);
+    if (items.some(([, a]) => dangerous(a.name))) {
+      saveNotice(SAVE_TEXT.dangerous);
+      return;
+    }
+    if (items.length === 1) {
+      const [index] = items[0]!;
+      startSave(msgId, index);
+      return;
+    }
+    const total = items.reduce((n, [, a]) => n + a.size, 0);
+    if (total > MAX_SAVE_ALL_BYTES) {
+      saveNotice(`These attachments are too large to save together (${formatSize(total)}, at most ` +
+        `${formatSize(MAX_SAVE_ALL_BYTES)}). Save them one at a time.`);
+      return;
+    }
+    saveAll = { msgId, items: items.map(([index, a]) => ({ index, name: a.name })), got: [] };
+    showSaveLoading();
+    nextSaveAll();
+  }
+
+  /** Ask the worker for the next file of the running "save all" (one slot at a time). */
+  function nextSaveAll(): void {
+    const job = saveAll;
+    if (!job) return;
+    const item = job.items[job.got.length];
+    if (!item) return;
+    if (!takeSlot(job.msgId, item.index)) {
+      dropSaveAll();
+      return;
+    }
+    pendingSaves.set(attKey(job.msgId, item.index), { name: item.name, seq: askOpen(job.msgId, item.index, "save") });
+  }
+
+  /** The running "save all" ends: every buffer it holds is wiped. */
+  function dropSaveAll(): void {
+    const job = saveAll;
+    saveAll = null;
+    if (job) {
+      for (const g of job.got) wipe(g.bytes);
+      // The file still being fetched is no longer asked for: its bytes are wiped on arrival.
+      const item = job.items[job.got.length];
+      if (item) dropSave(attKey(job.msgId, item.index));
+    }
+    if (loadingDialog !== null && dialog === loadingDialog) closeDialog();
+    loadingDialog = null;
+  }
+
+  /**
+   * Desktop's icu:loading in a shell dialog while a "save all" fetches its files (up to
+   * MAX_SAVE_ALL_BYTES): the renderer is inert meanwhile, so no click is silently dropped.
+   * Cancel (or Escape) stops the save.
+   */
+  function showSaveLoading(): void {
+    if (dialog) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-loading-text");
+    const ind = loadingIndicator(doc, LOADING_TEXT, "", false);
+    const label = ind.querySelector(".loading-text");
+    // The dialog's name; the bar keeps its own aria-labelledby to the same text.
+    if (label) {
+      ind.querySelector("[role=progressbar]")?.setAttribute("aria-labelledby", "save-loading-text");
+      label.id = "save-loading-text";
+    }
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = SAVE_TEXT.cancel;
+    cancel.addEventListener("click", closeDialog);
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.appendChild(cancel);
+    box.append(ind, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    loadingDialog = overlay;
+    cancel.focus?.();
+  }
+
+  /** A single save of a shown attachment (Save, or a message with one attachment). */
+  function startSave(msgId: string, index: number): void {
+    const name = shownAttachment(msgId, index);
+    if (name === undefined || saveBusy()) return;
+    if (dangerous(name)) {
+      saveNotice(SAVE_TEXT.dangerous);
+      return;
+    }
+    if (!takeSlot(msgId, index)) return;
+    pendingSaves.set(attKey(msgId, index), { name, seq: askOpen(msgId, index, "save") });
   }
 
   /**
    * Save `bytes` as a file named `name` (already sanitized) from this (top) page, in
    * the save dialog's click handler; the bytes and the URL never reach the renderer.
    */
-  function saveBytes(bytes: ArrayBuffer, name: string): void {
+  function saveBytes(bytes: ArrayBuffer, name: string, revokeMs = SAVE_REVOKE_MS): void {
     const blob = new Blob([bytes], { type: "application/octet-stream" });
     wipe(bytes); // the Blob holds its own copy
     const url = objectUrls.create(blob);
+    saveUrls.add(url);
     try {
       const a = doc.createElement("a");
       a.setAttribute("href", url);
@@ -797,7 +1129,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       a.setAttribute("rel", "noopener");
       a.click(); // detached: never part of the page
     } finally {
-      setTimeout(() => objectUrls.revoke(url), SAVE_REVOKE_MS);
+      setTimeout(() => { if (saveUrls.delete(url)) objectUrls.revoke(url); }, revokeMs);
     }
   }
 
@@ -813,7 +1145,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "retryPair":
         if (screen === "pair" && pairClosed) {
           pairClosed = false;
-          toWorker({ t: "pair" });
+          // After a terminated (or failed) worker: a fresh one (it starts pairing by itself).
+          // One that cannot be created ends as the closed view again (onWorkerFail).
+          if (worker === null || coreBroken) {
+            terminateWorker();
+            spawnCore();
+          } else toWorker({ t: "pair" });
         }
         return;
       case "confirmSas":
@@ -860,6 +1197,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         membersAsked = false;
         membersWaiting = null;
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
+        shownFailed.clear();
+        // Saves of the old chat are dropped (their late bytes are wiped), with their dialog.
+        dropSaveAll();
+        for (const k of [...pendingSaves.keys()]) dropSave(k);
+        if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "refreshGroup":
@@ -871,9 +1213,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
       case "retryGroupSend": {
-        // Only a shown message of the open group while it may send ("ok"), one retry per
-        // message at a time (the core checks C3 again).
-        if (screen !== "chats" || a.convId !== openConv || groups.get(a.convId) !== "ok" || !shownMsgs.has(a.messageId) ||
+        // Only a shown message of the open group while it may send ("ok"), or of the open
+        // direct chat (our failed text, sent again in place); one retry per message at a time
+        // (the core checks C3 and the message again).
+        const mayRetry = groups.has(a.convId) ? groups.get(a.convId) === "ok" :
+          known.has(a.convId) && shownFailed.has(a.messageId);
+        if (screen !== "chats" || a.convId !== openConv || !mayRetry || !shownMsgs.has(a.messageId) ||
           retrying.has(a.messageId)) return;
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, retry dropped" });
@@ -885,22 +1230,39 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       }
       case "sendText": {
-        if (screen !== "chats" || a.convId !== openConv) return;
-        if (groups.has(a.convId) && groups.get(a.convId) !== "ok") return;
+        if (screen !== "chats") return;
+        const token = a.token;
+        // A token already in flight is never forwarded (or answered) twice.
+        if (token !== undefined && textTokens.has(token)) return;
+        // Not sent: with a token its own answer (the pending bubble says it), else an error
+        // as before. Only for a chat the renderer was given.
+        const refuse = (code: ErrorCode, message: string, noToken: boolean): void => {
+          if (token === undefined) {
+            if (noToken) renderer?.post({ t: "error", where: "send", code, message });
+          } else if (known.has(a.convId)) renderer?.post({ t: "textSendFailed", convId: a.convId, token, code, message });
+        };
+        if (a.convId !== openConv) { refuse("failed", "send failed", false); return; }
+        const state = groups.get(a.convId);
+        if (state !== undefined && state !== "ok") {
+          if (isSendRefusal(state)) refuse(state, "", false);
+          else refuse("failed", "send failed", false);
+          return;
+        }
         // The quote and the mentions name only what this chat showed / was given (the core
         // resolves them once more); refused as the core would refuse them.
         const bad = !replyOk(a.convId, a.replyTo) ? "bad reply target" : !mentionsOk(a.convId, a.mentions) ? "bad mention" : null;
-        if (bad !== null) {
-          renderer?.post({ t: "error", where: "send", code: "failed", message: bad });
-          return;
-        }
-        if (!takeSendToken()) {
-          renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
+        if (bad !== null) { refuse("failed", bad, true); return; }
+        if ((token !== undefined && textTokens.size >= LIMITS.pendingTexts) || !takeSendToken()) {
+          refuse("failed", "sending too fast, message dropped", true);
           return;
         }
         const cmd: ShellCommand = { t: "sendText", convId: a.convId, text: a.text };
         if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
         if (a.mentions !== undefined) cmd.mentions = a.mentions;
+        if (token !== undefined) {
+          cmd.token = token;
+          textTokens.set(token, a.convId);
+        }
         toWorker(cmd);
         return;
       }
@@ -923,7 +1285,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // The reply targets and mention handles go at once, before the worker reports the lock.
         replyIds.clear();
         handles.clear();
-        if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
+        if (screen === "chats" || screen === "link") requestLock();
         return;
       case "openLink":
         if (screen === "chats") confirmLink(a.url);
@@ -932,30 +1294,48 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         const key = attKey(a.msgId, a.index);
         if (shownAttachment(a.msgId, a.index) === undefined || pendingViews.has(key)) return;
         if (!takeSlot(a.msgId, a.index)) return;
-        pendingViews.add(key);
-        toWorker({ t: a.t, msgId: a.msgId, index: a.index, purpose: "view" });
+        pendingViews.set(key, askOpen(a.msgId, a.index, "view"));
         return;
       }
       case "keepAttachment":
-      case "unkeepAttachment":
+      case "unkeepAttachment": {
         if (shownAttachment(a.msgId, a.index) === undefined) return;
+        // Counted until the worker answers (keepDone); no room: the keep fails as a network
+        // error would (the renderer may try again).
+        if (keepCount >= MAX_ATTACHMENTS_IN_FLIGHT) {
+          renderer?.post({ t: "attachmentError", msgId: a.msgId, index: a.index, code: "network" });
+          return;
+        }
+        const key = attKey(a.msgId, a.index);
+        pendingKeeps.set(key, (pendingKeeps.get(key) ?? 0) + 1);
+        keepCount++;
         toWorker({ t: a.t, msgId: a.msgId, index: a.index });
         return;
-      case "saveAttachment": {
-        // One save at a time: none while one is in flight or its dialog is open.
-        const name = shownAttachment(a.msgId, a.index);
-        if (name === undefined || pendingSaves.size > 0 || saveOffer !== null) return;
-        if (!takeSlot(a.msgId, a.index)) return;
-        pendingSaves.set(attKey(a.msgId, a.index), name);
-        toWorker({ t: "openAttachment", msgId: a.msgId, index: a.index, purpose: "save" });
-        return;
       }
+      case "saveAttachment":
+        // One save at a time: none while one is in flight or its dialog is open.
+        startSave(a.msgId, a.index);
+        return;
+      case "saveMessage":
+        startSaveAll(a.msgId);
+        return;
       case "setAutoKeep":
         if (screen === "chats" && known.has(a.convId)) toWorker({ t: "setAutoKeep", convId: a.convId, on: a.on });
         return;
       case "setTheme":
         // Applied once the worker reports the choice stored ("themeSetting").
         if (screen === "chats") toWorker({ t: "setTheme", mode: a.mode });
+        return;
+      case "setNotifyContent":
+        // Applied once the worker reports it stored ("notifyContent"). The value only.
+        if (screen === "chats") toWorker({ t: "setNotifyContent", content: a.content });
+        return;
+      case "useEmoji":
+        // The worker answers with "emojiPrefs" once stored. The emoji only (a table emoji).
+        if (screen === "chats") toWorker({ t: "useEmoji", emoji: a.emoji });
+        return;
+      case "setSkinTone":
+        if (screen === "chats") toWorker({ t: "setSkinTone", tone: a.tone });
         return;
       case "setNotify":
         // Applied once the worker reports it stored ("notifySetting").
@@ -1134,7 +1514,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       applyTheme();
     }
     comparing = false;
-    if (state === "chats" || state === "link") shownContent = true;
+    if (state === "chats" || state === "link") {
+      shownContent = true;
+      awaitResetAnswer(); // a new session: an earlier reset still unanswered is awaited a while
+    }
     if (state !== "chats") {
       closeDialog();
       forgetSession();
@@ -1143,6 +1526,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer?.post({ t: "screen", screen: state });
     // Reported on the link screen: the renderer learns it once the chats screen shows.
     if (state === "chats" && notifyOn !== null) postNotifySetting(notifyOn);
+    if (state === "chats" && notifyContentReported) renderer?.post({ t: "notifyContent", content: notifyContent });
+    if (state === "chats" && emojiPrefs !== null) renderer?.post(emojiPrefs);
     if (state === "pair" && pendingNotice) {
       const notice = pendingNotice;
       pendingNotice = null;
@@ -1150,10 +1535,41 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
   }
 
+  /**
+   * Worker events heard while no screen is shown (at boot before the first state, or while a
+   * lock, unlink or reset waits for the worker): only these. Session data the worker sent
+   * before it handled the lock (titles, messages, progress) never reaches a renderer before a
+   * screen exists; before the first state a core-load error passes too.
+   */
+  const NO_SCREEN_EVENTS: ReadonlySet<WorkerEvent["t"]> = new Set(["state", "lockFailed", "locking", "unlinked", "reset"]);
+
+  /** A worker event that is not passed on: bytes it carries are zero-filled. */
+  function dropWorkerEvent(e: WorkerEvent): void {
+    if (e.t === "attachment") wipeSend(e.bytes);
+  }
+
   function onWorker(e: WorkerEvent): void {
+    if (screen === null && !NO_SCREEN_EVENTS.has(e.t) && !(e.t === "error" && e.where === "core" && !coreReady)) {
+      dropWorkerEvent(e);
+      return;
+    }
     switch (e.t) {
       case "state":
+        coreReady = true;
+        if (e.state === "pair") clearLockTimer();
+        // The worker confirmed the locked state with the reset unanswered: its outcome is
+        // awaited a while, else the user is told it may have failed.
+        if (e.state === "pair") awaitResetAnswer();
         showState(e.state);
+        return;
+      case "lockFailed":
+        // The core could not lock: its keys may remain in the worker.
+        forceLock();
+        return;
+      case "locking":
+        // The worker drops its client (any path, its own too): nothing of the account stays
+        // shown, and a lock() that hangs is terminated after the grace.
+        clearForLock();
         return;
       case "themeSetting":
         // Only an unlocked session has a stored setting.
@@ -1168,24 +1584,52 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         notifier.setEnabled(e.on);
         if (screen === "chats") postNotifySetting(e.on);
         return;
+      case "notifyContent":
+        // As notifySetting: only an unlocked session has one; the renderer sees it on chats.
+        if (screen !== "chats" && screen !== "link") return;
+        notifyContent = e.content;
+        notifyContentReported = true;
+        notifier.restrict(e.content); // pending and shown notifications follow it at once
+        if (screen === "chats") renderer?.post({ t: "notifyContent", content: e.content });
+        return;
+      case "emojiPrefs":
+        // As notifyContent: only an unlocked session has them; the renderer sees them on chats.
+        if (screen !== "chats" && screen !== "link") return;
+        emojiPrefs = { t: "emojiPrefs", skinTone: e.skinTone, recents: [...e.recents] };
+        if (screen === "chats") renderer?.post(emojiPrefs);
+        return;
       case "unlinked":
         shownContent = true; // force a fresh renderer for the next screen
         pendingNotice = "unlinked";
         forgetSession();
+        clearForLock(); // the worker locks next
         return;
       case "reset": {
         const notice: Notice = e.ok ? "reset" : "resetFailed";
+        if (e.late === true) {
+          // The outcome of a reset whose session already ended: only if it is still awaited,
+          // and it ends nothing (the session now may be a new one).
+          if (!resetInFlight) return;
+          endResetWait();
+          resetInFlight = false;
+          tellNotice(notice);
+          return;
+        }
+        endResetWait();
+        resetInFlight = false;
         forgetSession();
         // The vault session may already have closed (pair screen shown): tell it now.
         if (screen === "pair") renderer?.post({ t: "notice", notice });
         else {
           shownContent = true;
           pendingNotice = notice;
+          clearForLock(); // the worker locks next
         }
         return;
       }
       case "messageRemoved":
-        if (e.convId === openConv) shownMsgs.delete(e.messageId);
+        notifier.forget(e.messageId); // its notification is taken back
+        if (e.convId === openConv) { shownMsgs.delete(e.messageId); shownFailed.delete(e.messageId); }
         replyIds.get(e.convId)?.delete(e.messageId);
         renderer?.post(e);
         return;
@@ -1234,6 +1678,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         retrying.delete(e.messageId);
         renderer?.post(e);
         return;
+      case "textSendDone":
+      case "textSendFailed": {
+        // Only the answer for a token this renderer's send carried, for its chat, once.
+        if (textTokens.get(e.token) !== e.convId) return;
+        textTokens.delete(e.token);
+        if (screen !== "chats") return;
+        // Its stored message is shown as a "messages" one is (a reply, retry or remove may name it).
+        const m = e.t === "textSendDone" ? e.message : e.record;
+        if (e.convId !== openConv) {
+          // Not the open chat: the bubble's answer only, nothing of the stored message (the
+          // chat loads it from the core when it is opened again).
+          if (e.t === "textSendDone") renderer?.post({ t: "textSendDone", convId: e.convId, token: e.token });
+          else renderer?.post({ t: "textSendFailed", convId: e.convId, token: e.token, code: e.code, message: e.message });
+          return;
+        }
+        if (m) noteShown(e.convId, [m], false);
+        renderer?.post(e);
+        return;
+      }
       case "attachmentSendDone":
       case "attachmentSendFailed":
         // The send in flight ended (only an answer naming its own conversation ends it).
@@ -1255,17 +1718,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "messages": {
-        if (e.convId === openConv) {
-          // An update of a message the renderer does not hold is dropped there; not recorded here.
-          const ids = chatEntry(replyIds, e.convId);
-          for (const m of e.items) {
-            if (e.update === true && !shownMsgs.has(m.id)) continue;
-            shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
-            ids.delete(m.id);
-            ids.add(m.id);
-            if (ids.size > TARGET_IDS) ids.delete(ids.values().next().value as string);
-          }
-        }
+        if (e.convId === openConv) noteShown(e.convId, e.items, e.update === true);
+        // Deleted for everyone: its notification is taken back (Desktop's removeBy).
+        for (const m of e.items) if (m.deleted === true) notifier.forget(m.id);
         renderer?.post(e);
         return;
       }
@@ -1282,30 +1737,72 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
             return;
           }
         }
-        notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing");
+        notifier.restrict(notifyContent); // the session's setting, also after a remount cleared it
+        notifier.onIncoming(e.convId, openConv, screen !== "chats" || historyPhase === "importing",
+          e.msgId ?? null, allowedShellText(e.title, e.body));
         return;
+      case "keepDone": {
+        const key = attKey(e.msgId, e.index);
+        const n = pendingKeeps.get(key);
+        if (n === undefined) return; // not asked for (or forgotten by a lock)
+        if (n > 1) pendingKeeps.set(key, n - 1);
+        else pendingKeeps.delete(key);
+        keepCount--;
+        return;
+      }
       case "attachment": {
-        const { purpose, ...u } = e;
+        const { purpose, seq, ...u } = e;
         const key = attKey(e.msgId, e.index);
         if (purpose === "save") {
-          if (!pendingSaves.has(key)) { wipe(e.bytes); return; }
-          const name = pendingSaves.get(key) ?? null;
+          const p = pendingSaves.get(key);
+          // Not this key's current request: a dropped one's answer frees its slot (wiped).
+          if (p === undefined || p.seq !== seq) { droppedSaves.delete(seq); wipe(e.bytes); return; }
+          const name = p.name;
           pendingSaves.delete(key);
+          const job = saveAll;
+          if (job && job.msgId === e.msgId && job.items[job.got.length]?.index === e.index) {
+            job.got.push({ name: saveFileName(name), bytes: e.bytes });
+            if (job.got.length < job.items.length) {
+              nextSaveAll();
+              return;
+            }
+            saveAll = null;
+            if (loadingDialog !== null && dialog === loadingDialog) {
+              loadingDialog = null; // done: closing it must not drop the files
+              closeDialog();
+            }
+            confirmSaveAll(job.got);
+            return;
+          }
           confirmSave(e.bytes, name);
           return;
         }
-        if (!pendingViews.delete(key)) return; // not asked for
+        // Not asked for (or not this request): wiped.
+        if (pendingViews.get(key) !== seq) { wipe(e.bytes); return; }
+        pendingViews.delete(key);
         // Display: only for a message of the conversation the renderer shows (it
-        // cannot make a URL for a closed view); anything else is dropped.
-        if (shownAttachment(e.msgId, e.index) === undefined) return;
+        // cannot make a URL for a closed view); anything else is wiped and dropped.
+        if (shownAttachment(e.msgId, e.index) === undefined) { wipe(e.bytes); return; }
         renderer?.post(u, [u.bytes]);
         return;
       }
       case "attachmentError": {
         const key = attKey(e.msgId, e.index);
-        pendingSaves.delete(key);
-        pendingViews.delete(key);
-        if (shownAttachment(e.msgId, e.index) !== undefined) renderer?.post(e);
+        // Only an open's error (tagged with its purpose) answers an open; a keep's error for
+        // the same attachment frees no slot.
+        if ("purpose" in e) {
+          if (e.purpose === "view") {
+            if (pendingViews.get(key) === e.seq) pendingViews.delete(key);
+          } else if (pendingSaves.get(key)?.seq === e.seq) {
+            // Answered: this key's current request. A "save all" stops at its first failure;
+            // what it fetched is wiped.
+            pendingSaves.delete(key);
+            if (saveAll?.msgId === e.msgId) dropSaveAll();
+          } else droppedSaves.delete(e.seq); // a dropped request's answer (the new one runs on)
+        }
+        if (shownAttachment(e.msgId, e.index) !== undefined) {
+          renderer?.post({ t: "attachmentError", msgId: e.msgId, index: e.index, code: e.code });
+        }
         return;
       }
       case "mediaBacklog":
@@ -1348,9 +1845,193 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (e.bytes) wipeSend(e.bytes);
   }
 
+  /**
+   * The worker's error or messageerror event, or it could not be created. Before a screen the
+   * core did not load; after one, the renderer shows a fixed failure ("coreFailed") on any
+   * screen. Nothing is locked, wiped or terminated here: the session's own events decide.
+   */
+  function onWorkerFail(): void {
+    if (stopped) return;
+    coreBroken = true;
+    // A lock is waiting for this worker: it will not come now.
+    if (lockTimer !== null) {
+      forceLock();
+      return;
+    }
+    if (screen === "pair") {
+      pairBroken();
+      return;
+    }
+    renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
+  /**
+   * The worker failed (or never started) on the pair screen: no session is shown, so it is
+   * terminated (a trapped instance is never asked to pair again) and the closed view offers
+   * "Connect again", which starts a fresh worker.
+   */
+  function pairBroken(): void {
+    terminateWorker();
+    comparing = false;
+    pairClosed = true;
+    renderer?.post({ t: "pairState", state: "closed", reason: "failed" });
+    renderer?.post({ t: "coreFailed" });
+  }
+
+  // ---- the core worker's life ------------------------------------------------------
+  /** The current worker raised an error (or never loaded): a lock terminates it at once. */
+  let coreBroken = false;
+  /** The current worker has reported a state. */
+  let coreReady = false;
+  /** The current worker's number: a terminated one's late events and errors are dropped. */
+  let workerGen = 0;
+  /** A user lock waits for the worker's locked state until this fires (forceLock). */
+  let lockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Never keeps a test process alive (browsers return a number). */
+  const unref = (t: ReturnType<typeof setTimeout>): void => { (t as { unref?: () => void }).unref?.(); };
+
+  /**
+   * Start a core worker: at boot, and on the next unlock after one was terminated. Only the
+   * current worker is heard (a terminated one's late events are dropped). If it cannot be
+   * created, or reports no state within CORE_START_TIMEOUT_MS, the renderer is told the
+   * core did not load (a state that still comes recovers).
+   */
+  function spawnCore(): void {
+    coreBroken = false;
+    coreReady = false;
+    const gen = ++workerGen;
+    try {
+      worker = env.spawnWorker(
+        (data) => { if (gen === workerGen) onWorkerData(data); },
+        () => { if (gen === workerGen) onWorkerFail(); },
+      );
+    } catch {
+      // Not even created (blocked script, CSP, Trusted Types): say so instead of "Loading...".
+      worker = null;
+      onWorkerFail();
+      return;
+    }
+    const started = setTimeout(() => {
+      if (stopped || gen !== workerGen || coreReady) return;
+      coreBroken = true;
+      // A retry's worker (the pair screen shows): replaced on the next retry.
+      if (screen === "pair") {
+        pairBroken();
+        return;
+      }
+      renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+    }, env.coreStartTimeoutMs ?? CORE_START_TIMEOUT_MS);
+    unref(started);
+  }
+
+  /**
+   * The user's lock. The worker reports the pair screen once its core has locked (the keys
+   * are gone); a worker that does not within LOCK_GRACE_MS, one that already failed, or one
+   * that reports lockFailed is terminated instead (forceLock).
+   */
+  function requestLock(): void {
+    if (!worker) return;
+    if (coreBroken) {
+      forceLock();
+      return;
+    }
+    worker.post({ t: "lock" });
+    clearForLock();
+  }
+
+  /**
+   * The worker is locking (a user lock, unlink, reset): nothing of the account stays on screen
+   * meanwhile. The renderer that showed it is wiped and replaced at once by a fresh one, which
+   * shows its neutral "Loading..." (no screen) until the worker confirms the lock with the pair
+   * screen, or forceLock terminates it: "locked" is never shown while the keys may remain.
+   */
+  function clearForLock(): void {
+    if (screen !== "chats" && screen !== "link") return;
+    armLockTimer();
+    closeDialog();
+    forgetSession();
+    theme = "dark"; // the account's setting goes with it
+    screen = null;
+    mount(); // retires (wipes) the old renderer
+  }
+
+  /** The worker is locking (a user lock, unlink, reset): it must report the pair screen in time. */
+  function armLockTimer(): void {
+    if (lockTimer !== null || !worker || (screen !== "chats" && screen !== "link")) return;
+    lockTimer = setTimeout(forceLock, env.lockGraceMs ?? LOCK_GRACE_MS);
+    unref(lockTimer);
+  }
+
+  function clearLockTimer(): void {
+    if (lockTimer !== null) clearTimeout(lockTimer);
+    lockTimer = null;
+  }
+
+  /**
+   * Terminate the worker (its memory, keys included, goes with it, and its vault session ends
+   * with its connection) and show the locked pair view as if it had reported it: the
+   * renderer that showed content is wiped and replaced. The next unlock starts a fresh worker.
+   */
+  function forceLock(): void {
+    clearLockTimer();
+    if (stopped) return;
+    terminateWorker();
+    showState("pair");
+    pairClosed = true;
+    renderer?.post({ t: "pairState", state: "closed", reason: "locked" });
+  }
+
+  /**
+   * Terminate the current worker (if any); its late events and errors are dropped. A reset it
+   * had not answered may have stopped half-way: the next pair view says resetFailed.
+   */
+  function terminateWorker(): void {
+    const w = worker;
+    worker = null;
+    workerGen++;
+    try {
+      w?.terminate();
+    } catch {
+      // Gone already.
+    }
+    if (resetInFlight) {
+      endResetWait();
+      resetInFlight = false;
+      tellNotice("resetFailed");
+    }
+  }
+
+  /** `notice` on the pair screen now, else on the next one. */
+  function tellNotice(notice: Notice): void {
+    if (screen === "pair") renderer?.post({ t: "notice", notice });
+    else pendingNotice = notice;
+  }
+
+  /** A reset still unanswered: wait LOCK_GRACE_MS for its answer, then say resetFailed (once). */
+  function awaitResetAnswer(): void {
+    if (!resetInFlight || resetWait !== null) return;
+    resetWait = setTimeout(() => {
+      resetWait = null;
+      if (!resetInFlight || stopped) return;
+      resetInFlight = false;
+      tellNotice("resetFailed");
+    }, env.lockGraceMs ?? LOCK_GRACE_MS);
+  }
+
+  function endResetWait(): void {
+    if (resetWait !== null) clearTimeout(resetWait);
+    resetWait = null;
+  }
+
   function onWorkerData(data: unknown): void {
     const e = parseWorkerEvent(data);
-    if (!e) return;
+    if (!e) {
+      // Dropped: any bytes it carries are zero-filled all the same.
+      const b = typeof data === "object" && data !== null ? Object.getOwnPropertyDescriptor(data, "bytes")?.value : undefined;
+      if (b instanceof ArrayBuffer) wipe(b);
+      return;
+    }
     if (e.t === "picture") {
       forwardPicture(e);
       return;
@@ -1363,6 +2044,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   // ---- boot --------------------------------------------------------------------
+  // Until the renderer is mounted (it then says "Loading..." until the core is ready).
+  doc.body.replaceChildren(loadingIndicator(doc, LOADING_TEXT, "shell-card"));
   let haveLock: boolean;
   try {
     haveLock = await env.acquireLock(() => stop("otherTab"));
@@ -1391,6 +2074,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   if (stopped) return handle;
   doc.body.replaceChildren();
   mount();
-  worker = env.spawnWorker(onWorkerData);
+  spawnCore();
   return handle;
 }

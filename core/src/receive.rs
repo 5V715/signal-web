@@ -184,7 +184,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 2048;
 const TRUNCATED_MARKER: &str = "… [text shortened]";
 /// Body of a view-once message (after any real body, on its own line): its
 /// media is never stored, so it can only be opened on the phone.
-const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
+pub(crate) const VIEW_ONCE_MARKER: &str = "View-once media — open it on your phone";
 
 /// Attachment pointer strings: a longer content type drops the pointer; a
 /// longer blur hash is ignored. File name and caption share the body limit
@@ -262,7 +262,7 @@ pub(crate) async fn put_message<B: KvBackend + Clone>(
 pub(crate) const NS_SENTIN: &str = "sentin";
 
 /// The `sentin` flag of `conv` (`None`: none, or unreadable).
-async fn sent_flag<B: KvBackend + Clone>(
+pub(crate) async fn sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv: &str,
 ) -> Result<Option<bool>, CoreError> {
@@ -272,6 +272,90 @@ async fn sent_flag<B: KvBackend + Clone>(
         Err(e) => Err(e),
     }
 }
+
+/// Whether we sent a message in `conv`: its [`NS_SENTIN`] flag, else from
+/// a listing; `None` when neither can be read (the caller decides). Reads
+/// only: [`Receiver::sent_in`] stores the listed answer.
+async fn sent_in_read<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+) -> Result<Option<bool>, CoreError> {
+    if let Some(v) = sent_flag(store, conv).await? {
+        return Ok(Some(v));
+    }
+    #[cfg(test)]
+    SENT_LISTINGS.with(|n| n.set(n.get() + 1));
+    match list_messages(store, conv).await {
+        Ok(msgs) => Ok(Some(msgs.iter().any(|m| m.outgoing))),
+        Err(CoreError::Decode(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test builds: how many times [`sent_in_read`] listed a whole chat.
+    pub(crate) static SENT_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
+/// name. An unreadable record counts as no.
+async fn is_system_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    sid: &str,
+) -> Result<bool, CoreError> {
+    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
+    match get_contact(store, sid).await {
+        Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `conv` counts as accepted (not a message request), by the rule
+/// read receipts use (facts 6.7, [`Receiver::receipt_targets`]): Note to
+/// Self, a chat we sent a message in, or a direct chat with a system
+/// contact. Stricter than Desktop's `isConversationAccepted` (no profile
+/// sharing or message-request response is stored): a group we never posted
+/// in counts as not accepted. Reads the store only; a chat it had to list
+/// (no `sentin` flag) has its answer kept in `listed`, so it is listed at
+/// most once while `listed` lives (the stored flag, written `true` with
+/// each message of ours, is read first and wins).
+pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: Option<&str>,
+    conv: &Conversation,
+    listed: Option<&SentListed>,
+) -> Result<bool, CoreError> {
+    if me == Some(conv.id.as_str()) {
+        return Ok(true);
+    }
+    let sent = match sent_flag(store, &conv.id).await? {
+        Some(v) => v,
+        None => match listed.and_then(|l| l.0.borrow().get(&conv.id).copied()) {
+            Some(v) => v,
+            None => {
+                let read = sent_in_read(store, &conv.id).await?;
+                // Unreadable listing: not kept, asked again next time.
+                if let (Some(v), Some(l)) = (read, listed) {
+                    l.0.borrow_mut().insert(conv.id.clone(), v);
+                }
+                read.unwrap_or(false)
+            }
+        },
+    };
+    if sent {
+        return Ok(true);
+    }
+    Ok(conv.kind != ConversationKind::Group && is_system_contact(store, &conv.id).await?)
+}
+
+/// Whether we sent in each chat without a `sentin` flag, as one listing
+/// found ([`conversation_accepted`]): memory only. Only a chat without the
+/// flag is looked up here, and the flag only ever turns `true`, which is
+/// read first.
+#[derive(Default)]
+pub(crate) struct SentListed(std::cell::RefCell<std::collections::HashMap<String, bool>>);
 
 async fn put_sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
@@ -3318,11 +3402,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if let Some(v) = sent_flag(&self.store, conv).await? {
             return Ok(v);
         }
-        let sent = match list_messages(&self.store, conv).await {
-            Ok(msgs) => msgs.iter().any(|m| m.outgoing),
-            // Not stored: asked again next time.
-            Err(CoreError::Decode(_)) => return Ok(false),
-            Err(e) => return Err(e),
+        // Unreadable listing: not stored, asked again next time.
+        let Some(sent) = sent_in_read(&self.store, conv).await? else {
+            return Ok(false);
         };
         put_sent_flag(&self.store, conv, sent).await?;
         Ok(sent)
@@ -3331,12 +3413,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
     /// name. An unreadable record counts as no.
     async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
-        let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
-        match get_contact(&self.store, sid).await {
-            Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
-            Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        is_system_contact(&self.store, sid).await
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at
@@ -3630,7 +3707,7 @@ mod reaction;
 pub(crate) use delete::{DeletedMedia, tombstone_targets, wipe_to_tombstone};
 pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
-    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
+    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, is_view_once_body, put_edit_index,
 };
 pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{

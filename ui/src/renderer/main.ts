@@ -9,10 +9,10 @@
 // type="button" with click handlers; Enter is handled by keydown.
 
 import {
-  HISTORY_DAYS_DEFAULT, MAX_PICTURE_IDS, parseViewUpdate,
+  HISTORY_DAYS_DEFAULT, LIMITS, MAX_PICTURE_IDS, parseViewUpdate, type ErrorCode, type MentionOut,
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
-  type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate,
+  type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -20,9 +20,10 @@ import {
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
-  renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView,
+  renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
+  renderEmojiCompletion,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -31,10 +32,16 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText, sendErrorText,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  actionErrorText,
+  sendErrorText,
 } from "./texts.js";
 import { formatSize } from "../bytes.js";
+import { loadingIndicator, setLoadingText } from "../loading.js";
 import { safeText } from "./text.js";
+import { isTableEmoji, variantOf, type SkinTone } from "../emoji-set.js";
+import { completionLabel, completionRange, emojiAction } from "./emoji.js";
+import { renderEmojiPicker, type EmojiPicker } from "./picker.js";
 
 const MAX_MESSAGES = 2000;
 /** While the media dialog waits for Signal's time: ask again this often, at most MEDIA_RETRIES times. */
@@ -62,6 +69,10 @@ interface RendererState {
   signer: string | null;
   refused: BuildRefusal | null;
   connection: "connecting" | "online" | "offline";
+  /** The stored chat list has loaded (`conversations` with `complete`) since the unlock. */
+  listLoaded: boolean;
+  /** The open chat's first page has not arrived yet. */
+  msgsLoading: boolean;
   linkStatus: "idle" | "waiting" | "error";
   qr: boolean[][] | null;
   search: string;
@@ -77,6 +88,12 @@ interface RendererState {
   /** The browser blocks notifications (shown as a note until they are reported on). */
   /** The note under the switch: the browser blocks notifications, or cannot show them. */
   notifyNote: "none" | "blocked" | "unsupported";
+  /** What notifications show, as the shell last reported it ("count" until it does). */
+  notifyContent: NotifyContent;
+  /** The emoji settings the shell last reported (facts 6.14; none until it does, and after a lock). Memory only. */
+  emoji: { skinTone: SkinTone | null; recents: string[] };
+  /** The OS warning: not yet shown, shown now, or shown once already this session. */
+  notifyWarn: "never" | "shown" | "done";
   /** The last history progress and when it arrived (renderer clock, for "up to N min"). */
   history: { p: HistoryProgress; at: number } | null;
   /** Skip or Stop was pressed and its answer is pending. */
@@ -275,14 +292,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
-    release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
-    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none",
+    release: null, channel: null, signer: null, refused: null, connection: "connecting", listLoaded: false, msgsLoading: false,
+    linkStatus: "idle", qr: null, search: "",
+    pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none", notifyContent: "count", notifyWarn: "never",
+    emoji: { skinTone: null, recents: [] },
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
     revealed: new Map(), flash: null,
   };
   const root = el("div", "app", "", doc);
+  // Until the shell reports the first screen (the worker is loading the core).
+  const startup = loadingIndicator(doc, LOAD_TEXT.loading, "startup");
+  /** The shown "coreFailed" alert of this screen, or null. */
+  let coreNote: HTMLElement | null = null;
+  /** The pill's text changed while it was silenced (aria-live off during the list's load). */
+  let pillMissed = false;
+  let pillTick: number | null = null;
+  root.appendChild(startup);
   doc.body.appendChild(root);
   // Always visible when the bundle is not an owner release, or another build was refused.
   const banner = el("div", "build-banner", "", doc);
@@ -322,9 +349,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (ui.composerText) ui.composerText.value = "";
     queue.clearAll();
     drafts.clearAll();
-    // Send outcomes of the session go with it.
+    // Send outcomes of the session go with it, and the text sends still unanswered (their
+    // texts went with forgetCompose).
     st.laterNotes.clear();
     st.openNotes = [];
+    textRoutes.clear();
   }
   // ---- profile and group pictures ---------------------------------------------
   // Blob URLs by conversation, for the ids of the latest "pictures" request only (the shell
@@ -415,13 +444,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let ui: {
     footer?: HTMLElement; notice?: HTMLElement; pairBody?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
-    list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
+    list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
-    themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
+    themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
+    notifyContent?: HTMLSelectElement; notifyWarn?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
+    emojiBox?: HTMLElement; emojiBtn?: HTMLButtonElement;
   } = {};
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
@@ -511,14 +542,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     close.setAttribute("type", "button");
     close.setAttribute("aria-label", "Close");
     close.addEventListener("click", () => closeViewer(true));
+    // icu:save (Lightbox.dom.tsx L754-761): the shell asks before anything is saved.
+    const saveIt = (): void => { if (shownAttachment(msgId, index)) send({ t: "saveAttachment", msgId, index }); };
+    const save = el("button", "viewer-save", SAVE_ACTION_TEXT.save, doc);
+    save.setAttribute("type", "button");
+    save.addEventListener("click", saveIt);
     const img = el("img", "viewer-img", "", doc);
     img.setAttribute("alt", "Image");
     img.addEventListener("error", () => brokenImage(key, msgId, index, url));
     img.src = url;
-    // The backdrop closes it; a click on the image (or the button) does not.
+    // The backdrop closes it; a click on the image (or the buttons) does not.
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
     modalKeys(overlay, () => closeViewer(true));
-    overlay.append(close, img);
+    // $mod+S saves (Lightbox.dom.tsx L298-315): Ctrl, or Cmd on a Mac.
+    overlay.addEventListener("keydown", (e) => {
+      const k = e as KeyboardEvent;
+      if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey && (k.key === "s" || k.key === "S")) {
+        e.preventDefault();
+        saveIt();
+      }
+    });
+    overlay.append(close, save, img);
     doc.body.appendChild(overlay);
     viewer = { key, node: overlay };
     root.inert = true;
@@ -582,6 +626,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function revokeAll(): void {
     closeReactions("drop");
     closeAction("drop");
+    closeEmojiDialog(false);
     for (const key of [...st.tiles.keys()]) dropTile(key);
     refocusKey = null;
   }
@@ -854,6 +899,33 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const notifyNote = el("div", "notify-note", "", doc);
     notifyNote.setAttribute("role", "status");
     notifyNote.hidden = true;
+    // What notifications show (Desktop's "Show" select): the value only goes to the shell,
+    // never optimistic (refreshNotify puts back the stored value until the shell answers).
+    const contentRow = el("div", "notify-content-row", "", doc);
+    const contentLabel = el("label", "", NOTIFY_CONTENT_TEXT.label, doc);
+    contentLabel.setAttribute("for", "notify-content");
+    const notifyContent = el("select", "notify-content", "", doc) as HTMLSelectElement;
+    notifyContent.id = "notify-content";
+    for (const v of ["message", "name", "count"] as const) {
+      const o = el("option", "", NOTIFY_CONTENT_TEXT[v], doc) as HTMLOptionElement;
+      o.value = v;
+      notifyContent.appendChild(o);
+    }
+    notifyContent.addEventListener("change", () => {
+      const v = notifyContent.value;
+      if (!(NOTIFY_CONTENTS as readonly string[]).includes(v)) {
+        refreshNotify();
+        return;
+      }
+      // The OS may keep what a notification showed: said once, when more is first chosen.
+      if (v !== "count" && st.notifyWarn === "never") st.notifyWarn = "shown";
+      send({ t: "setNotifyContent", content: v as NotifyContent });
+      refreshNotify();
+    });
+    contentRow.append(contentLabel, notifyContent);
+    const notifyWarn = el("div", "notify-note", NOTIFY_CONTENT_TEXT.warning, doc);
+    notifyWarn.setAttribute("role", "status");
+    notifyWarn.hidden = true;
     const reset = el("button", "ghost", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
@@ -866,7 +938,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
+    head.append(el("h1", "", "Chats", doc), actions, notifyNote, contentRow, notifyWarn);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -883,10 +955,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const media = el("div", "history media-load", "", doc);
     media.setAttribute("role", "status");
     media.hidden = true;
+    // "Connecting..." / "Loading..." until the stored list has loaded (refreshListStatus).
+    // The one live region while the list loads: the connection pill is silenced until then
+    // (refreshListStatus), so "Connecting..." -> "Loading..." is said once.
+    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, history, media, list, foot);
+    aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
     const pane = el("main", "pane", "", doc);
     // Files dropped on the open chat (messages or composer) become drafts. A file drag is
     // always swallowed (the frame never navigates to a dropped file); other drags are not.
@@ -903,10 +979,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, history, media, mediaEntry };
+    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyContent, notifyWarn, history, media, mediaEntry };
     refreshTheme();
     refreshNotify();
     refreshPill();
+    refreshListStatus();
     refreshHistory();
     refreshMediaPanel();
     refreshList();
@@ -934,6 +1011,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       n.textContent = st.notifyNote === "none" ? "" : NOTIFY_TEXT[st.notifyNote];
       n.hidden = st.notifyNote === "none";
     }
+    const c = ui.notifyContent;
+    if (c) {
+      // Through the options (works where `value` is read-only, as in tests' DOMs).
+      const opts = Array.from(c.querySelectorAll("option"));
+      for (const o of opts) o.selected = false;
+      for (const o of opts) if (o.value === st.notifyContent) o.selected = true;
+      // As Desktop: only with notifications on.
+      c.disabled = !st.notify;
+    }
+    const w = ui.notifyWarn;
+    if (w) w.hidden = st.notifyWarn !== "shown";
   }
 
   /**
@@ -1104,7 +1192,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaDialog = null;
     stopMediaTimer();
     d.node.remove();
-    if (!viewer) root.inert = false;
+    if (!viewer && !emojiDialog) root.inert = false;
     if (refocus) ui.mediaEntry?.focus?.();
   }
 
@@ -1360,8 +1448,43 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const text = { connecting: "Connecting via relay…",
       online: "Connected via relay · relay sees ciphertext only",
       offline: "Offline · reconnecting" }[st.connection];
+    if (ui.pill.textContent !== text && ui.pill.getAttribute("aria-live") === "off") pillMissed = true;
     ui.pill.textContent = text;
     ui.pill.className = "pill " + st.connection;
+  }
+
+  /**
+   * The list's loading line: "Connecting..." while the connection comes up (the worker loads
+   * the stored list after it, so a start that never connects keeps saying so), then
+   * "Loading..." until the list has loaded; hidden from then on.
+   */
+  function refreshListStatus(): void {
+    const box = ui.listStatus;
+    if (!box) return;
+    box.hidden = st.listLoaded;
+    // An explicit "off" overrides the pill's role=status while this line announces.
+    const pill = ui.pill;
+    if (pill) {
+      if (!st.listLoaded) pill.setAttribute("aria-live", "off");
+      else if (pill.getAttribute("aria-live") === "off") {
+        pill.removeAttribute("aria-live");
+        // Heard again: what changed meanwhile is said once (emptied, then filled on the next
+        // tick, as the toast does, so it counts as a change).
+        if (pillMissed) {
+          pillMissed = false;
+          const said = pill.textContent ?? "";
+          if (win.setTimeout) {
+            pill.textContent = "";
+            pillTick = win.setTimeout(() => {
+              pillTick = null;
+              if (ui.pill === pill && pill.textContent === "") pill.textContent = said;
+            }, 0);
+          }
+        }
+      }
+    }
+    // Emptied once hidden: no stale text is left in the page.
+    setLoadingText(box, st.listLoaded ? "" : st.connection === "connecting" ? LOAD_TEXT.connecting : LOAD_TEXT.loading);
   }
 
   /** The conversations in list order, without the search filter. */
@@ -1390,6 +1513,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.ndOpen.clear();
     st.revealed.clear();
     st.flash = null;
+    st.msgsLoading = true;
     forgetCompose();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
@@ -1415,7 +1539,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       rowEls.set(c.id, row);
       return row;
     });
-    if (rows.length === 0) rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+    // Before the list has loaded, its loading line says what is happening instead.
+    if (rows.length === 0 && (st.listLoaded || st.convs.size)) {
+      rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+    }
     ui.list.replaceChildren(...rows);
   }
 
@@ -1499,7 +1626,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.mentionBox;
     delete ui.sendBtn;
     delete ui.attachBtn;
+    delete ui.emojiBox;
+    delete ui.emojiBtn;
     picker = null;
+    emojiComp = null;
+    closeEmojiDialog(false);
     if (state !== "ok") {
       // A chat that may not send has no composer: no reply or edit either.
       replyTo = null;
@@ -1557,27 +1688,59 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     bar.hidden = true;
     const mbox = el("div", "mention-box", "", doc);
     mbox.hidden = true;
+    // The `:shortcode` completion's list, and the emoji picker's button (facts 6.14).
+    const ebox = el("div", "emoji-box", "", doc);
+    ebox.hidden = true;
+    const emojiBtn = el("button", "emoji-btn", "", doc);
+    emojiBtn.setAttribute("type", "button");
+    emojiBtn.setAttribute("aria-label", EMOJI_TEXT.button);
+    emojiBtn.setAttribute("aria-haspopup", "dialog");
+    const face = el("span", "", "\u{1F642}", doc);
+    face.setAttribute("aria-hidden", "true");
+    emojiBtn.appendChild(face);
+    emojiBtn.addEventListener("click", () => {
+      if (st.current === convId && sendStateOf(st.convs.get(convId)) === "ok") openEmojiDialog(convId, ta, emojiBtn);
+    });
     const submit = (): void => {
       if (sendStateOf(st.convs.get(convId)) !== "ok") return;
       if (editing !== null) { sendEdit(convId, ta); return; }
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
       const { text, mentions: ms } = mentions.build(ta.value);
       if (!text.trim()) return;
-      const a: SendText = { t: "sendText", convId, text };
-      const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
-      if (quoted !== null) a.replyTo = quoted;
-      if (ms.length > 0) a.mentions = ms;
+      // Too many unanswered: nothing is sent, the text stays; Desktop's general error says so.
+      if (!canSendText()) { showToast(ACTION_TOAST.error); return; }
+      // The pending bubble shows what the stored message will: the reply's quote as the bar
+      // showed it, and each mention as "@" + the member's name.
+      const p: PendingText = { token: "", convId, text, ts: Date.now(), error: null };
+      const target = replyTo !== null ? st.msgs.get(replyTo) : undefined;
+      if (replyTo !== null && target && target.deleted !== true) {
+        p.replyTo = replyTo;
+        p.quote = { ...replyQuoteOf(target, authorOf(target)), targetId: replyTo };
+      }
+      if (ms.length > 0) {
+        p.mentions = ms;
+        p.ranges = ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
+          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember }));
+      }
       ta.value = "";
       mentions.reset("");
       closePicker();
+      resetEmoji();
       if (replyTo !== null) stopReply();
-      send(a);
+      pendingTexts.push(p);
+      postPending(p);
+      refreshMessages(true);
     };
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
+      if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+      // After the emoji and mention lists, which take the arrows while open.
+      else if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (editLast()) e.preventDefault();
+      }
       else if (e.key === "Escape" && (editing !== null || replyTo !== null)) {
         // Desktop: Escape leaves the edit (discard) or drops the reply.
         e.preventDefault();
@@ -1585,15 +1748,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         else stopReply();
       }
     });
-    ta.addEventListener("input", () => {
+    ta.addEventListener("input", (e) => {
       mentions.sync(ta.value, caretOf(ta));
       pickerDismissed = null;
+      // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
+      // Not while an IME composes (the text is not final yet): at its end instead.
+      if ((e as InputEvent).isComposing !== true) updateEmoji(ta);
       updatePicker();
     });
-    ta.addEventListener("click", () => updatePicker());
-    // Caret moves by keyboard (arrows, Home, End) follow too.
-    ta.addEventListener("keyup", () => updatePicker());
-    ta.addEventListener("blur", () => { if (picker) closePicker(); });
+    ta.addEventListener("compositionend", () => {
+      mentions.sync(ta.value, caretOf(ta));
+      updateEmoji(ta);
+      updatePicker();
+    });
+    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); });
+    // Caret moves by keyboard (arrows, Home, End) follow too; the emoji list closes on any of them.
+    ta.addEventListener("keyup", (e) => {
+      if (["Home", "End", "PageUp", "PageDown"].includes((e as KeyboardEvent).key)) resetEmoji();
+      updatePicker();
+    });
+    ta.addEventListener("blur", () => { if (picker) closePicker(); resetEmoji(); });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
@@ -1601,7 +1775,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       e.preventDefault();
       addFiles(convId, files);
     });
-    form.append(bar, strip, status, mbox, input, attach, ta, sendBtn);
+    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, ta, sendBtn);
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
@@ -1609,7 +1783,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.mentionBox = mbox;
     ui.sendBtn = sendBtn;
     ui.attachBtn = attach;
-    if (c?.kind === "group") ta.setAttribute("aria-autocomplete", "list");
+    ui.emojiBox = ebox;
+    ui.emojiBtn = emojiBtn;
+    // Every chat has the emoji completion; a group the member list too.
+    ta.setAttribute("aria-autocomplete", "list");
     // A rebuilt composer (a new title, a send state back to ok) keeps the mode: an edit gets its text again.
     const m = editing !== null ? st.msgs.get(editing) : undefined;
     if (m) fillEdit(m, ta);
@@ -1826,6 +2003,103 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** The open chat's sending bubble (null when not shown). */
   let sendingEl: HTMLElement | null = null;
 
+  /**
+   * A text of the open chat sent and not answered (`error` null: "Sending"), or not sent
+   * (`error`: "Not sent" with Retry and Remove). Only what was typed; dropped (never kept for
+   * another chat) on a chat switch, lock, wipe and every screen change.
+   */
+  interface PendingText {
+    token: string;
+    convId: string;
+    text: string;
+    replyTo?: string;
+    mentions?: MentionOut[];
+    ts: number;
+    ranges?: RangeView[];
+    quote?: QuoteView;
+    error: string | null;
+  }
+  /** The open chat's pending texts, in the order sent. */
+  let pendingTexts: PendingText[] = [];
+  /**
+   * Text sends posted and not answered: token -> chat (no text), at most LIMITS.pendingTexts.
+   * A failure whose bubble went (another chat was opened) still says so in its chat.
+   */
+  const textRoutes = new Map<string, string>();
+
+  /** 128 random bits as 32 lowercase hex characters (protocol TEXT_TOKEN); never shown. */
+  function newToken(): string {
+    const b = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(b);
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+
+  /** Room for one more text send in flight (else the text stays in the composer). */
+  function canSendText(): boolean {
+    return textRoutes.size < LIMITS.pendingTexts && pendingTexts.length < LIMITS.pendingTexts;
+  }
+
+  /** Post `p` under a fresh token; "Sending" until its answer. */
+  function postPending(p: PendingText): void {
+    p.token = newToken();
+    p.error = null;
+    const a: SendText = { t: "sendText", convId: p.convId, text: p.text, token: p.token };
+    if (p.replyTo !== undefined) a.replyTo = p.replyTo;
+    if (p.mentions !== undefined) a.mentions = p.mentions;
+    if (send(a)) textRoutes.set(p.token, p.convId);
+    else p.error = "send failed"; // no shell: nothing will answer
+  }
+
+  /**
+   * A text send was answered: its pending bubble goes (done, or failed with the core's stored
+   * `Failed` record) or says "Not sent" (failed, nothing stored). `stored`: the message that
+   * replaces it, shown in the same render.
+   */
+  function textAnswered(convId: string, token: string, failed: { code: ErrorCode; message: string } | null,
+    stored: Message | undefined, storedShown = false): void {
+    if (textRoutes.get(token) !== convId) return;
+    textRoutes.delete(token);
+    const i = pendingTexts.findIndex((p) => p.token === token);
+    const text = failed === null ? null : isSendRefusal(failed.code) ? SEND_STATE_TEXT[failed.code] : failed.message;
+    const p = i < 0 ? undefined : pendingTexts[i];
+    if (storedShown) {
+      // Its stored record is shown already (it came as "messages"): only the bubble goes.
+      if (p !== undefined) pendingTexts.splice(i, 1);
+      if (p !== undefined && convId === st.current) refreshMessages(false);
+      return;
+    }
+    if (p === undefined && text !== null && stored === undefined) {
+      // Its bubble went with a chat switch: the chat still says it was not sent (no text).
+      sendNote(convId, "Message not sent: " + text);
+      return;
+    }
+    if (p !== undefined) {
+      if (text === null || stored !== undefined) pendingTexts.splice(i, 1);
+      else p.error = text;
+    }
+    // The stored message goes in as a "messages" one does: one render, without the bubble.
+    if (stored !== undefined) apply({ t: "messages", convId, items: [stored], append: true });
+    else if (p !== undefined && convId === st.current) refreshMessages(false);
+  }
+
+  /** The bubble of pending text `p` of the open chat. */
+  function pendingBubble(p: PendingText): HTMLElement {
+    return renderPendingText({
+      text: p.text, ts: p.ts, ranges: p.ranges, quote: p.quote, error: p.error,
+      retry: () => {
+        if (st.current !== p.convId || p.error === null || !pendingTexts.includes(p) ||
+          sendStateOf(st.convs.get(p.convId)) !== "ok" || textRoutes.size >= LIMITS.pendingTexts) return;
+        postPending(p);
+        refreshMessages(false);
+      },
+      remove: () => {
+        if (st.current !== p.convId || p.error === null) return;
+        pendingTexts = pendingTexts.filter((x) => x !== p);
+        refreshMessages(false);
+      },
+    }, openLink, doc, jumpTo);
+  }
+
   function sendingView(convId: string): SendingView | null {
     const run = queue.running(convId);
     return run && { label: run.label, size: run.size, sent: run.sent, total: run.total, waiting: queue.waiting(convId) };
@@ -1860,7 +2134,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** The "Not sent" controls of `m` (a failed outgoing attachment message), or undefined. */
   function failedFor(convId: string, m: Message): FailedSendView | undefined {
-    if (!m.outgoing || m.status !== "failed" || m.attachments.length === 0) return undefined;
+    if (!m.outgoing || m.status !== "failed") return undefined;
+    if (m.attachments.length === 0) return failedTextFor(convId, m);
     const id = m.id;
     const err = queue.failedError(convId, id);
     const mode = queue.pending(convId, id) ? "waiting" : err !== null ? "retry" : "again";
@@ -1879,6 +2154,36 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Pending only once posted: an answer ("messageRemoved" or an error where "remove") will come.
         if (!send({ t: "removeFailedMessage", convId, messageId: id })) {
           refreshMessages(false); // the button disabled itself: enable it again
+          return;
+        }
+        st.removing.add(id);
+      },
+    };
+  }
+
+  /**
+   * The "Not sent" controls of our failed text `m` of a direct chat: Retry sends the same
+   * message again in place (retryGroupSend, a direct conversation), Remove removes it. A group
+   * message keeps "Not delivered to N" with its own Retry (notDeliveredFor).
+   */
+  function failedTextFor(convId: string, m: Message): FailedSendView | undefined {
+    if (st.convs.get(convId)?.kind !== "direct" || m.body === "") return undefined;
+    const id = m.id;
+    return {
+      mode: st.retrying.has(id) ? "waiting" : "retry",
+      error: "",
+      removing: st.removing.has(id),
+      label: "",
+      retry: () => {
+        if (st.current !== convId || !st.msgs.has(id) || st.retrying.has(id)) return;
+        st.retrying.add(id);
+        refreshMessages(false);
+        send({ t: "retryGroupSend", convId, messageId: id });
+      },
+      remove: () => {
+        if (st.current !== convId || !st.msgs.has(id) || st.retrying.has(id) || st.removing.has(id)) return;
+        if (!send({ t: "removeFailedMessage", convId, messageId: id })) {
+          refreshMessages(false);
           return;
         }
         st.removing.add(id);
@@ -1921,6 +2226,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // The open chat's message nodes by id (the jump target lookup; ids never reach the DOM).
   const msgEls = new Map<string, HTMLElement>();
+  // The open chat's pending text bubbles by token (focus kept across a re-render; never in the DOM).
+  const pendingEls = new Map<string, HTMLElement>();
   let flashTimer: number | null = null;
   let toastTimer: number | null = null;
 
@@ -2086,7 +2393,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
     reactors = null;
     v.node.remove();
-    if (!viewer && !mediaDialog) root.inert = false;
+    if (!viewer && !mediaDialog && !emojiDialog) root.inert = false;
     if (how === "drop" || (how === "gone" && !had)) return;
     const chips = msgEls.get(v.msgId)?.querySelectorAll<HTMLElement>(".reaction");
     const chip = how === "user" ? (chips?.[v.chip] ?? chips?.[0]) : undefined;
@@ -2120,6 +2427,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return m.reactions?.chips.find((c) => c.mine)?.emoji ?? null;
   }
 
+  /** Edit is offered (canEditMessage: the core's flag and 24 h from the sent time; Note to Self: any time). */
+  function editable(m: Message, now: number): boolean {
+    return m.deleted !== true && m.outgoing && m.canEdit === true && (m.editAnyTime === true || now < m.ts + ACTION_WINDOW_MS);
+  }
+
   /**
    * The menu entries for `m` now, in Desktop's order (MessageContextMenu.dom.tsx): Reply
    * (canReply: a live message, not our own failed one, while the composer shows), React
@@ -2132,9 +2444,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const state = chatState();
     const composer = state === "ok";
     const acts = composer || state === "admins-only";
-    if (!acts || m.convId !== st.current) return [];
-    const now = Date.now();
+    if (m.convId !== st.current) return [];
     const out: ActionEntry[] = [];
+    // Download first (MessageContextMenu.dom.tsx L77-82), whatever the chat may send: every
+    // attachment of the message (canDownload; a tombstone, view-once and a sticker have none
+    // here). One attachment saves as its Save does; several go to the shell together.
+    if (m.deleted !== true && m.attachments.length > 0) {
+      const id = m.id;
+      const only = m.attachments.length === 1 ? m.attachments[0]!.index : null;
+      out.push({ label: SAVE_ACTION_TEXT.download, act: () => {
+        closeAction("user");
+        if (!st.msgs.has(id)) return;
+        send(only !== null ? { t: "saveAttachment", msgId: id, index: only } : { t: "saveMessage", msgId: id });
+      } });
+    }
+    if (!acts) return out;
+    const now = Date.now();
     if (m.deleted === true) {
       if (m.outgoing && m.deleteFailed === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
         out.push({ label: ACTION_TEXT.retryDelete, act: () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id })) });
@@ -2147,7 +2472,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     if (!m.outgoing || m.canReact === true) out.push({ label: ACTION_TEXT.react, act: () => openPicker(m.id) });
     // Note to Self has no window (editAnyTime; Desktop's canEditMessage).
-    if (composer && m.outgoing && m.canEdit === true && (m.editAnyTime === true || now < m.ts + ACTION_WINDOW_MS)) {
+    if (composer && editable(m, now)) {
       out.push({ label: ACTION_TEXT.edit, act: () => startEdit(m.id) });
     }
     if (m.outgoing && m.canDelete === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
@@ -2207,7 +2532,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function busy(): boolean {
-    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null;
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null;
   }
 
   function openMenu(msgId: string): void {
@@ -2234,10 +2559,42 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const current = ourReaction(m);
     const box = renderReactionPicker(current, (emoji, remove) => {
       doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
-    }, doc);
+    }, doc, () => openMoreEmoji(msgId, current));
     const o = openOverlay("picker", msgId, box, "react-picker");
     const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
     (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
+  }
+
+  /**
+   * The reaction picker's "More" (Desktop's FunEmojiPicker with closeOnSelect and This
+   * Message): the emoji picker in the picker's place; a pick reacts with any emoji of the
+   * table (the one that is ours already takes it back), Escape goes back to the six.
+   */
+  function openMoreEmoji(msgId: string, current: string | null): void {
+    const v = action;
+    const m = st.msgs.get(msgId);
+    if (!v || v.kind !== "picker" || v.msgId !== msgId || !m) return;
+    const p = renderEmojiPicker({
+      label: EMOJI_TEXT.more,
+      skinTone: st.emoji.skinTone,
+      recents: [...st.emoji.recents],
+      messageEmojis: (m.reactions?.chips ?? []).map((c) => c.emoji),
+      closeOnSelect: true,
+      onSelect: (emoji) => {
+        if (action !== v) return;
+        if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+        doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove: emoji === current }));
+      },
+      onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
+      onClose: () => {
+        if (action !== v) return;
+        openPicker(msgId);
+        action?.node.querySelector<HTMLElement>(".react-more")?.focus?.();
+      },
+    }, doc);
+    v.node.setAttribute("aria-label", EMOJI_TEXT.more);
+    v.node.replaceChildren(p.node);
+    p.focus();
   }
 
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
@@ -2280,7 +2637,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const had = (doc.hasFocus?.() ?? true) && (!active || active === doc.body || v.node.contains(active));
     action = null;
     v.node.remove();
-    if (!viewer && !mediaDialog && !reactors) root.inert = false;
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
     const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
@@ -2306,6 +2663,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let picker: { items: MemberView[]; active: number; at: number; end: number; query: string } | null = null;
 
   function forgetCompose(): void {
+    // The open chat's pending texts (what was typed) go; their answers still route (textRoutes).
+    pendingTexts = [];
     replyTo = null;
     editing = null;
     editPending = false;
@@ -2314,6 +2673,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     membersAsked = false;
     mentions.reset("");
     picker = null;
+    emojiComp = null;
   }
 
   /** The name a reply bar shows for `m`'s author: "You", the group sender, else the chat's title. */
@@ -2418,6 +2778,34 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     beginEdit(msgId);
   }
 
+  /**
+   * ArrowUp in the composer (Desktop's maybeEditMessage, facts 6.9): edit the message
+   * Desktop's selector picks, if Edit is offered for it, unless there is a draft, an overlay
+   * or an edit already. Returns whether it did (else the key moves the caret).
+   */
+  function editLast(): boolean {
+    const convId = st.current;
+    if (convId === null || editing !== null || busy() || hasDraft()) return false;
+    // A message on its way (or one that failed before it was stored) is newer than any
+    // listed: never edit an older one in its place. textRoutes outlives a chat switch.
+    if (pendingTexts.some((p) => p.convId === convId) || [...textRoutes.values()].includes(convId)) return false;
+    // A new file's message is listed only after its upload, though it is named at the start.
+    // A retry keeps its message's id and timestamp: it never becomes the newest, so it holds
+    // nothing (also when that message is outside the loaded window).
+    const run = queue.running(convId);
+    const newRun = run !== null && !(run.messageId !== null && queue.pending(convId, run.messageId));
+    if (queue.waitingNew(convId) > 0 || (newRun && (run.messageId === null || !st.msgs.has(run.messageId)))) return false;
+    const now = Date.now();
+    const msgs = sortedMsgs().filter((x) => x.convId === convId && x.outgoing);
+    // Note to Self (no 24 h window): the core offers reactions there, never delete for everyone.
+    const self = msgs.some((x) => x.editAnyTime === true || (x.canReact === true && x.canDelete !== true));
+    // Desktop's getLastEditableMessageId: canEditMessage, which leaves the edit limit out.
+    const m = msgs.reverse().find((x) => x.deleted !== true && x.body !== "" && (self || now < x.ts + ACTION_WINDOW_MS));
+    if (!m || !editable(m, now)) return false;
+    beginEdit(m.id);
+    return true;
+  }
+
   function beginEdit(msgId: string): void {
     closeAction("compose");
     const m = st.msgs.get(msgId);
@@ -2519,9 +2907,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ta.focus?.();
   }
 
-  // A caret moved by any means (keyboard, pointer, selection): the member list follows it.
+  // A caret moved by any means (keyboard, pointer, selection): the member list follows it; the
+  // emoji list closes when the caret leaves where it was opened (Desktop's onSelectionChange).
   doc.addEventListener("selectionchange", () => {
-    if (ui.composerText && doc.activeElement === ui.composerText) updatePicker();
+    const ta = ui.composerText;
+    if (!ta || doc.activeElement !== ta) return;
+    if (emojiComp && caretOf(ta) !== undefined && caretOf(ta) !== emojiComp.caret) resetEmoji();
+    updatePicker();
   });
 
   /** The member list's keys in the composer; true when the key was the list's. */
@@ -2542,6 +2934,170 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return true;
   }
 
+  // ---- the `:shortcode` completion and the emoji picker (facts 6.14) ----------------------
+  // Desktop's quill emoji completion (quill/emoji/completion.dom.tsx) on the textarea, and its
+  // FunEmojiPicker. Memory only: the results go with the text; the picker closes on lock,
+  // screen and chat change. Recents and the skin tone are the shell's (the vault's).
+
+  /** The completion's results, the selected one, and the caret they were computed at. */
+  let emojiComp: { parents: string[]; active: number; caret: number } | null = null;
+
+  /** The default skin tone in force (Desktop: `emojiSkinToneDefault ?? SkinTone.None`). */
+  const toneNow = (): SkinTone => st.emoji.skinTone ?? 0;
+
+  function drawEmoji(): void {
+    const box = ui.emojiBox;
+    const ta = ui.composerText;
+    if (!box || !ta) return;
+    const c = emojiComp;
+    if (!c) {
+      if (box.hidden) return;
+      box.replaceChildren();
+      box.hidden = true;
+      if (ta.getAttribute("aria-controls") === "emoji-list") {
+        ta.removeAttribute("aria-controls");
+        ta.removeAttribute("aria-activedescendant");
+      }
+      return;
+    }
+    const items = c.parents.map((p) => ({ emoji: variantOf(p, toneNow()), label: completionLabel(p) }));
+    box.replaceChildren(renderEmojiCompletion(items, c.active, (i) => {
+      if (!emojiComp) return;
+      emojiComp.active = i;
+      completeEmoji(ta);
+    }, doc));
+    box.hidden = false;
+    ta.setAttribute("aria-controls", "emoji-list");
+    ta.setAttribute("aria-activedescendant", "emoji-opt-" + String(c.active));
+  }
+
+  function resetEmoji(): void {
+    if (!emojiComp) return;
+    emojiComp = null;
+    drawEmoji();
+  }
+
+  /**
+   * After a change of the text (`justPressedColon`: ":" is being typed): Desktop's
+   * onTextChange. True when it put an emoji in.
+   */
+  function updateEmoji(ta: HTMLTextAreaElement, justPressedColon = false): boolean {
+    const caret = caretOf(ta) ?? ta.value.length;
+    const a = emojiAction(ta.value, caret, justPressedColon);
+    if (a.kind === "insert") {
+      putEmoji(ta, a.at, a.end, variantOf(a.parent, toneNow()), false);
+      return true;
+    }
+    if (a.kind === "results") {
+      // Desktop keeps the selected index where it fits (L207).
+      const active = Math.min(a.parents.length - 1, emojiComp?.active ?? 0);
+      emojiComp = { parents: a.parents, active, caret };
+      if (picker) closePicker();
+      drawEmoji();
+      return false;
+    }
+    resetEmoji();
+    return false;
+  }
+
+  /** Put `emoji` in place of [at, end) of the composer (mentions follow), then the caret after it. */
+  function putEmoji(ta: HTMLTextAreaElement, at: number, end: number, emoji: string, space: boolean): void {
+    const r = mentions.replace(ta.value, at, end, space ? emoji + " " : emoji);
+    ta.value = r.value;
+    ta.setSelectionRange?.(r.caret, r.caret);
+    emojiComp = null;
+    drawEmoji();
+    // Desktop's onSelectEmoji: the emoji is used (recents).
+    if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+    pickerDismissed = null;
+    updatePicker();
+  }
+
+  /** Enter, Tab or a click on a result (Desktop's completeEmoji): it replaces ":token", then a space. */
+  function completeEmoji(ta: HTMLTextAreaElement): void {
+    const c = emojiComp;
+    const parent = c?.parents[c.active];
+    const range = completionRange(ta.value, caretOf(ta) ?? ta.value.length);
+    if (!c || parent === undefined || !range) { resetEmoji(); return; }
+    putEmoji(ta, range.at, range.end, variantOf(parent, toneNow()), true);
+    ta.focus?.();
+  }
+
+  /** The completion's keys in the composer (Desktop's bindings, L78-96 and CompositionInput L503-583); true when handled. */
+  function emojiKey(e: KeyboardEvent, ta: HTMLTextAreaElement): boolean {
+    if (e.key === ":" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const start = ta.selectionStart;
+      if (typeof start === "number" && start !== ta.selectionEnd) return false;
+      if (!updateEmoji(ta, true)) return false;
+      e.preventDefault(); // the colon is part of the shortcode, not typed
+      return true;
+    }
+    const c = emojiComp;
+    if (!c) return false;
+    const n = c.parents.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      c.active = (c.active + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      drawEmoji();
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      resetEmoji();
+      return false; // the caret still moves
+    } else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+      completeEmoji(ta);
+    } else if (e.key === "Escape") {
+      resetEmoji();
+    } else return false;
+    e.preventDefault();
+    return true;
+  }
+
+  /** The composer's emoji picker (Desktop's FunPicker, emoji tab), or null. */
+  let emojiDialog: { node: HTMLElement; picker: EmojiPicker; convId: string } | null = null;
+
+  function openEmojiDialog(convId: string, ta: HTMLTextAreaElement, opener: HTMLElement): void {
+    if (busy() || emojiDialog) return;
+    // Where the emoji go: the selection when it opened (Desktop's lastSelectionRange), then after each.
+    let at = typeof ta.selectionStart === "number" ? ta.selectionStart : ta.value.length;
+    let end = typeof ta.selectionEnd === "number" ? ta.selectionEnd : at;
+    resetEmoji();
+    if (picker) closePicker();
+    const overlay = el("div", "emoji-overlay", "", doc);
+    const p = renderEmojiPicker({
+      label: opener.getAttribute("aria-label") ?? EMOJI_TEXT.button,
+      skinTone: st.emoji.skinTone,
+      recents: [...st.emoji.recents],
+      closeOnSelect: false,
+      onSelect: (emoji, close) => {
+        if (emojiDialog?.node !== overlay || st.current !== convId || ui.composerText !== ta) { closeEmojiDialog(false); return; }
+        const r = mentions.replace(ta.value, at, end, emoji);
+        ta.value = r.value;
+        at = end = r.caret;
+        ta.setSelectionRange?.(r.caret, r.caret);
+        if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
+        if (close) closeEmojiDialog(true);
+      },
+      onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
+      onClose: () => closeEmojiDialog(true),
+    }, doc);
+    // The backdrop closes it; a click inside does not.
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeEmojiDialog(true); });
+    modalKeys(overlay, () => closeEmojiDialog(true));
+    overlay.appendChild(p.node);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    emojiDialog = { node: overlay, picker: p, convId };
+    p.focus();
+  }
+
+  /** Close the composer's picker; `refocus`: back to the composer (Desktop's setComposerFocus). */
+  function closeEmojiDialog(refocus: boolean): void {
+    const d = emojiDialog;
+    if (!d) return;
+    emojiDialog = null;
+    d.node.remove();
+    if (!viewer && !mediaDialog && !reactors && !action) root.inert = false;
+    if (refocus && st.current === d.convId) ui.composerText?.focus?.();
+  }
+
   function richFor(m: Message): RichHandlers {
     return {
       revealed: st.revealed.get(m.id) ?? new Set(),
@@ -2556,23 +3112,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   }
 
-  /** The focused control inside a message of the list, as (message id, class, index), or null. */
-  function focusedControl(): { id: string; cls: string; i: number } | null {
+  /**
+   * The focused control inside a message of the list, as (message id, class, index), or null;
+   * `pending`: the id is a pending text's token (its bubble in pendingEls).
+   */
+  function focusedControl(): { id: string; cls: string; i: number; pending: boolean } | null {
     const a = doc.activeElement as HTMLElement | null | undefined;
     if (!a || !msgSection || !msgSection.contains(a) || a === msgSection) return null;
-    for (const [id, node] of msgEls) {
-      if (!node.contains(a)) continue;
-      const cls = (a.getAttribute("class") ?? "").split(" ")[0] ?? "";
-      if (cls === "") return { id, cls: "", i: -1 };
-      const i = [...node.querySelectorAll<HTMLElement>("." + cls)].indexOf(a);
-      return { id, cls, i };
+    for (const [els, pending] of [[msgEls, false], [pendingEls, true]] as const) {
+      for (const [id, node] of els) {
+        if (!node.contains(a)) continue;
+        const cls = (a.getAttribute("class") ?? "").split(" ")[0] ?? "";
+        if (cls === "") return { id, cls: "", i: -1, pending };
+        const i = [...node.querySelectorAll<HTMLElement>("." + cls)].indexOf(a);
+        return { id, cls, i, pending };
+      }
     }
     return null;
   }
 
   /** Focus the same control of the same message in the rebuilt list, else the list itself. */
-  function restoreFocus(was: { id: string; cls: string; i: number }): void {
-    const node = msgEls.get(was.id);
+  function restoreFocus(was: { id: string; cls: string; i: number; pending: boolean }): void {
+    const node = (was.pending ? pendingEls : msgEls).get(was.id);
     const again = node && was.cls !== "" ? node.querySelectorAll<HTMLElement>("." + was.cls)[was.i] : undefined;
     if (again) { again.focus?.(); return; }
     if (!msgSection) return;
@@ -2585,6 +3146,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const convId = st.current;
     const msgs = sortedMsgs();
     const nodes: HTMLElement[] = [];
+    // The messages section is the live region here.
+    if (st.msgsLoading) nodes.push(loadingIndicator(doc, LOAD_TEXT.loading, "msgs-loading", false));
     const first = msgs[0];
     if (first) {
       const more = el("button", "more", "Load older messages", doc);
@@ -2597,6 +3160,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const was = focusedControl();
     tileEls.clear();
     msgEls.clear();
+    pendingEls.clear();
     for (const id of st.revealed.keys()) if (!st.msgs.has(id)) st.revealed.delete(id);
     sendingEl = null;
     const run = queue.running(convId);
@@ -2624,6 +3188,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     else if (run === null && queue.waiting(convId) > 0) {
       nodes.push(renderWaiting(queue.waiting(convId), () => cancelWaiting(convId), doc));
     }
+    // The texts sent and not answered, in the order sent, after everything stored.
+    for (const p of pendingTexts) {
+      if (p.convId !== convId) continue;
+      const node = pendingBubble(p);
+      pendingEls.set(p.token, node);
+      nodes.push(node);
+    }
     // Outcomes that happened while this chat was closed (the list is a polite live region).
     for (const text of st.openNotes) nodes.push(el("div", "note err", text, doc));
     msgSection.replaceChildren(...nodes);
@@ -2647,6 +3218,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Back to the start: nothing of a previous session (chats, messages, drafts) survives. */
   function resetSession(): void {
     revokeAll();
+    st.emoji = { skinTone: null, recents: [] };
     queue.clearAll();
     drafts.clearAll();
     st.capNotice = "none";
@@ -2656,6 +3228,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.removing.clear();
     st.laterNotes.clear();
     st.openNotes = [];
+    textRoutes.clear();
+    pendingTexts = [];
     st.revealed.clear();
     st.flash = null;
     st.ndOpen.clear();
@@ -2676,6 +3250,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
+    st.listLoaded = false;
+    st.msgsLoading = false;
     st.pair = { ...PAIR_START };
     msgSection = null;
   }
@@ -2692,6 +3268,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       drafts.clearAll();
       st.laterNotes.clear();
       st.openNotes = [];
+      textRoutes.clear();
     }
     sendingEl = null;
     forgetPictures();
@@ -2699,6 +3276,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     picturesLocked = false;
     rowEls.clear();
     st.screen = screen;
+    coreNote?.remove();
+    coreNote = null;
+    pillMissed = false;
+    if (pillTick !== null) win.clearTimeout?.(pillTick);
+    pillTick = null;
     ui = {};
     msgSection = null;
     let view: HTMLElement;
@@ -2720,8 +3302,21 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function apply(u: ViewUpdate): void {
     switch (u.t) {
+      case "coreFailed":
+        // The worker raised an error mid-session (shell-issued): Desktop's general error, once,
+        // above the screen, whether or not a chat is open. The screen's own state stays.
+        if (st.screen === null || coreNote) return;
+        coreNote = el("div", "note err core-failed", ACTION_TOAST.error, doc);
+        coreNote.setAttribute("role", "alert");
+        // A full-width bar above the panes (outside the .app flex row), below the build banner.
+        doc.body.insertBefore(coreNote, root);
+        return;
       case "wipe":
-        // The shell removes this frame in a later task: zero-fill first.
+        // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
+        startup.remove();
+        st.listLoaded = true;
+        st.msgsLoading = false;
+        refreshListStatus();
         wipeSending();
         refreshDrafts();
         refreshMessages(false);
@@ -2784,11 +3379,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
           else if (c.id === st.current) refreshComposer(prev);
         }
+        if (u.complete === true) st.listLoaded = true;
         refreshAutoKeep();
+        refreshListStatus();
         refreshList();
         return;
       case "messages":
         if (u.convId !== st.current) return;
+        // Only the answer to the open request ends its "Loading..." (not a live message).
+        if (u.first === true) st.msgsLoading = false;
         // An update of a message that is not loaded (an older page, or one an import changed)
         // is dropped: inserted, it would sit out of context and break "Load older".
         if (u.update === true) {
@@ -2901,13 +3500,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       }
       case "attachmentError": {
-        if (!shownAttachment(u.msgId, u.index)) return;
+        const found = shownAttachment(u.msgId, u.index);
+        if (!found) return;
         // The answer to the user's own cancel: the click already put the tile back,
         // and a new Show or Keep since then must not be reset by this late answer.
         if (u.code === "cancelled") return;
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
-        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code, keeping: false });
+        // Our own failed message: mostly one never sent, whose placeholder has no file on the
+        // CDN ("no longer available", not "not in transferred history"). The view does not say
+        // whether it came from the history import, so an imported failed one reads the same
+        // (DIFFERS, facts 6.15).
+        const code = u.code === "unavailable" && found.m.outgoing && found.m.status === "failed" ? "gone" : u.code;
+        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
       }
@@ -2928,6 +3533,23 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "notifySetting":
         st.notify = u.on;
         if (u.on) st.notifyNote = "none";
+        refreshNotify();
+        return;
+      case "emojiPrefs": {
+        // Parsed already on the port; checked again for direct callers. An open picker keeps
+        // what it showed (Desktop freezes the recents while it is open).
+        const v = parseViewUpdate(u);
+        if (v?.t !== "emojiPrefs") return;
+        st.emoji = { skinTone: v.skinTone, recents: [...v.recents] };
+        if (emojiComp) drawEmoji();
+        return;
+      }
+      case "notifyContent":
+        // Parsed already on the port; checked again for direct callers.
+        if (!(NOTIFY_CONTENTS as readonly string[]).includes(u.content)) return;
+        st.notifyContent = u.content;
+        // Back to the default: the warning goes, and is not shown again this session.
+        if (u.content === "count" && st.notifyWarn === "shown") st.notifyWarn = "done";
         refreshNotify();
         return;
       case "notifyBlocked":
@@ -2952,6 +3574,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "connection":
         st.connection = u.state;
         refreshPill();
+        refreshListStatus();
         if (u.state === "online") retryMediaBacklog();
         return;
       case "mediaBacklog": {
@@ -3024,6 +3647,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "retryDone":
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
+      case "textSendDone":
+        textAnswered(u.convId, u.token, null, u.message);
+        return;
+      case "textSendFailed":
+        textAnswered(u.convId, u.token, { code: u.code, message: u.message }, u.record, u.recordShown === true);
+        return;
       case "actionDone":
         // The local effect (the reaction, the edit, the wipe) comes as "messages"; a sent edit
         // leaves the edit mode.
@@ -3045,6 +3674,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         updatePicker();
         return;
       case "error":
+        // No screen yet: the worker could not load the core (shell.ts maps a failed worker
+        // script to the same error). The error replaces the startup "Loading...".
+        if (st.screen === null) {
+          if (u.where !== "core" || !startup.isConnected) return;
+          const note = el("div", "note err", "", doc);
+          note.setAttribute("role", "alert");
+          note.append(doc.createTextNode("Error: "), safeText(u.message, doc));
+          startup.replaceWith(note);
+          return;
+        }
         // A removal refusal (its own where): the pending ones can be tried again. No other
         // error touches them (a failed text send says nothing about a removal).
         if (u.where === "remove" && st.removing.size > 0) {

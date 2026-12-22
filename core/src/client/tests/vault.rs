@@ -1098,3 +1098,137 @@ fn prefetch_bounded_in_flight_and_evictions_counted() {
     run(&mut v.pool, &v.st, kv.flush()).unwrap();
     assert_eq!(kv.evictions(), 2, "re-evicted after the commit");
 }
+
+/// N2 (startup-speed Task 3, fix round 2): a send whose failed-send commit fails ends the
+/// session uncommitted, and with no connection loop running (never connected) the send's own
+/// entry point tears it down: the store is gone and the vault reports `commit failed`.
+#[test]
+fn a_failed_send_commit_without_a_loop_tears_the_session_down() {
+    let mut v = venv();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let bob = random_aci().service_id_string();
+    assert!(c1.inner.running.borrow().is_none(), "no loop");
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    // Bob is unknown to the server: the text fails, its Failed record is staged, and its
+    // commit fails.
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_text_with_record(&bob, "x", None, &[]),
+    );
+    let e = r.unwrap_err();
+    assert!(e.record_id.is_none(), "{:?}", e.error);
+    assert!(e.error.to_string().contains(NOTE_NOT_SAVED), "{}", e.error);
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    assert!(c1.store().is_err(), "torn down: the store is gone");
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+}
+
+/// Wait for the vault to report how the session ended; assert `commit failed`.
+fn torn_down(v: &mut V, c1: &VC, seen1: &Seen) {
+    assert!(c1.store().is_err(), "torn down: the store is gone");
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+}
+
+/// T3 (final review): the direct-text retry's failed-send commit failing ends the session
+/// and, with no loop running, the retry tears it down itself (N2).
+#[test]
+fn a_failed_direct_retry_commit_without_a_loop_tears_the_session_down() {
+    let mut v = venv();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let bob = random_aci().service_id_string();
+    assert!(c1.inner.running.borrow().is_none(), "no loop");
+    // A first send that fails and is stored as Failed (its commit works).
+    run(
+        &mut v.pool,
+        &v.st,
+        c1.send_text_with_record(&bob, "x", None, &[]),
+    )
+    .unwrap_err();
+    // No sink (never connected): the record is named by the store only.
+    let store = c1.store().unwrap();
+    let msgs = run(
+        &mut v.pool,
+        &v.st,
+        crate::receive::list_messages(&store, &bob),
+    )
+    .unwrap();
+    let failed = msgs.iter().find(|m| m.outgoing).expect("the Failed record");
+    assert_eq!(failed.status, MessageStatus::Failed);
+    let id = failed.id.clone();
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    let r = run(&mut v.pool, &v.st, c1.retry_group_send(&bob, &id));
+    assert!(r.is_err());
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    torn_down(&mut v, &c1, &seen1);
+}
+
+/// T3 (final review): an attachment send ([`Client::send_attachment`]) whose failed-send commit
+/// fails tears the session down with no loop running.
+#[test]
+fn a_failed_attachment_commit_without_a_loop_tears_the_session_down() {
+    let mut v = venv();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let bob = random_aci().service_id_string();
+    assert!(c1.inner.running.borrow().is_none(), "no loop");
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_attachment(
+            &bob,
+            outgoing(png_file(300, 3)),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ),
+    );
+    assert!(r.is_err());
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    torn_down(&mut v, &c1, &seen1);
+}
+
+/// T3 (final review): the same through the JS API's [`Client::send_attachment_json`].
+#[test]
+fn a_failed_attachment_json_commit_without_a_loop_tears_the_session_down() {
+    let mut v = venv();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let bob = random_aci().service_id_string();
+    assert!(c1.inner.running.borrow().is_none(), "no loop");
+    v.st.knobs.fail.store(true, Ordering::SeqCst);
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_attachment_json(
+            &bob,
+            outgoing(png_file(300, 4)),
+            None,
+            None,
+            &[],
+            None,
+            |_, _| {},
+            &mut |_| {},
+        ),
+    );
+    assert!(r.is_err());
+    v.st.knobs.fail.store(false, Ordering::SeqCst);
+    torn_down(&mut v, &c1, &seen1);
+}

@@ -917,10 +917,94 @@ function withLock(locks, fn) {
 const versionOf = (name) => (name.startsWith(RELEASE_CACHE_PREFIX) && /^\d+$/.test(name.slice(RELEASE_CACHE_PREFIX.length))
   ? Number(name.slice(RELEASE_CACHE_PREFIX.length)) : null);
 
-async function fetchOk(fetchFn, url) {
-  const res = await fetchFn(url, { cache: "no-store" });
+/**
+ * GET `url` revalidated against the HTTP cache (`no-cache`): a file the relay answers with
+ * 304 (its ETag matched) comes as the browser's cached 200, so an update downloads only what
+ * changed. The bytes are hashed against the signed manifest all the same. A 304 that reaches
+ * here itself (no body) is not ok and fails like any other status.
+ */
+async function fetchOk(fetchFn, url, progress = null) {
+  const res = await fetchFn(url, { cache: "no-cache" });
   if (!res.ok) throw new Error(`fetch ${url} failed: ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+  if (!progress) return new Uint8Array(await res.arrayBuffer());
+  progress.start(declaredSize(res.headers));
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    progress.bytes(bytes.byteLength);
+    return bytes;
+  }
+  // The same bytes as arrayBuffer(), read in chunks only to count them: the caller hashes
+  // the whole file before anything is cached, exactly as without progress.
+  const chunks = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    chunks.push(chunk);
+    n += chunk.byteLength;
+    progress.bytes(chunk.byteLength);
+  }
+  // Each chunk is released as soon as it is copied, so the copies do not all stay alive
+  // beside the result (never sized from a header: n is what actually arrived).
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], at);
+    at += chunks[i].byteLength;
+    chunks[i] = null;
+  }
+  return out;
+}
+
+const SIZE = /^(0|[1-9][0-9]{0,15})$/;
+
+/**
+ * The decoded size a response announces, or null: Content-Length for an unencoded body,
+ * the relay's X-Decoded-Length for an encoded one (Content-Length then counts encoded
+ * bytes, the body stream decoded ones). Unsigned and display-only: it sizes the progress
+ * bar and nothing else.
+ */
+function declaredSize(headers) {
+  const coding = (headers.get("content-encoding") ?? "").trim().toLowerCase();
+  const raw = (coding === "" || coding === "identity" ? headers.get("content-length") : headers.get("x-decoded-length")) ?? "";
+  const v = raw.trim();
+  return SIZE.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : null;
+}
+
+/**
+ * Download progress of one install over `count` files, reported to `onProgress` as
+ * {received, total, done}: decoded bytes so far, and their sum of announced sizes once
+ * every file has announced one (else null: indeterminate). Numbers only, never a path. A
+ * callback that throws is ignored: progress never changes what is fetched, verified or
+ * cached. Null without a callback.
+ */
+function installProgress(count, onProgress) {
+  if (typeof onProgress !== "function") return null;
+  let started = 0;
+  let received = 0;
+  let total = 0;
+  let unknown = false;
+  const emit = (done) => {
+    const known = !unknown && started === count;
+    try {
+      onProgress({ received: known ? Math.min(received, total) : received, total: known ? total : null, done });
+    } catch { /* the page's progress is best effort */ }
+  };
+  return {
+    start(size) {
+      started++;
+      if (size === null) unknown = true;
+      else total += size;
+      emit(false);
+    },
+    bytes(n) {
+      received += n;
+      emit(false);
+    },
+    done() { emit(true); },
+  };
 }
 
 async function cacheHealthy(cache, manifest, manifestBytes) {
@@ -938,14 +1022,17 @@ async function cacheHealthy(cache, manifest, manifestBytes) {
   }
 }
 
-async function fill(cache, fetchFn, manifest, manifestBytes, sig) {
+async function fill(cache, fetchFn, manifest, manifestBytes, sig, onProgress) {
+  const paths = Object.keys(manifest.files);
+  const progress = installProgress(paths.length, onProgress);
   await Promise.all(
-    Object.keys(manifest.files).map(async (path) => {
-      const bytes = await fetchOk(fetchFn, "/" + path);
+    paths.map(async (path) => {
+      const bytes = await fetchOk(fetchFn, "/" + path, progress);
       if (!(await checkFile(path, bytes, manifest))) throw new Error(`hash mismatch for ${path}`);
       await cache.put("/" + path, new Response(bytes));
     }),
   );
+  progress?.done();
   await cache.put(MANIFEST_PATH, new Response(manifestBytes));
   await cache.put(SIG_PATH, new Response(sig));
 }
@@ -956,6 +1043,7 @@ async function fill(cache, fetchFn, manifest, manifestBytes, sig) {
  * Throws (and leaves no partial cache of a NEW version) on verification failure.
  * Re-installing an already pinned version is allowed only when the signed
  * manifest hashes to the pinned manifestSha256 and the cache is damaged.
+ * `deps.onProgress` (optional) hears the file download's progress (installProgress).
  */
 async function installRelease(deps) {
   const { meta } = deps;
@@ -988,7 +1076,7 @@ class SignerMismatch extends Error {
   }
 }
 
-async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks }) {
+async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks, onProgress }) {
   const pubKey = decodePublicKey(publicKeyB64); // throws first: no network on placeholder
   return withLock(locks, async () => {
     const [manifestBytes, sig] = await Promise.all([
@@ -1028,7 +1116,7 @@ async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks 
       }
       const cache = await caches.open(name);
       if (await cacheHealthy(cache, manifest, manifestBytes)) return { status: "not-upgrade", version: manifest.version };
-      await fill(cache, fetchFn, manifest, manifestBytes, sig); // repair in place
+      await fill(cache, fetchFn, manifest, manifestBytes, sig, onProgress); // repair in place
       return { status: "repaired", version: manifest.version };
     }
     const known = Math.max(state.current?.version ?? -1, state.staged?.version ?? -1);
@@ -1037,7 +1125,7 @@ async function installReleaseInner({ fetchFn, caches, meta, publicKeyB64, locks 
     }
     await caches.delete(name);
     try {
-      await fill(await caches.open(name), fetchFn, manifest, manifestBytes, sig);
+      await fill(await caches.open(name), fetchFn, manifest, manifestBytes, sig, onProgress);
     } catch (e) {
       await caches.delete(name);
       throw e;
@@ -1151,7 +1239,23 @@ const deps = () => ({
   meta,
   publicKeyB64: RELEASE_PUBLIC_KEY_B64,
   locks: globalThis.navigator?.locks,
+  onProgress: reportProgress,
 });
+
+// Install progress for the open pages (the first-load page shows it): numbers only, at
+// most one report per PROGRESS_INTERVAL_MS, and always the last one. Display only: the
+// install verifies every file whatever is reported.
+const PROGRESS_INTERVAL_MS = 100;
+let lastProgress = 0;
+function reportProgress({ received, total, done }) {
+  const now = Date.now();
+  if (!done && now - lastProgress < PROGRESS_INTERVAL_MS) return;
+  lastProgress = now;
+  const msg = { type: "install-progress", received, total };
+  self.clients.matchAll({ includeUncontrolled: true, type: "window" })
+    .then((pages) => { for (const p of pages) p.postMessage(msg); })
+    .catch(() => {});
+}
 
 let releasePromise = null; // memoised loaded release (pinned for this SW lifetime)
 let installing = null; // serialises installs

@@ -31,7 +31,7 @@
 
 ARG RUST_IMAGE=rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
 
-# ---- toolchain: rust + zig + cargo-zigbuild, sources limited to relay + signer
+# ---- toolchain: rust + zig + cargo-zigbuild, sources limited to relay + signer + precompress
 FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS toolchain
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Distro packages track bookworm security updates (not pinned). cargo-zigbuild and zig
@@ -46,21 +46,21 @@ RUN apt-get update \
  && /opt/zig/bin/pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/release-requirements.txt
 ENV PATH="/opt/zig/bin:${PATH}" \
     CARGO_TERM_COLOR=never \
-    CARGO_PROFILE_RELEASE_STRIP=true \
-    CARGO_PROFILE_RELEASE_LTO=true \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    CARGO_PROFILE_RELEASE_STRIP=true
+# LTO and one codegen unit come from [profile.release] in Cargo.toml.
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY relay relay
 COPY tools/signer tools/signer
+COPY tools/precompress tools/precompress
 # The workspace also lists core/ (libsignal via git, wasm). It is not needed
 # here, so drop it from the members; cargo then only prunes unused lock entries.
 # Check that it did no more than that: every package of the pruned lock must be
 # in the committed one with the same version and source.
 RUN pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3} /^source = /{print n, v, $3}' "$1" | sort -u; } \
  && cp Cargo.lock /tmp/Cargo.lock.committed \
- && sed -i 's#^members = .*#members = ["tools/signer", "relay"]#' Cargo.toml \
- && grep -q '^members = \["tools/signer", "relay"\]$' Cargo.toml \
+ && sed -i 's#^members = .*#members = ["tools/signer", "tools/precompress", "relay"]#' Cargo.toml \
+ && grep -q '^members = \["tools/signer", "tools/precompress", "relay"\]$' Cargo.toml \
  && cargo fetch \
  && test -n "$(pkgs Cargo.lock)" \
  && ! comm -13 <(pkgs /tmp/Cargo.lock.committed) <(pkgs Cargo.lock) | grep . \
@@ -69,19 +69,29 @@ RUN pkgs() { awk '/^name = /{n=$3} /^version = /{v=$3} /^source = /{print n, v, 
 # builds below run --offline in parallel. They share no registry cache mount
 # (parallel unpacking into one mount failed with ".cargo-ok File exists").
 
-# ---- signer for the build host (used only to verify dist/)
+# ---- signer and precompress for the build host (used only on dist/ below)
 FROM toolchain AS signer
 RUN --mount=type=cache,target=/src/target,id=signal-web-target-host,sharing=locked \
-    cargo build --offline --release -p signer \
- && install -m 0755 target/release/signer /usr/local/bin/signer
+    cargo build --offline --release -p signer -p precompress \
+ && install -m 0755 target/release/signer /usr/local/bin/signer \
+ && install -m 0755 target/release/precompress /usr/local/bin/precompress
 
-# ---- refuse a bundle that does not verify against the committed public key
+# ---- refuse a bundle that does not verify against the committed public key,
+# then add the relay's precompressed siblings (<file>.br, <file>.gz) of the
+# verified files. They are not in the signed manifest: the browser decodes
+# them and the service worker hashes the decoded bytes. precompress output
+# depends on the file bytes only (fixed levels, no gzip name or mtime), and it
+# fails unless every sibling decodes back to its original.
 FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS verified
 COPY --from=signer /usr/local/bin/signer /usr/local/bin/signer
+COPY --from=signer /usr/local/bin/precompress /usr/local/bin/precompress
 COPY keys/release.pub /release.pub
 COPY dist /dist
 RUN signer verify /dist /release.pub \
  && test -f /dist/manifest.sig \
+ && precompress /dist \
+ && test -f /dist/core/signal_web_core_bg.wasm.br \
+ && test -f /dist/core/signal_web_core_bg.wasm.gz \
  && chmod -R a+rX,go-w /dist
 
 # ---- relay, cross-compiled for $TARGETPLATFORM
@@ -100,7 +110,7 @@ RUN --mount=type=cache,target=/src/target,id=signal-web-target-${TARGETPLATFORM}
     install -m 0755 "target/$target/release/relay" /relay; \
     file /relay > /tmp/file.txt; cat /tmp/file.txt; grep -Eq 'statically linked|static-pie linked' /tmp/file.txt
 
-# ---- final image: static binary + signed bundle, nothing else
+# ---- final image: static binary + signed bundle (+ its .br/.gz siblings), nothing else
 FROM scratch
 ARG VERSION=dev
 # Whose key signed the bundle: `owner` (a release: the offline release key) or

@@ -2152,8 +2152,8 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   L208-240 `notificationService.add`): the title is the reactor's name, or `icu:unknownContact`
   ("Unknown contact", `_locales/en/messages.json` L214-217) without one (L199), and in a group
   `{sender} in {group}` (`icu:notificationSenderInGroup`, L202-205); body `icu:notificationReactionMessage`, "{sender} reacted {emoji} to:
-  {message}" (the string is applied in `services/notifications`: not in the checkout, UNVERIFIED how
-  `{message}` is truncated).
+  {message}" (applied in `services/notifications.dom.ts` L681-686, CONFIRMED: `{message}` is not
+  truncated, 6.13).
 - **CONFIRMED** (held reactions). Desktop keeps an early reaction (`reactionCache`, its envelope
   stays in the receiver cache, `Reactions.preload.ts` L76-80, L242-262) and replays it when the
   target is stored through the same `handleReaction` (`util/modifyTargetMessage.preload.ts`
@@ -2161,7 +2161,8 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   notifies like a live one. Desktop has no hold for a group's state; such a reaction would have
   been applied, and notified, on arrival. Desktop's backup import is not in the checkout:
   **UNVERIFIED** whether it notifies (signal-web never does, below).
-- **signal-web: as Desktop, content-free** (the owner's "Anonymous only"). The core emits
+- **signal-web: as Desktop, content-free by default** (the owner's "Anonymous only"; with
+  the notification content setting, 6.13, its title and body follow Desktop's rules). The core emits
   `{"type":"reactionNotify","convId"}` (`receive/reaction.rs`) only for an **added** reaction from
   **someone else** (a live envelope, not a sync transcript, and not our own ACI) to **our outgoing**,
   non-deleted message, after its `messageUpdated`, and every caller emits it only after the commit
@@ -2172,7 +2173,7 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   Never: a removal, our own (sync or live), someone else's message, a deleted or failed target (the
   reaction is not applied, 5.3, 5.5), the history import (archive reactions, and held reactions the
   import applies: `settle_imported` keeps only the updates). The worker posts the existing
-  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New message", one
+  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New Message", one
   tag) under the same switch (`settings/notify`), the same tab-hidden or other-chat rule, the same
   5 s window and the same "importing" pause as for messages. None of the 5.12 notification strings
   are used; nothing of the reaction (emoji, name, text, id) reaches the OS.
@@ -2213,9 +2214,9 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Reactions--remove` | 4745-4748 | `Remove reaction` | the picker's title on our current emoji (only if a picker is built) |
 | `icu:Reactions--more` | 4753-4756 | `More` | the picker's "more" button (only if a picker is built) |
 | `icu:Reactions--error` | 4749-4752 | `Failed to send reaction. Please try again.` | a failed reaction send (only if sending is built) |
-| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body (5.11; not used: the notification is content-free) |
-| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group (not used: content-free, 5.11) |
-| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (not used: content-free, 5.11) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | notification body under "Name, content, and actions" (6.13; content-free by default) |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | notification title in a group, under "Name only" and above (6.13) |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | notification title without a sender name (6.13) |
 | `icu:Preferences__reaction-notifications-title` | 8447-8450 | `Reaction notifications` | settings (not used: one switch, 5.11) |
 | `icu:Preferences__reaction-notifications-description` | 8451-8454 | `Notify when someone reacts to your message` | settings (not used: one switch, 5.11) |
 
@@ -2658,11 +2659,17 @@ what Desktop **sends** and when.
   defaults, in order **❤️ (U+2764 U+FE0F), 👍, 👎, 😂, 😮, 😢**, in the default skin tone (L18-26);
   a stored preferred list replaces them slot by slot (L28-44). signal-web stores no preferred
   list: the six defaults always (DIFFERS: no customising). The picker's "More" opens the full emoji
-  picker (`ReactionPicker.dom.tsx` L128-140); signal-web: the six only unless Task 4 builds more.
+  picker (`ReactionPicker.dom.tsx` L128-140). **Startup-speed Task 5 (built, 6.14):** signal-web
+  has it too: "More" (`icu:Reactions--more`) opens the emoji picker (closes on a pick, This
+  Message first); any emoji of the table may be a new reaction, so the six-only rule below is
+  replaced.
   **Task 4 (built):** the list is core `client::DEFAULT_REACTIONS`, mirrored by `ui/src/protocol.ts`
-  `DEFAULT_REACTIONS` (a UI test reads the Rust source); the UI protocol takes a new reaction only
-  from these six and a removal of any emoji (Desktop's picker shows our current non-default
-  emoji in the "More" slot to remove it, L89-90, L118-126); the core checks the table and that a removal is ours.
+  `DEFAULT_REACTIONS` (a UI test reads the Rust source); the UI protocol takes a removal of any
+  emoji (Desktop's picker shows our current non-default emoji in the "More" slot to remove it,
+  L89-90, L118-126); the core checks the table and that a removal is ours. **Startup-speed Task 5:**
+  a new reaction is any emoji of the core's table (`isTableEmoji`, `ui/src/emoji-set.ts`, made
+  from the same pinned datasource; a UI test checks it holds exactly `core/src/emoji.rs`'s parents
+  and variants), at both hops; the core checks `emoji::is_emoji` again.
 - **Toggle and removal, CONFIRMED** `components/conversation/TimelineMessage.dom.tsx` L461-470:
   picking the emoji that is already ours sends `remove: true`; the selected emoji carries the
   title "Remove reaction" (`ReactionPicker.dom.tsx` L116-126). A removal sends the **removed
@@ -2846,6 +2853,51 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
 | `icu:discard` | 1451-1453 | `Discard` | its action (INFERRED: the dialog component is not in the checkout) |
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
+| `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11); Task 7: the shell's dialog while a "save all" fetches its files (6.15) |
+| `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
+| `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12; its use for this state INFERRED) |
+| `icu:Preferences__Notifications__Show__Label` | 8987-8990 | `Show` | startup-speed Task 4: the label of the notification content select (6.13) |
+| `icu:nameAndMessage` | 3084-3087 | `Name, content, and actions` | Task 4: option `message` (6.13; signal-web has no actions, DIFFERS) |
+| `icu:nameOnly` | 3092-3095 | `Name only` | Task 4: option `name` |
+| `icu:noNameOrMessage` | 3088-3091 | `No name or content` | Task 4: option `count`, the default |
+| `icu:notificationSenderInGroup` | 3100-3103 | `{sender} in {group}` | Task 4: a group notification's title (core `notify::sender_in_group`) |
+| `icu:notificationReactionMessage` | 3104-3106 | `{sender} reacted {emoji} to: {message}` | Task 4: a reaction's body under `message` |
+| `icu:unknownContact` | 214-217 | `Unknown contact` | Task 4: a sender without a name |
+| `icu:unknownGroup` | 226-229 | `Unknown group` | Task 4: a group without a title (the existing `names::UNKNOWN_GROUP`) |
+| `icu:message--getNotificationText--messageRequest` | 3661-3664 | `Message Request` | Task 4: the body for a chat that is not accepted |
+| `icu:message--getNotificationText--text-with-emoji` | 3697-3700 | `{emoji} {text}` | Task 4: an attachment's emoji before its label or caption |
+| `icu:message--getNotificationText--photo` | 3669-3672 | `Photo` | Task 4: 📷 |
+| `icu:message--getNotificationText--video` | 3673-3676 | `Video` | Task 4: 🎥 |
+| `icu:message--getNotificationText--gif` | 3665-3668 | `GIF` | Task 4: 🎡 |
+| `icu:message--getNotificationText--voice-message` | 3677-3680 | `Voice Message` | Task 4: 🎤 |
+| `icu:message--getNotificationText--audio-message` | 3681-3684 | `Audio Message` | Task 4: 🔈 |
+| `icu:message--getNotificationText--file` | 3685-3688 | `File` | Task 4: 📎 |
+| `icu:mediaMessage` | 3183-3186 | `Media Message` | Task 4: 📎, a view-once message (no media type known) |
+| (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
+| `icu:newMessage` | 3096-3099 | `New Message` | Task 4: used verbatim (`NOTIFY_BODY` and the core's `NEW_MESSAGE`: the fixed body, and the body under "Name only") |
+| (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
+| `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here; DIFFERS: the picker is a modal overlay, Desktop's an anchored FunPopover) |
+| `icu:Reactions--more` | 4753-4756 | `More` | Task 5: the reaction picker's More button, and the name of the picker it opens |
+| `icu:FunPanelEmojis__SearchLabel` | 4057-4060 | `Search emoji` | Task 5: the search field's label |
+| `icu:FunPanelEmojis__SearchPlaceholder` | 4061-4064 | `Search emoji` | Task 5: its placeholder |
+| `icu:FunPanelEmojis__SubNavLabel` | 4065-4068 | `Emoji Categories` | Task 5: the category bar (a listbox) |
+| `icu:FunPanelEmojis__SubNavCategoryLabel--Recents` ... `--Flags` | 4069-4104 | `Recently Used`, `Smileys & People`, `Animals & Nature`, `Food & Drink`, `Activities`, `Travel & Places`, `Objects`, `Symbols`, `Flags` | Task 5: the bar's entries |
+| `icu:FunPanelEmojis__SectionTitle--SearchResults` / `--ThisMessage` / `--Recents` | 4125-4136 | `Search Results`, `This Message`, `Recently Used` | Task 5: section titles |
+| `icu:FunPanelEmojis__SectionTitle--SmileysAndPeople` ... `--Flags` | 4137-4168 | `Smileys & People`, `Animals & Nature`, `Food & Drink`, `Travel & Places`, `Activities`, `Objects`, `Symbols`, `Flags` | Task 5: section titles (each section's grid is labelled by its title) |
+| `icu:FunPanelEmojis__SearchResults__EmptyHeading` | 4105-4108 | `No emoji found` | Task 5: no search result, followed by 🙁 (presentation) |
+| `icu:FunPanelEmojis__SkinTonePicker__SelectSkinToneForSelectedEmoji` | 4109-4112 | `Select skin tone for {emojiName}` | Task 5: the per-emoji tone list's (hidden) title; `{emojiName}` is the short name, FSI/PDI-isolated as Desktop's i18n |
+| `icu:FunPanelEmojis__ChangeSkinToneButtonLabel` | 4113-4116 | `Change Skin Tone Preference` | Task 5: the Smileys & People header's button |
+| `icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription` | 4117-4120 | `Long press to select skin tone` | Task 5: `aria-description` of a cell (here only of one with skin tones: DIFFERS, Desktop sets it on every cell, where a long press on an emoji without tones does nothing, L635-639; it would tell a screen reader user of an action that is not there) |
+| `icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel` | 4121-4124 | `Choose your default skintone` | Task 5: the default tone list's title |
+| `icu:FunSkinTones__List` | 4301-4304 | `Skin tone` | Task 5: the tone list (a listbox) |
+| `icu:FunSkinTones__ListItem--None` / `--Light` / `--MediumLight` / `--Medium` / `--MediumDark` / `--Dark` | 4305-4328 | `None`, `Light skin tone`, `Medium-light skin tone`, `Medium skin tone`, `Medium-dark skin tone`, `Dark skin tone` | Task 5: its options |
+| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | Task 7: message menu entry, first (`MessageContextMenu.dom.tsx` L77-82): saves every attachment of the message (6.15) |
+| `icu:downloadAttachment` | 1333-1336 | `Download Attachment` | Desktop's hover download button (`TimelineMessage.dom.tsx` L617-627); not used: signal-web has no hover action row, the menu entry and each tile's Save stand in (6.15) |
+| `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
+| `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
+| `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
+| (none) | - | `These attachments are too large to save together ({size}, at most {max}). Save them one at a time.` | signal-web's own: the shell's notice when a "save all" is over `MAX_SAVE_ALL_BYTES` (6.15, DIFFERS) |
+| (none) | - | `Save {n} attachments ({size})?` and `They were sent in a message. Only open files you expect. Your browser may ask whether this site may download several files.` | signal-web's own: the "save all" confirm (6.15, DIFFERS) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -2930,6 +2982,36 @@ UI string.
   (or expired) meanwhile goes with the quote wiped (author and id only), as the send-time check
   does; a text reply to it is still refused (the composer drops its bar first).
 
+**ArrowUp edits the last message** (startup speed, Task 6).
+
+- **CONFIRMED keys:** a window-level `ArrowUp` binding (`CompositionArea.dom.tsx` L1010-1021)
+  runs `onEditLastMessageShortcut` (L976-995): nothing with an overlay open, during an IME
+  composition (`event.isComposing`) or with the composer not focused; only when an edit starts
+  is the default prevented. `maybeEditMessage` (L536-558): nothing without a
+  `lastEditableMessageId` or with a draft (`hasDraft`: text, attachments, quote); no discard
+  dialog.
+- **CONFIRMED which message:** `getLastEditableMessageId`
+  (`state/selectors/conversations.dom.ts` L1603-1617): `findLast` over the conversation's loaded
+  `messageIds` of `isOutgoing && canEditMessage`. It leaves out the edit count (its comment,
+  L1603); `setMessageToEdit` (`state/ducks/conversations.preload.ts`, L2049) then shows
+  `icu:MessageMaxEditsModal__Title` for a message over it.
+- **signal-web:** `main.ts` `editLast`, in the composer's keydown after the emoji and mention
+  lists (they take the arrows while open); no modifiers; only loaded messages, as Desktop. It
+  picks by Desktop's predicate (ours, not deleted, with a body, within 24 h except in Note to
+  Self) and edits that message only if the menu offers Edit for it (`editable`); else nothing
+  happens. Note to Self is read off the view's flags: `editAnyTime`, or a message of the chat
+  with `canReact` and no `canDelete` (the core's `MessageView` has that only there).
+  - **DIFFERS:** where the picked message takes no edit (over 10 edits, Desktop's modal, not
+    built; reached nobody, which Desktop edits; ranges an edit could not keep, 6.4), nothing
+    happens. No older message is edited in its place.
+  - **DIFFERS:** nothing happens while the chat has a pending bubble (also a failed one), an
+    unanswered text, a new file queued, or a running file whose message is not listed yet (the
+    core names it at the start and shows it after the upload): Desktop has stored it by then
+    and would pick it. A retry, waiting or running (also of a message outside the loaded window), does not hold
+    the key: it keeps its message's id and timestamp, so it never becomes the newest.
+  - Nothing happens while an edit is open, so the arrow never replaces what was typed. A
+    composer of blanks only counts as a draft (as the menu's Edit treats it).
+
 ### 6.10 Summary for the implementer
 
 | Rule | Value | Status |
@@ -2965,6 +3047,489 @@ UI string.
 | Edit of a message nobody got | refused | DIFFERS (Desktop allows) |
 | Revision ranges | kept per revision (V8); a superseded queued edit sends its own | CONFIRMED |
 | Group actions | ended, not a member, pending: refused up front; announcement-only: allowed | CONFIRMED (ended, announcement-only) / DIFFERS (not a member, pending: stricter) |
+
+
+### 6.11 Loading indicators (startup speed, Task 2)
+
+Desktop shows `icu:loading` "Loading..." on its loading screen "before we've loaded any
+messages" (the key's description, L442-445) and `icu:connecting` "Connecting..." "when the
+desktop client is currently connecting to the server" (L1130-1133). Desktop has **no string of
+its own for loading a chat's messages** (`_locales/en/messages.json` searched for
+"loading", any case: `icu:loading`, `icu:loadingPreview` "Loading Preview...", the Axo
+components' accessibility labels `icu:AxoLoadingIndicator.Loading` and
+`icu:AxoProgressIndicator.Loading` "Loading", `icu:FunPanelGifs__SearchResults__LoadingLabel`
+"Loading GIFs", and descriptions of other keys; none is about messages), so signal-web uses
+`icu:loading` there too.
+
+signal-web, as built:
+- **First load** (`web/index.html`, `web/bootstrap.js`): while the service worker installs the
+  signed bundle, a native `<progress>` labelled "Loading..." shows the decoded bytes received of
+  the files' announced sizes (Content-Length for a plain body, the relay's `X-Decoded-Length`
+  for an encoded one; the signed manifest has hashes, not sizes). It is indeterminate while a
+  size is unknown, and then not shown under `prefers-reduced-motion` (the label stays). The
+  worker posts numbers only (`install-progress`: `received`, `total`); every file is still
+  hashed in full before it is cached, whatever is reported.
+- **Core load**: the shell shows "Loading..." until the renderer is mounted, the renderer until
+  the shell reports the first screen (the worker compiles and instantiates the wasm first). An
+  indeterminate bar (`role="progressbar"` without `aria-valuenow`, named by the text) in a
+  polite `role="status"`.
+- **Chat list**: "Connecting..." while the connection is `connecting` (the worker loads the
+  stored list after the connect, so a start that never connects keeps saying so), then
+  "Loading..." until the list's `complete` chunk (also after a failed load); "No chats yet."
+  only after it. A reconnect later shows nothing new in the list (the pill says it).
+- **A chat**: "Loading..." in the messages until its first page (marked `first`, posted even
+  when empty or failed); a live message arriving before it does not end it.
+- **A core that cannot load** (wasm `init()` rejects, the worker cannot be created or its
+  script fails, or no state within 60 s): the fixed "could not load the core" replaces the
+  startup "Loading..." (a late state recovers). A worker error after the first screen shows
+  `icu:Toast--error` "An error has occurred" (6.9) on any screen; nothing is locked by it.
+- The bar is named by its text (`aria-labelledby`) and sits in one live region only; while
+  the list loads, the connection pill is silenced so the list line alone announces (a pill
+  change missed meanwhile is said once afterwards).
+- signal-web rule (fix round 3, not Desktop): the locked screen is shown only once the core's
+  lock succeeded; a lock that fails, hangs past 2 s or follows a core failure terminates the
+  worker instead (the vault ends a session on disconnect: vault protocol, state table "Active").
+- A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
+  loading screen is not copied (no spinner art, no "Optimizing application...").
+
+### 6.12 Pending outgoing texts (startup speed, Task 3)
+
+Desktop shows a new outgoing message at once, with status `sending`
+(`MessageMetadata.dom.tsx`: after the timestamp, a bare `<div>` of class
+`module-message__metadata__status-icon--sending` with no label of its own). The string
+`icu:AxoOutgoingStatus.Sending` "Sending" (_locales/en/messages.json L66-69, "Generic
+accessibility label for a message that is still being sent") belongs to the Axo outgoing
+status component, which is not in the checkout: that it is the label shown for this state is
+INFERRED. A failed one shows `icu:sendFailed` "Send failed" in place of the time.
+
+signal-web, as built:
+- On Enter the renderer shows the text at once as a pending bubble, built as the stored message
+  will be (the reply's quote as the reply bar showed it, each mention as "@" + the member's
+  name), with "Sending" after the time where "Sent" goes (DIFFERS: text, not an icon; the
+  messages section is the polite live region that announces it). Pending bubbles come after
+  every stored message, in the order sent.
+- Matching: the renderer sends a `token` with `sendText` (32 lowercase hex, 128 random bits,
+  its own choice; strictly parsed by the shell and the worker, never passed to the core,
+  stored, sent or logged). The worker answers exactly once: `textSendDone` carrying the stored
+  message inside it (`message`, when it is still there to show), or `textSendFailed` (the fixed code and text an `error` where "send"
+  would carry, in its place). The shell forwards only the answer for a token it forwarded, for
+  its chat, once; at most 32 tokens are in flight (renderer and shell); the worker sends texts to
+  the core one at a time per chat, in the order they came (a slow send in one chat never holds up
+  another).
+- Failed: the bubble shows the existing "Not sent" with the fixed reason, Retry (the same
+  text, reply and mentions under a new token) and Remove (drops it; nothing is sent). DIFFERS:
+  Desktop's "Send failed". Refusals the shell makes itself (rate limit, a bad reply or mention,
+  a group that may not send, a chat no longer open) answer the same way.
+- A chat switch, the Lock button, the shell's `wipe` and every screen change drop the pending
+  texts; a failure answered after a switch says "Message not sent: ..." in that chat (no text).
+- One render swaps them: while a text send with a token runs, the worker holds the core's
+  `messageAdded` of what could be its record (ours, live, sent or failed, no attachments, the
+  sent text as body), by id, and every later event of a held id (the newest copy wins), at
+  most 32 (the oldest is passed on to make room). It sends the stored message inside
+  `textSendDone` (`message`, the newest copy), so the bubble and its stored message are never
+  shown together; the other held ones go out just before the answer. Residual delay: a sync
+  transcript from the phone of the same text, in the same chat, waits until the send's
+  answer (seconds, up to the send's network timeout); anything else passes at once.
+- A failure names its record by id; one passed on already (overflow) is answered with
+  `recordShown`, and the bubble just goes (one message).
+- A text that fails after the network attempt (fix round): the core commits its `Failed`
+  record and emits it before the error (as an attachment send does; a failed commit is noted
+  on the error, emits nothing and ends the session uncommitted, N1). Its rejection names the record (`recordId` on the Error,
+  the same opaque id its message view carries; the text stays fixed) and the worker takes
+  exactly that held event, so two identical texts never swap records. The answer
+  `textSendFailed` carries it (`record`) and it
+  replaces the bubble: "Not sent" with Retry (the same message sent again in place,
+  `retryGroupSend` on a direct chat: same id and timestamp) and Remove. One message either way.
+
+### 6.13 Notification content (startup speed, Task 4)
+
+Owner 2026-12-22 13:04: "We should also allow if notification shows content or just new
+message". Desktop (Signal-Desktop checkout; `services/notifications.dom.ts`,
+`messages/maybeNotify.preload.ts`, `util/getNotificationTextForMessage.preload.ts`,
+`util/getNotificationDataForMessage.preload.ts`, `types/BodyRange.std.ts`,
+`components/Preferences.dom.tsx`):
+
+- **Setting, CONFIRMED.** `NotificationSetting` (`notifications.dom.ts` L125-130): `off`,
+  `count` (No name or content), `name` (Name only), `message` (Name, content, and actions);
+  Desktop's default is `message` (L132-135). Preferences > Notifications: the switch
+  "Enable notifications", then the select "Show"
+  (`icu:Preferences__Notifications__Show__Label`), disabled while notifications are off, its
+  options in the order Name, content, and actions / Name only / No name or content
+  (`Preferences.dom.tsx` L1534-1561). Desktop has no warning that the OS keeps notification
+  text.
+- **Title and body, CONFIRMED** (`redactMessageNotificationContent`, L645-713): `count`:
+  "Signal" and `icu:newMessage`; `name`: the sender title and `icu:newMessage`; `message`: the
+  sender title and the message text, or for a reaction `icu:notificationReactionMessage`
+  (`sender` is the sender title, so `{sender} in {group}` in a group; `emoji`; the
+  reacted-to message's text; L681-686). A disappearing message's body is
+  `icu:newMessage` on Windows and macOS before 12 (`shouldHideExpiringMessageBody`,
+  `types/Settings.std.ts` L70-73). Sender title (`maybeNotify.preload.ts` L199-205): the
+  sender's (a reaction: the reactor's) title, `icu:unknownContact` without one; in a group
+  `icu:notificationSenderInGroup` with the group's title. Icon: the avatar (not used here).
+- **Message text, CONFIRMED** (`getNotificationTextForMessage` L16-90 and
+  `getNotificationDataForMessage` L83-587, in that order, for what signal-web stores):
+  a conversation not accepted: `icu:message--getNotificationText--messageRequest`;
+  view-once (tap-to-view, L253-275): the photo / video labels by the media type, with no
+  image or video known `icu:mediaMessage` and 📎; attachments, by the first (L372-429): GIF
+  (`image/gif` or the GIF flag 8 on a playable video) 🎡, a supported image (`GoogleChrome`
+  list, not SVG) 📷 Photo, a playable video (mp4, ogg, webm) 🎥 Video, a voice message (flag 1,
+  or audio without a file name) 🎤 Voice Message, audio (not aiff) 🔈 Audio Message, else 📎
+  File; the trimmed body with its ranges in place of the label when there is one, as
+  `{emoji} {text}`; a sticker: `icu:message--getNotificationText--stickers`; otherwise the
+  trimmed body. Ranges: `applyRangesToText(..., {replaceMentions, replaceSpoilers})`
+  (`BodyRange.std.ts` L662-693): every spoiler becomes `■■■■` (L483), latest first, then every
+  mention `@` + the contact's title; other ranges are moved or dropped
+  (`snapSpanToEdgesOfReplacement`, L511-567). Quotes are not part of the text. No truncation
+  (the OS cuts). Edits never notify (no `maybeNotify` on an edit); a delete for everyone removes
+  the message's notification (`util/deleteForEveryone.preload.ts` L114-115, `removeBy`).
+- **Bidi isolation, CONFIRMED.** Desktop's i18n wraps every string substitution in FSI ...
+  PDI with its direction controls balanced (`util/setupI18nMain.std.ts` L86-92 via
+  `util/setupI18n.dom.tsx` L29-38; `util/unicodeBidi.std.ts` L136-224 `bidiIsolate`: a PDF or
+  PDI without its opener is dropped, every opener left open is closed at the end, PDFs then
+  PDIs). So `{sender}`, `{group}`, `{emoji}`, `{message}` and `{text}` are each isolated; a
+  direct chat's title (the name alone) and a plain text body are not (no i18n). signal-web
+  does the same (`notify::bidi_isolate`): an RLO in a name or group title cannot reorder the
+  rest of the notification. A text cut at the bound is balanced again (and cut shorter if the
+  closers would not fit), so a cut never leaves an isolate open.
+- **"Actions", DIFFERS.** Desktop's notifications carry reply and mark-read actions
+  (Windows toasts); signal-web's carry none (title, body, the one tag). The label is kept.
+
+signal-web, as built:
+- **Stored** in the vault as `settings/notify-content` beside `settings/notify`
+  (`NotifyContentRecord` V1: one byte 0/1/2; missing = `count`; a damaged record is an error,
+  read by the worker as `count`). Default `count`: today's fixed "Signal" / "New Message"
+  (DIFFERS from Desktop's default `message`: the owner's earlier "Anonymous only" and the
+  maximum-security choice). It stays stored across a lock; notifications stop with the session.
+- **Built in the core** (`core/src/notify.rs`, `Client::notification_text`) from the vault
+  only: the stored message (or, for a reaction, our message and the last reaction from
+  someone else to arrive: the list keeps arrival order, a `sent_ts` is the reactor's claim), the contact names (`names::contact_name`, else `Unknown contact`), the
+  group's title (`names::group_name`, else `Unknown group`), the mention names of the views
+  (`with_member_names`; `Unknown member` without one, DIFFERS from Desktop's contact title).
+  Read only (no lock, no write). The renderer never sends text and never receives any.
+- **Path:** the worker asks the core (`notificationText(convId, msgId, reaction)`) only while
+  notifications are on and the setting is not `count`, one at a time in arrival order (a
+  fixed-text notification waits behind one still being built; while one is built only the
+  newest of each chat waits, as Desktop keeps one `notificationData`, so a burst costs a
+  bounded number of builds; a lock drops the queue). The core builds only what is shown
+  (`name` or a disappearing message: no message text), and a chat without a sent flag is
+  listed at most once per session for its acceptance (kept in session memory). It drops an answer that comes after the
+  session ended, and drops the notification when the core answers `false` (nothing to notify
+  for: deleted or gone meanwhile, ours, no reaction left; `null` is the fixed text); it posts `incoming {convId, msgId, title?, body?}` (bounded: title 1024,
+  body 4096 UTF-16 units; the core cuts at a character boundary, DIFFERS: Desktop does not
+  cut). The core's `reactionNotify` now names our message (`messageId`, never the reactor).
+  The shell enforces the setting again on every text (`count`: the fixed text; `name`: the
+  title and "New Message"; `message`: both), so nothing the setting does not allow reaches the
+  OS. The text lives in the shell's notifier memory only until it is shown, replaced, taken
+  back or the session ends (`clear()` on lock drops it).
+- **Never shown:** spoiler text (each spoiler becomes `■■■■`; DIFFERS: the ranges are applied
+  to the stored body before trimming, so a spoiler always covers its own text, where Desktop
+  applies untrimmed offsets to the trimmed body); a view-once message's text (stored as its
+  marker, with or without the real caption: always `📎 Media Message`, DIFFERS: signal-web
+  keeps no media type); a disappearing message's text (always `New Message`, DIFFERS: Desktop
+  only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
+  timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
+  Note to Self, we sent in the chat, or a direct chat with a system contact,
+  `receive::conversation_accepted`); quotes; anything of our own messages.
+- **Acceptance, DIFFERS (stricter).** Desktop's `isConversationAccepted`
+  (`util/isConversationAccepted.dom.ts` L21-121) also accepts a stored message-request
+  "accept", profile sharing, a pending join request, messages from before message requests,
+  an empty direct chat or profile-shared empty group, and a group whose `addedBy` is a trusted
+  contact. signal-web stores none of these (no message-request response, profile-sharing flag
+  or `addedBy`), so it cannot tell such chats from requests; it errs toward not showing text.
+  In particular **a group we never posted in shows `Message Request`** as its body, even when
+  a friend added us. Kept on purpose: showing a stranger's text on the lock screen is the
+  worse error; owner sign-off.
+- **Not applicable:** stickers (signal-web stores no sticker-only message), gift badges,
+  payments, polls, calls, group updates, story replies, end-session and incoming-error
+  messages (none notify here); Desktop's all-attachments-too-big text
+  (`icu:message--attachmentTooBig--one`, L378-386 of `getNotificationDataForMessage`):
+  signal-web stores no too-big attachment.
+- **Emoji, DIFFERS:** always shown (Desktop drops it on Linux, L79-87). Linux markup escaping
+  (`filterNotificationBody`, L621-626) is not applied: the browser passes the body as text
+  (UNVERIFIED for every Linux notification daemon).
+- **Take-back:** a message deleted for everyone (`messages` update with `deleted`) or removed
+  (`messageRemoved`) closes its shown notification or drops it if pending (Desktop's
+  `removeBy`). A reaction removed later is still not taken back (5.11).
+- **Body without content:** Desktop's `icu:newMessage`, `New Message`, verbatim (the shell's
+  `NOTIFY_BODY` and the core's `NEW_MESSAGE`).
+- **UI:** a "Show" select under the notifications switch, Desktop's three labels in Desktop's
+  order, disabled while notifications are off (showing the stored value; DIFFERS: Desktop shows
+  no value then, its placeholder "Name, content, and actions"), not optimistic (it shows the
+  stored value until the shell reports the new one). The renderer sends only the value, parsed strictly at every
+  hop (`count` / `name` / `message`). The first choice of more than the default in a session
+  shows once, as a polite status line: "Your device may keep notification text after you
+  lock." (INFERRED, no Desktop string; owner sign-off); it goes when the default is chosen
+  again and is not shown again that session.
+
+### 6.14 Emoji: the `:shortcode` completion and the emoji picker (startup speed, Task 5)
+
+Owner 2026-12-22 13:57: "I'm missing the signal desktop way of writing emojis with :something
+and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
+`ts/quill/emoji/completion.dom.tsx`, `ts/components/CompositionInput.dom.tsx`,
+`ts/components/CompositionArea.dom.tsx`, `ts/components/fun/*`,
+`ts/components/conversation/ReactionPicker.dom.tsx`, `packages/emoji/src/*`,
+`ts/state/ducks/emojis.dom.ts`, `ts/state/selectors/items.dom.ts`; strings in 6.9).
+
+**Data.**
+- **CONFIRMED** Desktop's names, emoticons, categories and skin tones come from the same file as
+  the table (`packages/emoji/scripts/generateEmojiData.mts` L185-243): `shortName` =
+  `short_name`, `shortNameAlts` = the other `short_names`, `emoticon` = `text`, `emoticonAlts` =
+  the other `texts`, `skinTones` = the five one-tone variants (`skin_variations[t] ??
+  skin_variations[t-t]`), categories in the `categories` object's order (L146-155:
+  Smileys & People (Smileys & Emotion and People & Body merged), Animals & Nature, Food & Drink,
+  Travel & Places, Activities, Objects, Symbols, Flags), each in `sort_order`. A parent's default
+  rank is its position in that order (`_internal/emojiData.std.ts` L37-45).
+- **signal-web:** `core/tools/gen_emoji.py --table` / `--names` write `ui/src/emoji-table.ts`
+  (each parent's code points and its tone templates; the generator asserts that they expand to
+  exactly the core's variants) and `ui/src/renderer/emoji-names.ts` from the pinned datasource
+  (commit `457ad4f7a09699ec940b149c8f4e76382bb0aadf`, SHA-256 `0f4bf05a…747be3`, checked first),
+  ASCII only, deterministic (a UI test runs the generator twice and compares with the checked-in
+  files when `EMOJI_DATASOURCE` points at the file; skipped otherwise, as in CI, which has no
+  Desktop checkout: a release check, `ui/README.md`). Static data in the signed bundle; nothing
+  is fetched. The table module is shared by the shell, the worker and the renderer (protocol
+  checks); the names are inlined in the renderer only. Size added to the shipped UI files
+  (measured on the built `ui/build`, against 17f88ac): +145 KB raw, +40 KB gzip, +31 KB brotli
+  (the renderer bundle +112 KB / +31 KB / +24 KB of that).
+- **DIFFERS, localized names:** Desktop also loads `emoji-index-<locale>.json` (tags and ranks)
+  as an optional downloaded resource (`ts/services/localizedEmojiListLoader.dom.ts` L6-17,
+  `ts/windows/context.sandbox.ts` L81-95, `getOptionalResourceData`); without it Desktop uses
+  the datasource's names (`_internal/emojiLocale.std.ts` L117-127). signal-web fetches nothing:
+  the datasource's English names always.
+- **DIFFERS, rendering:** Desktop draws emoji from its Apple image sprites (`FunStaticEmoji`);
+  signal-web shows them as text in the system's emoji font. No sprite is bundled.
+
+**Search** (`packages/emoji/src/EmojiSearch.std.ts` L84-142, `_internal/completion.std.ts` L5-36).
+- **CONFIRMED** The query is trimmed; empty gives nothing. Names are compared lower-cased, with
+  `/(?<!^)[\s,_-]+/g` as a space, and also without diacritics (NFD, `\p{Diacritic}` removed). The
+  score (lower first, a stable sort): the primary name starts with the query (with diacritics,
+  `1 - q/len`), the same without diacritics (`2 - …`), another name starts with it (`3 - …`,
+  `4 - …`), else Fuse's match of the names and emoticons (`4 + score + rank/size`; threshold 0.2,
+  exact under two characters). The picker shows up to 200 results (L86).
+- **DIFFERS:** no Fuse.js: the last tier is "the query occurs in a name or an emoticon" (at its
+  start for a one-character query), ordered by rank. No typo tolerance.
+
+**`:shortcode` completion** (`quill/emoji/completion.dom.tsx`).
+- **CONFIRMED trigger** (L140-217): the text before the caret matches
+  `(?<=^|\s):([-+0-9\p{Alpha}_]*)(:?)$` (Unicode, case ignored): ":" at the start or after
+  white space. A closing ":" (or ":" typed now: the key bindings L82-96) on a name that is some
+  emoji's **primary** short name (`Emoji.matchShortName`, `Emoji.std.ts` L92-99: the primary
+  name only, so `:thumbsup:` is not 👍) replaces ":name:" (or ":name", the typed ":" not
+  inserted) by the emoji in the default skin tone, no space after it (L165-177, L259-296). The
+  caret inside ":na|me:" with the rest matching `^([-+0-9\p{Alpha}_]*):` does the same for the
+  whole token (L182-196). Otherwise **two or more** name characters (L198-201) show up to **10**
+  results (`EmojiSearch.search(leftTokenText, 10)`, L203), keeping the selected index where it
+  fits (L207).
+- **CONFIRMED keys:** ArrowUp / ArrowDown move the selection, wrapping (L69-80, L117-120);
+  ArrowLeft / ArrowRight close the list (L79-81); Enter (no Shift) and Tab pick
+  (`CompositionInput.dom.tsx` L503-533, L535-559: the emoji list before the mention list);
+  Escape closes it (L561-585); any other caret move closes it (L135-138). A click on a result
+  picks it (L394-397).
+- **CONFIRMED insertion** (`completeEmoji`, L228-257): ":token" before the caret is replaced by
+  the selected result in the default skin tone **and a space**, the caret after the space. Every
+  insertion counts as a use for the recents (`onSelectEmoji`, L291-293).
+- **CONFIRMED list:** a `listbox` of `option` rows (L374-413), each the emoji (presentation) and
+  `:label:` (`Emoji.getCompletionLabel`: the short name lower-cased, separators as `_`); the
+  editor keeps focus and points at the selected option (`setActiveCompletionOption`).
+- **signal-web:** the same rules on the textarea (`renderer/emoji.ts` `emojiAction`,
+  `completionRange`; `main.ts` `emojiKey`); the replacement goes through `Mentions.replace`, so
+  mention ranges after it move by the emoji's UTF-16 length, one it touches becomes plain text,
+  and an edit's kept ranges (`keep: [{start, from}]`) follow. **DIFFERS:** no 100 ms debounce
+  (L98-104): the list follows each `input` event; a caret move closes it when the caret leaves
+  the place the list was made for (`selectionchange`), and on click, Home, End, PageUp, PageDown
+  and blur.
+
+**Picker** (`components/fun/panels/FunPanelEmojis.dom.tsx`; `FunEmojiPicker.dom.tsx`;
+`FunPicker.dom.tsx`; `base/FunPopover.dom.tsx`; `base/FunGrid.dom.tsx`;
+`keyboard/GridKeyboardDelegate.dom.tsx`).
+- **CONFIRMED layout:** a search field (autofocused, `base/FunSearch.dom.tsx` L35-56), the
+  category bar (a single-select listbox, hidden while searching, L357-435), then the sections:
+  This Message (only for a message's reactions), Recently Used (if any), then
+  `FunEmojisSectionOrder` (`constants.dom.tsx` L66-79: Smileys & People, Animals & Nature, Food &
+  Drink, **Activities, Travel & Places**, Objects, Symbols, Flags). A search shows one section,
+  Search Results, or "No emoji found 🙁" (L443-454). The initial bar entry is Recently Used when
+  there are recents, else Smileys & People (L131-143); a bar entry clears the search and scrolls
+  to its section (L276-287); scrolling and keyboard focus move the bar's selection (L289-306).
+  The scroll rule is `FunScroller.dom.tsx` L64-96: an IntersectionObserver on the sections with
+  root margin -20 px (the section gap, L108) top and bottom; the bar shows the section that
+  entered that view last (the first of those entering together), reported only when it changes.
+  signal-web measures the same on each scroll event. The grid is 8 x 40 px in a 352 px panel,
+  with a thin, stable scrollbar gutter (`FunConstants.scss` L10, `FunScroller.scss` L58-59);
+  signal-web's 44 px cells make the picker as wide as 8 x 44 px plus that gutter (nothing
+  overflows or is clipped above ~420 px of window; below that the body scrolls sideways and a key
+  move also brings the focused cell fully into view horizontally, which Desktop's always-fitting
+  panel never needs), and the bar keeps its height (no shrinking). The bar has no scrollbar and the
+  wheel scrolls it sideways by deltaX + deltaY (`FunSubNav.scss` L81, `FunSubNav.dom.tsx` L72-83);
+  the selected entry is scrolled into view inline "nearest" within the 100 px scroll padding
+  (L230-240, `FunSubNav.scss` L82), done on the bar alone (`nav.scrollTo`), behavior `smooth` as
+  Desktop's (`instant` under `prefers-reduced-motion: reduce`), at CSSOM's "nearest" position for
+  the padding-inset region, which matches Chrome's `scrollIntoView` also on a bar narrower than
+  the padding (measured in headless Chrome at 120 to 300 px).
+  Recents and This Message do not change while the picker is open (L182-184). 8 columns
+  (L104). Each section is its own `grid` labelled by its title (`FunGrid.dom.tsx` L197-215),
+  `row`s and `gridcell`s with their indexes; the tab stops are the focused cell, else each
+  section's first cell (L552-555). A cell is a button named by the short name, with a `:label:`
+  tooltip (L673-700). The popover is labelled by the button that opened it (`FunPopover.dom.tsx` L80-84)
+  and Escape closes it without reaching the composer (L66-69).
+- **CONFIRMED keys** (`keyboard/FunKeyboard.dom.tsx` L137-148, `GridKeyboardDelegate.dom.tsx`
+  L76-256): ArrowLeft / ArrowRight the previous / next cell in reading order across rows and
+  sections; ArrowUp / ArrowDown the same column in the previous / next row, else in the
+  previous section's last / next section's first row with that column; Home / End the row's
+  first / last; Ctrl(Cmd)+Home / End the first / last cell; PageUp / PageDown by a viewport.
+- **CONFIRMED pick** (L308-318, L619-633): the picked emoji goes to the caller and counts as a
+  use. The composer's picker stays open after a click (`FunPicker.dom.tsx` L146-151,
+  `closeOnSelect={false}`) and closes after a keyboard pick without Ctrl/Cmd; then the composer
+  is focused (`CompositionArea.dom.tsx` L706-714). It inserts at the selection it had (replacing
+  it), the caret after the emoji, no space (`CompositionInput.dom.tsx` L317-341).
+- **signal-web:** `renderer/picker.ts`, opened by the composer's button (`icu:FunButton__Label--EmojiPicker`)
+  in a modal overlay (the rest inert, Tab kept inside, Escape or a click on the backdrop close
+  it, focus back in the composer; **DIFFERS:** Desktop's FunPopover is a popover anchored at its
+  button (`FunPopover.dom.tsx` L80-101), not a full-window overlay; ours is centred low on the
+  screen like the other renderer dialogs, which are rebuilt with the message list and have no
+  anchor to keep), inserting at the selection the composer had when it opened,
+  then after each inserted emoji, through `Mentions.replace` as above. 44 px targets
+  (Desktop 40 px), the focus ring `--accent`, colours from the measured palette pairs; the only
+  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. PageUp / PageDown follow
+  Desktop's `onPageUp` / `onPageDown` (`GridKeyboardDelegate.dom.tsx` L158-210) on the real layout:
+  from the scroll position, in pixels (section headers count), with its 25% margin (L16) and 20 px
+  scroll paddings (`useFunVirtualGrid.dom.tsx` L455-456). A cell not within 25% of the viewport's
+  bottom (top) first goes to the last (first) cell of its column in the viewport; one already near
+  that edge moves a viewport on (back), in the same column, across sections. Every key move
+  (arrows, Home/End, pages) focuses the cell without the browser's scrolling and then scrolls as
+  Desktop's `scrollToState` (`GridKeyboardDelegate.dom.tsx` L53-58: `scrollToIndex`, align
+  "auto", the 20 px paddings): a row past the bottom edge ends 20 px above it, one past the top
+  starts 20 px below it, a row in view does not scroll; so pages stay whole. **DIFFERS:** no
+  virtualisation (all ~1,900 cells are built; `content-visibility` was tried and removed: a
+  skipped section's placeholder height made PageUp jump categories in Chrome); the bar shows an emoji per entry where Desktop draws icons (hidden from screen
+  readers; the entries are named by Desktop's labels); no sticker or GIF tabs (and so the composer's button is the emoji
+  picker's, not the Fun picker's); no "Customize reactions" button (signal-web stores no
+  preferred reactions, 6.6); the search field takes at most 64 characters.
+
+**Skin tones.**
+- **CONFIRMED default:** `emojiSkinToneDefault` is unset (`null`) until chosen
+  (`state/selectors/items.dom.ts` L118-121); the completion and the picker use it, `None` while
+  unset (completion L266, FunPanelEmojis L199). Choosing a tone stores it
+  (`state/ducks/items.preload.ts` L95-99).
+- **CONFIRMED per emoji:** with no default, a click on an emoji that has skin tones opens its
+  tone list ("Select skin tone for {emojiName}", six options from None to Dark) instead of
+  picking (L619-627); a long press or a right click opens it too (L635-650). Picking a tone there
+  **sets the default** and picks that variant, closing the picker (L652-663). The Smileys &
+  People header's "Change Skin Tone Preference" opens "Choose your default skintone" with ✋ in
+  each tone (L775-810): it sets the default only. There is no separate per-emoji memory.
+- **signal-web:** the same, but the long-press hint (`aria-description`) is set only on cells
+  with skin tones (DIFFERS: Desktop sets it on every cell, where a long press on an emoji without
+  tones does nothing, L635-639, so the hint would announce an action that is not there); a click
+  outside an open tone list or Escape closes it (focus back on
+  what opened it). Long press is the browser's `contextmenu` (touch browsers raise it on a long
+  press; UNVERIFIED on every browser).
+
+**Recents.**
+- **CONFIRMED** (`state/ducks/emojis.dom.ts` L38-85, `services/recentEmojisLoader.dom.ts` L10,
+  `sql/Server.node.ts` L8010-8033): every use stores the emoji's **parent** with the time; the
+  list is the most recent first, each once, **32** at most; the reducer moves a used parent to
+  the front.
+- **signal-web:** the vault record `settings/emoji` (`EmojiRecord::V1`, beside
+  `settings/notify`): `Option<SkinTone>` and at most 32 parents, most recent first, each once.
+  `Client::use_emoji` (any emoji of the table; its parent goes first), `set_emoji_skin_tone`,
+  `get_emoji_prefs`, and `update_emoji` (several uses in order and a tone as one write); wasm
+  `useEmoji` / `setEmojiSkinTone` / `updateEmoji` / `getEmojiPrefs` answer JSON
+  `{skinTone, recents}`. Bounds are strict on read and write; a recent that is no parent of the
+  table is an error on write and left out on read (as reactions, 5.2); a record that does not
+  decode reads as none and the next write replaces it. Protocol: `useEmoji {emoji}` and
+  `setSkinTone {tone: 0..5}` (renderer -> shell -> worker, chats screen only, strictly parsed)
+  and `emojiPrefs {skinTone: null | 0..5, recents}` (worker -> shell -> renderer, recents parents
+  of the table, each once, at most 32). The worker reads the record at unlock, posts it with the
+  other settings and writes at most once per 250 ms (`EMOJI_WRITE_MS`): the uses of a window,
+  in order and each once (at most 32), and its newest tone go as one `updateEmoji`, one at a
+  time; at most 32 writes wait for it (the cap is on writes waiting, not per session); the shell keeps the last report for a remount and
+  forgets it on lock; the renderer holds it in memory only and drops it on lock. **DIFFERS:** no
+  use time is stored (the order is the record).
+
+**Reactions.**
+- **CONFIRMED** (`ReactionPicker.dom.tsx` L79-84, L89-143): after the six, the last slot is
+  either our current reaction when it is not one of them (its title "Remove reaction") or "More"
+  (`icu:Reactions--more`), which opens the emoji picker with `closeOnSelect` and This Message
+  (the message's reactions by variant, `TimelineMessage.dom.tsx` L310-316); a pick reacts with it
+  (picking ours takes it back, 6.6). Escape closes only the emoji picker while it is open
+  (L55-67).
+- **signal-web:** the same; the emoji picker takes the reaction picker's place in its overlay and
+  Escape brings the six back. A pick also counts as a use.
+
+### 6.15 Saving attachments to disk (startup speed, Task 7)
+
+Owner 2026-12-22 17:01: "All media and files send/received should be exportable - download to
+disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings in 6.9.
+
+**Desktop's entry points.**
+- **CONFIRMED** The message menu's `icu:MessageContextMenu__download` "Download" is its first
+  entry (`MessageContextMenu.dom.tsx` L77-82), shown with `shouldShowAdditional` (a narrow
+  window or an overflowing body, `TimelineMessage.dom.tsx` L247-248); otherwise the same action
+  is the hover button named `icu:downloadAttachment` (L617-627). Both call
+  `openGenericAttachment` (L203-241): one attachment goes to `saveAttachment` (a save dialog),
+  several to `saveAttachments` (`state/ducks/conversations.preload.ts` L4189-4268): one folder
+  dialog (`icu:SaveMultiDialog__title`, button `icu:save`, L4168-4180), then each file saved
+  into it in order with a unique name (`util/attachments.preload.ts` L131-185).
+- **CONFIRMED** The lightbox's save button (`Lightbox.dom.tsx` L754-761, `icu:save`) and
+  `$mod+S` (L298-315) save the shown item (`handleSave`, L243-259); neither exists for
+  view-once media.
+- **CONFIRMED** What Desktop never saves: `canDownload` (`state/selectors/message.preload.ts`
+  L2823-2848) is false for an incoming message of an unaccepted message request, a sticker,
+  view-once (`isTapToView`) and a message whose attachments are not all on disk (still
+  downloading, or not downloaded); `saveAttachmentFromMessage` refuses view-once again
+  (`conversations.preload.ts` L4300-4303). A message deleted for everyone has no attachments
+  left and an expired one is gone, so neither offers it. `saveAttachment` and
+  `saveAttachments` refuse any file whose name `isFileDangerous`
+  (`util/isFileDangerous.std.ts`: .exe, .bat, .js, .scr, ... with trailing dots or spaces) with
+  the toast `icu:dangerousFileType` (L4130-4146, L4198-4213), nothing saved.
+
+**signal-web.**
+- Every tile has Save (`saveAttachment`); the menu has Download first, whatever the chat may
+  send (one attachment: `saveAttachment`; several: `saveMessage`); the viewer has Save and
+  Ctrl/Cmd+S. The renderer only asks: the shell checks the message is shown, refuses dangerous
+  names (Desktop's regular expression, on the sender's name and on the sanitized one) with
+  `icu:dangerousFileType`, fetches the bytes from the worker (`openAttachment`, purpose `save`)
+  and asks in its own dialog, outside the renderer's iframe, with Save enabled after
+  `LINK_OPEN_DELAY_MS`. The bytes and blob URLs never reach the renderer; names are sanitized
+  (`saveFileName`).
+- `saveMessage`: at most `MAX_ATTACHMENTS_PER_MESSAGE` (32, the views' limit) and
+  `MAX_SAVE_ALL_BYTES` (256 MiB, the declared sizes; the core checks each size on decrypt). Over
+  it, nothing is fetched and the shell says so. While the files are fetched, one at a time, the
+  shell shows `icu:loading` "Loading..." in a dialog (the renderer is inert, so no click is
+  dropped unseen) whose Cancel stops it; the first failure stops it, wipes what came and shows
+  the error on that tile. Then one dialog, "Save attachments", "Save N attachments (size)?",
+  and its one click saves every file from the shell page. A lock, a failure, Cancel or opening
+  another conversation wipes every buffer (single saves in flight are dropped on a chat switch
+  too; a dropped save keeps its slot of `MAX_ATTACHMENTS_IN_FLIGHT` until the worker answers it,
+  which tags an open's failure with its purpose so a keep's failure frees none, and echoes the
+  shell's request number `seq` in every open's answer, so the answer of a dropped request never
+  counts for a later request of the same key; keeps and unkeeps are counted the same way, at
+  most `MAX_ATTACHMENTS_IN_FLIGHT`, until the worker's `keepDone`). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
+  renderer cannot keep one up.
+- Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
+  downloaded and decrypted (`Client::open_attachment`; core test
+  `sent_attachment_can_be_saved`). A sync transcript from our phone stores the same pointer.
+- **DIFFERS:** no folder choice (a browser saves to its downloads folder, and renames on a
+  clash); "Save N attachments (size)?" and its note, and the too-large notice ("These
+  attachments are too large to save together (size, at most 256 MiB). Save them one at a
+  time."), are signal-web's own text (Desktop's OS dialog has none, and Desktop has no cap). A browser may ask whether the site may download several files, or block
+  the second and later ones (Chrome's automatic-downloads setting; INFERRED, not testable
+  here): the URLs of a "save all" stay valid for `SAVE_ALL_REVOKE_MS` (60 s) so a late "Allow"
+  still works, and a lock revokes them at once.
+- **DIFFERS:** a file still in the send queue or uploading shows as the sending bubble, with
+  no Save; one "Not sent" before its upload finished has no stored file (the core's placeholder
+  has no locator, and the renderer's retry copy never goes to the shell, which saves only what
+  the core decrypted), so its Save says "No longer available" (not the history import's "Not
+  available in transferred history"). Desktop saves both from disk. The user picked that file
+  from their own disk.
+- **DIFFERS:** the view does not say whether a message came from the history import, so our
+  own imported "Not sent" message with an unavailable attachment also reads "No longer
+  available" (true, but not "Not available in transferred history").
+- **DIFFERS:** "No longer available" also for a sent attachment not kept once the CDN no
+  longer holds our upload ("gone"); Desktop keeps its own copy on disk. Keep (or the kept media
+  cap) is the way to hold it.
+- **DIFFERS:** no message-request state is modelled, so incoming messages of an unaccepted
+  request are saveable here.
+- **Same as Desktop:** view-once media (the core stores no pointers), stickers (not stored),
+  quote thumbnails (not stored, section 4), tombstones and expired messages have nothing to save.
 
 ---
 

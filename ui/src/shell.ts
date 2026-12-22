@@ -86,9 +86,14 @@ function mountRenderer(onAction: (data: unknown) => void): RendererPort {
   };
 }
 
-function spawnWorker(onEvent: (data: unknown) => void): WorkerPort {
+function spawnWorker(onEvent: (data: unknown) => void, onFail: () => void): WorkerPort {
   const w = new Worker(workerScriptUrl(), { type: "module", name: "signal-web-core" });
   w.onmessage = (e: MessageEvent) => onEvent(e.data);
+  // The script (or a module it imports) failed to load or run, or a message could not be
+  // read: no state will come, so the renderer would say "Loading..." forever.
+  // The shell decides what it means (before a screen: the core did not load).
+  w.onerror = () => onFail();
+  w.onmessageerror = () => onFail();
   return {
     // `transfer` moves a file to send (no copy stays in the shell).
     post: (cmd: ShellCommand, transfer?: Transferable[]) => w.postMessage(cmd, transfer ?? []),

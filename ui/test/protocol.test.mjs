@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
+  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -206,6 +207,13 @@ test("attachment_actions_and_commands_validate", () => {
       assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
     }
   }
+  // A whole message's attachments (the menu's Download): the id only.
+  assert.deepEqual(parseRendererAction({ t: "saveMessage", msgId: "a.1" }), { t: "saveMessage", msgId: "a.1" });
+  for (const bad of [{ t: "saveMessage" }, { t: "saveMessage", msgId: "" }, { t: "saveMessage", msgId: 1 },
+    { t: "saveMessage", msgId: "x".repeat(LIMITS.id + 1) }, { t: "saveMessage", msgId: "a.1", index: 0 }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseShellCommand({ t: "saveMessage", msgId: "a.1" }), null, "never a worker command");
   assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
   assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: false }), { t: "setAutoKeep", convId: "c", on: false });
   for (const bad of [{ t: "setAutoKeep", convId: "c" }, { t: "setAutoKeep", convId: "c", on: 1 }, { t: "setAutoKeep", on: true },
@@ -215,9 +223,14 @@ test("attachment_actions_and_commands_validate", () => {
 
   // Shell commands: no saveAttachment; a save is an open with purpose "save".
   for (const purpose of ["view", "save"]) {
-    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, x: 1 }),
-      { t: "openAttachment", msgId: "a.1", index: 2, purpose });
+    assert.deepEqual(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose, seq: 3 }),
+      { t: "openAttachment", msgId: "a.1", index: 2, purpose, seq: 3 });
   }
+  // The request number: required, a safe integer >= 0, and nothing else beside it.
+  for (const seq of [undefined, -1, 1.5, "3", null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "view", ...(seq === undefined ? {} : { seq }) }), null, String(seq));
+  }
+  assert.equal(parseShellCommand({ t: "openAttachment", msgId: "a.1", index: 2, purpose: "view", seq: 3, x: 1 }), null);
   for (const t of ["keepAttachment", "unkeepAttachment"]) {
     assert.deepEqual(parseShellCommand({ t, msgId: "a.1", index: 3 }), { t, msgId: "a.1", index: 3 });
     assert.equal(parseShellCommand({ t, msgId: "a.1", index: 32 }), null);
@@ -235,11 +248,14 @@ test("attachment_events_validate", () => {
   const view = { t: "attachment", msgId: "a.1", index: 1, contentType: "image/png", bytes };
   // Worker -> shell carries the purpose; shell -> renderer does not.
   for (const purpose of ["view", "save"]) {
-    const e = parseWorkerEvent({ ...view, purpose, x: 1 });
-    assert.deepEqual(e, { ...view, purpose });
+    const e = parseWorkerEvent({ ...view, purpose, seq: 5 });
+    assert.deepEqual(e, { ...view, purpose, seq: 5 });
     assert.equal(e.bytes, bytes, "the buffer itself, not a copy");
+    assert.equal(parseWorkerEvent({ ...view, purpose, seq: 5, x: 1 }), null, "nothing else");
+    for (const seq of [-1, 1.5, "5", null]) assert.equal(parseWorkerEvent({ ...view, purpose, seq }), null, String(seq));
   }
   assert.equal(parseWorkerEvent(view), null, "the worker names the purpose");
+  assert.equal(parseWorkerEvent({ ...view, purpose: "view" }), null, "and the request");
   const u = parseViewUpdate({ ...view, purpose: "save" });
   assert.deepEqual(u, view);
   assert.equal(u.bytes, bytes);
@@ -258,28 +274,28 @@ test("attachment_events_validate", () => {
     { byteLength: 4 }, Buffer.from("ab"), new SharedArrayBuffer(4), new Blob(["x"])];
   const bad = [
     // bytes not an ArrayBuffer
-    ...notBuffers.map((b) => ({ ...view, purpose: "view", bytes: b })),
+    ...notBuffers.map((b) => ({ ...view, purpose: "view", seq: 1, seq: 1, bytes: b })),
     // oversized
-    { ...view, purpose: "view", bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
-    { ...view, purpose: "view", contentType: "x".repeat(256) },
-    { ...view, purpose: "view", msgId: "x".repeat(LIMITS.id + 1) },
-    { ...view, purpose: "view", index: 32 },
+    { ...view, purpose: "view", seq: 1, bytes: new ArrayBuffer(MAX_ATTACHMENT_BYTES + 1) },
+    { ...view, purpose: "view", seq: 1, contentType: "x".repeat(256) },
+    { ...view, purpose: "view", seq: 1, msgId: "x".repeat(LIMITS.id + 1) },
+    { ...view, purpose: "view", seq: 1, index: 32 },
     // junk
-    { ...view, purpose: "view", msgId: "" }, { ...view, purpose: "view", contentType: 3 },
-    { ...view, purpose: "view", index: -1 }, { ...view, purpose: "view", index: "1" },
+    { ...view, purpose: "view", seq: 1, msgId: "" }, { ...view, purpose: "view", seq: 1, contentType: 3 },
+    { ...view, purpose: "view", seq: 1, index: -1 }, { ...view, purpose: "view", seq: 1, index: "1" },
     // unknown code
     ...["", "failed", "Gone", "gone ", "<b>x</b>", 1, null, ["gone"]].map((code) => ({ t: "attachmentError", msgId: "a.1", index: 0, code })),
     { t: "attachmentError", msgId: "a.1", code: "gone" }, { t: "attachmentError", index: 0, code: "gone" },
   ];
   for (const b of bad) {
     assert.equal(parseWorkerEvent(b), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
-    const { purpose: _p, ...v } = b;
+    const { purpose: _p, seq: _s, ...v } = b;
     assert.equal(parseViewUpdate(v), null, String(b.code ?? b.bytes?.constructor?.name ?? b.bytes));
   }
   const inherited = Object.create({ bytes });
   Object.assign(inherited, { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png" });
   assert.equal(parseViewUpdate(inherited), null, "an inherited buffer is not an own field");
-  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view" };
+  const fields = { t: "attachment", msgId: "a.1", index: 0, contentType: "image/png", purpose: "view", seq: 1 };
   const getter = Object.defineProperty({ ...fields }, "bytes", { get: () => bytes, enumerable: true });
   assert.equal(parseViewUpdate(getter), null, "a buffer behind a getter is not read");
   assert.equal(parseWorkerEvent(getter), null);
@@ -1543,9 +1559,9 @@ test("action_commands_are_strict_on_both_hops", async () => {
   for (const parse of [parseRendererAction, parseShellCommand]) {
     for (const a of ok) assert.deepEqual(parse(a), a, JSON.stringify(a));
     for (const bad of [
-      // A new reaction is one of the six only; "❤" without U+FE0F is not Desktop's heart.
-      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}", remove: false },
+      // A new reaction is an emoji of the table (facts 6.14); "❤" without U+FE0F is not Desktop's heart.
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u2764", remove: false },
+      { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u{1F525}\u{1F525}", remove: false },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "", remove: true },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "a b", remove: true },
       { t: "react", convId: "g:1", msgId: "a.1", emoji: "\u202E", remove: true },
@@ -1740,4 +1756,253 @@ test("protocol_lists_match_the_core", async () => {
   for (const t of W.SEND_FAILURE_TEXTS) assert.ok(made.has(t), `the core refuses with "${t}"`);
   // The attachment list plus the wasm layer's own "bad dimensions" (order free).
   assert.deepEqual([...P.ATTACHMENT_SEND_ERRORS].sort(), [...array("ATTACHMENT_SEND_ERRORS"), "bad dimensions"].sort());
+});
+
+test("loading_marker_parses_strictly_at_both_hops", () => {
+  // `complete: true` closes the stored chat list's load (possibly empty); absent or exactly `true`.
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse({ t: "conversations", items: [], complete: true }), { t: "conversations", items: [], complete: true });
+    assert.deepEqual(parse({ t: "conversations", items: [conv] }), { t: "conversations", items: [conv] });
+    for (const v of [false, 1, "true", null]) assert.equal(parse({ t: "conversations", items: [], complete: v }), null, String(v));
+    // An empty page (the answer to opening an empty chat) is a valid addition.
+    assert.deepEqual(parse(messages([])), messages([]));
+    // `first: true` marks the answer to openConversation: absent or exactly `true`, only on an
+    // addition (never on an update or an older page).
+    assert.deepEqual(parse({ ...messages([]), first: true }), { ...messages([]), first: true });
+    assert.deepEqual(parse({ ...messages([msg]), first: true }), { ...messages([msg]), first: true });
+    for (const v of [false, 1, "true", null]) assert.equal(parse({ ...messages([]), first: v }), null, String(v));
+    assert.equal(parse({ ...messages([msg]), first: true, update: true }), null);
+    assert.equal(parse({ ...messages([msg]), append: false, first: true }), null);
+  }
+});
+
+test("core_failed_comes_from_the_shell_only", () => {
+  assert.deepEqual(parseViewUpdate({ t: "coreFailed" }), { t: "coreFailed" });
+  assert.equal(parseViewUpdate({ t: "coreFailed", message: "x" }), null);
+  assert.equal(parseWorkerEvent({ t: "coreFailed" }), null, "a worker cannot raise it");
+});
+
+test("lock_failed_is_worker_to_shell_only", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "lockFailed" }), { t: "lockFailed" });
+  assert.equal(parseWorkerEvent({ t: "lockFailed", why: "x" }), null);
+  assert.equal(parseViewUpdate({ t: "lockFailed" }), null, "never reaches the renderer");
+});
+
+test("locking_is_worker_to_shell_only", () => {
+  // Task 2 fix round 4 (e): the worker is about to lock its client (any path); the shell
+  // clears the screen and arms its grace.
+  assert.deepEqual(parseWorkerEvent({ t: "locking" }), { t: "locking" });
+  assert.equal(parseWorkerEvent({ t: "locking", why: "x" }), null);
+  assert.equal(parseViewUpdate({ t: "locking" }), null, "never reaches the renderer");
+});
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TOKEN = "0123456789abcdef0123456789abcdef";
+
+test("send_text_token_is_opaque_bounded_and_strict_at_both_hops", () => {
+  const a = { t: "sendText", convId: "c", text: "x", token: TOKEN };
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse(a), a);
+    assert.deepEqual(parse({ ...a, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: TOKEN }], text: "\uFFFC" }),
+      { ...a, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: TOKEN }], text: "\uFFFC" });
+    // Without a token as before.
+    assert.deepEqual(parse({ t: "sendText", convId: "c", text: "x" }), { t: "sendText", convId: "c", text: "x" });
+    for (const bad of ["", TOKEN.toUpperCase(), TOKEN.slice(1), TOKEN + "0", "g".repeat(32), 1, null, true, [TOKEN]]) {
+      assert.equal(parse({ ...a, token: bad }), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("text_send_answers_are_strict_and_reach_the_renderer", () => {
+  const done = { t: "textSendDone", convId: "aci:1", token: TOKEN };
+  const failed = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "send failed" };
+  const refused = { ...failed, code: "not-member", message: "" };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(done), done);
+    assert.deepEqual(parse(failed), failed);
+    assert.deepEqual(parse(refused), refused);
+    for (const bad of [{ ...done, x: 1 }, { ...done, token: "x" }, { ...done, token: TOKEN.toUpperCase() }, { ...done, convId: "" },
+      { t: "textSendDone", convId: "aci:1" }, { ...done, messageId: "a.1" },
+      { ...failed, code: "nope" }, { ...failed, message: 1 }, { ...failed, token: undefined }, { ...refused, message: "x" },
+      { ...failed, message: "x".repeat(LIMITS.message + 1) }, { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed" }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("text_send_answers_carry_only_our_own_stored_message_of_that_chat", () => {
+  const ours = { ...msg, id: "me.1", sender: "me", outgoing: true, status: "sent" };
+  const done = { t: "textSendDone", convId: "aci:1", token: TOKEN, message: ours };
+  const rec = { ...ours, status: "failed" };
+  const failed = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "network error", record: rec };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(done), done);
+    assert.deepEqual(parse(failed), failed);
+    for (const bad of [{ ...done, message: msg }, { ...done, message: { ...ours, convId: "aci:2" } }, { ...done, message: "x" },
+      { ...failed, record: ours }, { ...failed, record: msg }, { ...failed, record: { ...rec, convId: "aci:2" } },
+      { ...failed, code: "not-member", message: "", record: rec }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});
+
+test("a_failed_answer_may_say_its_record_was_shown_already", () => {
+  const f = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "network error", recordShown: true };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(f), f);
+    for (const bad of [{ ...f, recordShown: false }, { ...f, recordShown: 1 }, { ...f, code: "ended", message: "" },
+      { ...f, record: { ...msg, id: "me.1", outgoing: true, status: "failed" } }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});
+
+// ---- Task 4: the notification content setting (facts 6.13) --------------------------------
+
+test("notify_content_messages_are_strict_enums_at_every_hop", () => {
+  assert.deepEqual([...NOTIFY_CONTENTS], ["count", "name", "message"], "Desktop's stored values");
+  for (const content of NOTIFY_CONTENTS) {
+    assert.deepEqual(parseRendererAction({ t: "setNotifyContent", content }), { t: "setNotifyContent", content });
+    assert.deepEqual(parseShellCommand({ t: "setNotifyContent", content }), { t: "setNotifyContent", content });
+    assert.deepEqual(parseWorkerEvent({ t: "notifyContent", content }), { t: "notifyContent", content });
+    assert.deepEqual(parseViewUpdate({ t: "notifyContent", content }), { t: "notifyContent", content });
+  }
+  for (const v of ["", "Count", "off", "nameAndMessage", "message ", 1, null, undefined, ["name"], { toString: () => "name" }]) {
+    assert.equal(parseRendererAction({ t: "setNotifyContent", content: v }), null, String(v));
+    assert.equal(parseShellCommand({ t: "setNotifyContent", content: v }), null, String(v));
+    assert.equal(parseWorkerEvent({ t: "notifyContent", content: v }), null, String(v));
+    assert.equal(parseViewUpdate({ t: "notifyContent", content: v }), null, String(v));
+  }
+  // The renderer sends the value only: no text, no extra key.
+  assert.equal(parseRendererAction({ t: "setNotifyContent", content: "name", title: "x" }), null);
+  assert.equal(parseShellCommand({ t: "setNotifyContent", content: "name", x: 1 }), null);
+  assert.equal(parseWorkerEvent({ t: "notifyContent", content: "name", x: 1 }), null);
+  assert.equal(parseRendererAction(Object.assign(Object.create({ content: "name" }), { t: "setNotifyContent" })), null, "inherited");
+  // Never the other direction.
+  assert.equal(parseRendererAction({ t: "notifyContent", content: "name" }), null);
+  assert.equal(parseViewUpdate({ t: "setNotifyContent", content: "name" }), null);
+});
+
+test("name_and_content_shows_text_per_desktop_rules", () => {
+  // incoming may carry the message id and the core's title and body (worker -> shell only).
+  const full = { t: "incoming", convId: "c", msgId: "a.1", title: "Bob", body: "hi" };
+  assert.deepEqual(parseWorkerEvent(full), full);
+  assert.deepEqual(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1" }), { t: "incoming", convId: "c", msgId: "a.1" });
+  // Title and body together, bounded; an empty body is Desktop's empty text.
+  assert.deepEqual(parseWorkerEvent({ ...full, body: "" }), { ...full, body: "" });
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1", title: "Bob" }), null, "no body");
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", msgId: "a.1", body: "hi" }), null, "no title");
+  assert.equal(parseWorkerEvent({ t: "incoming", convId: "c", title: "Bob", body: "hi" }), null, "text needs the id");
+  assert.equal(parseWorkerEvent({ ...full, title: "" }), null, "empty title");
+  assert.equal(parseWorkerEvent({ ...full, title: "x".repeat(LIMITS.notifyTitle + 1) }), null);
+  assert.equal(parseWorkerEvent({ ...full, body: "x".repeat(LIMITS.notifyBody + 1) }), null);
+  assert.deepEqual(parseWorkerEvent({ ...full, title: "x".repeat(LIMITS.notifyTitle), body: "y".repeat(LIMITS.notifyBody) }).t, "incoming");
+  assert.equal(parseWorkerEvent({ ...full, msgId: "" }), null);
+  assert.equal(parseWorkerEvent({ ...full, icon: "x" }), null, "extra key");
+  assert.equal(parseViewUpdate(full), null, "never to the renderer");
+  // The core's answer: exactly title and body, or null.
+  assert.deepEqual(parseCoreNotificationText(JSON.stringify({ title: "Bob", body: "hi" })), { title: "Bob", body: "hi" });
+  for (const bad of [null, undefined, "", "{}", "[]", "null", JSON.stringify({ title: "Bob" }), JSON.stringify({ title: "Bob", body: "hi", x: 1 }),
+    JSON.stringify({ title: "", body: "hi" }), JSON.stringify({ title: 1, body: "hi" }), JSON.stringify({ title: "x".repeat(LIMITS.notifyTitle + 1), body: "" }), "{bad"]) {
+    assert.equal(parseCoreNotificationText(bad), null, String(bad));
+  }
+});
+
+test("reaction_notifications_follow_the_setting", () => {
+  // reactionNotify names the conversation and our message only.
+  assert.deepEqual(parseCoreReactionNotify({ type: "reactionNotify", convId: "g:1", messageId: "me.5" }), { convId: "g:1", messageId: "me.5" });
+  for (const bad of [
+    { type: "reactionNotify", convId: "g:1" },
+    { type: "reactionNotify", convId: "g:1", messageId: "" },
+    { type: "reactionNotify", convId: "g:1", messageId: 5 },
+    { type: "reactionNotify", convId: "g:1", messageId: "x".repeat(LIMITS.id + 1) },
+    { type: "reactionNotify", convId: "g:1", messageId: "m", reactor: "aci" },
+    { type: "reactionNotify", messageId: "m" },
+  ]) assert.equal(parseCoreReactionNotify(bad), null, JSON.stringify(bad));
+});
+
+test("protocol_rejects_non_table_emoji", async () => {
+  const { allTableEmoji } = await import("../build/emoji-set.js");
+  const all = allTableEmoji();
+  const react = (emoji, remove = false) => ({ t: "react", convId: "g:1", msgId: "a.1", emoji, remove });
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    // Any emoji of the core's table: parents, one-tone and two-tone variants (Desktop's "More").
+    for (const e of ["\u{1F525}", "\u{1F44D}\u{1F3FD}", "\u{1FAF1}\u{1F3FB}\u200D\u{1FAF2}\u{1F3FF}", "\u{1F1E9}\u{1F1EA}", all[0], all[all.length - 1]]) {
+      assert.deepEqual(parse(react(e)), react(e), JSON.stringify(e));
+    }
+    for (const e of all) assert.ok(parse(react(e)), JSON.stringify(e));
+    // Anything else is refused for a new reaction: text, a heart without its selector, two
+    // emoji, a stray tone, an emoji with a space, a bidi control.
+    for (const e of ["\u2764", "lol", "a", "\u{1F44D}\u{1F44D}", "\u{1F3FD}", "\u{1F44D} ", "\u202E", "\u{1F44D}\u200D", "constructor", "__proto__"]) {
+      assert.equal(parse(react(e)), null, JSON.stringify(e));
+    }
+    // A removal still names ours, whatever it is (the core checks it is ours).
+    assert.deepEqual(parse(react("\u2764", true)), react("\u2764", true));
+  }
+});
+
+test("emoji_prefs_messages_are_strict", async () => {
+  const { LIMITS } = await import("../build/protocol.js");
+  assert.equal(LIMITS.emojiRecents, 32);
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    assert.deepEqual(parse({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" }), { t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+    for (const tone of [0, 1, 2, 3, 4, 5]) assert.deepEqual(parse({ t: "setSkinTone", tone }), { t: "setSkinTone", tone });
+    for (const bad of [
+      { t: "useEmoji", emoji: "\u2764" }, { t: "useEmoji", emoji: "lol" }, { t: "useEmoji" }, { t: "useEmoji", emoji: "\u{1F44D}", x: 1 },
+      { t: "useEmoji", emoji: ["\u{1F44D}"] },
+      { t: "setSkinTone", tone: 6 }, { t: "setSkinTone", tone: -1 }, { t: "setSkinTone", tone: 1.5 }, { t: "setSkinTone", tone: "1" },
+      { t: "setSkinTone", tone: null }, { t: "setSkinTone" }, { t: "setSkinTone", tone: 1, x: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+  const many = ["\u{1F600}", "\u{1F603}", "\u{1F604}", "\u{1F601}", "\u{1F606}", "\u{1F605}", "\u{1F923}", "\u{1F602}",
+    "\u{1F642}", "\u{1F643}", "\u{1FAE0}", "\u{1F609}", "\u{1F60A}", "\u{1F607}", "\u{1F970}", "\u{1F60D}", "\u{1F929}",
+    "\u{1F618}", "\u{1F617}", "\u263A\uFE0F", "\u{1F61A}", "\u{1F619}", "\u{1F972}", "\u{1F60B}", "\u{1F61B}", "\u{1F61C}",
+    "\u{1F92A}", "\u{1F61D}", "\u{1F911}", "\u{1F917}", "\u{1F92D}", "\u{1FAE2}", "\u{1FAE3}"];
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const ok = [
+      { t: "emojiPrefs", skinTone: null, recents: [] },
+      { t: "emojiPrefs", skinTone: 0, recents: ["\u{1F44D}", "\u2764\uFE0F"] },
+      { t: "emojiPrefs", skinTone: 5, recents: many.slice(0, 32) },
+    ];
+    for (const e of ok) assert.deepEqual(parse(e), e, JSON.stringify(e));
+    for (const bad of [
+      { t: "emojiPrefs", skinTone: null, recents: many },
+      { t: "emojiPrefs", skinTone: 6, recents: [] },
+      { t: "emojiPrefs", skinTone: "1F3FB", recents: [] },
+      { t: "emojiPrefs", recents: [] },
+      { t: "emojiPrefs", skinTone: null },
+      { t: "emojiPrefs", skinTone: null, recents: "\u{1F44D}" },
+      // Parents of the table only, each once: a variant, text or a repeat is refused.
+      { t: "emojiPrefs", skinTone: null, recents: ["\u{1F44D}\u{1F3FD}"] },
+      { t: "emojiPrefs", skinTone: null, recents: ["\u2764"] },
+      { t: "emojiPrefs", skinTone: null, recents: ["\u{1F44D}", "\u{1F44D}"] },
+      { t: "emojiPrefs", skinTone: null, recents: [5] },
+      { t: "emojiPrefs", skinTone: null, recents: [], x: 1 },
+    ]) assert.equal(parse(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("worker_attachment_errors_carry_an_optional_strict_purpose", () => {
+  const base = { t: "attachmentError", msgId: "a.1", index: 0, code: "gone" };
+  assert.deepEqual(parseWorkerEvent(base), base, "a keep's error: no purpose");
+  for (const purpose of ["view", "save"]) assert.deepEqual(parseWorkerEvent({ ...base, purpose, seq: 2 }), { ...base, purpose, seq: 2 });
+  for (const bad of [{ ...base, purpose: "print", seq: 2 }, { ...base, purpose: null, seq: 2 }, { ...base, purpose: "save", seq: 2, x: 1 },
+    { ...base, purpose: ["save"], seq: 2 }, { ...base, purpose: "save" }, { ...base, purpose: "save", seq: -2 }, { ...base, purpose: "save", seq: "2" }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  // The renderer never sees a purpose.
+  assert.deepEqual(parseViewUpdate({ ...base, purpose: "save" }), base);
+  // keepDone: the shell's only (strict), never the renderer's.
+  assert.deepEqual(parseWorkerEvent({ t: "keepDone", msgId: "a.1", index: 0 }), { t: "keepDone", msgId: "a.1", index: 0 });
+  for (const bad of [{ t: "keepDone", msgId: "a.1" }, { t: "keepDone", msgId: "a.1", index: 0, x: 1 }, { t: "keepDone", msgId: "a.1", index: 99 }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseViewUpdate({ t: "keepDone", msgId: "a.1", index: 0 }), null);
+});
+
+test("a_late_reset_answer_is_strict", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: true }), { t: "reset", ok: true });
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: false, late: true }), { t: "reset", ok: false, late: true });
+  for (const late of [false, 1, "true", null]) assert.equal(parseWorkerEvent({ t: "reset", ok: true, late }), null, String(late));
+  assert.equal(parseWorkerEvent({ t: "reset", ok: true, late: true, x: 1 }), null);
 });

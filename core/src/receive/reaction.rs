@@ -323,6 +323,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 if self.notifies(&m, &h) {
                     events.push(Event::ReactionNotify {
                         conv_id: m.conv_id.clone(),
+                        message_id: m.id.clone(),
                         keys: key,
                     });
                 } else if self.takes_back(&m, &h) {
@@ -736,9 +737,10 @@ impl Replayed {
                 keys: NotifyKeys(self.taken),
             });
         }
-        if !self.pending.is_empty() {
+        if let Some((message_id, _)) = self.pending.last().cloned() {
             events.push(Event::ReactionNotify {
                 conv_id: conv_id.to_owned(),
+                message_id,
                 keys: NotifyKeys(self.pending),
             });
         }
@@ -774,10 +776,16 @@ pub(crate) fn drop_taken_back(events: &mut Vec<Event>) {
                 taken.append(&mut keys.0);
                 keep[i] = false;
             }
-            Event::ReactionNotify { keys, .. } => {
+            Event::ReactionNotify {
+                keys, message_id, ..
+            } => {
                 keys.0
                     .retain(|k| !taken.contains(k) && !deleted.contains(&k.0));
                 keep[i] = !keys.0.is_empty();
+                // The newest reaction still standing names the message.
+                if let Some((id, _)) = keys.0.last() {
+                    message_id.clone_from(id);
+                }
             }
             _ => {}
         }

@@ -36,7 +36,7 @@ class FakeCaches {
   async delete(n) { return this.c.delete(n); }
 }
 
-async function boot(keyB64, meta = memoryMeta()) {
+async function boot(keyB64, meta = memoryMeta(), { clients = [] } = {}) {
   const { priv, pub } = await newKeypair();
   const rel = await makeRelease(priv, CONTENT, 1);
   const handlers = {};
@@ -52,7 +52,7 @@ async function boot(keyB64, meta = memoryMeta()) {
     location: { origin: ORIGIN },
     addEventListener: (t, f) => { handlers[t] = f; },
     skipWaiting: async () => {},
-    clients: { matchAll: async () => [], claim: async () => {} },
+    clients: { matchAll: async () => clients, claim: async () => {} },
   };
   const ctx = vm.createContext({
     self, caches: new FakeCaches(), fetch: fetchFn, crypto: webcrypto, console,
@@ -119,4 +119,20 @@ test("built_sw_reports_the_recorded_refusal_with_the_manifests", async () => {
   const refusal = { channel: "release", signer: "ab".repeat(32) };
   await meta.set({ ...(await meta.get()), refusal });
   assert.deepEqual((await ask()).refusal, refusal);
+});
+
+test("built_sw_posts_install_progress_to_open_pages_numbers_only", async () => {
+  const posted = [];
+  const { run, rel } = await boot(undefined, memoryMeta(), { clients: [{ postMessage: (m) => posted.push(m) }] });
+  await run("install", {});
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(posted.length >= 1, "progress posted");
+  for (const m of posted) {
+    assert.deepEqual(Object.keys(m).sort(), ["received", "total", "type"]);
+    assert.equal(m.type, "install-progress");
+    assert.ok(Number.isSafeInteger(m.received) && m.received >= 0);
+    assert.ok(m.total === null || Number.isSafeInteger(m.total));
+  }
+  const all = Object.values(rel.bodies).reduce((n, b) => n + b.byteLength, 0);
+  assert.equal(posted.at(-1).received, all, "the last report is the whole download");
 });

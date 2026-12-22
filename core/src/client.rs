@@ -226,9 +226,10 @@ use crate::kept::{
 };
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
-    AttachmentRef, BodyRange, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_RANGES, Message, MessageStatus, MessageView, NotKept,
-    NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
+    AttachmentRef, BodyRange, EmojiRecord, Event, HistoryDetail, HistoryPhase, HistoryProgress,
+    HistoryStatus, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_RECENTS, MAX_RANGES, Message,
+    MessageStatus, MessageView, NotKept, NotifyContent, NotifyContentRecord, NotifyRecord, Quote,
+    ReadSyncEntry, ReadSyncQueue, SkinTone, ThemeMode, ThemeRecord,
 };
 use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
@@ -303,6 +304,38 @@ const NS_SETTINGS: &str = "settings";
 const K_THEME: &str = "theme";
 /// [`NotifyRecord`].
 const K_NOTIFY: &str = "notify";
+/// [`NotifyContentRecord`] (beside [`K_NOTIFY`]).
+const K_NOTIFY_CONTENT: &str = "notify-content";
+/// [`EmojiRecord`] (beside [`K_NOTIFY`]).
+const K_EMOJI: &str = "emoji";
+
+/// The emoji settings of the vault session ([`Client::get_emoji_prefs`],
+/// signal-facts 6.14): the default skin tone (`None` until one is chosen)
+/// and the recent emoji, most recent first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmojiPrefs {
+    pub skin_tone: Option<SkinTone>,
+    pub recents: Vec<String>,
+}
+
+impl EmojiPrefs {
+    /// The UI's view (`ui/src/protocol.ts` `EmojiPrefs` without `t`):
+    /// `{"skinTone": null | 0..=5, "recents": [...]}`.
+    pub fn to_json(&self) -> String {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct View<'a> {
+            skin_tone: Option<u8>,
+            recents: &'a [String],
+        }
+        let v = View {
+            skin_tone: self.skin_tone.map(SkinTone::index),
+            recents: &self.recents,
+        };
+        // A struct of an Option<u8> and strings always serialises.
+        serde_json::to_string(&v).unwrap_or_default()
+    }
+}
 
 /// What the user types to confirm [`Client::reset_data`].
 pub const RESET_CONFIRM: &str = "RESET";
@@ -882,6 +915,40 @@ pub fn remove_failed_error_text(e: &CoreError) -> &'static str {
 /// be saved (see [`Client::send_attachment`]).
 const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
 
+/// A text send's error ([`Client::send_text_with_record`]): `error` as
+/// [`Client::send_text`] reports it, and `record_id` the opaque message id
+/// of the `Failed` record the send stored and emitted (the same id its
+/// message view carries), if it did.
+#[derive(Debug)]
+pub struct TextSendError {
+    pub error: CoreError,
+    pub record_id: Option<String>,
+}
+
+impl From<CoreError> for TextSendError {
+    fn from(error: CoreError) -> Self {
+        Self {
+            error,
+            record_id: None,
+        }
+    }
+}
+
+/// The id of the `Failed` message a failed send recorded (its event), if any.
+pub(crate) fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
+    if !f.recorded {
+        return None;
+    }
+    f.events.iter().find_map(|e| match e {
+        Event::MessageAdded { message } | Event::MessageUpdated { message }
+            if message.outgoing && message.status == MessageStatus::Failed =>
+        {
+            Some(message.id.clone())
+        }
+        _ => None,
+    })
+}
+
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
 const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
@@ -1312,6 +1379,10 @@ struct Session<B: KvBackend + Clone> {
     /// (`actions::sweep_quarantine`): `None` not known yet (read the
     /// slots), `Some(None)` no slot is taken. Memory only.
     quarantine_due: Cell<Option<Option<u64>>>,
+    /// Chats without a stored `sentin` flag that a notification's text
+    /// listed once ([`crate::receive::SentListed`]): whether we sent in
+    /// each. Memory only, gone with the session.
+    sent_listed: crate::receive::SentListed,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1387,6 +1458,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             member_handles: RefCell::default(),
             actions_busy: RefCell::default(),
             quarantine_due: Cell::new(None),
+            sent_listed: crate::receive::SentListed::default(),
         })
     }
 }
@@ -3245,6 +3317,248 @@ where
         self.inner.commit_then(&store, || {}).await
     }
 
+    /// What notifications show (`settings/notify-content`,
+    /// [`NotifyContentRecord`]): [`NotifyContent::NoNameOrMessage`] when
+    /// none was set. Fails when locked or when the stored record cannot be
+    /// decoded (it is not read as a choice).
+    pub async fn get_notify_content(&self) -> Result<NotifyContent, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_NOTIFY_CONTENT, NotifyContentRecord::decode)
+            .await?;
+        Ok(rec.map_or(NotifyContent::NoNameOrMessage, NotifyContentRecord::content))
+    }
+
+    /// Store what notifications show as `settings/notify-content`
+    /// ([`NotifyContentRecord::V1`]), beside `settings/notify`, and commit
+    /// it (through the receiver's commit gate when linked). Fails when
+    /// locked.
+    pub async fn set_notify_content(&self, content: NotifyContent) -> Result<(), CoreError> {
+        let store = self.store()?;
+        let bytes = NotifyContentRecord::V1 { content }.encode()?;
+        store
+            .put_encoded(NS_SETTINGS, K_NOTIFY_CONTENT, &bytes)
+            .await?;
+        self.inner.commit_then(&store, || {}).await
+    }
+
+    /// The emoji settings (`settings/emoji`, [`EmojiRecord`]): no tone and
+    /// no recents when none was set. Fails when locked or when the stored
+    /// record cannot be decoded (it is not read as settings).
+    pub async fn get_emoji_prefs(&self) -> Result<EmojiPrefs, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_EMOJI, EmojiRecord::decode)
+            .await?;
+        Ok(rec.map_or_else(EmojiPrefs::default, |r| EmojiPrefs {
+            skin_tone: r.skin_tone(),
+            recents: r.recents().to_vec(),
+        }))
+    }
+
+    /// Desktop's `onUseEmoji` (`state/ducks/emojis.dom.ts` L38-83): the
+    /// parent of `emoji` (an emoji of the table, [`crate::emoji::parent`])
+    /// goes first in the recents, once, the oldest beyond
+    /// [`MAX_EMOJI_RECENTS`] dropped; stored and committed. The new settings.
+    /// Fails for anything else, or when locked.
+    pub async fn use_emoji(&self, emoji: &str) -> Result<EmojiPrefs, CoreError> {
+        let parent = crate::emoji::parent(emoji).ok_or_else(|| perr(ERR_BAD_EMOJI))?;
+        self.update_emoji_prefs(|p| {
+            p.recents.retain(|e| e != parent);
+            p.recents.insert(0, parent.to_owned());
+            p.recents.truncate(MAX_EMOJI_RECENTS);
+        })
+        .await
+    }
+
+    /// Several uses and the newest skin tone at once (review M6: the worker
+    /// coalesces the writes of a short window): each of `uses` as
+    /// [`Self::use_emoji`], in order, then `tone` if any, as one write and
+    /// one commit. Refused, with nothing stored, for no change at all, more
+    /// than [`MAX_EMOJI_RECENTS`] uses (only that many can count) or any use
+    /// that is not an emoji of the table. The new settings.
+    pub async fn update_emoji(
+        &self,
+        uses: &[String],
+        tone: Option<SkinTone>,
+    ) -> Result<EmojiPrefs, CoreError> {
+        if (uses.is_empty() && tone.is_none()) || uses.len() > MAX_EMOJI_RECENTS {
+            return Err(perr(ERR_BAD_EMOJI));
+        }
+        let parents = uses
+            .iter()
+            .map(|e| crate::emoji::parent(e).ok_or_else(|| perr(ERR_BAD_EMOJI)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.update_emoji_prefs(|p| {
+            for parent in parents {
+                p.recents.retain(|e| e != parent);
+                p.recents.insert(0, parent.to_owned());
+            }
+            p.recents.truncate(MAX_EMOJI_RECENTS);
+            if let Some(t) = tone {
+                p.skin_tone = Some(t);
+            }
+        })
+        .await
+    }
+
+    /// Store the default skin tone (Desktop's `setEmojiSkinToneDefault`,
+    /// `state/ducks/items.preload.ts` L95-99) beside the recents and commit
+    /// it. The new settings. Fails when locked.
+    pub async fn set_emoji_skin_tone(&self, tone: SkinTone) -> Result<EmojiPrefs, CoreError> {
+        self.update_emoji_prefs(|p| p.skin_tone = Some(tone)).await
+    }
+
+    /// Read, change and write `settings/emoji`. A record that does not
+    /// decode is never read as settings: the write starts from none (a
+    /// storage failure still fails).
+    async fn update_emoji_prefs(
+        &self,
+        change: impl FnOnce(&mut EmojiPrefs),
+    ) -> Result<EmojiPrefs, CoreError> {
+        let mut p = match self.get_emoji_prefs().await {
+            Ok(p) => p,
+            Err(CoreError::Decode(_)) => EmojiPrefs::default(),
+            Err(e) => return Err(e),
+        };
+        change(&mut p);
+        let store = self.store()?;
+        let bytes = EmojiRecord::V1 {
+            skin_tone: p.skin_tone,
+            recents: p.recents.clone(),
+        }
+        .encode()?;
+        store.put_encoded(NS_SETTINGS, K_EMOJI, &bytes).await?;
+        self.inner.commit_then(&store, || {}).await?;
+        Ok(p)
+    }
+
+    /// The text of the notification for message `msg_id` of `conv_id`
+    /// ([`Self::notification_outcome`]): `Some` only for a text to show.
+    pub async fn notification_text(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        reaction: bool,
+    ) -> Result<Option<crate::notify::NotificationText>, CoreError> {
+        Ok(
+            match self.notification_outcome(conv_id, msg_id, reaction).await? {
+                crate::notify::NotifyOutcome::Text(t) => Some(t),
+                _ => None,
+            },
+        )
+    }
+
+    /// The notification for message `msg_id` of `conv_id`, by the stored
+    /// setting and Desktop's rules ([`crate::notify`], facts 6.13), from
+    /// the vault only. `reaction`: for the newest reaction from someone
+    /// else to that message (ours; the last of them to arrive, as the list
+    /// keeps arrival order: a `sent_ts` is the reactor's own claim); else
+    /// for the incoming message itself. [`NotifyOutcome::Fixed`]: the
+    /// setting is "No name or content" (or unreadable);
+    /// [`NotifyOutcome::Nothing`]: the message is missing, deleted or not
+    /// incoming (for a reaction, not ours, or no reaction from someone else
+    /// is left). Reads only (no lock, no write). Fails when locked.
+    ///
+    /// [`NotifyOutcome::Fixed`]: crate::notify::NotifyOutcome::Fixed
+    /// [`NotifyOutcome::Nothing`]: crate::notify::NotifyOutcome::Nothing
+    pub async fn notification_outcome(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        reaction: bool,
+    ) -> Result<crate::notify::NotifyOutcome, CoreError> {
+        use crate::notify::NotifyOutcome;
+        let store = self.store()?;
+        // Unreadable: the fixed text, never more.
+        let content = self
+            .get_notify_content()
+            .await
+            .unwrap_or(NotifyContent::NoNameOrMessage);
+        if content == NotifyContent::NoNameOrMessage {
+            return Ok(NotifyOutcome::Fixed);
+        }
+        let Some(conv) = crate::receive::get_conversation(&store, conv_id).await? else {
+            return Ok(NotifyOutcome::Nothing);
+        };
+        let Some(m) = crate::receive::get_message(&store, conv_id, msg_id).await? else {
+            return Ok(NotifyOutcome::Nothing);
+        };
+        if m.deleted || m.conv_id != conv.id || m.outgoing != reaction {
+            return Ok(NotifyOutcome::Nothing);
+        }
+        let me = self.inner.own_aci();
+        let react = if reaction {
+            let Some(r) = m
+                .reactions
+                .iter()
+                .rev()
+                .find(|r| me.as_deref() != Some(r.reactor.as_str()))
+            else {
+                return Ok(NotifyOutcome::Nothing);
+            };
+            Some((r.reactor.clone(), r.emoji.clone()))
+        } else {
+            None
+        };
+        let sender_id = react.as_ref().map_or(m.sender.as_str(), |r| r.0.as_str());
+        // A record that cannot be read counts as no name (display only).
+        let contact = crate::receive::get_contact(&store, sender_id)
+            .await
+            .ok()
+            .flatten();
+        let sender = contact.as_ref().and_then(names::contact_name);
+        let is_group = conv.kind == crate::model::ConversationKind::Group;
+        let group = if is_group {
+            let info = crate::receive::get_group(&store, conv_id)
+                .await
+                .ok()
+                .flatten();
+            Some(info.as_ref().and_then(names::group_name))
+        } else {
+            None
+        };
+        let expiring = m.expires_in_ms.is_some_and(|t| t > 0);
+        // Only what is shown is built: under "Name only", or for a
+        // disappearing message, the body is fixed (review I1).
+        let shows_text = content == NotifyContent::NameAndMessage && !expiring;
+        let text = if shows_text {
+            let listed = self.inner.session.borrow().clone();
+            let accepted = crate::receive::conversation_accepted(
+                &store,
+                me.as_deref(),
+                &conv,
+                listed.as_ref().map(|s| &s.sent_listed),
+            )
+            .await?;
+            let view = crate::receive::with_member_names(
+                &store,
+                &m,
+                MessageView::from(&m),
+                &mut crate::receive::MemberNames::for_account(me.as_deref()),
+            )
+            .await;
+            zeroize::Zeroizing::new(crate::notify::message_text(&crate::notify::Source {
+                accepted,
+                body: &view.body,
+                ranges: &view.ranges,
+                attachments: &m.attachments,
+                view_once: crate::receive::is_view_once_body(&m.body),
+            }))
+        } else {
+            zeroize::Zeroizing::new(String::new())
+        };
+        Ok(crate::notify::build(&crate::notify::Notice {
+            content,
+            sender: sender.as_deref(),
+            group: group.as_ref().map(Option::as_deref),
+            text: &text,
+            reaction: react.as_ref().map(|r| r.1.as_str()),
+            expiring,
+        })
+        .map_or(NotifyOutcome::Fixed, NotifyOutcome::Text))
+    }
+
     /// Send a text; emits the resulting events to the `connect` sink and
     /// returns `{"message", "syncOk", "persistError", "notDelivered"}`
     /// (`notDelivered`: for a group, how many members did not get it;
@@ -3256,6 +3570,21 @@ where
         reply_to: Option<&str>,
         mentions: &[MentionIn],
     ) -> Result<String, CoreError> {
+        self.send_text_with_record(conv_id, text, reply_to, mentions)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// [`Self::send_text`] whose error also names the `Failed` record it
+    /// stored and emitted ([`TextSendError::record_id`]); the result's
+    /// `message.id` names the stored message on success.
+    pub async fn send_text_with_record(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<String, TextSendError> {
         let session = self.session()?;
         // The reply's quote and the mentions are resolved in the vault
         // first: a bad target or handle sends and stores nothing.
@@ -3267,12 +3596,23 @@ where
         // not get it are stored, and counted for the UI (no ids).
         // Boxed: the send paths are a large future, kept off the caller's
         // stack.
-        let out = Box::pin(
+        let out = match Box::pin(
             session
                 .sender
-                .send_text_composed(conv_id, text, &compose, now_ms),
+                .send_text_recorded(conv_id, text, &compose, now_ms),
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(f) => {
+                let record_id = failed_record_id(&f);
+                let (error, emitted) = self.failed_send_emitted(&session, f).await;
+                // Named only when its event went out (a failed commit emits none).
+                let record_id = record_id.filter(|_| emitted);
+                self.lock_if_uncommitted(&session).await;
+                return Err(TextSendError { error, record_id });
+            }
+        };
         let not_delivered = conv_id
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
@@ -3384,6 +3724,62 @@ where
         Ok(serde_json::Value::Array(list).to_string())
     }
 
+    /// N2: a public entry point whose call ended session `s` uncommitted
+    /// ([`Inner::end_uncommitted`]) tears it down itself once its guards
+    /// are dropped, so it ends also with no connection loop running (whose
+    /// stop would otherwise do it). Only while `s` is still the session.
+    async fn lock_if_uncommitted(&self, s: &Rc<Session<B>>) {
+        let current = self
+            .inner
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| Rc::ptr_eq(c, s));
+        if current && s.receiver.is_uncommitted() {
+            self.lock().await;
+        }
+    }
+
+    /// A send that failed (`f`): a `Failed` record is durable before the
+    /// error is reported, and the UI gets its events; a failed commit is
+    /// noted on the error (never dropped), emits nothing and ends the
+    /// session uncommitted ([`Inner::end_uncommitted`]). Called with
+    /// no send lock held (as every send's commit).
+    async fn failed_send(&self, session: &Session<B>, f: crate::send::SendFailure) -> CoreError {
+        self.failed_send_emitted(session, f).await.0
+    }
+
+    /// [`Self::failed_send`], and whether its events were emitted.
+    async fn failed_send_emitted(
+        &self,
+        session: &Session<B>,
+        f: crate::send::SendFailure,
+    ) -> (CoreError, bool) {
+        match session.receiver.commit().await {
+            Ok(()) => {
+                let sink = self.inner.sink.borrow().clone();
+                let emitted = sink.is_some();
+                if let Some(sink) = sink {
+                    for e in &f.events {
+                        emit(&sink, e);
+                    }
+                }
+                (f.error, emitted)
+            }
+            Err(_) => {
+                // Written halfway (the record, the send's own state) with no way to take
+                // it back: no later commit may make it durable without its event. The
+                // session ends as after a failed vault commit (N1).
+                self.inner.end_uncommitted(session);
+                if f.recorded {
+                    (crate::send::with_note(f.error, NOTE_NOT_SAVED), false)
+                } else {
+                    (f.error, false)
+                }
+            }
+        }
+    }
+
     /// Resend the outgoing group message `message_id` of group `conv_id`
     /// to the members it did not reach ([`crate::send::Sender::retry_group`]: same
     /// message and timestamp; members who left are dropped). The same
@@ -3393,7 +3789,9 @@ where
     /// reach (every not-delivered member left the group: the list is
     /// cleared). `retry in progress` (before anything is read or sent)
     /// while another retry of the message, or its
-    /// [`Self::remove_failed_message`], runs.
+    /// [`Self::remove_failed_message`], runs. A direct `conv_id`: our
+    /// `Failed` text `message_id` is sent again in place
+    /// ([`crate::send::Sender::retry_direct_text`]; `notDelivered` null).
     pub async fn retry_group_send(
         &self,
         conv_id: &str,
@@ -3407,6 +3805,26 @@ where
             .retry_guard(conv_id, message_id)
             .ok_or_else(|| perr("retry in progress"))?;
         let now_ms = self.inner.clock.now_ms();
+        if !conv_id.starts_with("g:") {
+            // A direct text that failed: the same message again, in place
+            // (committed and emitted as a first send, failed or not).
+            let out = match Box::pin(
+                session
+                    .sender
+                    .retry_direct_text(conv_id, message_id, now_ms),
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(f) => {
+                    let error = self.failed_send(&session, f).await;
+                    drop(_retrying);
+                    self.lock_if_uncommitted(&session).await;
+                    return Err(error);
+                }
+            };
+            return Ok(self.sent_json(&session, out, None).await);
+        }
         let g = session
             .sender
             .retry_group(conv_id, message_id, now_ms)
@@ -3460,19 +3878,24 @@ where
         cancel: impl Fn() -> bool,
         started: &mut dyn FnMut(&str),
     ) -> Result<crate::send::SendOutcome, CoreError> {
-        self.send_attachment_in(
-            conv_id,
-            att,
-            caption,
-            &Default::default(),
-            retry_of,
-            progress,
-            cancel,
-            started,
-            None,
-        )
-        .await
-        .map(|(out, _)| out)
+        let session = self.session()?;
+        let r = self
+            .send_attachment_in(
+                conv_id,
+                att,
+                caption,
+                &Default::default(),
+                retry_of,
+                progress,
+                cancel,
+                started,
+                None,
+            )
+            .await;
+        if r.is_err() {
+            self.lock_if_uncommitted(&session).await;
+        }
+        r.map(|(out, _)| out)
     }
 
     /// [`Self::send_attachment`] holding the conversation's upload `slot`
@@ -3523,26 +3946,7 @@ where
             .await;
         let sent = match sent {
             Ok(s) => s,
-            Err(f) => {
-                // A `Failed` record is durable before the error is
-                // reported, and the UI gets its events; a failed commit
-                // is noted on the error (never dropped).
-                match session.receiver.commit().await {
-                    Ok(()) => {
-                        let sink = self.inner.sink.borrow().clone();
-                        if let Some(sink) = sink {
-                            for e in &f.events {
-                                emit(&sink, e);
-                            }
-                        }
-                        return Err(f.error);
-                    }
-                    Err(_) if f.recorded => {
-                        return Err(crate::send::with_note(f.error, NOTE_NOT_SAVED));
-                    }
-                    Err(_) => return Err(f.error),
-                }
-            }
+            Err(f) => return Err(self.failed_send(&session, f).await),
         };
         let stored = sent.stored;
         Ok((
@@ -3601,6 +4005,7 @@ where
             .map(crate::attachment::encrypted_len)
             .unwrap_or(u64::MAX);
         let cancelled = slot.cancelled.clone();
+        let session = self.session()?;
         // The slot is freed once the send is committed, before the own copy
         // is kept (or with the error).
         let out = self
@@ -3615,7 +4020,15 @@ where
                 started,
                 Some(slot),
             )
-            .await?;
+            .await;
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                // The slot went with the call; no guard is held here.
+                self.lock_if_uncommitted(&session).await;
+                return Err(e);
+            }
+        };
         let (out, stored) = out;
         let not_delivered = conv_id
             .starts_with("g:")

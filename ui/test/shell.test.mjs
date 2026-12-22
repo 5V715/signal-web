@@ -23,8 +23,27 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
     workers: [], renderers: [], opened: [], lostCb: null, alertCb: null,
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
-    spawnWorker(onEvent) {
-      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
+    spawnWorker(onEvent, onFail) {
+      // Opens carry the shell's request number (`seq`): kept apart in `seqs` (per key, in
+      // order) so `sent` reads as before; an answer emitted without one gets the oldest
+      // unanswered request of its key, as the worker answers them in order.
+      const seqKey = (x) => `${x.msgId}/${x.index}`;
+      const withSeq = (e) => {
+        if (!e || typeof e !== "object" || (e.t !== "attachment" && e.t !== "attachmentError") || !("purpose" in e) || "seq" in e) return e;
+        const q = w.seqs.get(seqKey(e));
+        return q && q.length > 0 ? { ...e, seq: q.shift() } : e;
+      };
+      const w = { sent: [], seqs: new Map(), transfers: [], terminated: false, emit: (e) => onEvent(withSeq(e)), fail: () => onFail(),
+        post: (c, transfer) => {
+          if (c && c.t === "openAttachment" && "seq" in c) {
+            const { seq, ...rest } = c;
+            if (!w.seqs.has(seqKey(c))) w.seqs.set(seqKey(c), []);
+            w.seqs.get(seqKey(c)).push(seq);
+            w.sent.push(rest);
+          } else w.sent.push(c);
+          w.transfers.push(transfer);
+        },
+        terminate: () => { w.terminated = true; } };
       env.workers.push(w);
       return w;
     },
@@ -225,6 +244,8 @@ test("invalid_worker_events_are_dropped", async () => {
   for (const bad of [null, { t: "state", state: "integrityAlert" }, { t: "screen", screen: "chats" }, { t: "messages" }]) w.emit(bad);
   assert.equal(r.got.length, before);
   assert.equal(h.screen, null);
+  // A valid one passes once a screen shows (before one, session data never does: round 4).
+  w.emit({ t: "state", state: "chats" });
   w.emit({ t: "conversations", items: [] });
   assert.deepEqual(r.got.at(-1), { t: "conversations", items: [] });
 });
@@ -271,12 +292,12 @@ test("open_link_is_confirmed_with_punycode", async () => {
   assert.equal(open.disabled, false);
   dialog.querySelector("button.open").dispatchEvent(new env.doc.defaultView.Event("click"));
   assert.deepEqual(env.opened, ["https://xn--pple-43d.com/login"]);
-  assert.equal(env.doc.querySelector("[role=dialog]"), null);
+  assert.ok(env.doc.querySelector("[role=dialog]") === null);
 
   r.act({ t: "openLink", url: "https://example.org/" });
   env.doc.querySelector("[role=dialog] button.cancel").dispatchEvent(new env.doc.defaultView.Event("click"));
   assert.equal(env.opened.length, 1);
-  assert.equal(env.doc.querySelector("[role=dialog]"), null);
+  assert.ok(env.doc.querySelector("[role=dialog]") === null);
 });
 
 test("non_http_links_are_refused", async () => {
@@ -285,7 +306,7 @@ test("non_http_links_are_refused", async () => {
   env.workers[0].emit({ t: "state", state: "chats" });
   for (const url of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "blob:https://x/1", "not a url"]) {
     env.renderers[0].act({ t: "openLink", url });
-    assert.equal(env.doc.querySelector("[role=dialog] button.open"), null, url);
+    assert.ok(env.doc.querySelector("[role=dialog] button.open") === null, url);
   }
   assert.deepEqual(env.opened, []);
 });
@@ -607,28 +628,29 @@ test("shell save sanitizes file name and revokes the URL", async () => {
   assert.ok(Array.from(S.saveFileName("a" + "😀".repeat(200))).every((c) => c.length === 2 || c === "a"));
 
   // End to end: the RTL name is sanitized, the bytes are saved by the shell, the URL revoked.
-  const { env, w, r } = await chatWithAttachments("invoice\u202Egpj.exe");
+  // (An .exe is refused outright: renderer_cannot_trigger_save_without_shell_confirm.)
+  const { env, w, r } = await chatWithAttachments("invoice\u202Efdp.txt");
   r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
   assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }]);
   w.emit(bytesEvent("save"));
-  assert.equal(saveDialog(env).querySelector("p.file").textContent, "Save \u201Cinvoicegpj.exe\u201D (3 B)?");
+  assert.equal(saveDialog(env).querySelector("p.file").textContent, "Save \u201Cinvoicefdp.txt\u201D (3 B)?");
   await sleep(S.LINK_OPEN_DELAY_MS + 50);
   click(env, saveDialog(env).querySelector("button.save"));
   assert.equal(env.blobs.length, 1);
   assert.deepEqual([...new Uint8Array(await env.blobs[0].arrayBuffer())], [1, 2, 3]);
-  assert.deepEqual(env.clicks, [{ href: "blob:shell/1", download: "invoicegpj.exe", attached: false, revokedBefore: 0 }],
+  assert.deepEqual(env.clicks, [{ href: "blob:shell/1", download: "invoicefdp.txt", attached: false, revokedBefore: 0 }],
     "a detached anchor, clicked before the URL is revoked");
   assert.equal(S.SAVE_REVOKE_MS, 1000);
   await sleep(S.SAVE_REVOKE_MS / 2);
   assert.deepEqual(env.revoked, [], "the URL lives on briefly for the download");
   await sleep(S.SAVE_REVOKE_MS / 2 + 50);
   assert.deepEqual(env.revoked, ["blob:shell/1"]);
-  assert.equal(env.doc.querySelector("a"), null, "nothing left in the page");
-  assert.equal(saveDialog(env), null);
+  assert.ok(env.doc.querySelector("a") === null, "nothing left in the page");
+  assert.ok(saveDialog(env) === null);
   // An unrequested save (or a repeat) does nothing.
   w.emit(bytesEvent("save"));
   w.emit(bytesEvent("save", { index: 1 }));
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
   assert.equal(env.clicks.length, 1);
 });
 
@@ -670,7 +692,7 @@ test("save requires a shell confirmation click", async () => {
   click(env, save);
   assert.equal(env.clicks.length, 1);
   assert.equal(env.clicks[0].download, "photo.png");
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
   click(env, save); // a second click on the closed dialog
   assert.equal(env.clicks.length, 1);
 });
@@ -689,7 +711,7 @@ test("cancel discards the bytes", async () => {
       env.doc.querySelector(".overlay").dispatchEvent(ev);
     }
     if (how === "lock") w.emit({ t: "state", state: "pair" });
-    assert.equal(saveDialog(env), null, how);
+    assert.ok(saveDialog(env) === null, how);
     await sleep(S.LINK_OPEN_DELAY_MS + 50);
     click(env, save); // a stale button from the closed dialog
     assert.equal(env.blobs.length, 0, how);
@@ -721,7 +743,7 @@ test("second save request while a dialog is open is dropped", async () => {
   r.act({ t: "openLink", url: "https://example.org/" });
   r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
   w.emit(bytesEvent("save", { index: 1 }));
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
   assert.equal(env.clicks.length, 0);
 });
 
@@ -762,7 +784,7 @@ test("save bytes are wiped once saved, cancelled or dropped", async () => {
     r.act({ t: "openLink", url: "https://example.org/" });
     const e = bytesEvent("save", { index: 1 });
     w.emit(e);
-    assert.equal(saveDialog(env), null);
+    assert.ok(saveDialog(env) === null);
     assert.ok(zeroed(e.bytes), "dropped under another dialog");
     const u = bytesEvent("save", { index: 2 });
     w.emit(u);
@@ -787,10 +809,10 @@ test("attachment for a save never reaches the renderer", async () => {
   assert.equal(r.got.length, n);
   // Errors carry no bytes and reach the renderer.
   r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
-  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "gone", purpose: "save" });
   assert.deepEqual(r.got.at(-1), { t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
   w.emit(bytesEvent("save"));
-  assert.equal(saveDialog(env), null, "the failed save is no longer pending");
+  assert.ok(saveDialog(env) === null, "the failed save is no longer pending");
 });
 
 test("late_save_after_lock_is_dropped", async () => {
@@ -799,10 +821,10 @@ test("late_save_after_lock_is_dropped", async () => {
   r.act({ t: "lock" });
   w.emit({ t: "state", state: "pair" });
   w.emit(bytesEvent("save"));
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
   w.emit({ t: "state", state: "chats" });
   w.emit(bytesEvent("save"));
-  assert.equal(saveDialog(env), null, "a save asked for before the lock never completes");
+  assert.ok(saveDialog(env) === null, "a save asked for before the lock never completes");
   assert.equal(env.blobs.length, 0);
 });
 
@@ -818,7 +840,7 @@ test("attachment_bytes_for_display_reach_only_the_open_conversation", async () =
   assert.equal(u.bytes, buf, "the same buffer, moved on");
   assert.deepEqual(r.transfers.at(-1), [buf], "transferred to the renderer");
   assert.equal(env.blobs.length, 0, "nothing saved");
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
   // Bytes nobody asked for (or a repeat) are dropped.
   const n0 = r.got.length;
   w.emit(bytesEvent("view"));
@@ -830,7 +852,7 @@ test("attachment_bytes_for_display_reach_only_the_open_conversation", async () =
   r.act({ t: "openConversation", id: "d" });
   const n = r.got.length;
   w.emit(bytesEvent("view", { index: 1 }));
-  w.emit({ t: "attachmentError", msgId: "m1", index: 2, code: "network" });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 2, code: "network", purpose: "view" });
   w.emit(bytesEvent("view", { msgId: "zz" }));
   assert.equal(r.got.length, n);
   // A message announced for a conversation that is not open is not addressable.
@@ -862,7 +884,7 @@ test("duplicate and excess openAttachment requests are not forwarded", async () 
   w.emit(bytesEvent("view"));
   r.act({ t: "openAttachment", msgId: "m1", index: 4 });
   assert.deepEqual(w.sent.at(-1), { t: "openAttachment", msgId: "m1", index: 4, purpose: "view" });
-  w.emit({ t: "attachmentError", msgId: "m1", index: 1, code: "gone" });
+  w.emit({ t: "attachmentError", msgId: "m1", index: 1, code: "gone", purpose: "view" });
   r.act({ t: "openAttachment", msgId: "m1", index: 0 });
   assert.equal(w.sent.length, 6);
   r.act({ t: "openAttachment", msgId: "m1", index: 5 });
@@ -946,7 +968,7 @@ test("the renderer is inert while a shell dialog is open", async () => {
       click(env, saveDialog(env).querySelector("button." + close));
     }
     assert.equal(r.inert, false, close);
-    assert.equal(saveDialog(env), null);
+    assert.ok(saveDialog(env) === null);
   }
   // A lock closes the dialog with the renderer that showed it; the fresh one is not inert.
   r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
@@ -958,7 +980,7 @@ test("the renderer is inert while a shell dialog is open", async () => {
   const fresh = env.renderers.at(-1);
   assert.notEqual(fresh, r);
   assert.equal(fresh.inert, false);
-  assert.equal(saveDialog(env), null);
+  assert.ok(saveDialog(env) === null);
 });
 
 const themeOf = (env) => env.doc.documentElement.getAttribute("data-theme");
@@ -1906,8 +1928,8 @@ function fakeNotify(perm = "default", answers = []) {
       if (a === "granted" || a === "denied") n.perm = a;
       return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
     },
-    show(onClick) {
-      const x = { onClick, closed: false, close() { x.closed = true; } };
+    show(text, onClick) {
+      const x = { text: { ...text }, onClick, closed: false, close() { x.closed = true; } };
       n.shown.push(x);
       return x;
     },
@@ -2588,7 +2610,7 @@ test("message_actions_are_forwarded_only_for_shown_messages_of_the_open_chat", a
     assert.deepEqual(r.got.slice(n), [failedAnswer(a, "bad target")], JSON.stringify(a));
   }
   // Malformed: dropped by the parser.
-  r.act({ ...acts[0], emoji: "\u{1F525}" });
+  r.act({ ...acts[0], emoji: "\u2764" }); // not in the table (no U+FE0F)
   r.act({ ...acts[2], extra: 1 });
   assert.deepEqual(w.sent, []);
   // A removed message is no target any more: answered "bad target".
@@ -2817,17 +2839,17 @@ test("the_lock_button_forgets_reply_targets_and_handles_at_once", async () => {
   w.emit({ t: "members", convId: "g:abc", items: [{ handle: HA, name: "Ana" }] });
   r.act({ t: "lock" });
   assert.deepEqual(w.sent.at(-1), { t: "lock" });
-  // Before the worker reports the lock, nothing of the old targets is usable.
+  // Before the worker reports the lock, nothing of the old targets is usable: the renderer
+  // that held them is retired at once (fix round 3 ruling), so it is not even heard, and a
+  // file it sends is zero-filled.
   w.sent.length = 0;
-  let n = r.got.length;
+  const n = r.got.length;
   r.act({ t: "sendText", convId: "g:abc", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] });
-  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad mention" }]);
-  n = r.got.length;
   r.act({ t: "sendText", convId: "g:abc", text: "yes", replyTo: "a.1" });
-  assert.deepEqual(r.got.slice(n), [{ t: "error", where: "send", code: "failed", message: "bad reply target" }]);
-  n = r.got.length;
-  r.act(sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" }));
-  assert.deepEqual(r.got.slice(n), [{ t: "attachmentSendFailed", convId: "g:abc", error: "bad reply target", notSaved: false }]);
+  const a = sendAct({ convId: "g:abc", caption: "re", replyTo: "a.1" });
+  r.act(a);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "wiped");
+  assert.deepEqual(r.got.slice(n), []);
   assert.deepEqual(w.sent, []);
 });
 
@@ -2856,4 +2878,1223 @@ test("lock_forgets_targets_and_handles", async () => {
   r2.act({ t: "sendText", convId: "g:abc", text: `hi ${OBJ}`, mentions: [{ start: 3, length: 1, member: HA }] });
   r2.act({ t: "delete", convId: "g:abc", msgId: "me.1" });
   assert.deepEqual(w.sent, []);
+});
+
+test("shell_shows_loading_until_the_renderer_takes_over", async () => {
+  // Before the renderer is mounted (lock, integrity check), the shell's own page says
+  // "Loading..."; the renderer then shows it until the core is ready.
+  let release;
+  const env = fakeEnv({ integrity: () => new Promise((r) => { release = () => r({ version: 7, channel: "release", signer: SIG }); }) });
+  const started = S.startShell(env);
+  await sleep(0);
+  const card = env.doc.body.querySelector(".shell-card.loading");
+  assert.ok(card, "loading card");
+  assert.equal(card.getAttribute("role"), "status");
+  assert.equal(card.textContent, "Loading...");
+  const bar = card.querySelector("[role=progressbar]");
+  assert.ok(bar && !bar.hasAttribute("aria-valuenow"), "indeterminate");
+  assert.equal(env.doc.getElementById(bar.getAttribute("aria-labelledby")).textContent, "Loading...");
+  release();
+  await started;
+  assert.equal(env.doc.body.querySelector(".shell-card.loading"), null, "gone once the renderer is mounted");
+  // A second tab or a refused integrity check replaces it with its own card.
+  const other = fakeEnv({ lock: false });
+  await S.startShell(other);
+  assert.equal(other.doc.body.querySelector(".loading"), null);
+});
+
+test("worker_script_failure_reaches_the_renderer_as_a_core_error", async () => {
+  // shell.ts calls the second spawnWorker callback on the worker's error and messageerror
+  // events. Before a screen it is the fixed core-load error (shown in place of "Loading...");
+  // after one, a fixed "coreFailed" for the renderer. On chats nothing is locked or wiped (on
+  // the pair screen the worker is replaced: a_core_failure_on_the_pair_screen_...), and no
+  // browser detail (file name, line, message) is passed on.
+  assert.deepEqual(S.WORKER_LOAD_FAILED, { t: "error", where: "core", code: "failed", message: "could not load the core" });
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.fail();
+  assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
+  w.emit({ t: "state", state: "chats" });
+  w.fail();
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  assert.ok(!w.sent.some((c) => c.t === "lock"), "nothing locked");
+  assert.ok(!r.got.some((u) => u.t === "wipe") && !r.destroyed, "nothing wiped");
+  assert.equal(w.terminated, false);
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/shell.ts", import.meta.url), "utf8");
+  assert.match(src, /w\.onerror = \(\) => onFail\(\);/);
+  assert.match(src, /w\.onmessageerror = \(\) => onFail\(\);/);
+  // The worker posts the fixed text only, never the exception's message.
+  const wsrc = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
+  assert.match(wsrc, /message: CORE_LOAD_FAILED_TEXT/);
+  assert.doesNotMatch(wsrc, /e\.message|String\(e\)/);
+});
+
+test("a_worker_that_cannot_be_created_shows_the_core_load_error", async () => {
+  const env = fakeEnv();
+  env.spawnWorker = () => { throw new Error("SecurityError: blocked by policy at /worker.js"); };
+  const h = await S.startShell(env);
+  const [r] = env.renderers;
+  assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
+  assert.equal(h.screen, null);
+  // Renderer actions without a worker go nowhere (no throw).
+  r.act({ t: "retryPair" });
+});
+
+test("a_core_that_never_starts_times_out_and_recovers_if_it_comes", async () => {
+  const env = fakeEnv();
+  env.coreStartTimeoutMs = 5;
+  assert.equal(S.CORE_START_TIMEOUT_MS, 60_000);
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  await sleep(20);
+  assert.deepEqual(r.got.filter((u) => u.t === "error"), [S.WORKER_LOAD_FAILED], "once");
+  // The core arrives after all: the screen comes as usual.
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(screens(r), ["pair"]);
+  // A core that starts in time gets no error.
+  const ok = fakeEnv();
+  ok.coreStartTimeoutMs = 20;
+  await S.startShell(ok);
+  ok.workers[0].emit({ t: "state", state: "pair" });
+  await sleep(40);
+  assert.equal(ok.renderers[0].got.filter((u) => u.t === "error").length, 0);
+});
+
+
+// ---- a lock that the worker cannot complete (Task 2 fix round 3) ----------------------
+const lockedShown = (r) => r && screens(r).at(-1) === "pair" &&
+  r.got.some((u) => u.t === "pairState" && u.state === "closed" && u.reason === "locked");
+
+async function unlocked(env) {
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  return { h, w, r: env.renderers.at(-1) };
+}
+
+test("a_lock_the_worker_never_answers_terminates_it_and_shows_locked", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  assert.equal(w.terminated, false, "the worker gets its grace");
+  await sleep(20);
+  assert.equal(w.terminated, true, "silent: terminated (its vault session ends with it)");
+  assert.equal(h.screen, "pair");
+  assert.ok(r.got.some((u) => u.t === "wipe"), "the renderer that showed the chats is wiped");
+  await sleep(0);
+  assert.ok(r.destroyed);
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  assert.ok(lockedShown(fresh), "the locked pair view");
+  // A late event of the terminated worker is never heard.
+  w.emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "pair");
+  // The next unlock starts a fresh worker (it pairs by itself).
+  fresh.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 2);
+  assert.ok(!w.sent.some((c) => c.t === "pair"), "nothing goes to the old worker");
+  env.workers[1].emit({ t: "state", state: "pair" });
+  env.workers[1].emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "chats");
+});
+
+test("a_lock_that_is_answered_in_time_keeps_the_worker", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 20;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "locked" });
+  await sleep(40);
+  assert.equal(w.terminated, false);
+  assert.equal(env.workers.length, 1);
+  assert.equal(h.screen, "pair");
+});
+
+test("a_lock_the_core_could_not_complete_terminates_the_worker", async () => {
+  // The worker reports lockFailed (core lock() threw: the keys may still be in its memory):
+  // terminated at once, the locked view shown, never forwarded to the renderer.
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "lockFailed" });
+  assert.equal(w.terminated, true);
+  assert.equal(h.screen, "pair");
+  assert.ok(!r.got.some((u) => u.t === "lockFailed"));
+  assert.ok(lockedShown(env.renderers.at(-1)));
+});
+
+test("lock_after_core_failure_terminates_at_once", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  w.fail();
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  r.act({ t: "lock" });
+  assert.equal(w.terminated, true, "no grace for a core that failed");
+  assert.equal(h.screen, "pair");
+  assert.ok(lockedShown(env.renderers.at(-1)));
+  // The fresh worker starts with a clean record: its lock gets the grace again.
+  env.renderers.at(-1).act({ t: "retryPair" });
+  const w2 = env.workers[1];
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  env.renderers.at(-1).act({ t: "lock" });
+  assert.equal(w2.terminated, false);
+});
+
+test("an_unlink_whose_lock_hangs_is_terminated_after_the_grace", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w } = await unlocked(env);
+  w.emit({ t: "unlinked" });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.equal(h.screen, "pair");
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "unlinked"), "the unlink is still explained");
+});
+
+// ---- the screen clears at once; "locked" only once the keys are gone (round 3 ruling) ----
+/** The renderer that showed the session is wiped and hidden now; a fresh one shows nothing yet. */
+function clearedNow(env, r) {
+  assert.ok(r.got.some((u) => u.t === "wipe"), "wiped at once");
+  assert.equal(r.hidden, true, "hidden at once");
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r, "a fresh renderer");
+  assert.equal(screens(fresh).length, 0, "no screen yet: it shows its neutral Loading...");
+  assert.ok(!fresh.got.some((u) => u.t === "pairState" || u.t === "conversations" || u.t === "messages"));
+  assert.deepEqual(fresh.got.filter((u) => u.t === "theme"), [{ t: "theme", mode: "dark" }], "no account setting");
+  return fresh;
+}
+
+function confirmLocked(env, w, fresh) {
+  const n = env.renderers.length;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "locked" });
+  assert.equal(env.renderers.length, n, "no second remount");
+  assert.deepEqual(screens(fresh), ["pair"]);
+  assert.ok(lockedShown(fresh), "the locked view only after the core confirmed");
+}
+
+test("lock_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  const fresh = clearedNow(env, r);
+  assert.notEqual(h.screen, "chats");
+  // Nothing the cleared renderer or the fresh one asks reaches the worker as the session's.
+  const sent = w.sent.length;
+  fresh.act({ t: "openConversation", id: "c" });
+  assert.equal(w.sent.length, sent);
+  confirmLocked(env, w, fresh);
+  assert.equal(w.terminated, false);
+});
+
+test("unlinked_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "unlinked" });
+  const fresh = clearedNow(env, r);
+  confirmLocked(env, w, fresh);
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "unlinked"));
+});
+
+test("reset_clears_screen_before_lock_completes", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "reset", ok: true });
+  const fresh = clearedNow(env, r);
+  confirmLocked(env, w, fresh);
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "reset"));
+});
+
+// ---- Task 2 fix round 4 ------------------------------------------------------------------
+/** Everything a renderer got beyond the shell's own mount posts (release, theme, refusal). */
+const beyondMount = (r) => r.got.filter((u) => u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
+
+test("no_session_data_reaches_a_renderer_before_a_screen", async () => {
+  // (a) A lock is pending (no screen): the worker's late session events (sent before it
+  // handled the lock) never reach the fresh renderer, not even into its memory.
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { w, r } = await unlocked(env);
+  w.emit({ t: "conversations", items: [{ id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false }] });
+  r.act({ t: "lock" });
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  const late = [
+    { t: "conversations", items: [{ id: "aci:2", kind: "direct", title: "Secret", lastTs: 5, unread: 0, autoKeep: false }], complete: true },
+    { t: "messages", convId: "aci:1", items: [], append: true, first: true },
+    { t: "historyProgress", phase: "waiting", done: 0, total: 3600000, detail: null },
+    { t: "historyAction", action: "skip", ok: true },
+    { t: "historyHalted" },
+    { t: "connection", state: "online" },
+    { t: "error", where: "send", code: "failed", message: "the title of a chat" },
+    { t: "error", where: "core", code: "failed", message: "x" },
+    { t: "identityChanged", convId: "aci:1" },
+    { t: "messageRemoved", convId: "aci:1", messageId: "m" },
+    { t: "keepCapReached" },
+    { t: "mediaBacklog", status: "ready", days: [{ daysBack: 1, count: 2, bytes: 300 }], remainingCapBytes: 1000, maxDays: 1 },
+    { t: "mediaBackfill", done: 1, total: 2 },
+    { t: "mediaLoadDone", kept: 1, failed: 0 },
+    { t: "linkStatus", status: "waiting" },
+    { t: "retryDone", convId: "aci:1", messageId: "m" },
+    { t: "incoming", convId: "aci:1" },
+    { t: "themeSetting", setting: "light" },
+    { t: "notifySetting", on: true },
+  ];
+  for (const e of late) w.emit(e);
+  const bytes = new Uint8Array([7, 7, 7]).buffer;
+  w.emit({ t: "attachment", msgId: "m", index: 0, contentType: "image/png", bytes, purpose: "view" });
+  assert.deepEqual(beyondMount(fresh), [], "nothing of the account");
+  assert.deepEqual([...new Uint8Array(bytes)], [0, 0, 0], "dropped bytes are zero-filled");
+  assert.equal(themeOf(env), "dark");
+  // The worker's confirmation still shows the locked view.
+  confirmLocked(env, w, fresh);
+});
+
+test("before_the_first_screen_only_a_core_load_error_passes", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "conversations", items: [], complete: true });
+  w.emit({ t: "connection", state: "connecting" });
+  w.emit({ t: "error", where: "send", code: "failed", message: "x" });
+  assert.deepEqual(beyondMount(r), []);
+  w.emit({ t: "error", where: "core", code: "failed", message: "could not load the core" });
+  assert.deepEqual(beyondMount(r), [{ t: "error", where: "core", code: "failed", message: "could not load the core" }]);
+});
+
+const closedFailed = (r) => r.got.some((u) => u.t === "pairState" && u.state === "closed" && u.reason === "failed");
+
+test("a_core_failure_on_the_pair_screen_replaces_the_worker_on_retry", async () => {
+  // (b) A trapped core (its error event) on the pair screen: terminated, the closed view offers
+  // "Connect again", and that starts a fresh worker instead of retrying the poisoned one.
+  const env = fakeEnv();
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "failed" });
+  w.fail();
+  assert.equal(w.terminated, true);
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  r.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 2, "a fresh worker");
+  assert.ok(!w.sent.some((c) => c.t === "pair"), "nothing to the poisoned one");
+  // Also while pairing was still running (no closed view yet): a retry is possible.
+  const w2 = env.workers[1];
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "pairState", state: "pairing" });
+  w2.fail();
+  assert.equal(w2.terminated, true);
+  assert.ok(closedFailed(r));
+  r.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 3);
+  assert.equal(h.screen, "pair");
+});
+
+test("a_retry_whose_worker_cannot_start_can_be_retried", async () => {
+  // (c) After a terminated worker, a retry whose spawn throws shows the core error and the
+  // closed view again; the next retry tries once more.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  await sleep(20);
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  const spawn = env.spawnWorker;
+  let tries = 0;
+  env.spawnWorker = () => { tries++; throw new Error("blocked"); };
+  fresh.got.length = 0;
+  fresh.act({ t: "retryPair" });
+  assert.equal(tries, 1);
+  assert.ok(fresh.got.some((u) => u.t === "coreFailed"), "the core error");
+  assert.ok(closedFailed(fresh), "Connect again is offered");
+  fresh.act({ t: "retryPair" });
+  assert.equal(tries, 2, "retried");
+  env.spawnWorker = spawn;
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "chats");
+});
+
+test("a_retried_worker_that_never_starts_can_be_retried", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  env.coreStartTimeoutMs = 10;
+  const { r } = await unlocked(env);
+  r.act({ t: "lock" });
+  await sleep(20);
+  const fresh = env.renderers.at(-1);
+  fresh.got.length = 0;
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  await sleep(30);
+  assert.equal(w2.terminated, true, "a silent worker is replaced");
+  assert.ok(closedFailed(fresh));
+  fresh.act({ t: "retryPair" });
+  assert.notEqual(env.workers.at(-1), w2);
+});
+
+test("a_lock_that_terminates_a_running_reset_says_it_may_have_failed", async () => {
+  // (d) The reset was sent and not answered when forceLock terminated the worker: the
+  // vault-side reset may be partial, so the pair view says resetFailed (fixed text).
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await unlocked(env);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  assert.deepEqual(w.sent.at(-1), { t: "resetData", confirm: "RESET" });
+  r.act({ t: "lock" });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  assert.deepEqual(fresh.got.filter((u) => u.t === "notice"), [{ t: "notice", notice: "resetFailed" }]);
+  // A later session's lock says nothing of it.
+  fresh.act({ t: "retryPair" });
+  const w2 = env.workers.at(-1);
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  const r2 = env.renderers.at(-1);
+  r2.act({ t: "lock" });
+  await sleep(20);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notice"), []);
+});
+
+test("a_reset_answered_before_the_terminate_keeps_its_own_notice", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await unlocked(env);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  w.emit({ t: "reset", ok: true });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notice"), [{ t: "notice", notice: "reset" }]);
+});
+
+test("a_worker_initiated_lock_gets_the_same_grace", async () => {
+  // (e) The worker drops its client by itself (a protocol error while pairing): "locking"
+  // clears the screen at once and a lock() that hangs is terminated after the grace.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w, r } = await unlocked(env);
+  w.emit({ t: "locking" });
+  clearedNow(env, r);
+  assert.equal(h.screen, null);
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.ok(lockedShown(env.renderers.at(-1)));
+  assert.ok(!r.got.some((u) => u.t === "locking"));
+  // On the pair screen it changes nothing.
+  const env2 = fakeEnv();
+  env2.lockGraceMs = 5;
+  await S.startShell(env2);
+  env2.workers[0].emit({ t: "state", state: "pair" });
+  env2.workers[0].emit({ t: "locking" });
+  await sleep(20);
+  assert.equal(env2.workers[0].terminated, false);
+  assert.equal(env2.renderers.length, 1);
+});
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const TK = (n) => n.toString(16).padStart(32, "0");
+
+async function textChat() {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [
+    { id: "c", kind: "direct", title: "c", lastTs: 1, unread: 0, autoKeep: false },
+    { id: "d", kind: "direct", title: "d", lastTs: 1, unread: 0, autoKeep: false },
+    group("not-member"),
+  ] });
+  r.act({ t: "openConversation", id: "c" });
+  w.sent.length = 0;
+  return { env, w, r, texts: () => w.sent.filter((c) => c.t === "sendText") };
+}
+const answers = (r) => r.got.filter((u) => u.t === "textSendDone" || u.t === "textSendFailed" || (u.t === "error" && u.where === "send"));
+
+test("send_text_token_goes_to_the_worker_and_only_its_answer_comes_back", async () => {
+  const { w, r, texts } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  assert.deepEqual(texts(), [{ t: "sendText", convId: "c", text: "hi", token: TK(1) }]);
+  // An answer for a token the shell did not forward, or for another chat, is dropped.
+  w.emit({ t: "textSendDone", convId: "c", token: TK(2) });
+  w.emit({ t: "textSendDone", convId: "d", token: TK(1) });
+  assert.deepEqual(answers(r), []);
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1) });
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1) });
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "send failed" });
+  assert.deepEqual(answers(r), [{ t: "textSendDone", convId: "c", token: TK(1) }], "once");
+  // A token already in flight is not forwarded twice.
+  r.act({ t: "sendText", convId: "c", text: "a", token: TK(3) });
+  r.act({ t: "sendText", convId: "c", text: "b", token: TK(3) });
+  assert.equal(texts().filter((c) => c.token === TK(3)).length, 1);
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(3), code: "failed", message: "network error" });
+  assert.deepEqual(answers(r).at(-1), { t: "textSendFailed", convId: "c", token: TK(3), code: "failed", message: "network error" });
+});
+
+test("a_send_the_shell_drops_is_answered_for_its_token", async () => {
+  const { w, r, texts } = await textChat();
+  for (let i = 0; i < 6; i++) r.act({ t: "sendText", convId: "c", text: "m", token: TK(10 + i) });
+  assert.equal(texts().length, 5);
+  assert.deepEqual(answers(r), [{ t: "textSendFailed", convId: "c", token: TK(15), code: "failed", message: "sending too fast, message dropped" }],
+    "the bubble's own answer, no separate error note");
+  r.got.length = 0;
+  w.sent.length = 0;
+  // A chat that is not open (the renderer switched meanwhile), a bad reply, a group that may not send.
+  r.act({ t: "sendText", convId: "d", text: "x", token: TK(20) });
+  r.act({ t: "sendText", convId: "c", text: "x", replyTo: "forged.1", token: TK(21) });
+  r.act({ t: "openConversation", id: "g:abc" });
+  r.act({ t: "sendText", convId: "g:abc", text: "x", token: TK(22) });
+  assert.deepEqual(texts(), []);
+  assert.deepEqual(answers(r), [
+    { t: "textSendFailed", convId: "d", token: TK(20), code: "failed", message: "send failed" },
+    { t: "textSendFailed", convId: "c", token: TK(21), code: "failed", message: "bad reply target" },
+    { t: "textSendFailed", convId: "g:abc", token: TK(22), code: "not-member", message: "" },
+  ]);
+  // An unknown chat gets no answer (nothing of it is echoed).
+  r.act({ t: "sendText", convId: "attacker", text: "x", token: TK(23) });
+  assert.equal(answers(r).length, 3);
+});
+
+test("text_tokens_in_flight_are_bounded_and_forgotten_with_the_renderer", async () => {
+  const { LIMITS } = await import("../build/protocol.js");
+  const { env, w, r, texts } = await textChat();
+  for (let i = 0; i < LIMITS.pendingTexts + 1; i++) {
+    env.clock += 1000;
+    r.act({ t: "sendText", convId: "c", text: "m", token: TK(100 + i) });
+  }
+  assert.equal(texts().length, LIMITS.pendingTexts);
+  assert.deepEqual(answers(r).at(-1), { t: "textSendFailed", convId: "c", token: TK(100 + LIMITS.pendingTexts), code: "failed",
+    message: "sending too fast, message dropped" });
+  // A lock replaces the renderer: a late answer reaches nobody.
+  r.act({ t: "lock" });
+  w.emit({ t: "textSendDone", convId: "c", token: TK(100) });
+  assert.equal(env.renderers.at(-1).got.some((u) => u.t === "textSendDone"), false);
+  assert.equal(r.got.some((u) => u.t === "textSendDone"), false);
+});
+
+test("a_stored_record_in_an_answer_becomes_a_shown_message_and_a_direct_failed_text_can_be_retried", async () => {
+  const { w, r } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  const rec = { id: "me.7", convId: "c", sender: "me", ts: 7, body: "hi", outgoing: true, status: "failed", attachments: [] };
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "network error", record: rec });
+  assert.deepEqual(r.got.at(-1), { t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "network error", record: rec });
+  w.sent.length = 0;
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.7" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "me.7" });
+  assert.deepEqual(w.sent, [{ t: "retryGroupSend", convId: "c", messageId: "me.7" }, { t: "removeFailedMessage", convId: "c", messageId: "me.7" }]);
+  // A message never shown is not.
+  w.sent.length = 0;
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.8" });
+  assert.deepEqual(w.sent, []);
+});
+
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
+
+const FIXED = { title: "Signal", body: "New Message" };
+const withText = (convId, msgId, title, body) => ({ t: "incoming", convId, msgId, title, body });
+
+test("default_is_no_name_or_content", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  // No content setting reported, or "count": the fixed text, whatever the worker sends.
+  w.emit(withText("a", "a.1", "Bob", "secret"));
+  assert.deepEqual(notify.shown[0].text, FIXED);
+  notify.fire(5000);
+  w.emit({ t: "notifyContent", content: "count" });
+  w.emit(withText("a", "a.2", "Bob", "secret"));
+  notify.fire(5000);
+  assert.ok(notify.shown.every((x) => x.text.title === "Signal" && x.text.body === "New Message"));
+});
+
+test("name_only_shows_sender_and_group", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "name" });
+  w.emit(withText("a", "a.1", "Bob in Team", "the body is not allowed"));
+  assert.deepEqual(notify.shown[0].text, { title: "Bob in Team", body: "New Message" }, "the setting's fixed body");
+  notify.fire(5000);
+  w.emit({ t: "incoming", convId: "a", msgId: "a.2" }); // no text from the core: fixed
+  assert.deepEqual(notify.shown.at(-1).text, FIXED);
+});
+
+test("name_and_content_shows_text_per_desktop_rules", async () => {
+  const { w, r, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "message" });
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyContent"), [{ t: "notifyContent", content: "message" }]);
+  w.emit(withText("a", "a.1", "Bob", "hi @Kai"));
+  assert.deepEqual(notify.shown[0].text, { title: "Bob", body: "hi @Kai" });
+  assert.ok(!r.got.some((u) => JSON.stringify(u).includes("hi @Kai")), "the text never reaches the renderer");
+  // A message deleted for everyone, or removed, takes its notification back.
+  w.emit({ t: "messages", convId: "a", append: true, update: true,
+    items: [{ id: "a.1", convId: "a", sender: "s", ts: NOW, body: "", outgoing: false, status: "received", attachments: [], deleted: true }] });
+  assert.ok(notify.shown[0].closed, "deleted: closed");
+  notify.fire(5000);
+  w.emit(withText("a", "a.2", "Bob", "two"));
+  w.emit({ t: "messageRemoved", convId: "a", messageId: "a.2" });
+  assert.ok(notify.shown.at(-1).closed, "removed: closed");
+});
+
+test("set_notify_content_goes_to_the_worker_on_chats_only", async () => {
+  const { env, w, r } = await notifyChats("granted");
+  r.act({ t: "setNotifyContent", content: "message" });
+  r.act({ t: "setNotifyContent", content: "everything" }); // invalid: dropped
+  r.act({ t: "setNotifyContent", content: "name", title: "x" }); // invalid: dropped
+  assert.deepEqual(w.sent.filter((c) => c.t === "setNotifyContent"), [{ t: "setNotifyContent", content: "message" }]);
+  w.emit({ t: "state", state: "pair" });
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "setNotifyContent", content: "name" });
+  assert.equal(w.sent.filter((c) => c.t === "setNotifyContent").length, 1, "not off the chats screen");
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", async () => {
+  const notify = fakeNotify("granted");
+  const env = fakeEnv({ notify });
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "notifyContent", content: "message" }); // locked: ignored
+  w.emit({ t: "state", state: "link" });
+  w.emit({ t: "notifyContent", content: "message" });
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "notifyContent"), [], "not on the link screen");
+  w.emit({ t: "state", state: "chats" });
+  const r = env.renderers.at(-1);
+  assert.deepEqual(r.got.filter((u) => u.t === "notifyContent"), [{ t: "notifyContent", content: "message" }], "told once on chats");
+  w.emit(convs("a"));
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(withText("a", "a.1", "Bob", "first"));
+  w.emit(withText("a", "a.2", "Bob", "pending secret"));
+  // Lock: the shown one closes, the pending text is gone, the setting is forgotten.
+  w.emit({ t: "state", state: "pair" });
+  assert.ok(notify.shown[0].closed);
+  notify.fire(5000);
+  assert.equal(notify.shown.length, 1);
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a"));
+  w.emit({ t: "notifySetting", on: true });
+  w.emit(withText("a", "a.3", "Bob", "next session"));
+  assert.deepEqual(notify.shown.at(-1).text, FIXED, "the next session starts at the default until told");
+});
+
+test("a_stricter_setting_applies_to_pending_and_shown_notifications", async () => {
+  const { w, notify } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "notifyContent", content: "message" });
+  w.emit(withText("a", "a.1", "Bob", "first secret"));
+  w.emit(withText("a", "a.2", "Bob", "pending secret")); // waits for the window
+  w.emit({ t: "notifyContent", content: "count" });
+  assert.ok(notify.shown[0].closed, "the shown content notification closes on count");
+  notify.fire(5000);
+  assert.deepEqual(notify.shown.at(-1).text, FIXED, "the pending one shows the fixed text");
+  assert.ok(notify.shown.every((x) => !x.text.body.includes("pending secret")));
+  // "message" to "name": the shown one closes (it showed a body), a pending one keeps the title only.
+  notify.fire(5000);
+  w.emit({ t: "notifyContent", content: "message" });
+  w.emit(withText("a", "a.3", "Bob", "third"));
+  w.emit(withText("a", "a.4", "Bob", "fourth secret"));
+  w.emit({ t: "notifyContent", content: "name" });
+  assert.ok(notify.shown.at(-1).closed);
+  notify.fire(5000);
+  assert.deepEqual(notify.shown.at(-1).text, { title: "Bob", body: "New Message" });
+});
+
+// ---- Task 5: emoji recents and skin tone (facts 6.14) --------------------------------------
+
+test("recents_persist_in_vault", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const prefs = { t: "emojiPrefs", skinTone: 2, recents: ["\u{1F525}"] };
+  w.emit({ t: "state", state: "pair" });
+  w.emit(prefs); // locked: ignored
+  w.emit({ t: "state", state: "link" });
+  w.emit(prefs);
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "emojiPrefs"), [], "not on the link screen");
+  w.emit({ t: "state", state: "chats" });
+  const r = env.renderers.at(-1);
+  assert.deepEqual(r.got.filter((u) => u.t === "emojiPrefs"), [prefs], "told once on chats");
+  // The renderer's uses and tone go to the worker, strictly, on chats only.
+  r.act({ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" });
+  r.act({ t: "useEmoji", emoji: "lol" }); // not an emoji: dropped
+  r.act({ t: "setSkinTone", tone: 4 });
+  r.act({ t: "setSkinTone", tone: 7 }); // dropped
+  assert.deepEqual(w.sent.filter((c) => c.t === "useEmoji" || c.t === "setSkinTone"),
+    [{ t: "useEmoji", emoji: "\u{1F44D}\u{1F3FD}" }, { t: "setSkinTone", tone: 4 }]);
+  const next = { t: "emojiPrefs", skinTone: 4, recents: ["\u{1F44D}", "\u{1F525}"] };
+  w.emit(next);
+  assert.deepEqual(r.got.filter((u) => u.t === "emojiPrefs").at(-1), next);
+  // Lock: forgotten; the next chats screen hears only what the worker reports then.
+  w.emit({ t: "state", state: "pair" });
+  const locked = env.renderers.at(-1);
+  locked.act({ t: "useEmoji", emoji: "\u{1F44D}" });
+  assert.equal(w.sent.filter((c) => c.t === "useEmoji").length, 1, "not off the chats screen");
+  w.emit({ t: "state", state: "chats" });
+  assert.deepEqual(env.renderers.at(-1).got.filter((u) => u.t === "emojiPrefs"), [], "nothing stale after a lock");
+});
+
+// ---- saving every attachment (startup speed, Task 7) ------------------------------------------
+
+const saveAllDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=save-all-title]");
+const saveNote = (env) => env.doc.querySelector("[role=alertdialog][aria-labelledby=save-note-text]");
+const bytesOf = (index, n) => ({ t: "attachment", msgId: "m1", index, contentType: "image/png",
+  bytes: Uint8Array.from({ length: n }, (_, i) => i + 1).buffer, purpose: "save" });
+
+test("message_menu_download_saves_all_after_one_confirm", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", null, "c.pdf");
+  const n0 = r.got.length;
+  r.act({ t: "saveMessage", msgId: "m1" });
+  // One at a time, through the same path as a single save.
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }]);
+  w.emit(bytesOf(0, 2));
+  assert.deepEqual(w.sent.at(-1), { t: "openAttachment", msgId: "m1", index: 1, purpose: "save" });
+  assert.ok(saveAllDialog(env) === null, "asked once all are here");
+  // Repeats and other saves meanwhile are dropped.
+  r.act({ t: "saveMessage", msgId: "m1" });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 2 });
+  w.emit(bytesOf(1, 3));
+  w.emit(bytesOf(2, 4));
+  assert.equal(w.sent.length, 3);
+  const dlg = saveAllDialog(env);
+  assert.ok(dlg, "one shell dialog");
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  assert.equal(dlg.querySelector("h2").textContent, "Save attachments", "icu:SaveMultiDialog__title");
+  assert.equal(dlg.querySelector("p.file").textContent, "Save 3 attachments (9 B)?");
+  assert.equal(r.inert, true);
+  const save = dlg.querySelector("button.save");
+  assert.equal(save.textContent, "Save", "icu:save");
+  assert.equal(save.disabled, true);
+  click(env, save);
+  assert.equal(env.clicks.length, 0, "early click ignored");
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, save);
+  assert.deepEqual(env.clicks.map((c) => c.download), ["a.png", "attachment", "c.pdf"]);
+  assert.ok(env.clicks.every((c) => c.attached === false));
+  assert.equal(env.blobs.length, 3);
+  assert.deepEqual([...new Uint8Array(await env.blobs[2].arrayBuffer())], [1, 2, 3, 4]);
+  assert.ok(saveAllDialog(env) === null);
+  assert.equal(r.inert, false);
+  assert.ok(!r.got.slice(n0).some((u) => u.t === "attachment"), "no bytes reach the renderer");
+  // The URLs live on for a browser that asks about multiple downloads, and go on a lock.
+  await sleep(S.SAVE_REVOKE_MS + 50);
+  assert.deepEqual(env.revoked, [], "kept for SAVE_ALL_REVOKE_MS");
+  assert.ok(S.SAVE_ALL_REVOKE_MS >= 30_000);
+  w.emit({ t: "state", state: "pair" });
+  assert.equal(env.revoked.length, 3, "a lock revokes them at once");
+
+  // Cancel: every buffer is wiped; nothing saved.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2), b = bytesOf(1, 2);
+    w.emit(a);
+    w.emit(b);
+    click(env, saveAllDialog(env).querySelector("button.cancel"));
+    assert.ok([a, b].every((e) => new Uint8Array(e.bytes).every((x) => x === 0)));
+    assert.equal(env.clicks.length, 0);
+  }
+  // A failure part way: the rest is not asked for, what came is wiped, the error is shown.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png", "c.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    w.emit({ t: "attachmentError", msgId: "m1", index: 1, code: "gone", purpose: "save" });
+    assert.deepEqual(r.got.at(-1), { t: "attachmentError", msgId: "m1", index: 1, code: "gone" });
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    assert.equal(w.sent.length, 2);
+    assert.ok(saveAllDialog(env) === null);
+    w.emit(bytesOf(2, 2));
+    assert.ok(saveAllDialog(env) === null);
+    // A save can start again.
+    r.act({ t: "saveAttachment", msgId: "m1", index: 2 });
+    assert.equal(w.sent.length, 3);
+  }
+  // A lock part way: nothing completes.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    w.emit({ t: "state", state: "pair" });
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    w.emit(bytesOf(1, 2));
+    assert.ok(saveAllDialog(env) === null);
+  }
+  // Bounded: over MAX_SAVE_ALL_BYTES (the declared sizes) nothing is fetched; the shell says so.
+  {
+    const env = fakeEnv();
+    await S.startShell(env);
+    const [w] = env.workers;
+    const [r] = env.renderers;
+    w.emit({ t: "state", state: "chats" });
+    w.emit(convs("c"));
+    r.act({ t: "openConversation", id: "c" });
+    const big = (i) => ({ ...att(i, `f${i}.bin`), size: S.MAX_SAVE_ALL_BYTES / 2 });
+    w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", big(0), big(1), att(2, "x.bin"))], append: false });
+    w.sent.length = 0;
+    r.act({ t: "saveMessage", msgId: "m1" });
+    assert.deepEqual(w.sent, []);
+    const note = saveNote(env);
+    assert.ok(note, "a shell notice");
+    assert.match(note.textContent, /too large to save together/);
+    click(env, note.querySelector("button"));
+    assert.ok(saveNote(env) === null);
+    assert.equal(r.inert, false);
+  }
+  // One attachment: the single-file dialog.
+  {
+    const { env, w, r } = await chatWithAttachments("only.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    w.emit(bytesOf(0, 3));
+    assert.ok(saveDialog(env));
+    assert.ok(saveAllDialog(env) === null);
+  }
+});
+
+test("sent_attachment_can_be_saved", async () => {
+  // Our own sent attachment (kept or not: the core opens the kept copy or our CDN pointer).
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const mine = { ...msgWith("m1", "c", att(0, "mine.png")), sender: "me", outgoing: true, status: "sent", notKept: "full" };
+  w.emit({ t: "messages", convId: "c", items: [mine], append: false });
+  w.sent.length = 0;
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" }]);
+  w.emit(bytesOf(0, 3));
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, saveDialog(env).querySelector("button.save"));
+  assert.deepEqual(env.clicks.map((c) => c.download), ["mine.png"]);
+});
+
+test("view_once_and_deleted_cannot_be_saved", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  // Deleted for everyone (or a view-once message: the core keeps no pointers): no attachments.
+  w.emit({ t: "messages", convId: "c", items: [{ ...msgWith("m1", "c"), deleted: true }], append: true, update: true });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "saveMessage", msgId: "m1" });
+  // Expired or removed: no longer addressable.
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m2", "c", att(0, "x.png"))], append: true });
+  w.emit({ t: "messageRemoved", convId: "c", messageId: "m2" });
+  r.act({ t: "saveAttachment", msgId: "m2", index: 0 });
+  r.act({ t: "saveMessage", msgId: "m2" });
+  assert.deepEqual(w.sent, []);
+  assert.ok(env.doc.querySelector("[role=dialog]") === null);
+});
+
+test("renderer_cannot_trigger_save_without_shell_confirm", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  w.emit(bytesOf(0, 2));
+  w.emit(bytesOf(1, 2));
+  const dlg = saveAllDialog(env);
+  assert.ok(dlg);
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  // Nothing the renderer can post saves: only the shell's own button does.
+  for (const a of [{ t: "saveMessage", msgId: "m1" }, { t: "saveAttachment", msgId: "m1", index: 0 }, { t: "confirmSas" },
+    { t: "openLink", url: "https://example.org/" }]) r.act(a);
+  assert.equal(env.clicks.length, 0);
+  assert.equal(env.blobs.length, 0);
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1, "no dialog swapped under the user");
+  click(env, dlg.querySelector("button.save"));
+  assert.equal(env.clicks.length, 2, "the shell's click saves");
+  // A forged purpose from the renderer is ignored (an open is always for display).
+  const shown = await chatWithAttachments("a.png");
+  shown.r.act({ t: "openAttachment", msgId: "m1", index: 0, purpose: "save" });
+  assert.deepEqual(shown.w.sent, [{ t: "openAttachment", msgId: "m1", index: 0, purpose: "view" }]);
+  // Bytes the shell did not ask for never open a dialog.
+  shown.w.emit(bytesOf(0, 2));
+  assert.ok(saveDialog(shown.env) === null);
+  assert.ok(saveAllDialog(shown.env) === null);
+  // A dangerous file type (Desktop isFileDangerous) is never offered: no fetch, a notice.
+  for (const name of ["setup.exe", "invoice\u202Efdp.exe", "run.BAT ", "x.js.", "a.scr"]) {
+    const d = await chatWithAttachments(name, "ok.png");
+    d.r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    d.r.act({ t: "saveMessage", msgId: "m1" });
+    assert.deepEqual(d.w.sent, [], name);
+    const note = saveNote(d.env);
+    assert.ok(note, name);
+    assert.equal(note.querySelector("p").textContent, "Attachment type not allowed for security reasons", "icu:dangerousFileType");
+    assert.equal(note.querySelector("button.save"), null, name);
+    click(d.env, note.querySelector("button"));
+    assert.ok(saveNote(d.env) === null);
+    d.r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+    assert.deepEqual(d.w.sent, [{ t: "openAttachment", msgId: "m1", index: 1, purpose: "save" }], `${name}: another file still saves`);
+  }
+});
+
+// ---- Task 7 minors ----------------------------------------------------------------------------
+
+const saveLoading = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=save-loading-text]");
+
+test("save_all_shows_loading_until_the_confirm", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  const l = saveLoading(env);
+  assert.ok(l, "a shell Loading... dialog while the files are fetched");
+  assert.equal(l.querySelector("#save-loading-text").textContent, "Loading...", "icu:loading");
+  assert.ok(l.querySelector("[role=progressbar]"));
+  assert.equal(r.inert, true, "no silently dropped repeat clicks: the renderer is inert");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.equal(w.sent.length, 1);
+  w.emit(bytesOf(0, 2));
+  assert.ok(saveLoading(env), "still loading");
+  w.emit(bytesOf(1, 2));
+  assert.ok(saveLoading(env) === null);
+  assert.ok(saveAllDialog(env));
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  // Its Cancel stops the save: what came is wiped, later bytes too, no confirm.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    click(env, saveLoading(env).querySelector("button.cancel"));
+    assert.ok(saveLoading(env) === null);
+    assert.equal(r.inert, false);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    const late = bytesOf(1, 2);
+    w.emit(late);
+    assert.ok(new Uint8Array(late.bytes).every((x) => x === 0));
+    assert.ok(saveAllDialog(env) === null);
+  }
+  // A failure closes it.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network", purpose: "save" });
+    assert.ok(saveLoading(env) === null);
+    assert.equal(r.inert, false);
+  }
+});
+
+test("a_save_notice_cannot_be_reopened_at_once", async () => {
+  const { env, w, r } = await chatWithAttachments("setup.exe", "ok.png");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  click(env, saveNote(env).querySelector("button"));
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.ok(saveNote(env) === null, "not again right after Close");
+  assert.deepEqual(w.sent, []);
+  await sleep(S.SAVE_NOTICE_COOLDOWN_MS + 50);
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.ok(saveNote(env), "after the cooldown");
+  // Escape counts as a close too.
+  const ev = new env.doc.defaultView.Event("keydown");
+  ev.key = "Escape";
+  env.doc.querySelector(".overlay").dispatchEvent(ev);
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.ok(saveNote(env) === null);
+});
+
+test("a_chat_switch_drops_saves_in_flight", async () => {
+  // Save all: the old chat's files are dropped and wiped; no dialog appears.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    r.act({ t: "openConversation", id: "d" });
+    assert.ok(saveLoading(env) === null);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    const b = bytesOf(1, 2);
+    w.emit(b);
+    assert.ok(new Uint8Array(b.bytes).every((x) => x === 0));
+    assert.ok(env.doc.querySelector("[role=dialog]") === null);
+  }
+  // A single save the same.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png");
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    r.act({ t: "openConversation", id: "d" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    assert.ok(saveDialog(env) === null);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    // A new save in the new chat is not blocked by the dropped one.
+    w.emit({ t: "messages", convId: "d", items: [msgWith("m9", "d", att(0, "n.png"))], append: false });
+    w.sent.length = 0;
+    r.act({ t: "saveAttachment", msgId: "m9", index: 0 });
+    assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m9", index: 0, purpose: "save" }]);
+  }
+});
+
+// ---- Task 7 fix round 2: a dropped save keeps its slot until the worker answers ----------------
+
+test("dropped_saves_hold_their_slots_until_the_worker_answers", async () => {
+  const { env, w, r } = await chatWithAttachments();
+  const items = [msgWith("m1", "c", ...[0, 1, 2, 3, 4, 5].map((i) => att(i, `f${i}.png`)))];
+  const opens = () => w.sent.filter((c) => c.t === "openAttachment");
+  // Switch-then-save, six rounds, no answers: at most MAX_ATTACHMENTS_IN_FLIGHT downloads.
+  for (let i = 0; i < 6; i++) {
+    r.act({ t: "openConversation", id: "c" });
+    w.emit({ t: "messages", convId: "c", items, append: false });
+    r.act({ t: "saveAttachment", msgId: "m1", index: i });
+    r.act({ t: "openConversation", id: "d" });
+  }
+  assert.equal(opens().length, S.MAX_ATTACHMENTS_IN_FLIGHT);
+  // The same attachment asked again counts again (per key).
+  r.act({ t: "openConversation", id: "c" });
+  w.emit({ t: "messages", convId: "c", items, append: false });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.equal(opens().length, 4, "no room for a view either");
+  // A keep's error for a dropped save's key (no purpose) frees nothing.
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "gone" });
+  r.act({ t: "openAttachment", msgId: "m1", index: 5 });
+  assert.equal(opens().length, 4);
+  // The answers free the slots: bytes (wiped, no dialog) or a tagged error.
+  const late = bytesOf(0, 2);
+  w.emit(late);
+  assert.ok(new Uint8Array(late.bytes).every((x) => x === 0));
+  assert.ok(saveDialog(env) === null);
+  w.emit({ t: "attachmentError", msgId: "m1", index: 1, code: "network", purpose: "save" });
+  r.act({ t: "openAttachment", msgId: "m1", index: 5 });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 4 });
+  assert.deepEqual(opens().slice(4), [{ t: "openAttachment", msgId: "m1", index: 5, purpose: "view" },
+    { t: "openAttachment", msgId: "m1", index: 4, purpose: "save" }]);
+  // A view's tagged error does not release a dropped save of another key.
+  w.emit({ t: "attachmentError", msgId: "m1", index: 5, code: "gone", purpose: "view" });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.equal(opens().length, 7, "the view's slot only");
+  r.act({ t: "openAttachment", msgId: "m1", index: 1 });
+  assert.equal(opens().length, 7, "full again");
+  // A lock forgets them (the worker answers nothing of an old session).
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c", "d"));
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "openConversation", id: "c" });
+  w.emit({ t: "messages", convId: "c", items, append: false });
+  w.sent.length = 0;
+  for (const index of [0, 1, 2, 3]) fresh.act({ t: "openAttachment", msgId: "m1", index });
+  assert.equal(opens().length, 4);
+});
+
+test("cancelled_save_alls_hold_their_slots_until_the_worker_answers", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  const opens = () => w.sent.filter((c) => c.t === "openAttachment");
+  for (let i = 0; i < 6; i++) {
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const l = saveLoading(env);
+    if (l) click(env, l.querySelector("button.cancel"));
+  }
+  assert.equal(opens().length, S.MAX_ATTACHMENTS_IN_FLIGHT);
+  for (let i = 0; i < 4; i++) w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network", purpose: "save" });
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.equal(opens().length, 5, "free again once answered");
+});
+
+test("a_failed_save_all_frees_its_slot", async () => {
+  const { w, r } = await chatWithAttachments();
+  const opens = () => w.sent.filter((c) => c.t === "openAttachment");
+  for (let i = 0; i < 5; i++) {
+    r.act({ t: "saveMessage", msgId: "m1" });
+    w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network", purpose: "save" });
+  }
+  assert.equal(opens().length, 5, "each answered failure gives its slot back");
+  for (const index of [1, 2, 3, 4]) r.act({ t: "openAttachment", msgId: "m1", index });
+  assert.equal(opens().length, 9);
+});
+
+// ---- Final review M8 ---------------------------------------------------------------------
+test("an_answer_for_a_chat_not_open_carries_no_message_or_record", async () => {
+  const { w, r } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  r.act({ t: "sendText", convId: "c", text: "ho", token: TK(2) });
+  r.act({ t: "openConversation", id: "d" });
+  const m = { id: "me.7", convId: "c", sender: "me", ts: 7, body: "hi", outgoing: true, status: "sent", attachments: [] };
+  const rec = { ...m, id: "me.8", body: "ho", status: "failed" };
+  w.emit({ t: "textSendDone", convId: "c", token: TK(1), message: m });
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(2), code: "failed", message: "network error", record: rec });
+  assert.deepEqual(answers(r), [
+    { t: "textSendDone", convId: "c", token: TK(1) },
+    { t: "textSendFailed", convId: "c", token: TK(2), code: "failed", message: "network error" },
+  ]);
+});
+
+// ---- Final review T7 ---------------------------------------------------------------------
+test("a_dropped_save_failing_late_does_not_end_a_new_save_all_of_the_same_key", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  const opens = () => w.sent.filter((c) => c.t === "openAttachment");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  const l = saveLoading(env);
+  click(env, l.querySelector("button.cancel"));
+  // Asked again for the same key while the dropped open still runs.
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.equal(opens().length, 2);
+  assert.ok(saveLoading(env) !== null, "the new save all runs");
+  // The dropped open fails now (its answer is the first of that key): the new one runs on.
+  w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network", purpose: "save" });
+  assert.ok(saveLoading(env) !== null, "not ended by the old request's failure");
+  w.emit(bytesOf(0, 2));
+  assert.deepEqual(opens().at(-1), { t: "openAttachment", msgId: "m1", index: 1, purpose: "save" }, "on to the next file");
+  // The same for late bytes of a dropped request: wiped, the new request still waits.
+  const s2 = await chatWithAttachments("a.png");
+  s2.r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  s2.r.act({ t: "openConversation", id: "d" });
+  s2.r.act({ t: "openConversation", id: "c" });
+  s2.w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", att(0, "a.png"))], append: false });
+  s2.r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  const old = bytesOf(0, 2);
+  s2.w.emit(old);
+  assert.ok(new Uint8Array(old.bytes).every((x) => x === 0), "the dropped request's bytes are wiped");
+  assert.ok(saveDialog(s2.env) === null, "no dialog for them");
+  s2.w.emit(bytesOf(0, 2));
+  assert.ok(saveDialog(s2.env) !== null, "the new request's bytes are offered");
+});
+
+test("answers_must_carry_their_request_number", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  const seq = w.seqs.get("m1/0")[0];
+  assert.ok(Number.isSafeInteger(seq) && seq > 0);
+  // Another request's number, or a malformed one, answers nothing.
+  for (const bad of [seq + 1, -1, 1.5, "1"]) {
+    w.emit({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: new ArrayBuffer(1), purpose: "view", seq: bad });
+  }
+  assert.equal(r.got.filter((u) => u.t === "attachment").length, 0);
+  w.emit({ t: "attachment", msgId: "m1", index: 0, contentType: "image/png", bytes: new ArrayBuffer(1), purpose: "view", seq });
+  const got = r.got.filter((u) => u.t === "attachment");
+  assert.equal(got.length, 1);
+  assert.ok(!("seq" in got[0]) && !("purpose" in got[0]), "neither reaches the renderer");
+});
+
+// ---- Final review M5 ---------------------------------------------------------------------
+test("keeps_in_flight_are_bounded_until_the_worker_answers", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png", "c.png", "d.png", "e.png");
+  const keeps = () => w.sent.filter((c) => c.t === "keepAttachment" || c.t === "unkeepAttachment");
+  for (const index of [0, 1, 2, 3, 4]) r.act({ t: "keepAttachment", msgId: "m1", index });
+  r.act({ t: "unkeepAttachment", msgId: "m1", index: 0 });
+  assert.equal(keeps().length, S.MAX_ATTACHMENTS_IN_FLIGHT);
+  assert.deepEqual(r.got.filter((u) => u.t === "attachmentError").map((u) => [u.index, u.code]), [[4, "network"], [0, "network"]],
+    "refused as a network failure");
+  // An answer for a key not asked for frees nothing; one that was frees one.
+  w.emit({ t: "keepDone", msgId: "m1", index: 4 });
+  r.act({ t: "keepAttachment", msgId: "m1", index: 4 });
+  assert.equal(keeps().length, 4);
+  w.emit({ t: "keepDone", msgId: "m1", index: 0 });
+  r.act({ t: "keepAttachment", msgId: "m1", index: 4 });
+  assert.equal(keeps().length, 5);
+  // A lock forgets them.
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c", "d"));
+  const fresh = env.renderers.at(-1);
+  fresh.act({ t: "openConversation", id: "c" });
+  w.emit({ t: "messages", convId: "c", items: [msgWith("m1", "c", ...[0, 1, 2, 3].map((i) => att(i, `f${i}.png`)))], append: false });
+  w.sent.length = 0;
+  for (const index of [0, 1, 2, 3]) fresh.act({ t: "keepAttachment", msgId: "m1", index });
+  assert.equal(keeps().length, 4);
+});
+
+// ---- Final review T2 ---------------------------------------------------------------------
+/** A reset sent from the dialog of an unlocked shell. */
+async function resetSent(env) {
+  const u = await unlocked(env);
+  u.r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  return u;
+}
+const noticesOf = (env) => env.renderers.flatMap((x) => x.got.filter((u) => u.t === "notice"));
+
+test("a_lock_confirmed_during_an_unanswered_reset_says_reset_failed_after_the_grace", async () => {
+  // Re-review T2: lock and the reset's wipe are not serialised, so a lock the worker confirms
+  // while the reset is unanswered may leave the vault partly wiped: the user is told.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await resetSent(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(noticesOf(env), [], "not before the grace");
+  await sleep(30);
+  assert.equal(w.terminated, false);
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }], "once the grace ran out");
+  // Once: a later failure of the worker says nothing more.
+  w.fail();
+  await sleep(10);
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }]);
+});
+
+test("a_late_reset_answer_within_the_grace_gives_its_own_notice_and_no_reset_failed", async () => {
+  for (const ok of [true, false]) {
+    const env = fakeEnv();
+    env.lockGraceMs = 30;
+    const { w, r } = await resetSent(env);
+    r.act({ t: "lock" });
+    w.emit({ t: "state", state: "pair" });
+    // The worker answers after its session ended (marked late): only the outcome is shown.
+    w.emit({ t: "reset", ok, late: true });
+    await sleep(60);
+    assert.deepEqual(noticesOf(env), [{ t: "notice", notice: ok ? "reset" : "resetFailed" }], String(ok));
+    // A late answer nobody waits for is dropped.
+    w.emit({ t: "reset", ok: true, late: true });
+    assert.equal(noticesOf(env).length, 1);
+  }
+});
+
+test("a_new_session_during_an_unanswered_reset_still_says_reset_failed", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await resetSent(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" }); // unlocked again before the grace ran out
+  await sleep(30);
+  // Told on the next pair screen.
+  env.renderers.at(-1).act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  await sleep(10);
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }]);
+});
+
+// ---- Re-review minor 2 -------------------------------------------------------------------
+test("view_bytes_not_shown_are_wiped", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  const seq = w.seqs.get("m1/0")[0];
+  const wrong = bytesEvent("view", { seq: seq + 1 });
+  w.emit(wrong);
+  assert.ok(new Uint8Array(wrong.bytes).every((x) => x === 0), "another request's bytes");
+  // The chat closed meanwhile: the answer is not shown, and wiped.
+  r.act({ t: "openConversation", id: "d" });
+  const late = bytesEvent("view", { seq });
+  w.emit(late);
+  assert.equal(r.got.filter((u) => u.t === "attachment").length, 0);
+  assert.ok(new Uint8Array(late.bytes).every((x) => x === 0), "not shown any more");
 });

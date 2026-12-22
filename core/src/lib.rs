@@ -14,6 +14,7 @@ pub mod media;
 pub mod model;
 pub mod names;
 pub mod net;
+pub mod notify;
 pub(crate) mod pictures;
 pub(crate) mod profile;
 pub mod provision;

@@ -3991,6 +3991,12 @@ pub fn parent(s: &str) -> Option<&'static str> {
         .map(|i| VARIANTS[i].1)
 }
 
+/// The parents (byte order), for the tests.
+#[cfg(test)]
+pub(crate) fn all_parents() -> impl Iterator<Item = &'static str> {
+    PARENTS.iter().copied()
+}
+
 /// Every emoji of the table (parents, then variants), for the tests.
 #[cfg(test)]
 fn all() -> impl Iterator<Item = &'static str> {

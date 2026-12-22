@@ -152,6 +152,13 @@ function rendererWithPort() {
   return { h, document, sent, click: (e) => e.dispatchEvent(new window.Event("click")) };
 }
 
+/** A sendText without its token (a fresh random one per send; checked in the Task 3 tests). */
+const noToken = (a) => {
+  assert.match(a.token, /^[0-9a-f]{32}$/);
+  const { token: _t, ...rest } = a;
+  return rest;
+};
+
 const button = (document, label) =>
   elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === label);
 
@@ -468,7 +475,7 @@ test("group_composer_only_when_send_state_is_ok", () => {
   const ta = r.els().find((e) => e.tagName === "TEXTAREA");
   ta.value = "hello team";
   r.click(r.els().find((e) => e.className === "send"));
-  assert.deepEqual(r.sent.at(-1), { t: "sendText", convId: "g:abc", text: "hello team" });
+  assert.deepEqual(noToken(r.sent.at(-1)), { t: "sendText", convId: "g:abc", text: "hello team" });
   assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"), "old hint gone");
 });
 
@@ -608,7 +615,7 @@ function chatWith(attachments, convs = [CONV, CONV2]) {
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: convs });
   r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith(attachments)] });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith(attachments)] });
   return r;
 }
 
@@ -976,13 +983,17 @@ test("tab stays inside the viewer", () => {
     click(tileImg(document));
     const v = viewerOf(document);
     const close = v.querySelector("button");
+    const save = v.querySelector(".viewer-save");
     assert.ok(f.last === close);
-    // One focusable element: Tab and Shift+Tab stay on it.
+    // Two controls (✕ and Save, Task 7): Tab and Shift+Tab cycle between them.
     for (const shift of [false, true]) {
       const ev = tab(close, shift);
       assert.equal(ev.defaultPrevented, true, `shift=${shift}: the browser does not move focus`);
-      assert.ok(f.last === close, `shift=${shift}`);
+      assert.ok(f.last === save, `shift=${shift}`);
+      tab(save, shift);
+      assert.ok(f.last === close, `shift=${shift}: back`);
     }
+    save.remove();
     // Anything else focusable in the viewer is part of the cycle, both ways.
     const extra = document.createElement("button");
     v.appendChild(extra);
@@ -2705,7 +2716,7 @@ test("send_with_drafts_queues_them_with_the_caption_and_revokes_previews", async
     assert.equal(r.draftEls().length, 0);
     r.ta().value = "plain";
     r.click(r.document.querySelector(".send"));
-    assert.deepEqual(r.sent().at(-1), { t: "sendText", convId: "aci:1", text: "plain" });
+    assert.deepEqual(noToken(r.sent().at(-1)), { t: "sendText", convId: "aci:1", text: "plain" });
   } finally { u.restore(); }
 });
 
@@ -4678,7 +4689,7 @@ test("reply_shows_a_bar_with_the_quoted_author_and_excerpt_and_a_close_control",
     assert.equal(f.last, ta(r.document), "focus in the composer");
     typeIn(r.document, "on my way");
     key(r.document, ta(r.document), "Enter");
-    assert.deepEqual(sentOf(r, "sendText"), [{ t: "sendText", convId: CONV.id, text: "on my way", replyTo: "a.1" }]);
+    assert.deepEqual(sentOf(r, "sendText").map(noToken), [{ t: "sendText", convId: CONV.id, text: "on my way", replyTo: "a.1" }]);
     assert.equal(r.document.querySelector(".reply-bar"), null, "gone once sent");
     // Our own message: "You"; Close drops it and nothing is quoted.
     reply("me.1");
@@ -4688,7 +4699,7 @@ test("reply_shows_a_bar_with_the_quoted_author_and_excerpt_and_a_close_control",
     assert.equal(f.last, ta(r.document));
     typeIn(r.document, "plain");
     key(r.document, ta(r.document), "Enter");
-    assert.deepEqual(sentOf(r, "sendText").at(-1), { t: "sendText", convId: CONV.id, text: "plain" });
+    assert.deepEqual(noToken(sentOf(r, "sendText").at(-1)), { t: "sendText", convId: CONV.id, text: "plain" });
     // Escape in the composer drops the reply too.
     reply("a.1");
     key(r.document, ta(r.document), "Escape");
@@ -4917,7 +4928,7 @@ test("typing_at_in_a_group_opens_the_member_list_by_keyboard", () => {
   assert.equal(ta(r.document).value, "hi @Bo and @Émile Zola ");
   typeIn(r.document, "hi @Bo and @Émile Zola !");
   key(r.document, ta(r.document), "Enter");
-  assert.deepEqual(sentOf(r, "sendText"), [{
+  assert.deepEqual(sentOf(r, "sendText").map(noToken), [{
     t: "sendText", convId: GROUP.id, text: `hi ${OBJ} and ${OBJ} !`,
     mentions: [{ start: 3, length: 1, member: HB }, { start: 9, length: 1, member: HC }],
   }]);
@@ -5148,4 +5159,1626 @@ test("a_failed_edit_shows_its_button_even_when_the_chat_may_not_send", () => {
   click(r.document, [...confirmOf(r.document).querySelectorAll("button")][1]);
   // The core checks the retry (a refusal comes back as a toast).
   assert.deepEqual(sentOf(r, "retry"), [{ t: "retry", convId: GROUP.id, msgId: "me.1" }]);
+});
+
+// ---- loading indicators (startup-speed Task 2) --------------------------------------
+const LOADING = "Loading...";
+const CONNECTING = "Connecting...";
+/** Shown progressbars below `node` (one inside a hidden element is not in the accessibility tree). */
+const bars = (node) => elements(node).filter((e) => {
+  if (e.getAttribute("role") !== "progressbar") return false;
+  for (let n = e; n; n = n.parentNode) if (n.hidden === true) return false;
+  return true;
+});
+const listOf = (document) => document.querySelector("nav.list");
+const statusOf = (node) => elements(node).filter((e) => e.getAttribute("role") === "status");
+const msg = (over = {}) => ({ ...msgWith([], "m0", CONV.id), body: "hi", ...over });
+
+/** Live regions the element is in (itself included): role status/alert or aria-live. */
+function liveRegions(e) {
+  let n = 0;
+  for (let x = e; x && x.getAttribute; x = x.parentNode) {
+    const al = x.getAttribute("aria-live");
+    if (al === "off") continue; // an explicit off overrides the role's implicit politeness
+    if (["status", "alert"].includes(x.getAttribute("role")) || al !== null) n++;
+  }
+  return n;
+}
+
+/**
+ * The one loading indicator below `node`: its text. The bar is indeterminate (no
+ * aria-valuenow) and named by the visible text through aria-labelledby (said once, not twice),
+ * and sits in exactly `live` polite live regions (1: its own, or the messages section's).
+ */
+function indicator(node, live = 1) {
+  const b = bars(node);
+  assert.equal(b.length, 1, "one progressbar");
+  assert.equal(b[0].hasAttribute("aria-valuenow"), false);
+  assert.equal(b[0].hasAttribute("aria-label"), false, "named by its text, not a second copy");
+  const label = b[0].ownerDocument.getElementById(b[0].getAttribute("aria-labelledby"));
+  assert.ok(label && node.contains(label), "labelled by the visible text");
+  assert.equal(liveRegions(b[0]), live, "live regions");
+  for (let x = b[0]; x && x.getAttribute; x = x.parentNode) assert.notEqual(x.getAttribute("aria-live"), "assertive");
+  return label.textContent;
+}
+
+test("startup_shows_loading_until_core_ready", () => {
+  const { h, document } = renderer();
+  // The shell has not reported a screen yet: the worker is still loading the core.
+  assert.equal(indicator(document.body), LOADING);
+  h.apply({ t: "release", version: 3, channel: "release", signer: SIG });
+  h.apply({ t: "theme", mode: "light" });
+  assert.equal(indicator(document.body), LOADING, "still loading");
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING));
+});
+
+test("compile_step_shows_indeterminate_loading", () => {
+  const { document } = renderer();
+  const [bar] = bars(document.body);
+  assert.match(bar.className, /\bindeterminate\b/);
+  assert.equal(bar.hasAttribute("aria-valuenow"), false);
+  // Built from fixed text only: no ids, URLs or numbers.
+  assert.equal(document.querySelector(".startup").textContent, LOADING);
+});
+
+test("connecting_shown_until_online", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(indicator(listOf(document).parentNode.querySelector(".list-status")), CONNECTING);
+  assert.ok(!text(document).includes("No chats yet."), "no empty list before it loaded");
+  // A live update while connecting shows its row; the indicator stays.
+  h.apply({ t: "conversations", items: [CONV] });
+  assert.ok(listOf(document).textContent.includes("Lena"));
+  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
+  // Never online: it keeps saying "Connecting...", never "Loading...".
+  assert.ok(!text(document).includes(LOADING));
+  h.apply({ t: "connection", state: "online" });
+  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
+  h.apply({ t: "conversations", items: [CONV, CONV2], complete: true });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
+  // A later reconnect does not hide a loaded list behind an indicator.
+  h.apply({ t: "connection", state: "connecting" });
+  assert.equal(bars(document.body).length, 0);
+  // Offline: the worker loads the stored list anyway, so "Loading..." (not "Connecting...").
+  const o = renderer();
+  o.h.apply({ t: "screen", screen: "chats" });
+  o.h.apply({ t: "connection", state: "offline" });
+  assert.equal(indicator(o.document.querySelector(".list-status")), LOADING);
+});
+
+test("chat_list_shows_loading_until_first_list", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "connection", state: "online" });
+  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
+  assert.ok(!listOf(document).textContent.includes("No chats yet."));
+  h.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(listOf(document).textContent.includes("No chats yet."));
+  assert.equal(document.querySelector(".list-status").hidden, true);
+  // A core error is not the list (the worker ends a failed load with an empty complete list).
+  const f = renderer();
+  f.h.apply({ t: "screen", screen: "chats" });
+  f.h.apply({ t: "connection", state: "offline" });
+  f.h.apply({ t: "error", where: "core", code: "failed", message: "could not connect" });
+  assert.equal(indicator(f.document.querySelector(".list-status")), LOADING);
+});
+
+test("messages_show_loading_until_first_page", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "connection", state: "online" });
+  h.apply({ t: "conversations", items: [CONV, CONV2], complete: true });
+  const row = (name) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(name));
+  click(row("Lena"));
+  assert.ok(sent.some((a) => a.t === "openConversation" && a.id === CONV.id));
+  const pane = () => document.querySelector("main.pane");
+  assert.equal(indicator(pane()), LOADING);
+  // A live message before the page is shown, but the chat is still loading.
+  h.apply({ t: "messages", convId: CONV.id, items: [msg({ id: "live", body: "early" })], append: true });
+  assert.ok(pane().textContent.includes("early"));
+  assert.equal(indicator(pane()), LOADING);
+  // Its first page, empty here: the indicator goes.
+  h.apply({ t: "messages", convId: CONV.id, items: [], append: true, first: true });
+  assert.equal(bars(pane()).length, 0);
+  assert.ok(!pane().textContent.includes(LOADING));
+  // Another chat: loading again; a late page of the chat left behind changes nothing.
+  click(row("Max"));
+  assert.equal(indicator(pane()), LOADING);
+  h.apply({ t: "messages", convId: CONV.id, items: [msg({ id: "late" })], append: true, first: true });
+  assert.equal(indicator(pane()), LOADING);
+  // An update is not the page.
+  h.apply({ t: "messages", convId: CONV2.id, items: [msg({ id: "u", convId: CONV2.id })], append: true, update: true });
+  assert.equal(indicator(pane()), LOADING);
+  h.apply({ t: "messages", convId: CONV2.id, items: [msg({ id: "m1", convId: CONV2.id, body: "hello" })], append: true, first: true });
+  assert.equal(bars(pane()).length, 0);
+  assert.ok(pane().textContent.includes("hello"));
+  // A failed open: the worker's empty page, then its error, which stays shown.
+  click(row("Lena"));
+  assert.equal(indicator(pane()), LOADING);
+  h.apply({ t: "messages", convId: CONV.id, items: [], append: true, first: true });
+  h.apply({ t: "error", where: "core", code: "failed", message: "could not load" });
+  assert.equal(bars(pane()).length, 0);
+  assert.ok(pane().textContent.includes("could not load"));
+});
+
+test("indicators_clear_on_lock", () => {
+  const { h, document, click } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  assert.equal(bars(document.body).length, 2, "list and messages loading");
+  const ids = bars(document.body).map((b) => b.getAttribute("aria-labelledby"));
+  assert.notEqual(ids[0], ids[1], "each bar names its own label");
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Lock"));
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
+  // The next unlock starts over: connecting, no list or chat of the earlier session.
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
+  assert.ok(!listOf(document).textContent.includes("Lena"));
+  assert.equal(document.querySelector("main.pane").textContent, "Select a chat to start messaging.");
+  // On wipe (the shell retires this renderer) nothing is left loading either.
+  h.apply({ t: "conversations", items: [CONV] });
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  assert.equal(bars(document.body).length, 2);
+  h.apply({ t: "wipe" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
+  // Also while still starting up.
+  const s = renderer();
+  s.h.apply({ t: "wipe" });
+  assert.equal(bars(s.document.body).length, 0);
+  assert.ok(!text(s.document).includes(LOADING));
+});
+
+test("core_load_failure_ends_startup_loading", () => {
+  // The worker could not load the core (init() rejected, or the script failed): there is no
+  // screen, so the startup indicator gives way to the error.
+  const { h, document } = renderer();
+  h.apply({ t: "error", where: "core", code: "failed", message: "could not load the core: bad wasm" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING));
+  const note = document.querySelector(".note.err");
+  assert.ok(note, "the error note");
+  assert.equal(note.getAttribute("role"), "alert");
+  assert.equal(note.textContent, "Error: could not load the core: bad wasm");
+  // Shown as text only.
+  const x = renderer();
+  x.h.apply({ t: "error", where: "core", code: "failed", message: "<img src=x onerror=alert(1)>" });
+  assert.deepEqual(elements(x.document.querySelector(".note.err")).map((e) => e.tagName).filter((t) => t === "IMG"), []);
+  // Other errors before a screen are not a failed start (they are dropped, as before).
+  const y = renderer();
+  y.h.apply({ t: "error", where: "send", code: "failed", message: "x" });
+  assert.equal(bars(y.document.body).length, 1);
+});
+
+test("the_list_line_is_the_one_live_region_while_the_list_loads", () => {
+  // "Connecting..." -> "Loading..." is announced by the list line alone: the connection pill
+  // is silenced (aria-live off) until the list has loaded, then announces reconnects again.
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  const line = document.querySelector(".list-status");
+  const pill = document.querySelector(".pill");
+  assert.equal(line.getAttribute("role"), "status");
+  assert.equal(pill.getAttribute("aria-live"), "off");
+  h.apply({ t: "connection", state: "online" });
+  assert.equal(indicator(line), LOADING);
+  assert.equal(liveRegions(line), 1);
+  assert.equal(liveRegions(pill), 0, "the pill's change is not announced as well");
+  h.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(pill.hasAttribute("aria-live"), false, "the pill announces again");
+  assert.equal(pill.getAttribute("role"), "status");
+  // The next unlock silences it again.
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(document.querySelector(".pill").getAttribute("aria-live"), "off");
+});
+
+test("a_core_failure_after_start_is_shown_on_any_screen", () => {
+  // The shell's coreFailed (a worker error mid-session): Desktop's general error, as an alert,
+  // with or without an open chat; nothing else changes.
+  for (const open of [false, true]) {
+    const { h, document, click } = rendererWithPort();
+    h.apply({ t: "screen", screen: "chats" });
+    h.apply({ t: "conversations", items: [CONV], complete: true });
+    if (open) click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+    h.apply({ t: "coreFailed" });
+    const alerts = elements(document.body).filter((e) => e.getAttribute("role") === "alert" && e.textContent === "An error has occurred");
+    assert.equal(alerts.length, 1, `open: ${open}`);
+    assert.ok(listOf(document).textContent.includes("Lena"), "the list stays");
+    h.apply({ t: "coreFailed" });
+    assert.equal(elements(document.body).filter((e) => e.textContent === "An error has occurred" && e.getAttribute("role") === "alert").length, 1, "said once");
+  }
+  const p = renderer();
+  p.h.apply({ t: "screen", screen: "pair" });
+  p.h.apply({ t: "coreFailed" });
+  assert.ok(text(p.document).includes("An error has occurred"));
+  // A new screen starts clean.
+  p.h.apply({ t: "screen", screen: "pair" });
+  assert.ok(!text(p.document).includes("An error has occurred"));
+});
+
+test("core_load_error_gives_way_to_a_late_screen", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "error", where: "core", code: "failed", message: "could not load the core" });
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(document.querySelector(".note.err"), null);
+});
+
+test("the_core_failure_alert_is_a_full_width_bar_above_the_panes", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "coreFailed" });
+  const note = document.querySelector(".core-failed");
+  assert.ok(note, "shown");
+  // Booleans only: an assertion message with DOM nodes would print the whole document.
+  assert.ok(note.parentNode === document.body, "outside the .app flex row");
+  assert.ok(note.nextSibling === document.querySelector(".app"), "right above the panes");
+  h.apply({ t: "screen", screen: "pair" });
+  assert.ok(document.querySelector(".core-failed") === null, "a new screen starts clean");
+});
+
+test("the_pill_says_what_it_missed_once_when_it_is_heard_again", () => {
+  const { document } = installDom();
+  const ticks = [];
+  const win = { parent: {}, addEventListener() {}, setTimeout: (f) => { ticks.push(f); return ticks.length; }, clearTimeout() {} };
+  const h = M.startRenderer(win, document);
+  h.apply({ t: "screen", screen: "chats" });
+  const pill = () => document.querySelector(".pill");
+  h.apply({ t: "connection", state: "online" }); // changed while silenced
+  const online = pill().textContent;
+  h.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(pill().hasAttribute("aria-live"), false);
+  assert.equal(pill().textContent, "", "emptied first ...");
+  for (const f of ticks.splice(0)) f();
+  assert.equal(pill().textContent, online, "... and filled on the next tick: announced once");
+  // Unchanged while silenced: nothing is said again.
+  const q = installDom();
+  const t2 = [];
+  const h2 = M.startRenderer({ parent: {}, addEventListener() {}, setTimeout: (f) => { t2.push(f); return 1; }, clearTimeout() {} }, q.document);
+  h2.apply({ t: "screen", screen: "chats" });
+  const before = q.document.querySelector(".pill").textContent;
+  h2.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(q.document.querySelector(".pill").textContent, before);
+  assert.equal(t2.length, 0);
+});
+
+// ---- startup-speed Task 3: pending outgoing texts ------------------------------------------
+const pendingEls = (document) => [...document.querySelectorAll(".msg.pending")];
+const lastText = (r) => sentOf(r, "sendText").at(-1);
+const sendNow = (r, text) => {
+  typeIn(r.document, text);
+  key(r.document, ta(r.document), "Enter");
+  return lastText(r);
+};
+const stored = (a, id, over = {}) => mine({ id, body: a.text, ts: Date.now(), status: "sent", ...over });
+const msgTexts = (document) => [...document.querySelectorAll(".msg")].map((m) => m.querySelector(".body")?.textContent);
+
+test("enter_shows_pending_bubble_with_sending", () => {
+  const r = actionChat([rich({ id: "a.1", body: "hi", ts: Date.now() - 1000 })]);
+  const a = sendNow(r, "hello there");
+  assert.match(a.token, /^[0-9a-f]{32}$/, "an opaque random token");
+  assert.deepEqual({ ...a, token: undefined }, { t: "sendText", convId: CONV.id, text: "hello there", token: undefined });
+  assert.equal(ta(r.document).value, "", "the composer is empty");
+  const [p] = pendingEls(r.document);
+  assert.ok(p, "shown at once");
+  assert.ok(p.classList.contains("out"));
+  assert.equal(p.querySelector(".body").textContent, "hello there");
+  const meta = p.querySelector(".meta");
+  assert.ok(meta.textContent.endsWith("Sending"), "icu:AxoOutgoingStatus.Sending in the status's place: " + meta.textContent);
+  assert.equal(p.querySelector("button"), null, "nothing interactive while sending");
+  assert.deepEqual(msgTexts(r.document), ["hi", "hello there"], "after the stored messages");
+  // A second token for the next send; tokens never reach the DOM.
+  const b = sendNow(r, "again");
+  assert.notEqual(b.token, a.token);
+  assert.ok(![a.token, b.token].some((t) => r.document.body.toString().includes(t)));
+  assertInert(elements(p).filter((e) => e !== p), "pending bubble");
+});
+
+test("stored_message_replaces_pending", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "hello");
+  assert.equal(pendingEls(r.document).length, 1, "pending until the core answers");
+  // The answer carries the stored message: one render swaps them.
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored(a, "me.2") });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["hello"], "exactly once");
+  assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
+  // A stale or unknown answer changes nothing.
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "send failed" });
+  assert.deepEqual(msgTexts(r.document), ["hello"]);
+  assert.equal(r.document.body.textContent.includes("Not sent"), false);
+});
+
+test("failure_turns_pending_into_not_sent", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "hello");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "sending too fast, message dropped" });
+  const [p] = pendingEls(r.document);
+  assert.ok(p, "the bubble stays");
+  assert.equal(p.querySelector(".body").textContent, "hello");
+  assert.ok(p.querySelector(".bubble").classList.contains("failed"));
+  assert.equal(p.querySelector(".send-status").textContent, "Not sent");
+  assert.equal(p.querySelector(".send-error").textContent, "sending too fast, message dropped");
+  assert.equal(p.querySelector(".meta").textContent.includes("Sending"), false);
+  assert.equal(r.document.querySelector(".note.err"), null, "no separate note");
+  // Retry sends the same text again under a new token, back to "Sending".
+  const retry = [...p.querySelectorAll("button")].find((b) => b.textContent === "Retry");
+  assert.ok(retry);
+  click(r.document, retry);
+  const b = lastText(r);
+  assert.equal(b.text, "hello");
+  assert.notEqual(b.token, a.token);
+  assert.equal(pendingEls(r.document).length, 1);
+  assert.ok(pendingEls(r.document)[0].querySelector(".meta").textContent.endsWith("Sending"));
+  // A refusal reads as the chat's fixed text; Remove drops the bubble.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: b.token, code: "not-member", message: "" });
+  assert.equal(pendingEls(r.document)[0].querySelector(".send-error").textContent, "You're not a member of this group.");
+  const remove = [...pendingEls(r.document)[0].querySelectorAll("button")].find((x) => x.textContent === "Remove");
+  click(r.document, remove);
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.equal(sentOf(r, "sendText").length, 2, "Remove sends nothing");
+});
+
+test("two_quick_sends_keep_order", () => {
+  const r = actionChat([rich({ id: "a.1", body: "first", ts: Date.now() - 5000 })]);
+  const one = sendNow(r, "one");
+  const two = sendNow(r, "two");
+  const three = sendNow(r, "three");
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
+  // "one" is stored and answered.
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: one.token, message: stored(one, "me.10", { ts: Date.now() }) });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
+  assert.equal(pendingEls(r.document).length, 2);
+  // "two" fails while offline, "three" is sent: each keeps its place, none lost or doubled.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: two.token, code: "failed", message: "network error" });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: three.token, message: stored(three, "me.11", { ts: Date.now() + 1 }) });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "three", "two"], "stored ones by time, the failed one after them");
+  assert.equal(pendingEls(r.document).length, 1);
+  // A core echo of the same stored message again changes nothing.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(three, "me.11", { ts: Date.now() + 1 })] });
+  assert.deepEqual(msgTexts(r.document), ["first", "one", "three", "two"]);
+});
+
+test("lock_or_switch_drops_pending", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "secret one");
+  assert.equal(pendingEls(r.document).length, 1);
+  // Switching chats: the bubble and its text go.
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.equal(r.document.body.textContent.includes("secret one"), false);
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
+  assert.equal(pendingEls(r.document).length, 0, "not back on return");
+  // Its failure still says so in that chat (it was not sent), without its text.
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error" });
+  assert.ok(r.document.body.textContent.includes("Message not sent: network error"));
+  assert.equal(r.document.body.textContent.includes("secret one"), false);
+  // Lock: everything pending goes at once.
+  sendNow(r, "secret two");
+  assert.equal(pendingEls(r.document).length, 1);
+  click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Lock"));
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.equal(r.document.body.textContent.includes("secret two"), false);
+  // And the shell's wipe.
+  const r2 = actionChat([]);
+  sendNow(r2, "secret three");
+  r2.h.apply({ t: "wipe" });
+  assert.equal(pendingEls(r2.document).length, 0);
+  assert.equal(r2.document.body.textContent.includes("secret three"), false);
+});
+
+test("reply_and_mentions_shown_in_pending", () => {
+  const r = actionChat([rich({ id: "a.1", body: "where are you?", ts: Date.now() - 1000, senderName: "Ana" })], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }] });
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  typeIn(r.document, "hi @");
+  key(r.document, ta(r.document), "ArrowDown");
+  key(r.document, ta(r.document), "Enter");
+  typeIn(r.document, "hi @Bo !");
+  key(r.document, ta(r.document), "Enter");
+  const a = lastText(r);
+  assert.equal(a.replyTo, "a.1");
+  assert.deepEqual(a.mentions, [{ start: 3, length: 1, member: HB }]);
+  const [p] = pendingEls(r.document);
+  assert.ok(p);
+  assert.equal(p.querySelector(".quote-author").textContent, "Ana");
+  assert.equal(p.querySelector(".quote-text").textContent, "where are you?");
+  assert.equal(p.querySelector(".body .mention").textContent, "@Bo");
+  assert.equal(p.querySelector(".body").textContent, "hi @Bo !");
+  // The final bubble shows the same.
+  r.h.apply({ t: "textSendDone", convId: GROUP.id, token: a.token, message: { ...stored(a, "me.3"), convId: GROUP.id,
+    ranges: [{ start: 3, length: 1, kind: "mention", name: "Bo" }],
+    quote: { authorName: "Ana", text: "where are you?", state: "normal", targetId: "a.1" } } });
+  const fin = [...r.document.querySelectorAll(".msg")].at(-1);
+  assert.equal(fin.querySelector(".quote-author").textContent, "Ana");
+  assert.equal(fin.querySelector(".body").textContent, "hi @Bo !");
+  assert.ok(![HA, HB, a.token].some((h) => r.document.body.toString().includes(h)));
+});
+
+test("a_not_sent_text_keeps_focus_across_a_rerender_and_retry_focuses_the_list", () => {
+  const r = actionChat([]);
+  const f = trackFocus(r.document);
+  Object.defineProperty(r.document, "activeElement", { configurable: true, get: () => f.last ?? r.document.body });
+  try {
+    const a = sendNow(r, "hello");
+    r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error" });
+    const remove = () => [...pendingEls(r.document)[0].querySelectorAll("button")].find((b) => b.textContent === "Remove");
+    remove().focus();
+    // Another message arrives: the list is rebuilt, focus stays on the same control.
+    r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [rich({ id: "a.9", body: "hey", ts: Date.now() })] });
+    assert.ok(f.last === remove(), "the same control is focused again");
+    // Retry: its buttons go, focus goes to the list.
+    click(r.document, [...pendingEls(r.document)[0].querySelectorAll("button")].find((b) => b.textContent === "Retry"));
+    assert.ok(f.last === r.document.querySelector(".messages"), "the list");
+  } finally { delete r.document.activeElement; f.restore(); }
+});
+
+test("the_stored_message_and_its_pending_bubble_are_never_shown_together", () => {
+  const r = actionChat([]);
+  // Every render of the list is checked: "hello" never shows twice.
+  const counts = [];
+  const section = r.document.querySelector(".messages");
+  const orig = section.replaceChildren.bind(section);
+  section.replaceChildren = (...nodes) => {
+    counts.push(nodes.filter((n) => n.querySelector?.(".body")?.textContent === "hello").length);
+    return orig(...nodes);
+  };
+  const a = sendNow(r, "hello");
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored(a, "me.2") });
+  assert.deepEqual(msgTexts(r.document), ["hello"], "swapped in the answer's render");
+  assert.equal(pendingEls(r.document).length, 0);
+  // Its core event, posted again later, changes nothing.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.2")] });
+  assert.ok(counts.length >= 2, String(counts));
+  assert.ok(counts.every((n) => n <= 1), String(counts));
+  assert.deepEqual(msgTexts(r.document), ["hello"]);
+});
+
+test("a_retry_after_a_network_failure_shows_one_message", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "offline");
+  const rec = stored(a, "me.5", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", record: rec });
+  assert.equal(pendingEls(r.document).length, 0, "the stored record replaced the bubble");
+  assert.deepEqual(msgTexts(r.document), ["offline"]);
+  const msgEl = r.document.querySelector(".msg");
+  assert.equal(msgEl.querySelector(".send-status").textContent, "Not sent");
+  const retry = [...msgEl.querySelectorAll("button")].find((b) => b.textContent === "Retry");
+  click(r.document, retry);
+  assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: CONV.id, messageId: "me.5" }], "in place");
+  assert.equal(sentOf(r, "sendText").length, 1, "no new message");
+  // The core sends it again in place: the same message, now sent.
+  r.h.apply({ t: "messages", convId: CONV.id, append: false, update: true, items: [{ ...rec, status: "sent" }] });
+  r.h.apply({ t: "retryDone", convId: CONV.id, messageId: "me.5" });
+  assert.deepEqual(msgTexts(r.document), ["offline"], "exactly one message");
+  assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
+  assert.equal(r.document.body.textContent.includes("Not sent"), false);
+});
+
+test("two_identical_failed_texts_each_become_their_own_record", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "same");
+  const b = sendNow(r, "same");
+  const rec = (x, id, ts) => stored(x, id, { status: "failed", ts, canReact: undefined, canEdit: undefined, canDelete: undefined });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: b.token, code: "failed", message: "network error", record: rec(b, "me.2", Date.now() + 1) });
+  assert.equal(pendingEls(r.document).length, 1, "only b's bubble went");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", record: rec(a, "me.1", Date.now()) });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["same", "same"], "two messages, none lost or doubled");
+  assert.equal([...r.document.querySelectorAll(".msg .send-status")].length, 2);
+});
+
+// ---- Task 3 fix round 1 ------------------------------------------------------------------
+test("a_full_queue_says_an_error_occurred_and_keeps_the_text", () => {
+  const r = actionChat([]);
+  for (let i = 0; i < P.LIMITS.pendingTexts; i++) sendNow(r, "m" + i);
+  const n = sentOf(r, "sendText").length;
+  typeIn(r.document, "one too many");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(sentOf(r, "sendText").length, n, "not sent");
+  assert.equal(ta(r.document).value, "one too many", "the text stays");
+  assert.equal(r.document.querySelector(".toast").textContent, "An error has occurred", "icu:Toast--error");
+});
+
+test("a_record_shown_already_drops_the_pending_bubble", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "x");
+  // The hold overflowed: the record came as the core's event first.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.7", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined })] });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", recordShown: true });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["x"], "one message");
+  assert.equal(r.document.querySelector(".note.err"), null);
+});
+
+test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry", () => {
+  const r = actionChat([], GROUP);
+  const a = sendNow(r, "team");
+  const rec = { ...stored(a, "me.8", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined }), convId: GROUP.id,
+    notDelivered: 2, notDeliveredNames: ["Ana", "Bo"] };
+  r.h.apply({ t: "textSendFailed", convId: GROUP.id, token: a.token, code: "failed", message: "network error", record: rec });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["team"]);
+  assert.ok(r.document.body.textContent.includes("Not delivered to 2"));
+  const retry = [...r.document.querySelectorAll(".msg button")].find((b) => b.textContent === "Retry");
+  click(r.document, retry);
+  assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: GROUP.id, messageId: "me.8" }]);
+});
+
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
+
+const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
+const WARN = "Your device may keep notification text after you lock.";
+const choose = (document, sel, value) => {
+  const opts = [...sel.querySelectorAll("option")];
+  for (const o of opts) o.selected = false;
+  for (const o of opts) if (o.value === value) o.selected = true;
+  sel.dispatchEvent(new document.defaultView.Event("change"));
+};
+
+test("default_is_no_name_or_content", () => {
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(contentSelect(document), [], "on the chats screen only");
+  h.apply({ t: "screen", screen: "chats" });
+  const [sel, ...more] = contentSelect(document);
+  assert.ok(sel && more.length === 0, "one select");
+  assert.ok(sel.closest(".side-head"), "beside the notifications switch");
+  // Desktop's label and its three options, in Desktop's order.
+  const label = elements(document.body).find((e) => e.tagName === "LABEL" && e.getAttribute("for") === sel.id);
+  assert.equal(label.textContent, "Show");
+  assert.deepEqual([...sel.querySelectorAll("option")].map((o) => [o.value, o.textContent]), [
+    ["message", "Name, content, and actions"],
+    ["name", "Name only"],
+    ["count", "No name or content"],
+  ]);
+  assert.equal(sel.value, "count", "the default until told");
+  assert.equal(sel.disabled, true, "disabled while notifications are off, as Desktop");
+  h.apply({ t: "notifySetting", on: true });
+  assert.equal(contentSelect(document)[0].disabled, false);
+});
+
+test("name_only_shows_sender_and_group", () => {
+  // Choosing sends the value only, never optimistic; the shell's answer sets it.
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  const sel = contentSelect(document)[0];
+  choose(document, sel, "name");
+  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: "name" }]);
+  assert.equal(contentSelect(document)[0].value, "count", "not optimistic");
+  h.apply({ t: "notifyContent", content: "name" });
+  assert.equal(contentSelect(document)[0].value, "name");
+  h.apply({ t: "screen", screen: "link" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(contentSelect(document)[0].value, "name", "a fresh chats screen keeps the last setting");
+});
+
+test("name_and_content_shows_text_per_desktop_rules", () => {
+  // The OS warning: once, on the first choice of more than the default; never for the default.
+  const { h, document } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  const warn = () => elements(document.body).filter((e) => e.textContent === WARN && !e.hidden);
+  choose(document, contentSelect(document)[0], "count");
+  assert.equal(warn().length, 0);
+  choose(document, contentSelect(document)[0], "message");
+  const [w, ...more] = warn();
+  assert.ok(w && more.length === 0, "shown once");
+  assert.equal(w.getAttribute("role"), "status", "announced politely");
+  h.apply({ t: "notifyContent", content: "message" });
+  assert.equal(warn().length, 1, "kept while more than the default is on");
+  h.apply({ t: "notifyContent", content: "count" });
+  assert.equal(warn().length, 0, "gone with the default");
+  choose(document, contentSelect(document)[0], "name");
+  h.apply({ t: "notifyContent", content: "name" });
+  assert.equal(warn().length, 0, "once: not again in this session");
+  // A stored choice reported at unlock does not warn (it was explained when chosen).
+  const r2 = rendererWithPort();
+  r2.h.apply({ t: "screen", screen: "chats" });
+  r2.h.apply({ t: "notifyContent", content: "message" });
+  assert.equal(elements(r2.document.body).filter((e) => e.textContent === WARN && !e.hidden).length, 0);
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", () => {
+  // A bad value from anywhere is dropped (the protocol parses strictly).
+  const { h, document, sent } = rendererWithPort();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "notifySetting", on: true });
+  h.apply({ t: "notifyContent", content: "everything" });
+  assert.equal(contentSelect(document)[0].value, "count");
+  const sel = contentSelect(document)[0];
+  const opt = document.createElement("option");
+  opt.value = "everything";
+  sel.appendChild(opt);
+  choose(document, sel, "everything");
+  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [], "only the three values are sent");
+});
+
+// ---- Task 5: emoji :shortcode completion and picker (facts 6.14) ---------------------------
+
+const SMILE = "\u{1F604}";
+const emojiList = (d) => d.querySelector(".emoji-list");
+const emojiOpts = (d) => [...(emojiList(d)?.querySelectorAll("[role=option]") ?? [])];
+const emojiPicker = (d) => d.querySelector(".emoji-picker");
+const emojiButton = (d) => d.querySelector(".composer .emoji-btn");
+const sectionTitles = (d) => [...emojiPicker(d).querySelectorAll(".emoji-section-title")].map((t) => t.textContent);
+const cellOf = (d, emoji, section) => [...emojiPicker(d).querySelectorAll(section ? `[data-section="${section}"] .emoji-cell` : ".emoji-cell")]
+  .find((b) => b.textContent === emoji);
+const keyOn = (d, node, k, over = {}) => {
+  const ev = new d.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: k, ...over });
+  node.dispatchEvent(ev);
+  return ev;
+};
+const typeKey = (d, text) => {
+  // ":" typed at the end of `text` (Desktop's ":" key binding): the key comes before the character.
+  const t = ta(d);
+  t.value = text;
+  return keyOn(d, t, ":");
+};
+
+test("colon_two_chars_opens_completion", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  typeIn(r.document, ":s");
+  assert.equal(emojiList(r.document), null, "one character: nothing yet");
+  typeIn(r.document, ":sm");
+  const l = emojiList(r.document);
+  assert.ok(l, "two characters: the list");
+  assert.equal(l.getAttribute("role"), "listbox");
+  const opts = emojiOpts(r.document);
+  assert.ok(opts.length > 1 && opts.length <= 10, "at most ten");
+  assert.equal(opts[0].textContent, `${SMILE}:smile:`);
+  assert.equal(opts[0].querySelector("[aria-hidden=true]").textContent, SMILE, "the emoji is presentation");
+  assert.deepEqual(opts.map((o) => o.getAttribute("aria-selected")).slice(0, 2), ["true", "false"]);
+  assert.equal(ta(r.document).getAttribute("aria-controls"), l.id);
+  assert.equal(ta(r.document).getAttribute("aria-activedescendant"), opts[0].id);
+  assert.equal(ta(r.document).getAttribute("aria-autocomplete"), "list");
+  key(r.document, ta(r.document), "ArrowDown");
+  assert.deepEqual(emojiOpts(r.document).map((o) => o.getAttribute("aria-selected")).slice(0, 2), ["false", "true"]);
+  key(r.document, ta(r.document), "ArrowUp");
+  key(r.document, ta(r.document), "ArrowUp");
+  assert.equal(emojiOpts(r.document).at(-1).getAttribute("aria-selected"), "true", "wraps");
+  // Escape closes the list and leaves the text.
+  const ev = key(r.document, ta(r.document), "Escape");
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(emojiList(r.document), null);
+  assert.equal(ta(r.document).getAttribute("aria-activedescendant"), null);
+  assert.equal(ta(r.document).value, ":sm");
+  // ArrowLeft / ArrowRight close it too (the caret leaves the token).
+  typeIn(r.document, ":smi");
+  key(r.document, ta(r.document), "ArrowLeft");
+  assert.equal(emojiList(r.document), null);
+  // Not inside a word.
+  typeIn(r.document, "a:sm");
+  assert.equal(emojiList(r.document), null);
+  // A closed token that is an emoji's name becomes it (a paste, say).
+  typeIn(r.document, "hi :smile:");
+  assert.equal(ta(r.document).value, `hi ${SMILE}`);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: SMILE });
+  // ":" typed after a name: the emoji in place of ":name", the colon is not typed.
+  const k = typeKey(r.document, "ok :+1");
+  assert.equal(k.defaultPrevented, true);
+  assert.equal(ta(r.document).value, "ok \u{1F44D}");
+  const k2 = typeKey(r.document, "ok :nosuchname");
+  assert.equal(k2.defaultPrevented, false, "not a name: the colon is typed");
+  assert.equal(sentOf(r, "sendText").length, 0);
+});
+
+test("enter_or_tab_inserts_emoji_and_keeps_mentions", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now(), senderName: "Ana" })], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }] });
+  typeIn(r.document, "hi @");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(ta(r.document).value, "hi @Ana ");
+  typeIn(r.document, "hi @Ana :sm");
+  const ev = key(r.document, ta(r.document), "Enter");
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(ta(r.document).value, `hi @Ana ${SMILE} `, "the emoji, then a space");
+  assert.equal(emojiList(r.document), null);
+  assert.equal(sentOf(r, "sendText").length, 0, "Enter picked, it did not send");
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: SMILE });
+  typeIn(r.document, `hi @Ana ${SMILE} :hear`);
+  key(r.document, ta(r.document), "Tab");
+  assert.equal(ta(r.document).value, `hi @Ana ${SMILE} \u2764\uFE0F `);
+  key(r.document, ta(r.document), "Enter");
+  assert.deepEqual(sentOf(r, "sendText").map(noToken), [{
+    t: "sendText", convId: GROUP.id, text: `hi ${OBJ} ${SMILE} \u2764\uFE0F `, mentions: [{ start: 3, length: 1, member: HA }],
+  }]);
+  // A pick from the list by pointer: the same.
+  typeIn(r.document, ":sm");
+  const o = emojiOpts(r.document)[0];
+  click(r.document, o);
+  assert.equal(ta(r.document).value, `${SMILE} `);
+});
+
+test("picker_search_categories_recents", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    const b = emojiButton(r.document);
+    assert.ok(b, "the composer's emoji button");
+    assert.equal(b.getAttribute("aria-label"), "Add an Emoji", "icu:FunButton__Label--EmojiPicker");
+    assert.equal(b.getAttribute("aria-haspopup"), "dialog");
+    typeIn(r.document, "ab");
+    click(r.document, b);
+    const p = emojiPicker(r.document);
+    assert.ok(p);
+    assert.equal(p.getAttribute("role"), "dialog");
+    assert.equal(p.getAttribute("aria-label"), "Add an Emoji", "named by its button");
+    const search = p.querySelector("input.emoji-search");
+    assert.equal(f.last, search, "focus in the search field");
+    assert.equal(p.querySelector(`label[for="${search.id}"]`).textContent, "Search emoji");
+    assert.equal(search.getAttribute("placeholder"), "Search emoji");
+    const nav = p.querySelector(".emoji-nav");
+    assert.equal(nav.getAttribute("role"), "listbox");
+    assert.equal(nav.getAttribute("aria-label"), "Emoji Categories");
+    assert.deepEqual([...nav.querySelectorAll("[role=option]")].map((o) => o.getAttribute("aria-label")),
+      ["Recently Used", "Smileys & People", "Animals & Nature", "Food & Drink", "Activities", "Travel & Places", "Objects", "Symbols", "Flags"]);
+    assert.equal(nav.querySelector("[aria-selected=true]").getAttribute("aria-label"), "Recently Used", "recents first when there are some");
+    assert.deepEqual(sectionTitles(r.document),
+      ["Recently Used", "Smileys & People", "Animals & Nature", "Food & Drink", "Activities", "Travel & Places", "Objects", "Symbols", "Flags"]);
+    const grids = [...p.querySelectorAll("[role=grid]")];
+    assert.equal(grids.length, 9);
+    for (const g of grids) {
+      assert.equal(p.querySelector("#" + g.getAttribute("aria-labelledby")).className, "emoji-section-title");
+      assert.equal(g.getAttribute("aria-colcount"), "8");
+    }
+    const cells = [...p.querySelectorAll(".emoji-cell")];
+    // Desktop's tab stops: each section's first cell until one is focused, then that one only.
+    assert.equal(cells.filter((c) => c.getAttribute("tabindex") === "0").length, 9, "one per section");
+    assert.equal(cells[0].getAttribute("tabindex"), "0");
+    cells[3].dispatchEvent(new r.document.defaultView.Event("focus"));
+    assert.deepEqual(cells.filter((c) => c.getAttribute("tabindex") === "0"), [cells[3]], "the focused one");
+    assert.equal(cells[0].textContent, FIRE);
+    assert.equal(cells.length, 1 + 1911, "every emoji of the table, and the recents");
+    const smiley = cellOf(r.document, "\u{1F600}");
+    assert.equal(smiley.getAttribute("aria-label"), "grinning");
+    assert.equal(smiley.getAttribute("title"), ":grinning:");
+    assert.equal(smiley.closest("[role=gridcell]").getAttribute("aria-colindex"), "1");
+    assert.equal(smiley.closest("[role=row]").getAttribute("aria-rowindex"), "1");
+    // A click inserts at the caret (here the end) and the picker stays open (Desktop's composer picker).
+    click(r.document, cellOf(r.document, FIRE, "Recents"));
+    assert.equal(ta(r.document).value, `ab${FIRE}`);
+    assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: FIRE });
+    assert.ok(emojiPicker(r.document), "still open after a click");
+    // Recents do not change while it is open.
+    r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: ["\u{1F600}", FIRE] });
+    assert.equal(p.querySelectorAll('[data-section="Recents"] .emoji-cell').length, 1);
+    // Arrow keys move in the grid: Right, Down (same column, next row), Home / End of the row.
+    const first = cellOf(r.document, "\u{1F600}", "SMILIES_AND_PEOPLE");
+    keyOn(r.document, first, "ArrowRight");
+    assert.equal(f.last.textContent, "\u{1F603}");
+    keyOn(r.document, f.last, "ArrowDown");
+    const row2 = [...p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')][1];
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[1]);
+    keyOn(r.document, f.last, "End");
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[7]);
+    keyOn(r.document, f.last, "Home");
+    assert.equal(f.last, row2.querySelectorAll(".emoji-cell")[0]);
+    keyOn(r.document, first, "ArrowUp");
+    assert.equal(f.last, cellOf(r.document, FIRE, "Recents"), "up from the first row: the section before");
+    keyOn(r.document, first, "End", { ctrlKey: true });
+    assert.equal(f.last, [...p.querySelectorAll(".emoji-cell")].at(-1));
+    // Search: one section of results; the bar hides; nothing found says so.
+    search.value = "heart";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    assert.deepEqual(sectionTitles(r.document), ["Search Results"]);
+    assert.equal(p.querySelector(".emoji-cell").textContent, "\u2764\uFE0F");
+    assert.equal(nav.hidden, true);
+    search.value = "zzzqqq";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    assert.equal(p.querySelector(".emoji-empty").textContent, "No emoji found \u{1F641}");
+    search.value = "";
+    search.dispatchEvent(new r.document.defaultView.Event("input"));
+    // A category from the bar.
+    click(r.document, [...nav.querySelectorAll("[role=option]")][8]);
+    assert.equal(nav.querySelector("[aria-selected=true]").getAttribute("aria-label"), "Flags");
+    // Enter on a cell inserts it and closes the picker (a keyboard pick); focus back in the composer.
+    const ev = keyOn(r.document, cellOf(r.document, "\u{1F600}"), "Enter");
+    assert.equal(ev.defaultPrevented, true);
+    assert.equal(ta(r.document).value, `ab${FIRE}\u{1F600}`, "after the last insertion");
+    assert.equal(emojiPicker(r.document), null);
+    assert.equal(f.last, ta(r.document));
+    // Escape closes it; nothing is inserted; focus back in the composer.
+    click(r.document, b);
+    keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+    assert.equal(emojiPicker(r.document), null);
+    assert.equal(f.last, ta(r.document));
+    assert.equal(ta(r.document).value, `ab${FIRE}\u{1F600}`);
+    // Every text in it is a constant; every emoji one of the table.
+    assertInert(elements(r.document.body), "emoji picker");
+  } finally { f.restore(); }
+});
+
+test("skin_tone_applies", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: null, recents: [] });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  assert.deepEqual(sectionTitles(r.document)[0], "Smileys & People", "no recents: no section");
+  // No default yet: an emoji with skin tones asks for one (Desktop's FunPanelEmojis Cell).
+  const up = cellOf(r.document, UP);
+  assert.equal(up.getAttribute("aria-description"), "Long press to select skin tone");
+  click(r.document, up);
+  const pop = p.querySelector(".emoji-tones");
+  assert.ok(pop, "the tone list");
+  assert.equal(pop.getAttribute("role"), "dialog");
+  assert.equal(p.querySelector("#" + pop.getAttribute("aria-labelledby")).textContent, "Select skin tone for \u2068+1\u2069");
+  const list = pop.querySelector("[role=listbox]");
+  assert.equal(list.getAttribute("aria-label"), "Skin tone");
+  const opts = [...list.querySelectorAll("[role=option]")];
+  assert.deepEqual(opts.map((o) => o.getAttribute("aria-label")),
+    ["None", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone", "Dark skin tone"]);
+  assert.deepEqual(opts.map((o) => o.textContent), [UP, ...["\u{1F3FB}", "\u{1F3FC}", "\u{1F3FD}", "\u{1F3FE}", "\u{1F3FF}"].map((t) => UP + t)]);
+  assert.equal(sentOf(r, "useEmoji").length, 0, "nothing picked yet");
+  // A click elsewhere in the picker closes the list (Desktop's modal popover); Escape too.
+  p.querySelector("input.emoji-search").dispatchEvent(new r.document.defaultView.Event("click", { bubbles: true }));
+  assert.ok(p.querySelector(".emoji-tones") === null, "closed by a click elsewhere");
+  click(r.document, up);
+  keyOn(r.document, p.querySelector(".emoji-tone"), "Escape");
+  assert.ok(p.querySelector(".emoji-tones") === null, "closed by Escape");
+  assert.ok(emojiPicker(r.document), "Escape closed the list only");
+  click(r.document, up);
+  click(r.document, p.querySelectorAll(".emoji-tones [role=option]")[3]);
+  assert.deepEqual(sentOf(r, "setSkinTone"), [{ t: "setSkinTone", tone: 3 }]);
+  assert.equal(ta(r.document).value, `${UP}\u{1F3FD}`);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: `${UP}\u{1F3FD}` });
+  assert.equal(emojiPicker(r.document), null, "a tone pick closes the picker");
+  // Stored: the picker and the completion use it.
+  r.h.apply({ t: "emojiPrefs", skinTone: 3, recents: [UP] });
+  click(r.document, emojiButton(r.document));
+  assert.ok(cellOf(r.document, `${UP}\u{1F3FD}`, "Recents"), "recents in the tone");
+  assert.ok(cellOf(r.document, `${UP}\u{1F3FD}`, "SMILIES_AND_PEOPLE"));
+  assert.equal(cellOf(r.document, UP), undefined);
+  assert.ok(cellOf(r.document, "\u{1F600}"), "an emoji without tones is itself");
+  // The header's button chooses the default (shown with ✋).
+  const hb = emojiPicker(r.document).querySelector('[data-section="SMILIES_AND_PEOPLE"] .emoji-tone-button');
+  assert.equal(hb.getAttribute("aria-label"), "Change Skin Tone Preference");
+  click(r.document, hb);
+  const pop2 = emojiPicker(r.document).querySelector(".emoji-tones");
+  assert.equal(pop2.querySelector(".emoji-tones-title").textContent, "Choose your default skintone");
+  assert.equal(pop2.querySelector("[role=option]").textContent, "\u270B");
+  click(r.document, pop2.querySelectorAll("[role=option]")[0]);
+  assert.deepEqual(sentOf(r, "setSkinTone").at(-1), { t: "setSkinTone", tone: 0 });
+  assert.ok(emojiPicker(r.document), "the default alone keeps the picker open");
+  assert.ok(cellOf(r.document, UP, "SMILIES_AND_PEOPLE"), "drawn in the new tone");
+  keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+  // The completion inserts the default tone.
+  r.h.apply({ t: "emojiPrefs", skinTone: 5, recents: [UP] });
+  typeIn(r.document, ":+1");
+  assert.equal(emojiOpts(r.document)[0].textContent, `${UP}\u{1F3FF}:+1:`);
+  key(r.document, ta(r.document), "Tab");
+  assert.equal(ta(r.document).value, `${UP}\u{1F3FF} `);
+});
+
+test("reaction_more_opens_picker_any_table_emoji", () => {
+  const reactions = { chips: [{ emoji: JOY, count: 1, mine: false }], by: [{ name: "Bo", emoji: JOY, group: 0 }], tabs: [0] };
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now(), reactions })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [] });
+  const open = () => {
+    click(r.document, r.document.querySelector(".msg-actions"));
+    click(r.document, menuItems(r.document).find((i) => i.textContent === "React"));
+    return pickerOf(r.document);
+  };
+  const p = open();
+  const more = p.querySelector("button.react-more");
+  assert.ok(more, "Desktop's More after the six");
+  assert.equal(more.getAttribute("aria-label"), "More", "icu:Reactions--more");
+  assert.equal(more.getAttribute("aria-haspopup"), "dialog");
+  key(r.document, [...p.querySelectorAll("button.react-emoji")][5], "ArrowRight");
+  click(r.document, more);
+  const ep = emojiPicker(r.document);
+  assert.ok(ep && pickerOf(r.document).contains(ep), "the emoji picker, in the reaction overlay");
+  assert.equal(ep.getAttribute("aria-label"), "More");
+  assert.equal(sectionTitles(r.document)[0], "This Message", "the message's reactions first");
+  assert.ok(cellOf(r.document, JOY, "ThisMessage"));
+  // Escape goes back to the six.
+  keyOn(r.document, ep.querySelector("input"), "Escape");
+  assert.equal(emojiPicker(r.document), null);
+  assert.ok(pickerOf(r.document).querySelector("button.react-more"));
+  // Any emoji of the table reacts; a click closes it.
+  click(r.document, pickerOf(r.document).querySelector("button.react-more"));
+  click(r.document, cellOf(r.document, FIRE));
+  assert.deepEqual(sentOf(r, "react"), [{ t: "react", convId: CONV.id, msgId: "a.1", emoji: FIRE, remove: false }]);
+  assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: FIRE });
+  assert.equal(pickerOf(r.document), null);
+  // Ours is not one of the six: its slot shows it to remove, no More (Desktop L118-127).
+  const mineFire = { chips: [{ emoji: FIRE, count: 1, mine: true }], by: [{ name: "You", emoji: FIRE, group: 0 }], tabs: [0] };
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [rich({ id: "a.1", body: "x", ts: Date.now(), reactions: mineFire })] });
+  assert.equal(open().querySelector("button.react-more"), null);
+});
+
+test("recents_persist_in_vault", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 2, recents: [FIRE, UP] });
+  click(r.document, emojiButton(r.document));
+  assert.deepEqual([...emojiPicker(r.document).querySelectorAll('[data-section="Recents"] .emoji-cell')].map((c) => c.textContent),
+    [FIRE, `${UP}\u{1F3FC}`]);
+  keyOn(r.document, emojiPicker(r.document).querySelector("input"), "Escape");
+  // A malformed update changes nothing (direct callers too).
+  r.h.apply({ t: "emojiPrefs", skinTone: 9, recents: ["lol"] });
+  click(r.document, emojiButton(r.document));
+  assert.equal(emojiPicker(r.document).querySelectorAll('[data-section="Recents"] .emoji-cell').length, 2);
+  // Lock: the picker goes, and so do the recents (the vault has them, the renderer keeps nothing).
+  r.h.apply({ t: "screen", screen: "pair" });
+  assert.equal(emojiPicker(r.document), null);
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV] });
+  click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+  click(r.document, emojiButton(r.document));
+  assert.equal(emojiPicker(r.document).querySelector('[data-section="Recents"]'), null);
+});
+
+test("picker_page_up_and_down_page_as_desktop", () => {
+  // Desktop's GridKeyboardDelegate onPageUp / onPageDown (L158-210) on the offsetTop fallback: a cell
+  // not near the viewport's edge first goes to the column's last (first) cell in view; one near
+  // it moves a viewport; headers count; 25% margin, 20 px scroll paddings.
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const body = p.querySelector(".emoji-body");
+    // Layout: each section a 44 px header, then 44 px rows; 12 px between sections.
+    let y = 0;
+    for (const sec of p.querySelectorAll(".emoji-section")) {
+      y += 44;
+      for (const row of sec.querySelectorAll("[role=row]")) {
+        const top = y;
+        Object.defineProperty(row, "offsetTop", { value: top, configurable: true });
+        Object.defineProperty(row, "offsetHeight", { value: 44, configurable: true });
+        y += 44;
+      }
+      y += 12;
+    }
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+    const smiley = (row) => p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[row].querySelectorAll(".emoji-cell")[0];
+    // Smileys row k starts at 144 + 44k. Not near the bottom: to the column's last cell in view (start <= 400).
+    keyOn(r.document, smiley(0), "PageDown");
+    assert.ok(f.last === smiley(5), "first to the last cell in view");
+    // Near the bottom now: a viewport on (start <= 364 + 440 - 40).
+    keyOn(r.document, smiley(5), "PageDown");
+    assert.ok(f.last === smiley(14), "then a page");
+    // Scrolled to 400; row 14 is not near the top: to the column's first cell in view (end >= 440).
+    body.scrollTop = 400;
+    keyOn(r.document, smiley(14), "PageUp");
+    assert.ok(f.last === smiley(6), "first to the first cell in view");
+    // Near the top: a viewport back (end >= 452 - 440 + 40), across the header into Recents.
+    keyOn(r.document, smiley(6), "PageUp");
+    assert.ok(f.last === cellOf(r.document, FIRE, "Recents"), "then a page, into the section before");
+  } finally { f.restore(); }
+});
+
+test("no_completion_while_an_ime_composes", () => {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  const t = ta(r.document);
+  t.value = ":sm";
+  const ev = new r.document.defaultView.Event("input", { bubbles: true });
+  Object.assign(ev, { isComposing: true });
+  t.dispatchEvent(ev);
+  assert.ok(emojiList(r.document) === null, "not while composing");
+  t.value = "hi :smile:";
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("input", { bubbles: true }), { isComposing: true }));
+  assert.equal(t.value, "hi :smile:", "nothing replaced while composing");
+  t.dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
+  assert.equal(t.value, `hi ${SMILE}`, "the composed text is completed at its end");
+  t.value = ":sm";
+  t.dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
+  assert.ok(emojiList(r.document));
+});
+
+// ---- ArrowUp edits the last message (startup speed, Task 6; facts 6.9) ----------------------
+
+/** ArrowUp on the composer (`props`: modifiers, isComposing). */
+const arrowUp = (document, props = {}) => {
+  const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: "ArrowUp", ...props });
+  ta(document).dispatchEvent(ev);
+  return ev;
+};
+const editBarOf = (document) => document.querySelector(".compose-bar").textContent.includes("Edit message");
+/** Nothing happens: no edit, and the key keeps its default (the caret moves). */
+function noEdit(r, value, why) {
+  const ev = arrowUp(r.document);
+  assert.equal(ev.defaultPrevented, false, why);
+  assert.ok(!editBarOf(r.document), why);
+  assert.equal(ta(r.document).value, value, why);
+}
+
+test("arrow_up_in_empty_composer_edits_last_editable", () => {
+  const now = Date.now();
+  // Given out of order: the newest by sent time, not by arrival.
+  const r = actionChat([
+    mine({ id: "me.2", body: "newest", ts: now - 1000 }),
+    mine({ id: "me.1", body: "older", ts: now - 2000 }),
+    rich({ id: "a.9", body: "theirs, newer", ts: now - 500 }),
+  ]);
+  const ev = arrowUp(r.document);
+  assert.equal(ev.defaultPrevented, true);
+  assert.equal(ta(r.document).value, "newest");
+  assert.ok(editBarOf(r.document), "PR 4's edit mode");
+  assert.equal(r.document.querySelector(".send").getAttribute("aria-label"), "Send edited message");
+  // Already editing: ArrowUp moves the caret and keeps what was typed, also an emptied text.
+  typeIn(r.document, "changed");
+  assert.equal(arrowUp(r.document).defaultPrevented, false);
+  assert.equal(ta(r.document).value, "changed");
+  typeIn(r.document, "");
+  assert.equal(arrowUp(r.document).defaultPrevented, false);
+  assert.equal(ta(r.document).value, "");
+});
+
+test("arrow_up_with_draft_or_overlay_or_ime_does_nothing", () => {
+  const r = actionChat([mine()]);
+  for (const mod of ["shiftKey", "ctrlKey", "altKey", "metaKey"]) {
+    assert.equal(arrowUp(r.document, { [mod]: true }).defaultPrevented, false, mod);
+    assert.equal(ta(r.document).value, "", mod);
+  }
+  assert.equal(arrowUp(r.document, { isComposing: true }).defaultPrevented, false, "IME");
+  assert.equal(ta(r.document).value, "", "IME");
+  // A draft: text (also only blanks), a quote.
+  for (const text of ["hi", " "]) {
+    typeIn(r.document, text);
+    noEdit(r, text, "text draft");
+    assert.equal(confirmOf(r.document), null, "no discard dialog, unlike the menu's Edit");
+  }
+  typeIn(r.document, "");
+  click(r.document, actionsBtn(r.document, "my text"));
+  // An overlay (the action menu) is open.
+  noEdit(r, "", "overlay");
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  noEdit(r, "", "quote draft");
+});
+
+test("arrow_up_with_a_file_draft_does_nothing", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine()] });
+  r.paste([new File([new Uint8Array([0x50, 0x4b, 3, 4])], "a.zip")]);
+  await new Promise((res) => setTimeout(res, 5));
+  assert.ok(r.document.querySelector(".drafts").childNodes.length > 0, "a file draft");
+  noEdit(r, "", "file draft");
+  // Without it the same key edits.
+  click(r.document, r.document.querySelector(".drafts button"));
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "my text");
+});
+
+test("arrow_up_skips_non_editable", () => {
+  const now = Date.now();
+  // Desktop's selector passes over what canEditMessage refuses: deleted, no body, too old, theirs.
+  const r = actionChat([
+    mine({ id: "me.1", body: "editable", ts: now - 9000 }),
+    mine({ id: "me.2", body: "", ts: now - 3000, canEdit: undefined }),
+    mine({ id: "me.3", body: "", ts: now - 2000, deleted: true, canEdit: undefined, canReact: undefined, canDelete: undefined }),
+    mine({ id: "me.4", body: "too old", ts: now - DAY - 60_000 }),
+    rich({ id: "a.1", body: "theirs", ts: now - 1000 }),
+  ]);
+  assert.equal(arrowUp(r.document).defaultPrevented, true);
+  assert.equal(ta(r.document).value, "editable");
+  noEdit(actionChat([rich({ id: "a.1", body: "x" })]), "", "no message of ours");
+  // The newest it picks takes no edit (ten edits; reached nobody): never an older one instead.
+  const older = mine({ id: "me.1", body: "older", ts: now - 9000 });
+  noEdit(actionChat([older, mine({ id: "me.2", body: "ten edits", ts: now - 100, canEdit: undefined })]), "", "over the limit");
+  noEdit(actionChat([older, mine({ id: "me.2", body: "reached nobody", ts: now - 100, status: "failed",
+    canEdit: undefined, canReact: undefined, canDelete: undefined })]), "", "reached nobody");
+  // Note to Self (the core's flags: react, never delete for everyone): no 24 h window.
+  const note = (over) => mine({ canDelete: undefined, ts: now - DAY - 60_000, ...over });
+  const self = actionChat([note({ body: "note", editAnyTime: true })]);
+  assert.equal(arrowUp(self.document).defaultPrevented, true);
+  assert.equal(ta(self.document).value, "note");
+  noEdit(actionChat([
+    note({ id: "me.1", body: "older note", ts: now - 3 * DAY, editAnyTime: true }),
+    note({ id: "me.2", body: "old, ten edits", ts: now - 2 * DAY, canEdit: undefined }),
+  ]), "", "Note to Self over the limit");
+});
+
+test("arrow_up_waits_for_a_message_on_its_way", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "just sent");
+  key(r.document, ta(r.document), "Enter");
+  const a = sentOf(r, "sendText")[0];
+  noEdit(r, "", "the sent text is not stored yet: not the one before it");
+  const stored = mine({ id: "me.2", body: "just sent", ts: Date.now() });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "just sent");
+
+  // Files too: until the running send names its stored message.
+  const f = actionChat([mine({ body: "earlier" })]);
+  f.h.enqueue(CONV.id, [outItem()]);
+  noEdit(f, "", "a file being sent");
+  f.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  noEdit(f, "", "named, but stored (and shown) only after the upload");
+  f.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ id: "me.9", body: "", ts: Date.now(), canEdit: undefined })] });
+  arrowUp(f.document);
+  assert.equal(ta(f.document).value, "earlier", "a file without a caption is not editable");
+});
+
+test("arrow_up_waits_after_a_chat_switch", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "on its way");
+  key(r.document, ta(r.document), "Enter");
+  const row = (c) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(c.title));
+  r.click(row(CONV2));
+  r.click(row(CONV));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ body: "earlier" })] });
+  noEdit(r, "", "the bubble went with the switch, the send is still unanswered");
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: sentOf(r, "sendText")[0].token });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier");
+});
+
+test("arrow_up_does_nothing_under_a_failed_bubble", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  typeIn(r.document, "lost");
+  key(r.document, ta(r.document), "Enter");
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: sentOf(r, "sendText")[0].token, code: "failed", message: "send failed" });
+  assert.equal(pendingEls(r.document).length, 1, "nothing stored: the bubble says so");
+  noEdit(r, "", "the failed message is the newest");
+});
+
+test("arrow_up_is_not_held_by_a_retry_waiting_to_be_sent", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  // A failed file of this chat, kept for Retry.
+  r.h.enqueue(CONV.id, [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: CONV.id, error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [failedMsg({ ts: 2 })] });
+  // Another chat's upload holds the queue: the retry waits.
+  r.h.enqueue(CONV2.id, [outItem()]);
+  click(r.document, button(r.document, "Retry"));
+  assert.ok(r.document.body.textContent.includes("Cancel waiting"), "the retry is queued");
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier", "an old message sent again is no newer one");
+  // A new file behind it does hold.
+  const w = actionChat([mine({ body: "earlier" })]);
+  w.h.enqueue(CONV2.id, [outItem()]);
+  w.h.enqueue(CONV.id, [outItem()]);
+  noEdit(w, "", "a new file waits");
+});
+
+test("arrow_up_in_an_open_list_moves_the_list", () => {
+  const r = actionChat([mine()], GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }] });
+  const selected = () => [...r.document.querySelectorAll("[role=option]")].map((o) => o.getAttribute("aria-selected"));
+  for (const [text, list] of [["@", ".mention-list"], [":sm", ".emoji-box [role=listbox]"]]) {
+    typeIn(r.document, text);
+    assert.ok(r.document.querySelector(list), list);
+    assert.equal(selected()[0], "true", list);
+    const ev = arrowUp(r.document);
+    assert.equal(ev.defaultPrevented, true, list);
+    assert.equal(selected().at(-1), "true", list + ": up from the first wraps to the last");
+    assert.ok(!editBarOf(r.document), list);
+    assert.equal(ta(r.document).value, text, list);
+    key(r.document, ta(r.document), "Escape");
+    typeIn(r.document, "");
+  }
+});
+
+// ---- saving every attachment (startup speed, Task 7) ------------------------------------------
+
+const KINDS = [
+  ["image/jpeg", "photo.jpg"], ["image/png", null], ["image/gif", null], ["image/webp", null],
+  ["image/heic", null], ["image/svg+xml", "logo.svg"], ["video/mp4", null], ["audio/aac", null],
+  ["audio/mpeg", "song.mp3"], ["application/pdf", "doc.pdf"], ["application/octet-stream", "data.bin"],
+  ["text/plain", "notes.txt"],
+];
+
+test("every_attachment_kind_offers_save", () => {
+  for (const outgoing of [false, true]) {
+    for (const [contentType, fileName] of KINDS) {
+      const label = `${outgoing ? "sent" : "received"} ${contentType}`;
+      const m = { ...msgWith([att({ contentType, fileName })]), outgoing, status: outgoing ? "sent" : "received" };
+      const r = actionChat([m]);
+      const save = button(r.document, "Save");
+      assert.ok(save, label);
+      assert.equal(save.getAttribute("type"), "button", label);
+      click(r.document, save);
+      assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, label);
+      // The message menu offers Download (icu:MessageContextMenu__download), keyboard-reachable.
+      click(r.document, r.document.querySelector(".msg-actions"));
+      const items = menuItems(r.document);
+      assert.equal(items[0]?.textContent, "Download", label);
+      assert.equal(items[0].tagName, "BUTTON", label);
+      click(r.document, items[0]);
+      assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, `${label}: one attachment, one save`);
+      assert.equal(menuOf(r.document), null, label);
+    }
+  }
+  // Ours, kept or not kept, and our failed one: Save on every tile.
+  for (const over of [{ notKept: "full" }, { notKept: "noCopy" }, { status: "failed" }]) {
+    const m = { ...msgWith([att()]), outgoing: true, status: "sent", ...over };
+    const r = actionChat([m]);
+    click(r.document, button(r.document, "Save"));
+    assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, JSON.stringify(over));
+    // Never sent: the core's placeholder has no file. Not "transferred history" for ours.
+    r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "unavailable" });
+    assert.equal(r.document.querySelector(".att-error").textContent,
+      over.status === "failed" ? "No longer available" : "Not available in transferred history", JSON.stringify(over));
+  }
+  // An album: each item has its own Save; Download saves the message's attachments together.
+  const album = msgWith([0, 1, 2].map((index) => att({ index })));
+  const r = actionChat([album]);
+  const saves = elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Save");
+  assert.equal(saves.length, 3);
+  saves.forEach((b, i) => {
+    click(r.document, b);
+    assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: i });
+  });
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document)[0]);
+  assert.deepEqual(r.sent.at(-1), { t: "saveMessage", msgId: "m1" });
+});
+
+test("viewer_has_save", () => {
+  const u = trackUrls();
+  try {
+    const { document, click: tap, sent } = shownImage();
+    tap(tileImg(document));
+    const v = viewerOf(document);
+    const save = [...v.querySelectorAll("button")].find((b) => b.textContent === "Save");
+    assert.ok(save, "icu:save in the lightbox's controls");
+    assert.equal(save.getAttribute("type"), "button");
+    fire(document, save, "click");
+    assert.deepEqual(sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 });
+    assert.ok(viewerOf(document), "the viewer stays open (the shell asks)");
+    // $mod+S (Lightbox.dom.tsx L314): Ctrl or Cmd.
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      sent.length = 0;
+      const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(ev, { key: "s", ...mod });
+      v.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, JSON.stringify(mod));
+      assert.deepEqual(sent, [{ t: "saveAttachment", msgId: "m1", index: 0 }], JSON.stringify(mod));
+    }
+    // A plain "s" does nothing.
+    sent.length = 0;
+    fire(document, v, "keydown", { key: "s" });
+    assert.deepEqual(sent, []);
+  } finally { u.restore(); }
+});
+
+test("view_once_and_deleted_cannot_be_saved", () => {
+  // View-once: the core keeps no pointers (receive.rs view_once_body), so nothing to save.
+  const vo = { ...msgWith([]), body: "View-once media — open it on your phone" };
+  const r = actionChat([vo]);
+  assert.equal(button(r.document, "Save"), undefined);
+  const b = r.document.querySelector(".msg-actions");
+  assert.ok(b, "view-once: the menu (Reply, React)");
+  click(r.document, b);
+  assert.deepEqual(menuItems(r.document).map((i) => i.textContent), ["Reply", "React"], "view-once: no Download");
+  // Deleted for everyone: a tombstone (no attachments) has no Save and no Download.
+  const del = { ...msgWith([]), outgoing: true, status: "sent", sender: "me", deleted: true, deleteFailed: true, ts: Date.now() };
+  const d = actionChat([del]);
+  assert.equal(button(d.document, "Save"), undefined);
+  const db = d.document.querySelector(".msg-actions");
+  assert.ok(db, "our failed delete: the menu (Retry Delete for Everyone)");
+  click(d.document, db);
+  assert.deepEqual(menuItems(d.document).map((i) => i.textContent), ["Retry Delete for Everyone"], "deleted: no Download");
+  // A shown message deleted for everyone: its tiles and Download go.
+  const live = actionChat([msgWith([att()])]);
+  live.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([]), deleted: true }] });
+  assert.equal(button(live.document, "Save"), undefined);
+  assert.equal(live.document.querySelector(".msg-actions"), null, "a received tombstone: no menu, so no Download");
+});
+
+test("picker_pages_keep_full_steps_and_scroll_as_desktop", () => {
+  // The layout through getBoundingClientRect (the production path): the picker scrolls itself as
+  // Desktop's scrollToIndex (align "auto", 20 px paddings) and focuses without the browser's scroll.
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const body = p.querySelector(".emoji-body");
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+    body.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440 });
+    let y = 0;
+    for (const sec of p.querySelectorAll(".emoji-section")) {
+      y += 44;
+      for (const row of sec.querySelectorAll("[role=row]")) {
+        const top = y;
+        row.getBoundingClientRect = () => ({ top: top - body.scrollTop, bottom: top + 44 - body.scrollTop, height: 44 });
+        y += 44;
+      }
+      y += 12;
+    }
+    const smiley = (row) => p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[row].querySelectorAll(".emoji-cell")[0];
+    // A category jump put Smileys' header at the top (row k starts at 144 + 44k).
+    body.scrollTop = 100;
+    const steps = [
+      ["PageDown", 8, 120], ["PageDown", 17, 516], ["PageDown", 26, 912],
+      ["PageUp", 18, 912], ["PageUp", 9, 520], ["ArrowUp", 8, 476],
+    ];
+    let at = smiley(0);
+    for (const [k, row, scroll] of steps) {
+      keyOn(r.document, at, k);
+      assert.ok(f.last === smiley(row), `${k}: to row ${row}`);
+      assert.equal(body.scrollTop, scroll, `${k}: scrolled to ${scroll}`);
+      at = f.last;
+    }
+  } finally { f.restore(); }
+});
+
+test("picker_sections_have_no_content_visibility_placeholders", async () => {
+  // A skipped section's placeholder height made PageUp jump categories (real Chrome): not used.
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  assert.ok(!/content-visibility|contain-intrinsic-size/.test(css));
+});
+
+test("picker_layout_fits_the_grid_and_keeps_the_bar", async () => {
+  // Real Chrome (classic scrollbars): rows of 8 x 44 px overflowed a 349 px body, and the bar, a
+  // shrinking flex item, was 2 px tall. Desktop: FunScroller__Viewport has scrollbar-width thin and
+  // scrollbar-gutter stable (FunScroller.scss L58-59), its sub nav does not shrink.
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const rule = (sel) => {
+    const m = css.match(new RegExp(`(?:^|\\n)${sel.replace(/[.]/g, "\\.")} \\{([^}]*)\\}`));
+    assert.ok(m, `rule ${sel}`);
+    return m[1];
+  };
+  const picker = rule(".emoji-picker");
+  assert.match(picker, /width: max-content;/, "the picker takes the grid's width plus the gutter");
+  assert.ok(!/calc\(8 \* 44px/.test(picker), "no fixed width that guesses the scrollbar");
+  const nav = rule(".emoji-nav");
+  assert.match(nav, /flex: none;/, "the bar keeps its height");
+  assert.match(nav, /contain: inline-size;/, "the bar does not widen the picker");
+  const body = rule(".emoji-body");
+  assert.match(body, /scrollbar-gutter: stable;/);
+  assert.match(body, /scrollbar-width: thin;/);
+  assert.ok(!/overflow-x: (hidden|clip)/.test(body), "no cell is clipped");
+  assert.match(rule(".emoji-row"), /grid-template-columns: repeat\(8, 44px\);/);
+  assert.match(rule(".emoji-empty"), /width: calc\(8 \* 44px\);/, "an empty search keeps the grid's width");
+});
+
+test("picker_bar_follows_the_scroll_as_desktop", () => {
+  // Desktop's FunScroller (L64-96): an IntersectionObserver on the sections, root margin -20 px top
+  // and bottom; the bar shows the section that entered that view last (ties: the first in order).
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  const body = p.querySelector(".emoji-body");
+  const nav = p.querySelector(".emoji-nav");
+  // Each section: a 44 px header and 44 px rows, 12 px between sections. The body is offset in the
+  // picker, which the sections' offsetTop (relative to the body) must not count.
+  Object.defineProperty(body, "offsetTop", { value: 120, configurable: true });
+  Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+  Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+  const top = {};
+  let y = 0;
+  for (const sec of p.querySelectorAll(".emoji-section")) {
+    const h = 44 + 44 * sec.querySelectorAll("[role=row]").length;
+    top[sec.getAttribute("data-section")] = y;
+    Object.defineProperty(sec, "offsetTop", { value: y, configurable: true });
+    Object.defineProperty(sec, "offsetHeight", { value: h, configurable: true });
+    y += h + 12;
+  }
+  const at = (st) => {
+    body.scrollTop = st;
+    body.dispatchEvent(new r.document.defaultView.Event("scroll"));
+    return nav.querySelector("[aria-selected=true]").getAttribute("aria-label");
+  };
+  assert.equal(top.Recents, 0);
+  assert.equal(top.SMILIES_AND_PEOPLE, 100);
+  assert.equal(at(0), "Recently Used", "both in view at once: the first");
+  assert.equal(at(60), "Recently Used", "Recents' end is still in the view (88 > 80)");
+  assert.equal(at(70), "Smileys & People", "Recents left the view (88 < 90)");
+  // The next section enters 20 px above the bottom edge: Desktop shows it while Smileys fills the view.
+  const next = top.ANIMALS_AND_NATURE;
+  assert.equal(at(next - 440 + 19), "Smileys & People", "Animals not yet 20 px in");
+  assert.equal(at(next - 440 + 21), "Animals & Nature", "Animals entered last");
+  assert.equal(at(next - 440 + 10), "Smileys & People", "Animals left again: Smileys");
+});
+
+test("picker_arrow_keys_keep_the_cell_in_view_sideways", () => {
+  // A window narrower than the grid (Chrome, classic scrollbars, below about 418 px): the body
+  // scrolls sideways, so a key move also brings the focused cell fully into view horizontally.
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const body = p.querySelector(".emoji-body");
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    Object.defineProperty(body, "clientWidth", { value: 300, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+    Object.defineProperty(body, "scrollLeft", { value: 0, writable: true, configurable: true });
+    body.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440, left: 0, right: 300, width: 300 });
+    const row = p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[0];
+    row.getBoundingClientRect = () => ({ top: 100 - body.scrollTop, bottom: 144 - body.scrollTop, height: 44, left: -body.scrollLeft, right: 352 - body.scrollLeft, width: 352 });
+    const cells = [...row.querySelectorAll(".emoji-cell")];
+    cells.forEach((c, col) => {
+      c.getBoundingClientRect = () => ({ top: 100 - body.scrollTop, bottom: 144 - body.scrollTop, height: 44, left: col * 44 - body.scrollLeft, right: col * 44 + 44 - body.scrollLeft, width: 44 });
+    });
+    body.scrollTop = 60;
+    const steps = [
+      ["ArrowRight", 1, 0], ["ArrowRight", 2, 0], ["ArrowRight", 3, 0], ["ArrowRight", 4, 0], ["ArrowRight", 5, 0],
+      ["ArrowRight", 6, 8], ["ArrowRight", 7, 52], ["ArrowLeft", 6, 52], ["ArrowLeft", 1, 44], ["ArrowLeft", 0, 0],
+    ];
+    let at = cells[0];
+    for (const [k, col, left] of steps) {
+      if (k === "ArrowLeft" && col === 1) { for (let i = 0; i < 4; i++) { keyOn(r.document, at, k); at = f.last; } }
+      keyOn(r.document, at, k);
+      assert.ok(f.last === cells[col], `${k}: to column ${col}`);
+      assert.equal(body.scrollLeft, left, `${k} to column ${col}: scrollLeft ${left}`);
+      assert.equal(body.scrollTop, 60, "the row was in view: no vertical scroll");
+      at = f.last;
+    }
+  } finally { f.restore(); }
+});
+
+test("picker_bar_hides_its_scrollbar_and_maps_the_wheel_sideways_as_desktop", async () => {
+  // Desktop: FunSubNav__ScrollerViewport has scrollbar-width none (FunSubNav.scss L81), and a
+  // non-passive wheel listener turns deltaX + deltaY into an instant sideways scroll (FunSubNav.dom.tsx L72-83).
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const m = css.match(/\n\.emoji-nav \{([^}]*)\}/);
+  assert.ok(m, "rule .emoji-nav");
+  assert.match(m[1], /scrollbar-width: none;/);
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  click(r.document, emojiButton(r.document));
+  const nav = emojiPicker(r.document).querySelector(".emoji-nav");
+  const calls = [];
+  nav.scrollBy = (o) => calls.push(o);
+  const ev = new r.document.defaultView.Event("wheel", { bubbles: true, cancelable: true });
+  Object.assign(ev, { deltaX: 3, deltaY: 40 });
+  nav.dispatchEvent(ev);
+  assert.ok(ev.defaultPrevented, "the wheel's own scroll is prevented");
+  assert.deepEqual(calls, [{ left: 43, behavior: "instant" }]);
+});
+
+test("picker_bar_scrolls_the_selected_entry_into_view_as_desktop", () => {
+  // Desktop's FunSubNavListBoxItemButton: the selected entry is scrolled into view, inline
+  // "nearest", within the viewport's 100 px scroll padding (FunSubNav.dom.tsx L230-240, FunSubNav.scss L82).
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const proto = r.document.defaultView.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const nav = p.querySelector(".emoji-nav");
+    const n = nav.querySelectorAll(".emoji-nav-item").length;
+    assert.equal(n, 9);
+    Object.defineProperty(nav, "clientWidth", { value: 300, configurable: true });
+    Object.defineProperty(nav, "scrollWidth", { value: n * 46 - 2, configurable: true });
+    Object.defineProperty(nav, "scrollLeft", { value: 0, writable: true, configurable: true });
+    proto.getBoundingClientRect = function () {
+      if (this === nav) return { left: 0, right: 300, width: 300, top: 0, bottom: 44, height: 44 };
+      if (this.classList?.contains("emoji-nav-item")) {
+        const i = [...nav.children].indexOf(this);
+        return { left: i * 46 - nav.scrollLeft, right: i * 46 + 44 - nav.scrollLeft, width: 44, top: 0, bottom: 44, height: 44 };
+      }
+      return { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0 };
+    };
+    const select = (sid) => {
+      const b = p.querySelector(`[data-section="${sid}"] .emoji-cell`);
+      b.dispatchEvent(new r.document.defaultView.Event("focus"));
+      const sel = nav.querySelector("[aria-selected=true]");
+      return [...nav.children].indexOf(sel);
+    };
+    // Entry 5 (Travel) ends at 274: with the 100 px padding it needs 374, so 74.
+    assert.equal(select("TRAVEL_AND_PLACES"), 5);
+    assert.equal(nav.scrollLeft, 74);
+    assert.equal(select("SMILIES_AND_PEOPLE"), 1, "46 - 100 < 74: to the start");
+    assert.equal(nav.scrollLeft, 0);
+    assert.equal(select("FLAGS"), 8, "the last entry: clamped to the end");
+    assert.equal(nav.scrollLeft, n * 46 - 2 - 300);
+    assert.equal(select("ACTIVITIES"), 4, "184 - 100 = 84 < 112");
+    assert.equal(nav.scrollLeft, 84);
+    assert.equal(select("OBJECTS"), 6, "276 + 44 + 100 = 420 > 384: 120, clamped to 112");
+    assert.equal(nav.scrollLeft, 112);
+  } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
+});
+
+// ---- Final review T6 ---------------------------------------------------------------------
+test("arrow_up_is_not_held_by_a_running_retry_outside_the_loaded_window", () => {
+  const r = actionChat([mine({ body: "earlier" })]);
+  r.h.enqueue(CONV.id, [outItem()]);
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  r.h.apply({ t: "attachmentSendFailed", convId: CONV.id, error: "network", notSaved: false });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [failedMsg({ ts: 2 })] });
+  click(r.document, button(r.document, "Retry"));
+  r.h.apply({ t: "attachmentSendStarted", convId: CONV.id, messageId: "me.9" });
+  // Reopened: the newest page is loaded, the old failed message is not, while it is sent again.
+  const row = (c) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(c.title));
+  r.click(row(CONV2));
+  r.click(row(CONV));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [mine({ body: "earlier" })] });
+  arrowUp(r.document);
+  assert.equal(ta(r.document).value, "earlier", "an old message sent again keeps its place: never the newest");
+});
+
+// ---- Final review T5 ---------------------------------------------------------------------
+/** The picker's bar `w` px wide (9 entries of 44 px, 2 px apart), its scrollTo recorded. */
+function navAt(w, { reduced = false } = {}) {
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const win = r.document.defaultView;
+  win.matchMedia = (q) => ({ matches: reduced && q === "(prefers-reduced-motion: reduce)", media: q });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  const nav = p.querySelector(".emoji-nav");
+  const n = nav.querySelectorAll(".emoji-nav-item").length;
+  Object.defineProperty(nav, "clientWidth", { value: w, configurable: true });
+  Object.defineProperty(nav, "scrollWidth", { value: n * 46 - 2, configurable: true });
+  Object.defineProperty(nav, "scrollLeft", { value: 0, writable: true, configurable: true });
+  const calls = [];
+  nav.scrollTo = (o) => { calls.push(o); nav.scrollLeft = o.left; };
+  // The entries are drawn again on each change: measured through the prototype.
+  const proto = win.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () {
+    if (this === nav) return { left: 0, right: w, width: w, top: 0, bottom: 44, height: 44 };
+    if (this.classList?.contains("emoji-nav-item")) {
+      const x = [...nav.children].indexOf(this) * 46 - nav.scrollLeft;
+      return { left: x, right: x + 44, width: 44, top: 0, bottom: 44, height: 44 };
+    }
+    return { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0 };
+  };
+  const done = () => { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; };
+  const SIDS = ["Recents", "SMILIES_AND_PEOPLE", "ANIMALS_AND_NATURE", "FOOD_AND_DRINK", "ACTIVITIES", "TRAVEL_AND_PLACES",
+    "OBJECTS", "SYMBOLS", "FLAGS"];
+  const select = (i) => {
+    p.querySelector(`[data-section="${SIDS[i]}"] .emoji-cell`).dispatchEvent(new win.Event("focus"));
+    return [...nav.children].indexOf(nav.querySelector("[aria-selected=true]"));
+  };
+  return { nav, calls, select, done };
+}
+
+test("picker_bar_scrolls_smoothly_unless_reduced_motion", () => {
+  const a = navAt(300);
+  try {
+    assert.equal(a.select(5), 5);
+    assert.deepEqual(a.calls.at(-1), { left: 74, behavior: "smooth" }, "Desktop's behavior: 'smooth'");
+  } finally { a.done(); }
+  const b = navAt(300, { reduced: true });
+  try {
+    b.select(5);
+    assert.deepEqual(b.calls.at(-1), { left: 74, behavior: "instant" });
+  } finally { b.done(); }
+});
+
+test("picker_bar_matches_chrome_scroll_into_view_nearest_when_narrow", () => {
+  // Measured in Chrome: scrollIntoView({ inline: "nearest" }) on a 200 px bar with
+  // scroll-padding 100px (the padding leaves no room: CSSOM's rules for an element larger than
+  // the optimal viewing region).
+  const chrome200 = [[0, 3, 38], [0, 4, 84], [0, 7, 212], [212, 2, 36], [212, 3, 82], [212, 5, 174], [212, 1, 0]];
+  for (const [from, idx, want] of chrome200) {
+    const t = navAt(200);
+    try {
+      t.nav.scrollLeft = from;
+      t.select(idx);
+      assert.equal(t.nav.scrollLeft, want, `from ${from} to entry ${idx}`);
+    } finally { t.done(); }
+  }
+  // 120 px (a phone-narrow window).
+  for (const [from, idx, want] of [[0, 6, 176], [292, 2, 36], [292, 8, 292]]) {
+    const t = navAt(120);
+    try {
+      t.nav.scrollLeft = from;
+      t.select(idx);
+      assert.equal(t.nav.scrollLeft, want, `120: from ${from} to entry ${idx}`);
+    } finally { t.done(); }
+  }
 });

@@ -5,10 +5,10 @@
 
 import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreReactionNotify, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type ShellCommand, type ThemeMode,
-  type WorkerEvent,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
+  type ErrorCode, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -27,6 +27,7 @@ export interface CoreClient {
    * with "protocol error: bad mention"; nothing is stored or sent then.
    */
   sendText(convId: string, text: string, replyTo: string | null, mentions: string | null): Promise<string>;
+  // A rejection that stored a Failed record has `recordId` on its Error (see recordIdOf).
   /**
    * React to `msgId` with `emoji`, or with `remove` take our reaction `emoji` back; JSON
    * `{"status":"sent"|"queued"}`. Rejects with exactly one of ACTION_ERRORS.
@@ -88,6 +89,27 @@ export interface CoreClient {
   getNotify(): Promise<boolean>;
   /** Store the notifications setting in the vault. */
   setNotify(on: boolean): Promise<void>;
+  /** What notifications show: "count", "name" or "message" ("count" when none was set). */
+  getNotifyContent(): Promise<string>;
+  /** Store what notifications show; rejects for any other string. */
+  setNotifyContent(content: NotifyContent): Promise<void>;
+  /** The emoji settings: JSON `{"skinTone": null | 0..5, "recents": [parent, ...]}` (parseCoreEmojiPrefs). */
+  getEmojiPrefs(): Promise<string>;
+  /** An emoji was used: its parent goes first in the recents; answers like getEmojiPrefs. */
+  useEmoji(emoji: string): Promise<string>;
+  /**
+   * Several uses (a JSON array of emoji, applied in order as useEmoji) and the newest skin
+   * tone (absent: none) as one write; answers like getEmojiPrefs.
+   */
+  updateEmoji(uses: string, tone?: number): Promise<string>;
+  /** Store the default skin tone (0..5); answers like getEmojiPrefs. */
+  setEmojiSkinTone(tone: number): Promise<string>;
+  /**
+   * The notification's text for message `msgId` (`reaction`: for the newest reaction from
+   * someone else to it), by the stored setting: JSON `{"title","body"}`, null for the fixed
+   * text, or false when there is nothing to notify for (gone, deleted, ours, no reaction left).
+   */
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null | false>;
   /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
   skipHistory(): Promise<void>;
   /** Stop this session's history work, keeping its state for the next unlock. */
@@ -145,6 +167,19 @@ export interface CoreModule {
 
 /** Device name shown on the phone for the pairing. */
 const DEVICE_NAME = "signal-web (browser)";
+/** Emoji writes (useEmoji, setSkinTone) waiting at most: a renderer cannot grow the worker's queue. */
+const EMOJI_WRITES_MAX = 32;
+/**
+ * At most one emoji write per this many ms: the uses (and the newest tone) of a window are
+ * coalesced into one core write (review M6). Only the newest recents state is kept anyway.
+ */
+export const EMOJI_WRITE_MS = 250;
+/** Uses one coalesced write carries at most (Desktop keeps 32 recents; older ones fall off). */
+const EMOJI_USES_MAX = 32;
+/** Chats with a notification waiting behind the one being built; past it the oldest goes. */
+const NOTIFY_QUEUE_MAX = 32;
+/** No skin tone chosen, no recents: before the vault is read, after a lock, for an unreadable record. */
+const NO_EMOJI_PREFS: EmojiPrefs = Object.freeze({ t: "emojiPrefs", skinTone: null, recents: [] }) as EmojiPrefs;
 
 export const PAGE_SIZE = 50;
 
@@ -288,6 +323,36 @@ function wipeOwnCopy(u: unknown): void {
 }
 
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
+/** A tokened text send's held core events (see `textHolds` in startWorker). */
+interface TextHold {
+  convId: string;
+  gen: number;
+  text: string;
+  /** Newest copy by id, in the order first held. */
+  held: Map<string, Message>;
+  /** Held ids the core removed meanwhile (never brought back by the answer). */
+  removed: Set<string>;
+  /** Ids passed on to make room (posted already): a removal of one still counts in `removed`. */
+  passed: Set<string>;
+}
+
+/** Whether `m` could be the record of a text send of `text`: ours, live, sent or failed, no attachments, that body. */
+function couldBeRecord(m: Message, text: string): boolean {
+  return m.outgoing && m.deleted !== true && (m.status === "sent" || m.status === "failed") &&
+    m.attachments.length === 0 && m.body === text;
+}
+
+/**
+ * The id of the Failed record a rejected core sendText names (its Error's own data property
+ * `recordId`: a message id of 1..LIMITS.id code units), else null. No getter is run.
+ */
+export function recordIdOf(e: unknown): string | null {
+  if (!(e instanceof Error)) return null;
+  const d = Object.getOwnPropertyDescriptor(e, "recordId");
+  const v: unknown = d && "value" in d ? d.value : undefined;
+  return typeof v === "string" && v.length >= 1 && v.length <= LIMITS.id ? v : null;
+}
+
 export function toMessage(x: unknown): Message | null {
   if (typeof x === "object" && x !== null && typeof (x as { body?: unknown }).body === "string") {
     const body = (x as { body: string }).body;
@@ -324,9 +389,52 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * Start the worker state machine. Returns the handler for raw incoming
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
+/** A wasm trap (unreachable, out of bounds, stack overflow...): the instance is poisoned. */
+export function isTrap(e: unknown): boolean {
+  return typeof WebAssembly !== "undefined" && e instanceof WebAssembly.RuntimeError;
+}
+
+/**
+ * `c` with every method call watched for wasm traps (thrown, or a rejected promise): each is
+ * passed to `onTrap` and then thrown on unchanged, so every caller handles it as before. The
+ * worker's own catches turn core errors into fixed UI errors; a trap must also reach the
+ * shell (worker.ts rethrows it as an uncaught error: the shell's "coreFailed").
+ */
+export function guardTraps<T extends object>(c: T, onTrap: (e: unknown) => void): T {
+  const seen = (e: unknown): never => {
+    if (isTrap(e)) onTrap(e);
+    throw e;
+  };
+  return new Proxy(c, {
+    get(target, key) {
+      const v: unknown = Reflect.get(target, key, target);
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]): unknown => {
+        let r: unknown;
+        try {
+          r = (v as (...a: unknown[]) => unknown).apply(target, args);
+        } catch (e) {
+          return seen(e);
+        }
+        if (r instanceof Promise) return r.catch(seen);
+        return r;
+      };
+    },
+  });
+}
+
 export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
-  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void):
+  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void, onTrap: (e: unknown) => void = () => {}):
   (data: unknown) => Promise<void> {
+  // Each trap once, whichever catch sees it first (see guardTraps).
+  const reported = new WeakSet<object>();
+  const trapped = (e: unknown): void => {
+    if (!isTrap(e) || reported.has(e as object)) return;
+    reported.add(e as object);
+    onTrap(e);
+  };
+  // The module-level calls (pair, qrMatrix) are watched for traps too, like the client's.
+  core = guardTraps(core, trapped);
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     // Conversation updates still pending go first: nothing overtakes them.
@@ -379,8 +487,25 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   const bumpGeneration = (): number => {
     progressAt.clear();
     pictureLatest.clear();
+    textHolds.clear(); // held core events of the old session's text sends go with them
+    // The old session's notification texts are dropped; one hanging never holds up the next.
+    notifyQueue = [];
+    notifyRunning = false;
+    // The old session's text sends (even one that never answers) hold up nothing now.
+    textSends.clear();
     return ++generation;
   };
+  /**
+   * The text send with a token that runs now (sends are serialized: at most one). The core's
+   * messageAdded of a message that could be its record (ours, live, sent or failed, no
+   * attachments, the sent text as body) is held until its answer, by id, and so is every
+   * later event of a held id (the newest copy replaces the held one), so its stored message
+   * reaches the renderer only with the answer. At most LIMITS.pendingTexts are held: the
+   * oldest is passed on to make room (`passed`). A held or passed message the core removes
+   * meanwhile is never brought back by the answer (`removed`). Dropped with the session (bumpGeneration).
+   */
+  /** The running tokened text send's hold, per chat (one send runs per chat at a time). */
+  const textHolds = new Map<string, TextHold>();
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -398,6 +523,41 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifySetting = false;
   /** Bumped by every setNotify: a read that started before one is stale. */
   let notifyWrites = 0;
+  /** What notifications show in the open session, as last reported ("count" when none). */
+  let notifyContent: NotifyContent = "count";
+  /** Bumped by every setNotifyContent: a read that started before one is stale. */
+  let notifyContentWrites = 0;
+  /** The emoji settings of the open session, as last reported (none until read). */
+  let emojiPrefs: EmojiPrefs = NO_EMOJI_PREFS;
+  /** Bumped by every emoji write: a read that started before one is stale. */
+  let emojiWrites = 0;
+  /** The emoji writes waiting for the next core write (one window's, coalesced). */
+  let emojiBatch: { c: CoreClient; gen: number; uses: string[]; tone: number | null; done: (() => void)[] } | null = null;
+  /** The next core write is due (EMOJI_WRITE_MS after the last one). */
+  let emojiTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A core write of this session runs (one at a time: each reads what the one before wrote). */
+  let emojiRunning = false;
+  /** When the last core write started (Date.now()). */
+  let emojiLastAt = Number.NEGATIVE_INFINITY;
+  /** A session ended: its waiting emoji writes are dropped, and one that never answers holds up nothing. */
+  const resetEmojiWrites = (): void => {
+    if (emojiTimer !== null) clearTimeout(emojiTimer);
+    emojiTimer = null;
+    const b = emojiBatch;
+    emojiBatch = null;
+    for (const d of b?.done ?? []) d();
+    emojiRunning = false;
+    emojiLastAt = Number.NEGATIVE_INFINITY;
+  };
+  /**
+   * Notifications waiting behind the one being built, in arrival order, at most one per chat
+   * (the newest: the notifier shows only the latest per window, as Desktop's single
+   * `notificationData`), so a burst costs a bounded number of builds. Per chat, not one slot:
+   * the shell skips the open, visible chat, which the worker cannot see.
+   */
+  let notifyQueue: { convId: string; msgId: string; reaction: boolean }[] = [];
+  /** A runner of this generation is posting `notifyQueue` (a fixed text waits behind it). */
+  let notifyRunning = false;
 
   let rejectPair: ((e: Error) => void) | null = null;
   let abortReason: CloseReason = "locked"; // reported when a start-up abort (lock / bad SAS) wins
@@ -410,18 +570,44 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /** End the vault session of `c` from our side (lock, unlinked) and report it. */
   async function dropClient(c: CoreClient, reason: CloseReason): Promise<void> {
+    // Every path that drops a client: the shell clears the screen and arms its grace now.
+    post({ t: "locking" });
     if (client === c) client = null;
     themeSetting = "dark";
     notifySetting = false;
+    notifyContent = "count";
+    emojiPrefs = NO_EMOJI_PREFS;
+    // A write of the ended session (even one that never answers) holds up nothing now.
+    resetEmojiWrites();
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
-    // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
-    postClosed(reason);
     rejectPair?.(new Error(reason)); // settle a pending pair handler
     rejectPair = null;
-    await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
-    c.free?.();
+    await lockThenReport(c, reason);
+  }
+
+  /**
+   * Lock `c` (the vault's goodbye, the loop's end, the keys forgotten), then report the pair
+   * screen. Only once lock() succeeded: if it failed (a wasm trap) the keys may still be in
+   * this worker's memory, so "lockFailed" asks the shell to terminate the worker instead of
+   * showing a locked screen over them. The shell also terminates a lock that takes longer
+   * than its grace (the session then ends with the connection).
+   */
+  async function lockThenReport(c: CoreClient, reason: CloseReason): Promise<void> {
+    let ok = true;
+    try {
+      await c.lock();
+    } catch {
+      ok = false;
+    }
+    try {
+      c.free?.();
+    } catch {
+      // A poisoned instance: the shell's terminate frees it.
+    }
+    if (ok) postClosed(reason);
+    else post({ t: "lockFailed" });
   }
 
   /** Protocol error while pairing: close the session (the handle may not exist yet). */
@@ -431,12 +617,23 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     else { lockRequested = true; abortReason = reason; }
   };
 
-  const postMessages = (convId: string, raw: unknown, append: boolean): void => {
-    if (!Array.isArray(raw)) return;
+  /**
+   * A page of `convId`. `opened`: the answer to openConversation (append, marked `first`, and
+   * posted even when empty or unreadable: it ends the chat's "Loading..."); else an older page
+   * (posted only when it has messages) or a reload.
+   */
+  const postMessages = (convId: string, raw: unknown, append: boolean, opened = false): void => {
+    if (!Array.isArray(raw) && !opened) return;
     const items: Message[] = [];
-    for (const x of raw) {
+    for (const x of Array.isArray(raw) ? raw : []) {
       const m = toMessage(x);
       if (m && m.convId === convId) items.push(m);
+    }
+    if (opened) {
+      for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.messages) {
+        post({ t: "messages", convId, items: items.slice(i, i + LIMITS.messages), append: true, first: true });
+      }
+      return;
     }
     for (let i = 0; i < items.length; i += LIMITS.messages) {
       post({ t: "messages", convId, items: items.slice(i, i + LIMITS.messages), append });
@@ -526,13 +723,30 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageUpdated": {
         const m = toMessage(e.message);
         if (!m) return;
+        const hold = textHolds.get(m.convId);
+        if (hold !== undefined && hold.gen === generation) {
+          // A later event of a held message: the newest copy is the one held.
+          if (hold.held.has(m.id)) { hold.held.set(m.id, m); return; }
+          if (e.type === "messageAdded" && couldBeRecord(m, hold.text)) {
+            if (hold.held.size >= LIMITS.pendingTexts) {
+              const [oldId, old] = hold.held.entries().next().value as [string, Message];
+              hold.held.delete(oldId);
+              hold.passed.add(oldId);
+              post({ t: "messages", convId: old.convId, items: [old], append: true });
+            }
+            hold.held.set(m.id, m);
+            return;
+          }
+        }
+        // Deleted for everyone: a notification still waiting for it is dropped.
+        if (m.deleted === true) dropQueuedNotify(m.convId, m.id);
         if (e.type === "messageUpdated") post({ t: "messages", convId: m.convId, items: [m], append: true, update: true });
         else post({ t: "messages", convId: m.convId, items: [m], append: true });
         // A newly stored incoming message (the core emits messageAdded only from store_message:
         // live receives, deduped, and our own sends; the history import emits none). The
         // shell's notifier needs nothing else; updates (keep, edit, receipts) never count.
         // A message that arrives already deleted for everyone (a tombstone) never notifies.
-        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) post({ t: "incoming", convId: m.convId });
+        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) postIncoming(m.convId, m.id, false);
         return;
       }
       case "reactionNotify": {
@@ -540,8 +754,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // the commit, never for a removal, our own, a sync or the history import): the same
         // content-free incoming post as a new message, so the shell's notifier shows its one
         // fixed notification under the same setting, visibility and rate window.
-        const id = parseCoreReactionNotify(e);
-        if (id !== null) post({ t: "incoming", convId: id });
+        const r = parseCoreReactionNotify(e);
+        if (r !== null) postIncoming(r.convId, r.messageId, true);
         return;
       }
       case "identityChanged":
@@ -556,9 +770,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           ? { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail }
           : { t: "historyProgress", phase: e.phase, done: e.done, total: e.total, detail: e.detail, older: e.older }) as WorkerEvent);
         return;
-      case "messageRemoved":
+      case "messageRemoved": {
+        // A held message removed meanwhile (its timer ran out, a removal): dropped, never
+        // brought back by its send's answer. The removal still goes on (harmless for ids
+        // nobody holds).
+        const hold = typeof e.convId === "string" ? textHolds.get(e.convId) : undefined;
+        if (hold !== undefined && hold.gen === generation && typeof e.messageId === "string" &&
+          (hold.held.delete(e.messageId) || hold.passed.has(e.messageId))) hold.removed.add(e.messageId);
+        // A notification still waiting for it (a fixed text behind a build) is dropped.
+        if (typeof e.convId === "string" && typeof e.messageId === "string") dropQueuedNotify(e.convId, e.messageId);
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
+      }
       // Fixed fields only (the parser drops anything else); messagesDone is not shown.
       case "mediaBackfillProgress":
         post({ t: "mediaBackfill", done: e.conversationsDone, total: e.conversationsTotal } as WorkerEvent);
@@ -739,10 +962,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
     const raw = parseJson(await c.conversations());
-    if (gen !== generation || !Array.isArray(raw)) return;
-    const items = raw.map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
-    for (let i = 0; i < items.length; i += LIMITS.conversations) {
-      post({ t: "conversations", items: items.slice(i, i + LIMITS.conversations) });
+    if (gen !== generation) return;
+    // Not a list (never, from the core): an empty one, so the load still ends.
+    const items = (Array.isArray(raw) ? raw : []).map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
+    // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
+    for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {
+      const chunk = items.slice(i, i + LIMITS.conversations);
+      post(i + LIMITS.conversations >= items.length
+        ? { t: "conversations", items: chunk, complete: true }
+        : { t: "conversations", items: chunk });
     }
   }
 
@@ -777,6 +1005,140 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       // An unreadable record: off.
     }
     if (writes === notifyWrites) notifySetting = on;
+    const contentWrites = notifyContentWrites;
+    let content: NotifyContent = "count";
+    try {
+      const v = await c.getNotifyContent();
+      if ((NOTIFY_CONTENTS as readonly unknown[]).includes(v)) content = v as NotifyContent;
+    } catch {
+      // An unreadable record: the default.
+    }
+    if (contentWrites === notifyContentWrites) notifyContent = content;
+    const emojiWritesAtRead = emojiWrites;
+    let prefs: EmojiPrefs = NO_EMOJI_PREFS;
+    try {
+      prefs = parseCoreEmojiPrefs(await c.getEmojiPrefs()) ?? NO_EMOJI_PREFS;
+    } catch {
+      // An unreadable record: none (the next write starts afresh).
+    }
+    if (emojiWritesAtRead === emojiWrites) emojiPrefs = prefs;
+  }
+
+  /**
+   * An emoji write: `use` an emoji, or set the default skin `tone`. The writes of a window
+   * are coalesced (uses in order, each once, at most EMOJI_USES_MAX; the newest tone) into
+   * one core write at most every EMOJI_WRITE_MS, after the one before it; the core answers
+   * the new settings, which are reported. A failure reports the error and the settings as
+   * they were. Resolves once its write ended (or at once past EMOJI_WRITES_MAX waiting).
+   */
+  function emojiWrite(use: string | null, tone: number | null): Promise<void> {
+    const c = client;
+    if (!c) return Promise.resolve();
+    emojiWrites++;
+    if (emojiBatch === null || emojiBatch.c !== c || emojiBatch.gen !== generation) {
+      emojiBatch = { c, gen: generation, uses: [], tone: null, done: [] };
+    }
+    const b = emojiBatch;
+    if (use !== null) {
+      b.uses = b.uses.filter((x) => x !== use);
+      b.uses.push(use);
+      if (b.uses.length > EMOJI_USES_MAX) b.uses.shift();
+    }
+    if (tone !== null) b.tone = tone;
+    scheduleEmoji();
+    if (b.done.length >= EMOJI_WRITES_MAX) return Promise.resolve();
+    return new Promise((res) => { b.done.push(res); });
+  }
+
+  /** The next coalesced write, EMOJI_WRITE_MS after the last one began (none while one runs). */
+  function scheduleEmoji(): void {
+    if (emojiTimer !== null || emojiRunning || emojiBatch === null) return;
+    emojiTimer = setTimeout(flushEmoji, Math.max(0, emojiLastAt + EMOJI_WRITE_MS - Date.now()));
+  }
+
+  function flushEmoji(): void {
+    emojiTimer = null;
+    const b = emojiBatch;
+    if (b === null || emojiRunning) return;
+    emojiBatch = null;
+    emojiRunning = true;
+    emojiLastAt = Date.now();
+    const gen = b.gen;
+    void (async () => {
+      try {
+        if (gen !== generation || client !== b.c) return;
+        try {
+          const p = parseCoreEmojiPrefs(await b.c.updateEmoji(JSON.stringify(b.uses), b.tone ?? undefined));
+          if (gen !== generation) return;
+          if (p) emojiPrefs = p;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post(emojiPrefs);
+      } finally {
+        for (const d of b.done) d();
+        if (gen === generation) {
+          emojiRunning = false;
+          scheduleEmoji();
+        }
+      }
+    })();
+  }
+
+  /**
+   * The shell's notifier input for message `msgId` of `convId` (ours for a reaction). With
+   * notifications off or the default setting, the fixed text (nothing is built that the
+   * shell would not show); else the core's text (facts 6.13), asked one at a time, in order,
+   * and dropped if the session ended meanwhile. Any failure or bad answer: the fixed text.
+   * While one is built, later ones wait in `notifyQueue` (the newest per chat).
+   */
+  function postIncoming(convId: string, msgId: string, reaction: boolean): void {
+    // The fixed text goes at once unless a text is still being built: then it waits its turn,
+    // so notifications never go out of order.
+    if (!notifyRunning && !asksText()) {
+      post({ t: "incoming", convId, msgId });
+      return;
+    }
+    notifyQueue = notifyQueue.filter((q) => q.convId !== convId);
+    notifyQueue.push({ convId, msgId, reaction });
+    if (notifyQueue.length > NOTIFY_QUEUE_MAX) notifyQueue.shift();
+    if (!notifyRunning) void runNotifyQueue(generation);
+  }
+
+  /** A message was removed or deleted: its notification, if still queued, never goes out. */
+  function dropQueuedNotify(convId: string, msgId: string): void {
+    notifyQueue = notifyQueue.filter((q) => !(q.convId === convId && q.msgId === msgId));
+  }
+
+  /** Whether a notification's text is asked of the core now (on, a setting with more than the count). */
+  const asksText = (): boolean => notifySetting && notifyContent !== "count" && client !== null;
+
+  /** Post `notifyQueue` in order, building each text as the setting is when its turn comes. */
+  async function runNotifyQueue(gen: number): Promise<void> {
+    notifyRunning = true;
+    for (;;) {
+      if (gen !== generation) return; // bumpGeneration reset the queue and the flag
+      const item = notifyQueue.shift();
+      if (item === undefined) break;
+      const c = client;
+      let text: { title: string; body: string } | null = null;
+      if (asksText() && c) {
+        let answer: unknown = null;
+        try {
+          answer = await c.notificationText(item.convId, item.msgId, item.reaction);
+        } catch {
+          // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
+        }
+        if (gen !== generation) return;
+        // Nothing to notify for (deleted or gone meanwhile): no notification at all.
+        if (answer === false) continue;
+        text = parseCoreNotificationText(answer);
+      }
+      post(text ? { t: "incoming", convId: item.convId, msgId: item.msgId, title: text.title, body: text.body } :
+        { t: "incoming", convId: item.convId, msgId: item.msgId });
+    }
+    notifyRunning = false;
   }
 
   /** An unlocked screen and the settings in force, back to back. */
@@ -784,6 +1146,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     post({ t: "state", state });
     post({ t: "themeSetting", setting: themeSetting });
     post({ t: "notifySetting", on: notifySetting });
+    post({ t: "notifyContent", content: notifyContent });
+    post(emojiPrefs);
   };
 
   async function goOnline(c: CoreClient, gen: number): Promise<void> {
@@ -803,14 +1167,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     try {
       await loadConversations(c, gen);
     } catch (e) {
-      if (gen === generation) fail("core", e);
+      if (gen === generation) {
+        // The load ended all the same: the list stops saying "Loading...".
+        post({ t: "conversations", items: [], complete: true });
+        fail("core", e);
+      }
     }
     // A media load still running from an earlier session resumes: show it.
     if (gen === generation) await postMediaLoadStatus(c, gen);
   }
 
   async function openAttachment(c: CoreClient, gen: number, msgId: string, index: number,
-    purpose: AttachmentPurpose): Promise<void> {
+    purpose: AttachmentPurpose, seq: number): Promise<void> {
     let code: AttachmentCode;
     try {
       const r = await c.openAttachment(msgId, index) as unknown as { bytes?: unknown; contentType?: unknown } | null;
@@ -821,14 +1189,100 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         code = "tooLarge";
       } else {
         const contentType = r.contentType.length <= MAX_CONTENT_TYPE ? r.contentType : "application/octet-stream";
-        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose });
+        post({ t: "attachment", msgId, index, contentType, bytes: ownBuffer(r.bytes), purpose, seq });
         return;
       }
     } catch (e) {
       if (gen !== generation) return;
       code = attachmentCode(e);
     }
-    post({ t: "attachmentError", msgId, index, code });
+    post({ t: "attachmentError", msgId, index, code, purpose, seq });
+  }
+
+  /** The text sends' queues, per chat: each waits for the one before it in its chat (settled either way). */
+  const textSends = new Map<string, Promise<void>>();
+
+  /**
+   * Send one text. With a token, exactly one textSendDone (carrying its stored message) or
+   * textSendFailed (in place of the error) answers it; the token goes nowhere else.
+   */
+  async function sendText(cmd: Extract<ShellCommand, { t: "sendText" }>, c: CoreClient | null, gen: number): Promise<void> {
+    const token = cmd.token;
+    const failed = (code: ErrorCode, message: string): void => {
+      if (token !== undefined) post({ t: "textSendFailed", convId: cmd.convId, token, code, message });
+    };
+    // The session it came in ended while it waited: never sent in another one.
+    if (gen !== generation) return;
+    if (!c) { failed("failed", "locked"); return; }
+    const hold: TextHold | null = token !== undefined ?
+      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), removed: new Set(), passed: new Set() } : null;
+    if (hold) textHolds.set(cmd.convId, hold);
+    /** The held messages (newest copies) but `except`, posted as the core's events (session still current). */
+    const release = (except: (m: Message) => boolean): void => {
+      if (hold && textHolds.get(cmd.convId) === hold) textHolds.delete(cmd.convId);
+      if (!hold || gen !== generation) return;
+      // As additions, not `update: true`: none of them reached the renderer or the shell yet
+      // (their messageAdded was held), and both drop an update of a message they do not hold.
+      for (const m of hold.held.values()) if (!except(m)) post({ t: "messages", convId: m.convId, items: [m], append: true });
+      hold.held.clear();
+    };
+    try {
+      const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
+        { message?: unknown; persistError?: unknown } | null;
+      if (gen !== generation) { release(() => true); return; }
+      const m = out ? toMessage(out.message) : null;
+      const notSaved = out !== null && typeof out.persistError === "string" && out.persistError !== "";
+      if (token === undefined) {
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        return;
+      }
+      if (m && m.convId === cmd.convId && m.outgoing && m.deleted !== true) {
+        // Sent: the stored message comes with the answer only, as its newest held copy if one
+        // came after the core's answer was made.
+        const newest = hold?.held.get(m.id) ?? m;
+        const removed = hold?.removed.has(m.id) === true;
+        release((x) => x.id === m.id);
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        // Removed meanwhile: the bubble only goes (the message is gone).
+        if (removed) post({ t: "textSendDone", convId: cmd.convId, token });
+        else if (newest.deleted !== true) post({ t: "textSendDone", convId: cmd.convId, token, message: newest });
+        else {
+          // Deleted meanwhile: the bubble goes, then its tombstone as the core's event.
+          post({ t: "textSendDone", convId: cmd.convId, token });
+          post({ t: "messages", convId: newest.convId, items: [newest], append: true });
+        }
+      } else {
+        // An answer that cannot be read: the bubble goes first, then the held events.
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        post({ t: "textSendDone", convId: cmd.convId, token });
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        release(() => false);
+      }
+    } catch (e) {
+      if (gen !== generation) { release(() => true); return; }
+      if (token === undefined) { failSend(e); return; }
+      const code = e instanceof Error ? e.message : undefined;
+      if (code !== undefined && isSendRefusal(code)) {
+        release(() => false);
+        failed(code, "");
+        return;
+      }
+      // A recorded failure: the core emitted the Failed record while it ran and names it
+      // (recordId); it replaces the bubble with the answer. Matched by that id only.
+      const id = recordIdOf(e);
+      const held = id === null ? undefined : hold?.held.get(id);
+      const record = held && held.outgoing && held.status === "failed" && held.deleted !== true ? held : undefined;
+      release((x) => x === record);
+      const message = sendFailureText(e);
+      if (token === undefined) return;
+      if (record) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });
+      // Removed meanwhile: nothing of it is shown; the bubble says "Not sent".
+      else if (id !== null && hold?.removed.has(id) === true) failed("failed", message);
+      // Named but not held (passed on, or not as a record now): it is shown; only the bubble goes.
+      else if (id !== null) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, recordShown: true });
+      else failed("failed", message);
+    }
   }
 
   async function handle(cmd: ShellCommand): Promise<void> {
@@ -845,7 +1299,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
         let c: CoreClient | undefined;
         try {
-          c = await core.pair(
+          c = guardTraps(await core.pair(
             relayUrl,
             pageOrigin,
             DEVICE_NAME,
@@ -871,6 +1325,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                   client = null;
                   themeSetting = "dark";
                   notifySetting = false;
+                  notifyContent = "count";
+                  emojiPrefs = NO_EMOJI_PREFS;
+                  // A write of the ended session (even one that never answers) holds up nothing now.
+                  resetEmojiWrites();
                   bumpGeneration();
                   linkingGen = null;
                   // The core is still running this callback: free the handle only once it
@@ -882,7 +1340,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                 }
               }
             },
-          );
+          ), trapped);
         } catch {
           if (gen === generation) postClosed("failed");
           return;
@@ -893,9 +1351,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (lockRequested) {
           lockRequested = false;
           bumpGeneration();
-          await c.lock().catch(() => {});
-          c.free?.();
-          postClosed(abortReason);
+          await lockThenReport(c, abortReason);
           return;
         }
         client = c;
@@ -908,6 +1364,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             client = null;
             themeSetting = "dark";
             notifySetting = false;
+            notifyContent = "count";
+            emojiPrefs = NO_EMOJI_PREFS;
+            // A write of the ended session (even one that never answers) holds up nothing now.
+            resetEmojiWrites();
             bumpGeneration();
             c.free?.();
             postClosed(closeReason(e instanceof Error ? e.message : undefined));
@@ -972,28 +1432,28 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const before = cmd.t === "loadMore" ? cmd.before : Number.NaN;
         try {
           const raw = parseJson(await c.messages(cmd.convId, before, PAGE_SIZE));
-          if (gen === generation) postMessages(cmd.convId, raw, cmd.t === "openConversation");
+          const opened = cmd.t === "openConversation";
+          if (gen === generation) postMessages(cmd.convId, raw, opened, opened);
         } catch (e) {
-          if (gen === generation) fail("core", e);
+          if (gen !== generation) return;
+          // An open that failed still ends the chat's "Loading..." (before the error, which
+          // the chat then shows).
+          if (cmd.t === "openConversation") postMessages(cmd.convId, [], true, true);
+          fail("core", e);
         }
         return;
       }
       case "sendText": {
+        // One at a time per chat, in the order they came: the core stores them in the order
+        // typed; a slow send in one chat never holds up another. The session is the one it
+        // came in (a lock meanwhile drops it).
         const c = client;
-        if (!c) return;
         const gen = generation;
-        try {
-          const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
-            { message?: unknown; persistError?: unknown } | null;
-          if (gen !== generation || !out) return;
-          const m = toMessage(out.message);
-          if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
-          if (typeof out.persistError === "string" && out.persistError) {
-            fail("send", NOT_SAVED_LOCALLY);
-          }
-        } catch (e) {
-          if (gen === generation) failSend(e);
-        }
+        const run = (textSends.get(cmd.convId) ?? Promise.resolve()).then(() => sendText(cmd, c, gen));
+        const tail = run.catch(() => {});
+        textSends.set(cmd.convId, tail);
+        void tail.then(() => { if (textSends.get(cmd.convId) === tail) textSends.delete(cmd.convId); });
+        await run;
         return;
       }
       case "retryGroupSend": {
@@ -1146,15 +1606,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "openAttachment": {
         const c = client;
         // No session: answer anyway, so the shell's in-flight slot is released.
-        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
-        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
+        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network", purpose: cmd.purpose, seq: cmd.seq });
+        else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose, cmd.seq);
         return;
       }
       case "keepAttachment":
       case "unkeepAttachment": {
+        // Always answered (keepDone, after a failure's error), so the shell's in-flight
+        // count goes down; an old session's answer is dropped (the shell forgot it).
         const c = client;
+        const done = { t: "keepDone", msgId: cmd.msgId, index: cmd.index } as const;
         if (!c) {
           post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+          post(done);
           return;
         }
         const gen = generation;
@@ -1163,6 +1627,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         } catch (e) {
           if (gen === generation) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: attachmentCode(e) });
         }
+        if (gen === generation) post(done);
         return;
       }
       case "setAutoKeep": {
@@ -1206,6 +1671,32 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           fail("core", e);
         }
         post({ t: "notifySetting", on: notifySetting });
+        return;
+      }
+      case "setNotifyContent": {
+        const c = client;
+        if (!c) return;
+        const gen = generation;
+        notifyContentWrites++;
+        try {
+          await c.setNotifyContent(cmd.content);
+          if (gen !== generation) return;
+          notifyContent = cmd.content;
+        } catch (e) {
+          if (gen !== generation) return;
+          fail("core", e);
+        }
+        post({ t: "notifyContent", content: notifyContent });
+        return;
+      }
+      case "useEmoji": {
+        const emoji = cmd.emoji;
+        await emojiWrite(emoji, null);
+        return;
+      }
+      case "setSkinTone": {
+        const tone = cmd.tone;
+        await emojiWrite(null, tone);
         return;
       }
       case "skipHistory":
@@ -1330,6 +1821,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "resetData": {
         const c = client;
         if (!c) return;
+        const gen = generation;
         let ok = true;
         try {
           await c.resetData(cmd.confirm);
@@ -1338,6 +1830,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         }
         // The core locked the session (its vault session may already have
         // reported "closed"): the outcome, then back to the pair screen.
+        // The session ended meanwhile (a lock): the outcome still goes to the shell, which
+        // asked for it, marked late so it ends nothing of a newer session.
+        if (gen !== generation) {
+          post({ t: "reset", ok, late: true });
+          return;
+        }
         post({ t: "reset", ok });
         if (client === c) await dropClient(c, "locked");
         return;

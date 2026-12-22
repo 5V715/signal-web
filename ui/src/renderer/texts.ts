@@ -6,6 +6,22 @@ import {
   MAX_SEND_ATTACHMENT_BYTES, type ActionError, type ActionKind, type AttachmentSendError, type NotKept, type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
+import { CONNECTING_TEXT, LOADING_TEXT } from "../loading.js";
+import { SAVE_TEXT } from "../save.js";
+
+/**
+ * Desktop's save strings (facts 6.15), defined in ../save.ts because the shell's save dialogs
+ * use them too: the message menu's Download and the viewer's Save.
+ */
+export const SAVE_ACTION_TEXT = Object.freeze({ download: SAVE_TEXT.download, save: SAVE_TEXT.save });
+
+/**
+ * Desktop's loading strings (facts 6.11), defined in ../loading.ts because the shell page
+ * shows "Loading..." too: `icu:loading` until the core is ready, the chat list has loaded and
+ * a chat's first page arrived (Desktop has no string of its own for messages);
+ * `icu:connecting` in the chat list until the connection is up.
+ */
+export const LOAD_TEXT = Object.freeze({ loading: LOADING_TEXT, connecting: CONNECTING_TEXT });
 
 /** What a group chat shows in place of the composer, per sendState (constraint C3). */
 export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({
@@ -22,6 +38,13 @@ export const NOT_KEPT_TEXT: Readonly<Record<NotKept, string>> = Object.freeze({
   full: "Not kept on this device (storage full). Available for about 45 days.",
   noCopy: "Not kept on this device. Available for about 45 days.",
 });
+
+/**
+ * A text just sent that the core has not answered yet: Desktop's outgoing status
+ * `icu:AxoOutgoingStatus.Sending` "Sending" (_locales/en/messages.json L66-69), in the place
+ * of "Sent" after the time (MessageMetadata.dom.tsx: the status after the timestamp).
+ */
+export const PENDING_TEXT = Object.freeze({ sending: "Sending" });
 
 /** A failed outgoing attachment message whose bytes are gone (constraint C1). */
 export const ATTACH_AGAIN_TEXT = "Not sent. Attach the file again to resend.";
@@ -81,6 +104,25 @@ export const NOTIFY_TEXT = Object.freeze({
   off: "Turn off notifications",
   blocked: "Notifications are blocked in this browser.",
   unsupported: "Notifications can't be shown in this browser.",
+});
+
+/**
+ * What notifications show (facts 6.13): Desktop's select under Preferences > Notifications,
+ * right under "Enable notifications" (`Preferences.dom.tsx` L1534-1561), its label and three
+ * options in Desktop's order (`_locales/en/messages.json`). `warning` is no Desktop string
+ * (INFERRED, for the owner's sign-off): Desktop has none.
+ */
+export const NOTIFY_CONTENT_TEXT = Object.freeze({
+  /** `icu:Preferences__Notifications__Show__Label` (L8987-8990). */
+  label: "Show",
+  /** `icu:nameAndMessage` (L3084-3087). */
+  message: "Name, content, and actions",
+  /** `icu:nameOnly` (L3092-3095). */
+  name: "Name only",
+  /** `icu:noNameOrMessage` (L3088-3091). */
+  count: "No name or content",
+  /** INFERRED: shown once, on the first choice of more than the default. */
+  warning: "Your device may keep notification text after you lock.",
 });
 
 /** The meta-line marker of an edited message. */
@@ -245,3 +287,60 @@ export function actionErrorText(action: ActionKind, error: ActionError, deleting
     case "retry": return deleting ? ACTION_TOAST.deleteFailed : ACTION_TOAST.error;
   }
 }
+
+/**
+ * The emoji picker and the `:shortcode` completion (facts 6.14): Desktop's strings
+ * (_locales/en/messages.json, Desktop 8.42.0-alpha.1), keys and lines in the comments.
+ */
+export const EMOJI_TEXT = Object.freeze({
+  /** icu:FunButton__Label--EmojiPicker (L4333): the composer's button; it names the picker it opens. */
+  button: "Add an Emoji",
+  /** icu:Reactions--more (L4753): the reaction picker's "More"; it names the picker it opens. */
+  more: "More",
+  /** icu:FunPanelEmojis__SearchLabel (L4057). */
+  searchLabel: "Search emoji",
+  /** icu:FunPanelEmojis__SearchPlaceholder (L4061). */
+  searchPlaceholder: "Search emoji",
+  /** icu:FunPanelEmojis__SubNavLabel (L4065). */
+  navLabel: "Emoji Categories",
+  /** icu:FunPanelEmojis__SearchResults__EmptyHeading (L4105), then 🙁 (presentation). */
+  empty: "No emoji found",
+  /** icu:FunPanelEmojis__SkinTonePicker__SelectSkinToneForSelectedEmoji (L4109), {emojiName} isolated as Desktop's i18n does. */
+  selectToneFor: (emojiName: string): string => `Select skin tone for \u2068${emojiName}\u2069`,
+  /** icu:FunPanelEmojis__ChangeSkinToneButtonLabel (L4113). */
+  changeTone: "Change Skin Tone Preference",
+  /** icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription (L4117). */
+  longPress: "Long press to select skin tone",
+  /** icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel (L4121). */
+  chooseDefault: "Choose your default skintone",
+  /** icu:FunSkinTones__List (L4301). */
+  toneList: "Skin tone",
+  /** icu:FunSkinTones__ListItem--None/Light/MediumLight/Medium/MediumDark/Dark (L4305-4328), by tone index. */
+  tones: Object.freeze(["None", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone", "Dark skin tone"] as const),
+  /** Section titles: icu:FunPanelEmojis__SectionTitle--* (L4125-4168). */
+  section: Object.freeze({
+    SearchResults: "Search Results",
+    ThisMessage: "This Message",
+    Recents: "Recently Used",
+    SMILIES_AND_PEOPLE: "Smileys & People",
+    ANIMALS_AND_NATURE: "Animals & Nature",
+    FOOD_AND_DRINK: "Food & Drink",
+    TRAVEL_AND_PLACES: "Travel & Places",
+    ACTIVITIES: "Activities",
+    OBJECTS: "Objects",
+    SYMBOLS: "Symbols",
+    FLAGS: "Flags",
+  }),
+  /** The category bar: icu:FunPanelEmojis__SubNavCategoryLabel--* (L4069-4104). */
+  nav: Object.freeze({
+    Recents: "Recently Used",
+    SMILIES_AND_PEOPLE: "Smileys & People",
+    ANIMALS_AND_NATURE: "Animals & Nature",
+    FOOD_AND_DRINK: "Food & Drink",
+    TRAVEL_AND_PLACES: "Travel & Places",
+    ACTIVITIES: "Activities",
+    OBJECTS: "Objects",
+    SYMBOLS: "Symbols",
+    FLAGS: "Flags",
+  }),
+});

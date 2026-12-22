@@ -33,6 +33,8 @@
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
+//! | [`NotifyContentRecord`] (`settings/notify-content`) | `V1` (one [`NotifyContent`] byte: 0 no name or content, 1 name only, 2 name, content, and actions) | none |
+//! | [`EmojiRecord`] (`settings/emoji`) | `V1` (`Option<`[`SkinTone`]`>`: the default skin tone, 0..=5, or none chosen; then the recent emoji: parents of the table, most recent first, each once, each 1..=[`MAX_EMOJI_BYTES`] bytes, at most [`MAX_EMOJI_RECENTS`]; one no longer in the table is left out on read) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
@@ -3285,6 +3287,190 @@ impl NotifyRecord {
     }
 }
 
+/// What a notification shows (`settings/notify-content`,
+/// [`NotifyContentRecord`]; Desktop's `NotificationSetting`,
+/// `services/notifications.dom.ts` L125-130, without `Off`, which is the
+/// separate switch [`NotifyRecord`]). The UI names each by Desktop's stored
+/// value ([`Self::as_str`]). Holds no secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotifyContent {
+    /// "No name or content" (`count`): the fixed text only. The default.
+    NoNameOrMessage,
+    /// "Name only" (`name`): the sender (and group) as the title.
+    NameOnly,
+    /// "Name, content, and actions" (`message`): the title and the
+    /// message's text by Desktop's rules ([`crate::notify`]).
+    NameAndMessage,
+}
+
+impl NotifyContent {
+    /// Desktop's stored value (`NotificationSetting`): what the UI sees.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNameOrMessage => "count",
+            Self::NameOnly => "name",
+            Self::NameAndMessage => "message",
+        }
+    }
+
+    /// Exactly `"count"`, `"name"` or `"message"`; anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "count" => Some(Self::NoNameOrMessage),
+            "name" => Some(Self::NameOnly),
+            "message" => Some(Self::NameAndMessage),
+            _ => None,
+        }
+    }
+}
+
+/// The stored notification content setting (`settings/notify-content`).
+/// `V1` is postcard discriminant 1 followed by the [`NotifyContent`]
+/// variant index (0, 1 or 2). A missing record means
+/// [`NotifyContent::NoNameOrMessage`]. There is no M1 layout: any other
+/// first byte, an unknown variant and trailing bytes are errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyContentRecord {
+    V1 { content: NotifyContent },
+}
+
+impl NotifyContentRecord {
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1 { content } = self;
+        encode_tagged("notify content", V1, content)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        match record_layout(bytes) {
+            Layout::Version(V1) => {
+                exact("notify content", &bytes[1..]).map(|content| Self::V1 { content })
+            }
+            Layout::Version(tag) => Err(unknown_version("notify content", tag)),
+            Layout::M1 => Err(record_err("notify content", "not a versioned record")),
+        }
+    }
+
+    pub fn content(self) -> NotifyContent {
+        let Self::V1 { content } = self;
+        content
+    }
+}
+
+/// Most recent emoji [`EmojiRecord`] keeps: Desktop's reducer keeps 32
+/// (`state/ducks/emojis.dom.ts` L76-81) and loads 32
+/// (`services/recentEmojisLoader.dom.ts` L10).
+pub const MAX_EMOJI_RECENTS: usize = 32;
+
+/// A skin tone (Desktop's `Emoji.SkinTone`, `packages/emoji/src/Emoji.std.ts`
+/// L44-51), stored by its index in `SKIN_TONE_ORDER` (L176-183): None, then
+/// U+1F3FB..U+1F3FF. Holds no secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkinTone {
+    None,
+    Type1,
+    Type2,
+    Type3,
+    Type4,
+    Type5,
+}
+
+impl SkinTone {
+    /// The index in Desktop's `SKIN_TONE_ORDER` (0 None .. 5 Type5): what the UI sees.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// 0..=5; anything else is `None`.
+    pub fn from_index(i: u8) -> Option<Self> {
+        Some(match i {
+            0 => Self::None,
+            1 => Self::Type1,
+            2 => Self::Type2,
+            3 => Self::Type3,
+            4 => Self::Type4,
+            5 => Self::Type5,
+            _ => return None,
+        })
+    }
+}
+
+/// The stored emoji settings (`settings/emoji`, signal-facts 6.14):
+/// Desktop's default skin tone (`emojiSkinToneDefault`, `None` until one is
+/// chosen) and its recent emoji (`recentEmojis`: parents of the table, most
+/// recent first, each once, at most [`MAX_EMOJI_RECENTS`]). `V1` is postcard
+/// discriminant 1, then `Option<SkinTone>` (0, or 1 and the tone index),
+/// then the list (its length, then each string's length and UTF-8 bytes). A
+/// missing record means no tone and no recents. There is no M1 layout: any
+/// other first byte, a bad tone, a string that is empty, longer than
+/// [`MAX_EMOJI_BYTES`] or not UTF-8, a repeat, too many and trailing bytes
+/// are errors; a string that is not a parent of [`crate::emoji`]'s table is
+/// an error on write and left out on read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmojiRecord {
+    V1 {
+        skin_tone: Option<SkinTone>,
+        recents: Vec<String>,
+    },
+}
+
+impl EmojiRecord {
+    /// The bounds: at most [`MAX_EMOJI_RECENTS`], each 1..=[`MAX_EMOJI_BYTES`] bytes, each once.
+    fn check_bounds(&self) -> Result<(), CoreError> {
+        let Self::V1 { recents, .. } = self;
+        if recents.len() > MAX_EMOJI_RECENTS {
+            return Err(record_err("emoji", "too many recents"));
+        }
+        for (i, e) in recents.iter().enumerate() {
+            if e.is_empty() || e.len() > MAX_EMOJI_BYTES {
+                return Err(record_err("emoji", "recent out of bounds"));
+            }
+            if recents[..i].contains(e) {
+                return Err(record_err("emoji", "repeated"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Written: within the bounds, and every recent a parent of the table.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        self.check_bounds()?;
+        let Self::V1 { skin_tone, recents } = self;
+        if recents
+            .iter()
+            .any(|e| crate::emoji::parent(e) != Some(e.as_str()))
+        {
+            return Err(record_err("emoji", "not a parent emoji"));
+        }
+        encode_tagged("emoji", V1, &(skin_tone, recents))
+    }
+
+    /// Read strictly within the bounds; a recent that is no parent of the
+    /// table (now) is left out, so a record stays readable when the table
+    /// changes (as reactions, signal-facts 5.2).
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let mut r = match record_layout(bytes) {
+            Layout::Version(V1) => exact::<(Option<SkinTone>, Vec<String>)>("emoji", &bytes[1..])
+                .map(|(skin_tone, recents)| Self::V1 { skin_tone, recents })?,
+            Layout::Version(tag) => return Err(unknown_version("emoji", tag)),
+            Layout::M1 => return Err(record_err("emoji", "not a versioned record")),
+        };
+        r.check_bounds()?;
+        let Self::V1 { recents, .. } = &mut r;
+        recents.retain(|e| crate::emoji::parent(e) == Some(e.as_str()));
+        Ok(r)
+    }
+
+    pub fn skin_tone(&self) -> Option<SkinTone> {
+        let Self::V1 { skin_tone, .. } = self;
+        *skin_tone
+    }
+
+    pub fn recents(&self) -> &[String] {
+        let Self::V1 { recents, .. } = self;
+        recents
+    }
+}
+
 /// Most read syncs [`ReadSyncQueue`] holds; when full, the oldest are
 /// dropped (the phone then starts those timers only when it reads them
 /// itself).
@@ -3787,6 +3973,11 @@ pub enum Event {
     /// back ([`crate::receive::drop_taken_back`]).
     ReactionNotify {
         conv_id: String,
+        /// The message reacted to (the newest of `keys`): the worker asks
+        /// the core for the notification's text by it
+        /// ([`crate::client::Client::notification_text`]). An id the UI
+        /// already has; never the reactor.
+        message_id: String,
         #[serde(skip)]
         keys: NotifyKeys,
     },
@@ -4114,21 +4305,20 @@ mod tests {
         assert_eq!(
             j(&Event::ReactionNotify {
                 conv_id: "g:00".into(),
+                message_id: "a.1".into(),
                 keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
             }),
-            json!({"type": "reactionNotify", "convId": "g:00"})
+            json!({"type": "reactionNotify", "convId": "g:00", "messageId": "a.1"})
         );
         let dbg = format!(
             "{:?}",
             Event::ReactionNotify {
                 conv_id: "g:00".into(),
+                message_id: "a.1".into(),
                 keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
             }
         );
-        assert!(
-            !dbg.contains("secret-reactor") && !dbg.contains("a.1"),
-            "{dbg}"
-        );
+        assert!(!dbg.contains("secret-reactor"), "{dbg}");
     }
 
     #[test]

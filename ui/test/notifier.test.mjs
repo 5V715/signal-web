@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Notifier, browserNotifyEnv, NOTIFY_WINDOW_MS } from "../build/notifier.js";
+import { Notifier, browserNotifyEnv, NOTIFY_WINDOW_MS, NOTIFY_TITLE, NOTIFY_BODY } from "../build/notifier.js";
+
+const FIXED = { title: NOTIFY_TITLE, body: NOTIFY_BODY };
 
 const T0 = 1_000_000;
 
@@ -10,8 +12,8 @@ function fakeEnv({ perm = "granted" } = {}) {
     perm, isHidden: true, t: T0, shown: [], focused: 0, timers: [],
     permission: () => env.perm,
     request: async () => env.perm,
-    show(onClick) {
-      const n = { onClick, closed: false, close() { n.closed = true; } };
+    show(text, onClick) {
+      const n = { text: { ...text }, onClick, closed: false, close() { n.closed = true; } };
       env.shown.push(n);
       return n;
     },
@@ -42,6 +44,7 @@ function setup(opts) {
   let failed = 0;
   const n = new Notifier(env, () => clicked.push(n.clickedChat()), () => { failed++; });
   n.setEnabled(true);
+  n.restrict("message"); // the shell reports the setting; these tests hand over texts as allowed
   return { env, n, clicks: () => clicked, failed: () => failed };
 }
 
@@ -140,10 +143,10 @@ test("fixed_content_only", () => {
   });
   assert.equal(env.permission(), "granted");
   let clicked = 0;
-  const h = env.show(() => { clicked++; });
+  const h = env.show(FIXED, () => { clicked++; });
   assert.equal(made.length, 1);
   assert.equal(made[0].title, "Signal");
-  assert.deepEqual(made[0].options, { body: "New message", tag: "signal-web", silent: false });
+  assert.deepEqual(made[0].options, { body: "New Message", tag: "signal-web", silent: false });
   assert.deepEqual(Object.keys(made[0].options).sort(), ["body", "silent", "tag"], "no data, icon, image or anything else");
   made[0].onclick();
   assert.equal(clicked, 1);
@@ -159,7 +162,7 @@ test("fixed_content_only", () => {
   n.onIncoming("aci:secret-id", null, false);
   assert.equal(made.length, 2);
   assert.equal(made[1].title, "Signal");
-  assert.deepEqual(made[1].options, { body: "New message", tag: "signal-web", silent: false });
+  assert.deepEqual(made[1].options, { body: "New Message", tag: "signal-web", silent: false });
   n.clear();
 
   // No Notification API at all: unsupported, and nothing is shown.
@@ -169,8 +172,8 @@ test("fixed_content_only", () => {
   // A constructor that throws (e.g. no service worker on Android): nothing escapes.
   class Throwing { static permission = "granted"; constructor() { throw new TypeError("Illegal constructor"); } }
   const thr = browserNotifyEnv({ Notification: Throwing, doc: { visibilityState: "hidden" }, win: { focus() {} } });
-  assert.equal(thr.show(() => {}), null, "reported as a failure");
-  assert.equal(none.show(() => {}), null);
+  assert.equal(thr.show(FIXED, () => {}), null, "reported as a failure");
+  assert.equal(none.show(FIXED, () => {}), null);
 });
 
 test("browser_request_maps_results", async () => {
@@ -302,4 +305,114 @@ test("a_failure_handler_that_disables_leaves_no_window", () => {
   n.setEnabled(true);
   n.onIncoming("c1", null, false);
   assert.equal(env.live().length, 0);
+});
+
+// ---- Task 4: what a notification shows (facts 6.13) ---------------------------------------
+
+test("default_is_no_name_or_content", () => {
+  // No text given (the default setting): the fixed text, as before.
+  const { env, n } = setup();
+  n.onIncoming("c1", null, false, "a.1");
+  assert.deepEqual(env.shown[0].text, FIXED);
+});
+
+test("name_and_content_shows_text_per_desktop_rules", () => {
+  // The text the shell hands over is shown as given; a burst shows the latest one after the
+  // window, as Desktop's single slot does.
+  const { env, n } = setup();
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "hi" });
+  assert.deepEqual(env.shown[0].text, { title: "Bob", body: "hi" });
+  n.onIncoming("c2", null, false, "a.2", { title: "Kai in Team", body: "one" });
+  n.onIncoming("c2", null, false, "a.3", { title: "Kai in Team", body: "two" });
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown[1].text, { title: "Kai in Team", body: "two" });
+  // Text then none (the setting changed): the fixed text.
+  env.advance(NOTIFY_WINDOW_MS);
+  n.onIncoming("c1", null, false, "a.4");
+  assert.deepEqual(env.shown[2].text, FIXED);
+});
+
+test("setting_persists_in_vault_and_clears_on_lock", () => {
+  // A lock (clear) drops a pending text: nothing of it is ever shown later.
+  const { env, n } = setup();
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "first" });
+  n.onIncoming("c1", null, false, "a.2", { title: "Bob", body: "pending secret" });
+  n.clear();
+  n.setEnabled(true);
+  env.advance(NOTIFY_WINDOW_MS * 2);
+  assert.equal(env.shown.length, 1);
+  assert.ok(env.shown.every((x) => x.text.body !== "pending secret"));
+});
+
+test("a_deleted_message_takes_its_notification_back", () => {
+  // Desktop removes a message's notification when it is deleted for everyone
+  // (deleteForEveryone.preload.ts L114-115, notificationService.removeBy).
+  const { env, n, clicks } = setup();
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "oops" });
+  n.forget("a.9"); // another message: nothing
+  assert.ok(!env.shown[0].closed);
+  n.forget("a.1");
+  assert.ok(env.shown[0].closed, "closed");
+  env.shown[0].onClick();
+  assert.deepEqual(clicks(), [], "a closed one opens nothing");
+  // Pending: dropped, the earlier one stays.
+  env.advance(NOTIFY_WINDOW_MS);
+  n.onIncoming("c1", null, false, "a.2", { title: "Bob", body: "kept" });
+  n.onIncoming("c1", null, false, "a.3", { title: "Bob", body: "deleted" });
+  n.forget("a.3");
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 2, "no trailing notification for the deleted one");
+  assert.ok(!env.shown[1].closed);
+  assert.ok(env.shown.every((x) => x.text.body !== "deleted"));
+});
+
+test("browser_shows_the_given_text_only", () => {
+  const made = [];
+  class FakeNotification {
+    static permission = "granted";
+    constructor(title, options) { this.title = title; this.options = options; made.push(this); }
+    close() {}
+  }
+  const env = browserNotifyEnv({ Notification: FakeNotification, doc: { visibilityState: "hidden" }, win: { focus() {} } });
+  env.show({ title: "Bob in Team", body: "hi @Kai" }, () => {});
+  assert.equal(made[0].title, "Bob in Team");
+  assert.deepEqual(made[0].options, { body: "hi @Kai", tag: "signal-web", silent: false });
+});
+
+test("the_setting_applies_when_shown_not_when_stored", () => {
+  const { env, n } = setup();
+  n.restrict("message");
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "shown" });
+  n.onIncoming("c1", null, false, "a.2", { title: "Bob", body: "pending secret" });
+  n.restrict("name");
+  assert.ok(env.shown[0].closed, "showed a body the setting no longer allows");
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown[1].text, { title: "Bob", body: NOTIFY_BODY });
+  // A wider setting later never brings the text back.
+  n.onIncoming("c1", null, false, "a.3", { title: "Bob", body: "x" });
+  n.restrict("message");
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown[2].text, { title: "Bob", body: NOTIFY_BODY });
+  // The fixed text stays open on any change; count closes a named one.
+  n.restrict("count");
+  assert.ok(env.shown[2].closed);
+  n.onIncoming("c1", null, false, "a.4", { title: "Bob", body: "y" });
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.deepEqual(env.shown.at(-1).text, FIXED);
+  n.restrict("name");
+  assert.ok(!env.shown.at(-1).closed);
+  // Not set (or cleared): "count".
+  n.clear();
+  n.setEnabled(true);
+  env.advance(NOTIFY_WINDOW_MS);
+  n.onIncoming("c1", null, false, "a.5", { title: "Bob", body: "z" });
+  assert.deepEqual(env.shown.at(-1).text, FIXED);
+});
+
+test("switching_notifications_off_and_on_keeps_the_content_setting", () => {
+  const { env, n } = setup(); // "message"
+  n.setEnabled(false);
+  n.setEnabled(true);
+  n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "hi" });
+  assert.deepEqual(env.shown[0].text, { title: "Bob", body: "hi" }, "the setting is the session's, not the switch's");
 });

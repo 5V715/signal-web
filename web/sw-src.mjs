@@ -17,7 +17,23 @@ const deps = () => ({
   meta,
   publicKeyB64: RELEASE_PUBLIC_KEY_B64,
   locks: globalThis.navigator?.locks,
+  onProgress: reportProgress,
 });
+
+// Install progress for the open pages (the first-load page shows it): numbers only, at
+// most one report per PROGRESS_INTERVAL_MS, and always the last one. Display only: the
+// install verifies every file whatever is reported.
+const PROGRESS_INTERVAL_MS = 100;
+let lastProgress = 0;
+function reportProgress({ received, total, done }) {
+  const now = Date.now();
+  if (!done && now - lastProgress < PROGRESS_INTERVAL_MS) return;
+  lastProgress = now;
+  const msg = { type: "install-progress", received, total };
+  self.clients.matchAll({ includeUncontrolled: true, type: "window" })
+    .then((pages) => { for (const p of pages) p.postMessage(msg); })
+    .catch(() => {});
+}
 
 let releasePromise = null; // memoised loaded release (pinned for this SW lifetime)
 let installing = null; // serialises installs

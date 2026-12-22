@@ -10846,6 +10846,7 @@ fn drop_taken_back_follows_the_batch_order() {
     use crate::model::NotifyKeys;
     let n = |m: &str, r: &str| Event::ReactionNotify {
         conv_id: "c".into(),
+        message_id: m.into(),
         keys: NotifyKeys(vec![(m.into(), r.into())]),
     };
     let back = |m: &str, r: &str| Event::ReactionTakenBack {
@@ -10877,8 +10878,23 @@ fn drop_taken_back_follows_the_batch_order() {
     );
     let two = Event::ReactionNotify {
         conv_id: "c".into(),
+        message_id: "a.1".into(),
         keys: NotifyKeys(vec![("a.1".into(), "x".into()), ("a.1".into(), "y".into())]),
     };
+    // The newest reaction taken back: the event names the one still standing.
+    let mut ev = vec![
+        Event::ReactionNotify {
+            conv_id: "c".into(),
+            message_id: "a.2".into(),
+            keys: NotifyKeys(vec![("a.1".into(), "x".into()), ("a.2".into(), "y".into())]),
+        },
+        back("a.2", "y"),
+    ];
+    crate::receive::drop_taken_back(&mut ev);
+    assert!(
+        matches!(&ev[..], [Event::ReactionNotify { message_id, .. }] if message_id == "a.1"),
+        "{ev:?}"
+    );
     assert_eq!(
         only(vec![two.clone(), back("a.1", "x")]),
         1,

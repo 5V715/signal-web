@@ -59,12 +59,13 @@ test("placeholder_key_refuses_install", async () => {
   assert.equal((await caches.keys()).length, 0);
 });
 
-test("install_first_release_fetches_no_store_and_pins", async () => {
+test("install_first_release_fetches_no_cache_and_pins", async () => {
   const { rel, pubB64 } = await setup(4);
   const fetchFn = server(rel), caches = new FakeCaches(), meta = memoryMeta();
   const r = await installRelease({ fetchFn, caches, meta, publicKeyB64: pubB64 });
   assert.equal(r.status, "installed");
-  for (const [, init] of fetchFn.log) assert.equal(init.cache, "no-store");
+  // Revalidated (a 304 lets the browser hand over its cached copy), never taken unchecked.
+  for (const [, init] of fetchFn.log) assert.equal(init.cache, "no-cache");
   assert.equal(fetchFn.log.length, 2 + Object.keys(CONTENT).length);
   const st = await meta.get();
   assert.equal(st.current.version, 4);
@@ -394,4 +395,107 @@ test("a_matching_install_clears_an_old_refusal", async () => {
   const same = await makeRelease(k1.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
   await installRelease({ fetchFn: server(same), caches, meta, publicKeyB64: b64(k1.pub) });
   assert.equal((await meta.get()).refusal ?? null, null);
+});
+
+// ---- install progress (startup-speed Task 2) ------------------------------------------
+
+/** A response like the relay's: Content-Length, and for an encoded body X-Decoded-Length. */
+function sized(bytes, { encoded = false, length = bytes.byteLength, decoded = bytes.byteLength } = {}) {
+  const headers = { "Content-Length": String(length) };
+  if (encoded) {
+    headers["Content-Encoding"] = "br";
+    headers["X-Decoded-Length"] = String(decoded);
+  }
+  // Two chunks, so progress is seen mid-file.
+  const half = Math.floor(bytes.byteLength / 2);
+  const body = new ReadableStream({
+    start(c) { c.enqueue(bytes.slice(0, half)); c.enqueue(bytes.slice(half)); c.close(); },
+  });
+  return new Response(body, { headers });
+}
+
+function sizedServer(rel, opts = {}) {
+  return async (url) => {
+    const p = new URL(url, ORIGIN).pathname;
+    if (p === "/manifest.json") return new Response(rel.manifestBytes);
+    if (p === "/manifest.sig") return new Response(rel.sig);
+    const k = p.slice(1);
+    if (k in rel.bodies) return sized(rel.bodies[k], typeof opts === "function" ? opts(k) : opts);
+    return new Response("nope", { status: 404 });
+  };
+}
+
+const allBytes = (rel) => Object.values(rel.bodies).reduce((n, b) => n + b.byteLength, 0);
+
+test("install_progress_counts_decoded_bytes_of_the_known_sizes", async () => {
+  const { rel, pubB64 } = await setup(1);
+  const seen = [];
+  const r = await installRelease({
+    fetchFn: sizedServer(rel, (k) => ({ encoded: k === "app.js" })), caches: new FakeCaches(), meta: memoryMeta(),
+    publicKeyB64: pubB64, onProgress: (p) => seen.push(p),
+  });
+  assert.equal(r.status, "installed");
+  const total = allBytes(rel);
+  const last = seen.at(-1);
+  assert.deepEqual(last, { received: total, total, done: true });
+  // Only numbers and a flag: no path, URL or hash ever reaches a progress report.
+  for (const p of seen) assert.deepEqual(Object.keys(p).sort(), ["done", "received", "total"]);
+  // Determinate once every file's size is known; never more than the total, never backwards.
+  const known = seen.filter((p) => p.total !== null);
+  assert.ok(known.length > 1, "progress reported while the files arrive");
+  for (let i = 1; i < known.length; i++) assert.ok(known[i].received >= known[i - 1].received);
+  for (const p of known) assert.ok(p.received <= p.total);
+  assert.ok(known.some((p) => p.received > 0 && p.received < total), "mid-download progress");
+});
+
+test("install_progress_without_a_known_size_is_indeterminate", async () => {
+  const { rel, pubB64 } = await setup(1);
+  const seen = [];
+  // An encoded body without X-Decoded-Length: its Content-Length counts encoded bytes, not these.
+  const fetchFn = async (url) => {
+    const p = new URL(url, ORIGIN).pathname;
+    const res = await sizedServer(rel)(url);
+    if (p !== "/app.js") return res;
+    return new Response(rel.bodies["app.js"], { headers: { "Content-Encoding": "gzip", "Content-Length": "1" } });
+  };
+  await installRelease({ fetchFn, caches: new FakeCaches(), meta: memoryMeta(), publicKeyB64: pubB64, onProgress: (p) => seen.push(p) });
+  assert.ok(seen.length > 0);
+  for (const p of seen) assert.equal(p.total, null);
+  assert.equal(seen.at(-1).received, allBytes(rel));
+});
+
+test("install_progress_never_changes_what_is_verified_or_cached", async () => {
+  const { rel, pubB64 } = await setup(1);
+  // A lying size (too small, too large, garbage) and a throwing progress callback: the
+  // install still hashes every full file, and a tampered file is still refused.
+  for (const opts of [{ length: 1 }, { length: 10 ** 9 }, { encoded: true, decoded: 2 }]) {
+    const caches = new FakeCaches(), meta = memoryMeta();
+    const r = await installRelease({
+      fetchFn: sizedServer(rel, opts), caches, meta, publicKeyB64: pubB64, onProgress: () => { throw new Error("ui gone"); },
+    });
+    assert.equal(r.status, "installed");
+    const cache = await caches.open(RELEASE_CACHE_PREFIX + "1");
+    for (const [k, b] of Object.entries(rel.bodies)) {
+      assert.deepEqual(new Uint8Array(await (await cache.match("/" + k)).arrayBuffer()), b, k);
+    }
+  }
+  const tampered = async (url) => (new URL(url, ORIGIN).pathname === "/app.js"
+    ? sized(new TextEncoder().encode("tampered")) : sizedServer(rel)(url));
+  const caches = new FakeCaches(), seen = [];
+  await assert.rejects(installRelease({
+    fetchFn: tampered, caches, meta: memoryMeta(), publicKeyB64: pubB64, onProgress: (p) => seen.push(p),
+  }), /hash/);
+  assert.deepEqual(await caches.keys(), [], "partial cache deleted");
+  for (const p of seen) assert.ok(p.total === null || p.received <= p.total);
+});
+
+test("a_raw_304_is_refused_not_cached", async () => {
+  // fetch() with cache "no-cache" turns the server's 304 into the cached 200 itself; a 304
+  // that reaches the service worker (no body) is a failed fetch: nothing is staged or pinned.
+  const { rel, pubB64 } = await setup(2);
+  const fetchFn = server(rel, { overrides: { "/app.js": new Response(null, { status: 304 }) } });
+  const caches = new FakeCaches(), meta = memoryMeta();
+  await assert.rejects(installRelease({ fetchFn, caches, meta, publicKeyB64: pubB64 }), /304/);
+  assert.equal((await meta.get())?.current ?? null, null);
+  assert.deepEqual(await caches.keys(), []);
 });

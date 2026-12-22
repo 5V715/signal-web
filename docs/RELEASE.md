@@ -495,7 +495,7 @@ send messages.
 47. **Lock.** Show a notification, then click *Lock*: it closes. Unlock and
     click a stale one still in the OS notification centre: nothing opens.
 48. **Content.** In the OS notification centre (and on the lock screen) the
-    notification reads only "Signal" and "New message": no name, text or
+    notification reads only "Signal" and "New Message": no name, text or
     count, with the default sound.
 49. **Revoked permission.** With notifications on, lock, block notifications
     in the browser's site settings, and unlock: the switch shows off with

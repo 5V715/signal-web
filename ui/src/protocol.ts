@@ -8,7 +8,9 @@
 // function first. Parsers return a fresh object holding only known fields
 // (or null): nothing else of the input survives, inherited properties are
 // ignored. This file is inlined into the renderer, so it must stay
-// dependency-free.
+// dependency-free, but for the generated emoji table (emoji-set.ts, static data).
+
+import { SKIN_TONES, isTableEmoji, parentOf, type SkinTone } from "./emoji-set.js";
 
 export type Screen = "pair" | "link" | "chats" | "otherTab" | "integrityAlert";
 export type CoreState = "pair" | "link" | "chats";
@@ -25,6 +27,14 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
  * unlock and after lock). An earlier build's stored "system" reads as dark in the core.
  */
 export type ThemeMode = "light" | "dark";
+
+/**
+ * What a notification shows (facts 6.13): Desktop's stored `NotificationSetting` values
+ * (`services/notifications.dom.ts` L125-130): "count" No name or content (the default),
+ * "name" Name only, "message" Name, content, and actions.
+ */
+export type NotifyContent = "count" | "name" | "message";
+export const NOTIFY_CONTENTS: readonly NotifyContent[] = Object.freeze(["count", "name", "message"] as const);
 
 /**
  * Whether a group chat may send (core `SendState`, constraint C3). "unavailable" is the
@@ -183,9 +193,21 @@ export interface MemberView {
 
 /**
  * The reaction picker's emoji: Desktop's six defaults in order (facts 6.6; core
- * `client::DEFAULT_REACTIONS`). A new reaction is one of these; a removal names ours.
+ * `client::DEFAULT_REACTIONS`). Its "More" opens the emoji picker: a new reaction is any
+ * emoji of the core's table (facts 6.14, `isTableEmoji`); a removal names ours.
  */
 export const DEFAULT_REACTIONS = ["\u2764\uFE0F", "\u{1F44D}", "\u{1F44E}", "\u{1F602}", "\u{1F62E}", "\u{1F622}"] as const;
+
+/**
+ * The stored emoji settings (facts 6.14; core `settings/emoji`): Desktop's
+ * `emojiSkinToneDefault` (null until one is chosen: an emoji with skin tones then asks for one)
+ * and its recent emoji (parents, most recent first, at most LIMITS.emojiRecents, each once).
+ */
+export interface EmojiPrefs {
+  t: "emojiPrefs";
+  skinTone: SkinTone | null;
+  recents: string[];
+}
 
 /** An action on a shown message: a reaction, an edit, a delete for everyone, a retry of a failed one. */
 export type ActionKind = "react" | "edit" | "delete" | "retry";
@@ -277,6 +299,9 @@ export type NotKept = "full" | "noCopy";
 /**
  * A text to send: `replyTo` a message id of this chat from its view (the quote); `mentions`
  * 1..LIMITS.mentions placeholders of `text` (see MentionOut). Both absent when unused.
+ * `token`: the renderer's pending bubble (TextToken), echoed in exactly one textSendDone or
+ * textSendFailed; never passed to the core, stored, sent or logged. Absent: no answer, the
+ * failure comes as an "error" (where "send") as before.
  */
 export interface SendText {
   t: "sendText";
@@ -284,12 +309,13 @@ export interface SendText {
   text: string;
   replyTo?: string;
   mentions?: MentionOut[];
+  token?: string;
 }
 
 /**
  * The actions on a shown message of the open chat `convId` (renderer -> shell -> worker; the
  * same rules at both hops), each answered with "actionDone" or "actionFailed":
- * - react: `emoji` one of DEFAULT_REACTIONS, or with `remove` our current emoji (any emoji);
+ * - react: `emoji` an emoji of the core's table (facts 6.14), or with `remove` our current emoji (any emoji);
  * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions;
  * - delete: our message for everyone;
  * - retry: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete.
@@ -340,6 +366,11 @@ export type RendererAction =
   | { t: "retryGroupSend"; convId: string; messageId: string }
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
+  /**
+   * Save every attachment of message `msgId` (the menu's Download): the shell asks once, with
+   * the count and the total, and saves each file as saveAttachment does.
+   */
+  | { t: "saveMessage"; msgId: string }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
   | { t: "setTheme"; mode: ThemeMode }
   /**
@@ -347,6 +378,18 @@ export type RendererAction =
    * first; it answers with "notifySetting" once stored, or "notifyBlocked".
    */
   | { t: "setNotify"; on: boolean }
+  /**
+   * What notifications show (chats screen): the chosen value only. The shell answers with
+   * "notifyContent" once stored.
+   */
+  | { t: "setNotifyContent"; content: NotifyContent }
+  /**
+   * An emoji was picked or completed (facts 6.14; Desktop's `onUseEmoji`): its parent goes
+   * first in the recents. Any emoji of the table; the shell answers with "emojiPrefs".
+   */
+  | { t: "useEmoji"; emoji: string }
+  /** Store the default skin tone (Desktop's `emojiSkinToneDefault`); answered with "emojiPrefs". */
+  | { t: "setSkinTone"; tone: SkinTone }
   /** Ask for the media picker's table (answered with a "mediaBacklog" update). */
   | { t: "mediaBacklog" }
   /** Load the last `days` days of history media, at most `maxBytes` (the core caps it). */
@@ -551,14 +594,22 @@ export type ViewUpdate =
   | { t: "pairSas"; sas: string }
   | { t: "pairState"; state: PairProgress }
   | { t: "pairState"; state: "closed"; reason: CloseReason }
-  | { t: "conversations"; items: Conversation[] }
+  /**
+   * Upsert by conversation id. `complete: true` (only ever `true`): the last chunk of the
+   * stored list's load after unlock (possibly empty); live updates have no flag. The
+   * renderer shows "Loading..." in the list until it arrives.
+   */
+  | { t: "conversations"; items: Conversation[]; complete?: true }
   /**
    * Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history.
+   * Opening a chat is always answered with its newest page, an empty one too, marked
+   * `first: true` (only ever `true`, only with `append` and never with `update`): the renderer
+   * shows "Loading..." in the chat until it arrives. Live messages and older pages have no flag.
    * `update: true` (only ever `true`): the items changed messages that were already stored
    * (edit, delete, receipt, keep, import refresh). The renderer applies them only to messages
    * it has loaded; an addition has no flag.
    */
-  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true }
+  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true; first?: true }
   | { t: "linkStatus"; status: "waiting" | "error" }
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
@@ -593,6 +644,10 @@ export type ViewUpdate =
   | { t: "theme"; mode: ThemeMode }
   /** Shell-issued: the stored notifications setting of this session (chats screen). */
   | { t: "notifySetting"; on: boolean }
+  /** Shell-issued: what notifications show, as stored in this session (chats screen). */
+  | { t: "notifyContent"; content: NotifyContent }
+  /** Shell-issued: the stored emoji recents and default skin tone of this session (chats screen). */
+  | EmojiPrefs
   /** Shell-issued: the browser denied notifications (or has none); the setting stays off. */
   | { t: "notifyBlocked" }
   /** Shell-issued: this browser could not show a notification (e.g. Android); the setting stays off. */
@@ -606,6 +661,22 @@ export type ViewUpdate =
   /** The media load finished: attachments kept and those that could not be loaded. */
   | { t: "mediaLoadDone"; kept: number; failed: number }
   | { t: "mediaLoadState"; state: MediaLoadState }
+  /**
+   * The text send with `token` (SendText) went out. `message`: its stored message (our own,
+   * of `convId`), which comes only here (the worker holds the core's event for it), so the
+   * renderer swaps the pending bubble for it in one render; absent when the core's answer
+   * could not be read (its event then follows).
+   */
+  | { t: "textSendDone"; convId: string; token: string; message?: Message }
+  /**
+   * The text send with `token` was not sent: refused (a C3 code, `message` "") or failed with
+   * a fixed text, as an "error" where "send" would carry them (it comes in place of one).
+   * `record`: only with code "failed", the `Failed` message the core stored for it (our own,
+   * of `convId`), which replaces the pending bubble (it is retried in place). `recordShown`:
+   * only with code "failed" and no `record`: the core stored one, but it came as "messages"
+   * already (the worker's hold overflowed), so the bubble only goes.
+   */
+  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string; record?: Message; recordShown?: true }
   /** A retryGroupSend finished (its result came as "messages" or "error" first). */
   | { t: "retryDone"; convId: string; messageId: string }
   /**
@@ -638,6 +709,12 @@ export type ViewUpdate =
    * drafts and photo originals) before the shell removes it in a later task.
    */
   | { t: "wipe" }
+  /**
+   * Shell-issued, never worker data: the worker raised an error after the first screen (an
+   * uncaught exception, e.g. a wasm trap, or an unreadable message). Shown as Desktop's
+   * general error on any screen; nothing is locked or wiped by it.
+   */
+  | { t: "coreFailed" }
   /** A picture asked for by the renderer's latest "pictures" request (see PictureUpdate). */
   | PictureUpdate
   /**
@@ -672,27 +749,62 @@ type Forwarded = Extract<ViewUpdate, {
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
     "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
-    "actionDone" | "actionFailed" | "members";
+    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed";
 }>;
 
 export type WorkerEvent =
   | { t: "state"; state: CoreState }
   | { t: "unlinked" }
+  /**
+   * The core's lock() failed (a wasm trap): its keys may still be in the worker's memory, so
+   * no locked state is reported. The shell terminates the worker and shows the locked view
+   * itself. For the shell only; never forwarded to the renderer.
+   */
+  | { t: "lockFailed" }
+  /**
+   * The worker is about to lock its client (the user's lock, unlink, reset, or a protocol error
+   * while pairing): the shell clears the screen at once and terminates the worker if the pair
+   * screen does not follow within its grace. For the shell only; never forwarded.
+   */
+  | { t: "locking" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
   /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
   | { t: "notifySetting"; on: boolean }
+  /** What notifications show in the open vault session (after unlock and after each change); "count" by default. */
+  | { t: "notifyContent"; content: NotifyContent }
+  /** The emoji recents and default skin tone of the open vault session (after unlock and after each change). */
+  | EmojiPrefs
   /**
    * A new incoming message was stored in `convId` (core messageAdded, not ours; after its
    * "messages"), or someone else added a reaction to our message there (core reactionNotify,
-   * after its "messages" update). For the shell's notifier only; never forwarded to the
-   * renderer.
+   * after its "messages" update). `msgId`: that message (ours for a reaction), so a delete
+   * takes its notification back. `title`/`body`: the core's notification text by the stored
+   * setting (facts 6.13), absent for the fixed text. For the shell's notifier only; never
+   * forwarded to the renderer.
    */
-  | { t: "incoming"; convId: string }
-  /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
-  | { t: "reset"; ok: boolean }
-  /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
-  | (AttachmentBytes & { purpose: AttachmentPurpose })
+  | { t: "incoming"; convId: string; msgId?: string; title?: string; body?: string }
+  /**
+   * A reset ended the session: `ok` false if the wipe failed (locked anyway). `late`: the
+   * session had already ended (a lock) when the reset answered: the outcome only, for the
+   * shell that asked for it; it ends nothing.
+   */
+  | { t: "reset"; ok: boolean; late?: true }
+  /**
+   * Opened bytes, what they were opened for and the open's `seq` (the shell's request it
+   * answers); neither is forwarded to the renderer.
+   */
+  | (AttachmentBytes & { purpose: AttachmentPurpose; seq: number })
+  /**
+   * An open's failure, with what it was opened for (a keep's or unkeep's failure is the
+   * Forwarded "attachmentError" without a purpose). The purpose is not forwarded.
+   */
+  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode; purpose: AttachmentPurpose; seq: number }
+  /**
+   * A keepAttachment or unkeepAttachment of the attachment ended (done or failed; a failure's
+   * "attachmentError" comes first). For the shell's in-flight count only; never forwarded.
+   */
+  | { t: "keepDone"; msgId: string; index: number }
   /** The attachment send events (attachmentSendStarted and the rest) come in Forwarded. */
   | Forwarded;
 
@@ -716,7 +828,8 @@ export type ShellCommand =
   /** The open group's members a mention can name; answered with "members". */
   | { t: "members"; convId: string }
   | { t: "lock" }
-  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose }
+  /** `seq`: the shell's number for this request, echoed in its answer (the bytes or the tagged error). */
+  | { t: "openAttachment"; msgId: string; index: number; purpose: AttachmentPurpose; seq: number }
   | { t: "keepAttachment"; msgId: string; index: number }
   | { t: "unkeepAttachment"; msgId: string; index: number }
   | { t: "setAutoKeep"; convId: string; on: boolean }
@@ -725,6 +838,12 @@ export type ShellCommand =
   | { t: "setTheme"; mode: ThemeMode }
   /** Store the notifications setting (the shell sends it once the browser permission is settled). */
   | { t: "setNotify"; on: boolean }
+  /** Store what notifications show. */
+  | { t: "setNotifyContent"; content: NotifyContent }
+  /** An emoji was used (picker or completion): its parent goes first in the stored recents. */
+  | { t: "useEmoji"; emoji: string }
+  /** Store the default skin tone. */
+  | { t: "setSkinTone"; tone: SkinTone }
   | { t: "mediaBacklog" }
   | { t: "loadMedia"; days: number; maxBytes: number }
   | { t: "stopMediaLoad" }
@@ -749,9 +868,16 @@ export type ShellCommand =
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
 
+/** The fixed text of a core that could not be loaded (worker.ts, shell-app.ts); never the exception's. */
+export const CORE_LOAD_FAILED_TEXT = "could not load the core";
+
 /** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
   id: 256,
+  /** A notification's title in UTF-16 code units (core `notify::MAX_TITLE_UNITS`). */
+  notifyTitle: 1024,
+  /** A notification's body in UTF-16 code units (core `notify::MAX_BODY_UNITS`). */
+  notifyBody: 4096,
   title: 4096,
   body: 1024 * 1024,
   sendText: 64 * 1024,
@@ -791,6 +917,10 @@ export const LIMITS = Object.freeze({
   editStarts: 250,
   /** Members of one "members" answer (core `MAX_LIST_ENTRIES`: a group's member bound). */
   members: 1001,
+  /** Text sends with a token in flight (renderer and shell): a renderer cannot grow either's memory. */
+  pendingTexts: 32,
+  /** Recent emoji kept (Desktop's reducer and `getRecentEmojis(32)`; core `MAX_EMOJI_RECENTS`). */
+  emojiRecents: 32,
 });
 
 const MAX_TS = Number.MAX_SAFE_INTEGER;
@@ -1104,6 +1234,25 @@ export function rejectedSendBuffer(x: unknown): ArrayBuffer | null {
 const HANDLE = /^[0-9a-f]{32}$/;
 
 /**
+ * A pending text's token (SendText `token`): exactly 32 lowercase hex characters, the renderer's
+ * own random choice (128 bits); opaque to the shell and the worker, which only echo it.
+ */
+export const TEXT_TOKEN = /^[0-9a-f]{32}$/;
+
+/** Own `k` of `o` as our own live message of `convId` (a text send's answer), else null. */
+function ownMessageOf(o: Rec, k: string, convId: string): Message | null {
+  const m = parseMessage(own(o, k));
+  return m && m.convId === convId && m.outgoing && m.deleted !== true ? m : null;
+}
+
+/** Own `token` of `o`: undefined when absent, null when not a TEXT_TOKEN. */
+function tokenOf(o: Rec): string | null | undefined {
+  if (!Reflect.ownKeys(o).includes("token")) return undefined;
+  const v = own(o, "token");
+  return typeof v === "string" && TEXT_TOKEN.test(v) ? v : null;
+}
+
+/**
  * Own `mentions` of `o` for `text` (see MentionOut): undefined when absent; null when invalid
  * (not 1..LIMITS.mentions entries of exactly start, length 1 and a handle, a start that is not
  * a U+FFFC of `text`, a start used twice, or no text); else fresh entries.
@@ -1183,15 +1332,17 @@ function replyOf(o: Rec): string | null | undefined {
 
 /** The sendText action or command, strictly (see SendText). */
 function parseSendText(o: Rec): SendText | null {
-  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions"])) return null;
+  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions", "token"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const text = str(o, "text", LIMITS.sendText);
   const replyTo = replyOf(o);
   const mentions = mentionsOf(o, text);
-  if (convId === null || text === null || replyTo === null || mentions === null) return null;
+  const token = tokenOf(o);
+  if (convId === null || text === null || replyTo === null || mentions === null || token === null) return null;
   const out: SendText = { t: "sendText", convId, text };
   if (replyTo !== undefined) out.replyTo = replyTo;
   if (mentions !== undefined) out.mentions = mentions;
+  if (token !== undefined) out.token = token;
   return out;
 }
 
@@ -1208,8 +1359,9 @@ function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; 
       const emoji = emojiOf(o, "emoji");
       const remove = bool(o, "remove");
       if (emoji === null || remove === null) return null;
-      // A new reaction is one of the picker's six; a removal names ours (the core checks it).
-      if (!remove && !(DEFAULT_REACTIONS as readonly string[]).includes(emoji)) return null;
+      // A new reaction is an emoji of the core's table (the six or the picker's "More"); a
+      // removal names ours (the core checks it is ours, and the table again).
+      if (!remove && !isTableEmoji(emoji)) return null;
       return { t, convId, msgId, emoji, remove };
     }
     case "edit": {
@@ -1514,6 +1666,31 @@ function emojiOf(o: Rec, k: string): string | null {
   return e !== null && !EMOJI_BAD.test(e) ? e : null;
 }
 
+/** A skin tone 0..5 (SKIN_TONES), else null. */
+function skinToneOf(v: unknown): SkinTone | null {
+  return (SKIN_TONES as readonly unknown[]).includes(v) ? (v as SkinTone) : null;
+}
+
+/** An "emojiPrefs" (EmojiPrefs), strictly: a tone or null, recents parents of the table, each once. */
+function parseEmojiPrefs(o: Rec): EmojiPrefs | null {
+  return exactKeys(o, ["skinTone", "recents"]) ? emojiPrefsOf(o) : null;
+}
+
+/** The fields of an EmojiPrefs (its keys already checked). */
+function emojiPrefsOf(o: Rec): EmojiPrefs | null {
+  const tone = own(o, "skinTone");
+  const skinTone = tone === null ? null : skinToneOf(tone);
+  if (tone !== null && skinTone === null) return null;
+  const list = own(o, "recents");
+  if (!Array.isArray(list) || list.length > LIMITS.emojiRecents) return null;
+  const recents: string[] = [];
+  for (const e of list) {
+    if (typeof e !== "string" || !isTableEmoji(e) || parentOf(e) !== e || recents.includes(e)) return null;
+    recents.push(e);
+  }
+  return { t: "emojiPrefs", skinTone, recents };
+}
+
 /** A count 1..LIMITS.reactions. */
 function countOf(o: Rec, k: string): number | null {
   const n = ts(o, k);
@@ -1771,7 +1948,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "conversations": {
       const items = list(o, "items", LIMITS.conversations, parseConversation);
-      return items ? { t, items } : null;
+      if (!items) return null;
+      // Absent, or exactly `true`.
+      const complete = own(o, "complete");
+      if (complete === undefined) return { t, items };
+      return complete === true ? { t, items, complete } : null;
     }
     case "messages": {
       const convId = str(o, "convId", LIMITS.id);
@@ -1779,8 +1960,12 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const items = list(o, "items", LIMITS.messages, parseMessage);
       if (convId === null || append === null || items === null) return null;
       if (items.some((m) => m.convId !== convId)) return null;
-      // Absent, or exactly `true`.
+      // Each absent, or exactly `true`; `first` only on an addition.
       const update = own(o, "update");
+      const first = own(o, "first");
+      if (first !== undefined) {
+        return first === true && append && update === undefined ? { t, convId, items, append, first } : null;
+      }
       if (update === undefined) return { t, convId, items, append };
       if (update !== true) return null;
       return { t, convId, items, append, update };
@@ -1852,6 +2037,33 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       if (!exactKeys(o, ["state"])) return null;
       const state = oneOf(o, "state", MEDIA_LOAD_STATES);
       return state ? { t, state } : null;
+    }
+    case "textSendDone": {
+      if (!exactKeys(o, ["convId", "token"], ["message"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const token = tokenOf(o);
+      if (!convId || !token) return null;
+      if (!Reflect.ownKeys(o).includes("message")) return { t, convId, token };
+      const message = ownMessageOf(o, "message", convId);
+      return message ? { t, convId, token, message } : null;
+    }
+    case "textSendFailed": {
+      // The rules of an "error" where "send": a C3 refusal code with no text, else "failed".
+      if (!exactKeys(o, ["convId", "token", "code", "message"], ["record", "recordShown"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const token = tokenOf(o);
+      const code = oneOf(o, "code", CODES);
+      const message = str(o, "message", LIMITS.message, 0);
+      if (!convId || !token || !code || message === null) return null;
+      if (isSendRefusal(code) ? message !== "" : message === "") return null;
+      if (Reflect.ownKeys(o).includes("recordShown")) {
+        if (own(o, "recordShown") !== true || code !== "failed" || Reflect.ownKeys(o).includes("record")) return null;
+        return { t, convId, token, code, message, recordShown: true };
+      }
+      if (!Reflect.ownKeys(o).includes("record")) return { t, convId, token, code, message };
+      const record = ownMessageOf(o, "record", convId);
+      if (!record || code !== "failed" || record.status !== "failed") return null;
+      return { t, convId, token, code, message, record };
     }
     case "retryDone": {
       const r = retryRef(o);
@@ -1996,6 +2208,11 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const ref = attRef(o);
       return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
     }
+    case "saveMessage": {
+      if (!exactKeys(o, ["msgId"])) return null;
+      const msgId = str(o, "msgId", LIMITS.id);
+      return msgId ? { t, msgId } : null;
+    }
     case "setAutoKeep": {
       const convId = str(o, "convId", LIMITS.id);
       const on = bool(o, "on");
@@ -2018,6 +2235,21 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       if (!exactKeys(o, ["on"])) return null;
       const on = bool(o, "on");
       return on === null ? null : { t, on };
+    }
+    case "setNotifyContent": {
+      if (!exactKeys(o, ["content"])) return null;
+      const content = oneOf(o, "content", NOTIFY_CONTENTS);
+      return content ? { t, content } : null;
+    }
+    case "useEmoji": {
+      if (!exactKeys(o, ["emoji"])) return null;
+      const emoji = emojiOf(o, "emoji");
+      return emoji !== null && isTableEmoji(emoji) ? { t, emoji } : null;
+    }
+    case "setSkinTone": {
+      if (!exactKeys(o, ["tone"])) return null;
+      const tone = skinToneOf(own(o, "tone"));
+      return tone === null ? null : { t, tone };
     }
     case "mediaBacklog":
     case "stopMediaLoad":
@@ -2087,18 +2319,53 @@ export function parseCoreSenderNamesChanged(x: unknown): string | null {
 
 /**
  * The core's `reactionNotify` event (someone else added a reaction to our message in this
- * conversation; after the commit that stored it), as the worker reads it: exactly `type` and
- * `convId` (own data properties), the id of 1..LIMITS.id code units. Anything else: null. It
- * never crosses to the shell; the worker posts `incoming` for it.
+ * conversation; after the commit that stored it), as the worker reads it: exactly `type`,
+ * `convId` and `messageId` (own data properties, our message), each id of 1..LIMITS.id code
+ * units. Anything else: null. It never crosses to the shell; the worker posts `incoming` for it.
  */
-export function parseCoreReactionNotify(x: unknown): string | null {
+export function parseCoreReactionNotify(x: unknown): { convId: string; messageId: string } | null {
   const o = rec(x);
-  if (!o) return null;
-  const keys = Reflect.ownKeys(o);
-  if (keys.length !== 2 || !keys.includes("type") || !keys.includes("convId")) return null;
+  if (!o || !onlyKeys(o, ["type", "convId", "messageId"])) return null;
   if (own(o, "type") !== "reactionNotify") return null;
-  const id = own(o, "convId");
-  return typeof id === "string" && id.length >= 1 && id.length <= LIMITS.id ? id : null;
+  const convId = str(o, "convId", LIMITS.id);
+  const messageId = str(o, "messageId", LIMITS.id);
+  return convId && messageId ? { convId, messageId } : null;
+}
+
+/**
+ * The core's `notificationText` answer (JSON `{"title","body"}`, or null for the fixed
+ * text), strictly: exactly own data properties `title` (1..LIMITS.notifyTitle code units)
+ * and `body` (0..LIMITS.notifyBody). Anything else: null (the fixed text). Worker only.
+ */
+export function parseCoreNotificationText(x: unknown): { title: string; body: string } | null {
+  if (typeof x !== "string") return null;
+  const o = rec(parseJsonSafe(x));
+  if (!o || !onlyKeys(o, ["title", "body"])) return null;
+  const title = str(o, "title", LIMITS.notifyTitle);
+  const body = str(o, "body", LIMITS.notifyBody, 0);
+  return title !== null && body !== null ? { title, body } : null;
+}
+
+/** The core's emoji settings (`getEmojiPrefs`, `useEmoji`, `setEmojiSkinTone`: JSON `{skinTone, recents}`), strictly. */
+export function parseCoreEmojiPrefs(x: unknown): EmojiPrefs | null {
+  if (typeof x !== "string") return null;
+  const o = rec(parseJsonSafe(x));
+  return o && onlyKeys(o, ["skinTone", "recents"]) ? emojiPrefsOf(o) : null;
+}
+
+/** Exactly these own data properties (a core object: no `t`). */
+function onlyKeys(o: Rec, keys: readonly string[]): boolean {
+  const own = Reflect.ownKeys(o);
+  return own.length === keys.length && keys.every((k) => own.includes(k) &&
+    "value" in (Object.getOwnPropertyDescriptor(o, k) as PropertyDescriptor));
+}
+
+function parseJsonSafe(s: string): unknown {
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2138,6 +2405,7 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return state ? { t, state } : null;
   }
   if (t === "unlinked") return { t };
+  if (t === "lockFailed" || t === "locking") return exactKeys(o, []) ? { t } : null;
   if (t === "themeSetting") {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;
@@ -2147,20 +2415,50 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const on = bool(o, "on");
     return on === null ? null : { t, on };
   }
+  if (t === "notifyContent") {
+    if (!exactKeys(o, ["content"])) return null;
+    const content = oneOf(o, "content", NOTIFY_CONTENTS);
+    return content ? { t, content } : null;
+  }
+  if (t === "emojiPrefs") return parseEmojiPrefs(o);
   if (t === "incoming") {
-    if (!exactKeys(o, ["convId"])) return null;
     const convId = str(o, "convId", LIMITS.id);
-    return convId ? { t, convId } : null;
+    if (!convId) return null;
+    if (exactKeys(o, ["convId"])) return { t, convId };
+    const msgId = str(o, "msgId", LIMITS.id);
+    if (!msgId) return null;
+    if (exactKeys(o, ["convId", "msgId"])) return { t, convId, msgId };
+    if (!exactKeys(o, ["convId", "msgId", "title", "body"])) return null;
+    const title = str(o, "title", LIMITS.notifyTitle);
+    const body = str(o, "body", LIMITS.notifyBody, 0);
+    return title !== null && body !== null ? { t, convId, msgId, title, body } : null;
   }
   if (t === "reset") {
-    if (!exactKeys(o, ["ok"])) return null;
+    if (!exactKeys(o, ["ok"], ["late"])) return null;
     const ok = bool(o, "ok");
-    return ok === null ? null : { t, ok };
+    if (ok === null) return null;
+    if (!Reflect.ownKeys(o).includes("late")) return { t, ok };
+    return own(o, "late") === true ? { t, ok, late: true } : null;
   }
   if (t === "attachment") {
+    if (!exactKeys(o, ["msgId", "index", "contentType", "bytes", "purpose", "seq"])) return null;
     const a = parseAttachmentBytes(o);
     const purpose = oneOf(o, "purpose", PURPOSES);
-    return a && purpose ? { ...a, purpose } : null;
+    const seq = ts(o, "seq");
+    return a && purpose && seq !== null ? { ...a, purpose, seq } : null;
+  }
+  if (t === "attachmentError" && Object.prototype.hasOwnProperty.call(o, "purpose")) {
+    if (!exactKeys(o, ["msgId", "index", "code", "purpose", "seq"])) return null;
+    const ref = attRef(o);
+    const code = oneOf(o, "code", ATTACHMENT_CODES);
+    const purpose = oneOf(o, "purpose", PURPOSES);
+    const seq = ts(o, "seq");
+    return ref && code && purpose && seq !== null ? { t, msgId: ref.msgId, index: ref.index, code, purpose, seq } : null;
+  }
+  if (t === "keepDone") {
+    if (!exactKeys(o, ["msgId", "index"])) return null;
+    const ref = attRef(o);
+    return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
   }
   return parseForwarded(o, t);
 }
@@ -2194,12 +2492,18 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
-  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported") return exactKeys(o, []) ? { t } : null;
+  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported" || t === "coreFailed") return exactKeys(o, []) ? { t } : null;
   if (t === "notifySetting") {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");
     return on === null ? null : { t, on };
   }
+  if (t === "notifyContent") {
+    if (!exactKeys(o, ["content"])) return null;
+    const content = oneOf(o, "content", NOTIFY_CONTENTS);
+    return content ? { t, content } : null;
+  }
+  if (t === "emojiPrefs") return parseEmojiPrefs(o);
   if (t === "openChat") {
     if (!exactKeys(o, ["convId"])) return null;
     const convId = str(o, "convId", LIMITS.id);
@@ -2262,9 +2566,11 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     case "lock":
       return { t };
     case "openAttachment": {
+      if (!exactKeys(o, ["msgId", "index", "purpose", "seq"])) return null;
       const ref = attRef(o);
       const purpose = oneOf(o, "purpose", PURPOSES);
-      return ref && purpose ? { t, msgId: ref.msgId, index: ref.index, purpose } : null;
+      const seq = ts(o, "seq");
+      return ref && purpose && seq !== null ? { t, msgId: ref.msgId, index: ref.index, purpose, seq } : null;
     }
     case "keepAttachment":
     case "unkeepAttachment": {
@@ -2293,6 +2599,21 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       if (!exactKeys(o, ["on"])) return null;
       const on = bool(o, "on");
       return on === null ? null : { t, on };
+    }
+    case "setNotifyContent": {
+      if (!exactKeys(o, ["content"])) return null;
+      const content = oneOf(o, "content", NOTIFY_CONTENTS);
+      return content ? { t, content } : null;
+    }
+    case "useEmoji": {
+      if (!exactKeys(o, ["emoji"])) return null;
+      const emoji = emojiOf(o, "emoji");
+      return emoji !== null && isTableEmoji(emoji) ? { t, emoji } : null;
+    }
+    case "setSkinTone": {
+      if (!exactKeys(o, ["tone"])) return null;
+      const tone = skinToneOf(own(o, "tone"));
+      return tone === null ? null : { t, tone };
     }
     case "mediaBacklog":
     case "stopMediaLoad":

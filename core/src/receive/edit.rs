@@ -568,7 +568,9 @@ fn newest_ts(m: &Message) -> u64 {
 
 /// A view-once message's body ends in the marker (Desktop refuses to edit
 /// them).
-fn is_view_once_body(body: &str) -> bool {
+/// The stored body of a view-once message (its marker, alone or after a
+/// line of text).
+pub(crate) fn is_view_once_body(body: &str) -> bool {
     body.strip_suffix(VIEW_ONCE_MARKER)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('\n'))
 }
