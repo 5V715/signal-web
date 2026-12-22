@@ -289,6 +289,23 @@ function wipeOwnCopy(u: unknown): void {
 }
 
 /** Core JSON message -> protocol Message (body capped to the protocol limit). */
+/** A tokened text send's held core events (see `textHold` in startWorker). */
+interface TextHold {
+  convId: string;
+  gen: number;
+  text: string;
+  /** Newest copy by id, in the order first held. */
+  held: Map<string, Message>;
+  /** Ids passed on to make room. */
+  passed: Set<string>;
+}
+
+/** Whether `m` could be the record of a text send of `text`: ours, live, sent or failed, no attachments, that body. */
+function couldBeRecord(m: Message, text: string): boolean {
+  return m.outgoing && m.deleted !== true && (m.status === "sent" || m.status === "failed") &&
+    m.attachments.length === 0 && m.body === text;
+}
+
 /**
  * The id of the Failed record a rejected core sendText names (its Error's own data property
  * `recordId`: a message id of 1..LIMITS.id code units), else null. No getter is run.
@@ -438,12 +455,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     return ++generation;
   };
   /**
-   * The text send with a token that runs now (sends are serialized: at most one): the core's
-   * messageAdded events of our own messages of its chat, held until its answer (at most
-   * LIMITS.pendingTexts; more pass through), so its stored message reaches the renderer only
-   * with the answer. Dropped with the session (bumpGeneration).
+   * The text send with a token that runs now (sends are serialized: at most one). The core's
+   * messageAdded of a message that could be its record (ours, live, sent or failed, no
+   * attachments, the sent text as body) is held until its answer, by id, and so is every
+   * later event of a held id (the newest copy replaces the held one), so its stored message
+   * reaches the renderer only with the answer. At most LIMITS.pendingTexts are held: the
+   * oldest is passed on to make room (`passed`). Dropped with the session (bumpGeneration).
    */
-  let textHold: { convId: string; gen: number; held: Message[] } | null = null;
+  let textHold: TextHold | null = null;
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -623,10 +642,19 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const m = toMessage(e.message);
         if (!m) return;
         const hold = textHold;
-        if (e.type === "messageAdded" && hold !== null && hold.gen === generation && m.convId === hold.convId &&
-          m.outgoing && m.deleted !== true && hold.held.length < LIMITS.pendingTexts) {
-          hold.held.push(m);
-          return;
+        if (hold !== null && hold.gen === generation && m.convId === hold.convId) {
+          // A later event of a held message: the newest copy is the one held.
+          if (hold.held.has(m.id)) { hold.held.set(m.id, m); return; }
+          if (e.type === "messageAdded" && couldBeRecord(m, hold.text)) {
+            if (hold.held.size >= LIMITS.pendingTexts) {
+              const [oldId, old] = hold.held.entries().next().value as [string, Message];
+              hold.held.delete(oldId);
+              hold.passed.add(oldId);
+              post({ t: "messages", convId: old.convId, items: [old], append: true });
+            }
+            hold.held.set(m.id, m);
+            return;
+          }
         }
         if (e.type === "messageUpdated") post({ t: "messages", convId: m.convId, items: [m], append: true, update: true });
         else post({ t: "messages", convId: m.convId, items: [m], append: true });
@@ -957,14 +985,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // The session it came in ended while it waited: never sent in another one.
     if (gen !== generation) return;
     if (!c) { failed("failed", "locked"); return; }
-    const hold = token !== undefined ? { convId: cmd.convId, gen, held: [] as Message[] } : null;
+    const hold: TextHold | null = token !== undefined ?
+      { convId: cmd.convId, gen, text: cmd.text, held: new Map(), passed: new Set() } : null;
     textHold = hold;
-    /** The held events but `except`, posted as the core's events would have been (session still current). */
+    /** The held messages (newest copies) but `except`, posted as the core's events (session still current). */
     const release = (except: (m: Message) => boolean): void => {
       if (textHold === hold) textHold = null;
       if (!hold || gen !== generation) return;
-      for (const m of hold.held) if (!except(m)) post({ t: "messages", convId: m.convId, items: [m], append: true });
-      hold.held = [];
+      for (const m of hold.held.values()) if (!except(m)) post({ t: "messages", convId: m.convId, items: [m], append: true });
+      hold.held.clear();
     };
     try {
       const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
@@ -978,10 +1007,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         return;
       }
       if (m && m.convId === cmd.convId && m.outgoing && m.deleted !== true) {
-        // Sent: the stored message comes with the answer only (its held event is dropped).
+        // Sent: the stored message comes with the answer only, as its newest held copy if one
+        // came after the core's answer was made.
+        const newest = hold?.held.get(m.id) ?? m;
         release((x) => x.id === m.id);
         if (notSaved) fail("send", NOT_SAVED_LOCALLY);
-        post({ t: "textSendDone", convId: cmd.convId, token, message: m });
+        if (newest.deleted !== true) post({ t: "textSendDone", convId: cmd.convId, token, message: newest });
+        else {
+          // Deleted meanwhile: the bubble goes, then its tombstone as the core's event.
+          post({ t: "textSendDone", convId: cmd.convId, token });
+          post({ t: "messages", convId: newest.convId, items: [newest], append: true });
+        }
       } else {
         // An answer that cannot be read: the bubble goes first, then the held events.
         if (notSaved) fail("send", NOT_SAVED_LOCALLY);
@@ -1001,10 +1037,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       // A recorded failure: the core emitted the Failed record while it ran and names it
       // (recordId); it replaces the bubble with the answer. Matched by that id only.
       const id = recordIdOf(e);
-      const record = id === null ? undefined : hold?.held.find((x) => x.id === id && x.outgoing && x.status === "failed");
+      const held = id === null ? undefined : hold?.held.get(id);
+      const record = held && held.outgoing && held.status === "failed" && held.deleted !== true ? held : undefined;
       release((x) => x === record);
       const message = sendFailureText(e);
-      if (record && token !== undefined) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });
+      if (token === undefined) return;
+      if (record) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });
+      // Named but not held (passed on, or not as a record now): it is shown; only the bubble goes.
+      else if (id !== null) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, recordShown: true });
       else failed("failed", message);
     }
   }

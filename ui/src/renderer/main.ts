@@ -1624,8 +1624,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
       const { text, mentions: ms } = mentions.build(ta.value);
       if (!text.trim()) return;
-      // Too many unanswered: nothing is sent, the text stays.
-      if (!canSendText()) return;
+      // Too many unanswered: nothing is sent, the text stays; Desktop's general error says so.
+      if (!canSendText()) { showToast(ACTION_TOAST.error); return; }
       // The pending bubble shows what the stored message will: the reply's quote as the bar
       // showed it, and each mention as "@" + the member's name.
       const p: PendingText = { token: "", convId, text, ts: Date.now(), error: null };
@@ -1953,12 +1953,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * replaces it, shown in the same render.
    */
   function textAnswered(convId: string, token: string, failed: { code: ErrorCode; message: string } | null,
-    stored: Message | undefined): void {
+    stored: Message | undefined, storedShown = false): void {
     if (textRoutes.get(token) !== convId) return;
     textRoutes.delete(token);
     const i = pendingTexts.findIndex((p) => p.token === token);
     const text = failed === null ? null : isSendRefusal(failed.code) ? SEND_STATE_TEXT[failed.code] : failed.message;
     const p = i < 0 ? undefined : pendingTexts[i];
+    if (storedShown) {
+      // Its stored record is shown already (it came as "messages"): only the bubble goes.
+      if (p !== undefined) pendingTexts.splice(i, 1);
+      if (p !== undefined && convId === st.current) refreshMessages(false);
+      return;
+    }
     if (p === undefined && text !== null && stored === undefined) {
       // Its bubble went with a chat switch: the chat still says it was not sent (no text).
       sendNote(convId, "Message not sent: " + text);
@@ -3271,7 +3277,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         textAnswered(u.convId, u.token, null, u.message);
         return;
       case "textSendFailed":
-        textAnswered(u.convId, u.token, { code: u.code, message: u.message }, u.record);
+        textAnswered(u.convId, u.token, { code: u.code, message: u.message }, u.record, u.recordShown === true);
         return;
       case "actionDone":
         // The local effect (the reaction, the edit, the wipe) comes as "messages"; a sent edit

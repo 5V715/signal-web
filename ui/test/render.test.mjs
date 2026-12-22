@@ -5672,3 +5672,40 @@ test("two_identical_failed_texts_each_become_their_own_record", () => {
   assert.deepEqual(msgTexts(r.document), ["same", "same"], "two messages, none lost or doubled");
   assert.equal([...r.document.querySelectorAll(".msg .send-status")].length, 2);
 });
+
+// ---- Task 3 fix round 1 ------------------------------------------------------------------
+test("a_full_queue_says_an_error_occurred_and_keeps_the_text", () => {
+  const r = actionChat([]);
+  for (let i = 0; i < P.LIMITS.pendingTexts; i++) sendNow(r, "m" + i);
+  const n = sentOf(r, "sendText").length;
+  typeIn(r.document, "one too many");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(sentOf(r, "sendText").length, n, "not sent");
+  assert.equal(ta(r.document).value, "one too many", "the text stays");
+  assert.equal(r.document.querySelector(".toast").textContent, "An error has occurred", "icu:Toast--error");
+});
+
+test("a_record_shown_already_drops_the_pending_bubble", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "x");
+  // The hold overflowed: the record came as the core's event first.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.7", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined })] });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", recordShown: true });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["x"], "one message");
+  assert.equal(r.document.querySelector(".note.err"), null);
+});
+
+test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry", () => {
+  const r = actionChat([], GROUP);
+  const a = sendNow(r, "team");
+  const rec = { ...stored(a, "me.8", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined }), convId: GROUP.id,
+    notDelivered: 2, notDeliveredNames: ["Ana", "Bo"] };
+  r.h.apply({ t: "textSendFailed", convId: GROUP.id, token: a.token, code: "failed", message: "network error", record: rec });
+  assert.equal(pendingEls(r.document).length, 0);
+  assert.deepEqual(msgTexts(r.document), ["team"]);
+  assert.ok(r.document.body.textContent.includes("Not delivered to 2"));
+  const retry = [...r.document.querySelectorAll(".msg button")].find((b) => b.textContent === "Retry");
+  click(r.document, retry);
+  assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: GROUP.id, messageId: "me.8" }]);
+});

@@ -629,9 +629,11 @@ export type ViewUpdate =
    * The text send with `token` was not sent: refused (a C3 code, `message` "") or failed with
    * a fixed text, as an "error" where "send" would carry them (it comes in place of one).
    * `record`: only with code "failed", the `Failed` message the core stored for it (our own,
-   * of `convId`), which replaces the pending bubble (it is retried in place).
+   * of `convId`), which replaces the pending bubble (it is retried in place). `recordShown`:
+   * only with code "failed" and no `record`: the core stored one, but it came as "messages"
+   * already (the worker's hold overflowed), so the bubble only goes.
    */
-  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string; record?: Message }
+  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string; record?: Message; recordShown?: true }
   /** A retryGroupSend finished (its result came as "messages" or "error" first). */
   | { t: "retryDone"; convId: string; messageId: string }
   /**
@@ -1942,13 +1944,17 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "textSendFailed": {
       // The rules of an "error" where "send": a C3 refusal code with no text, else "failed".
-      if (!exactKeys(o, ["convId", "token", "code", "message"], ["record"])) return null;
+      if (!exactKeys(o, ["convId", "token", "code", "message"], ["record", "recordShown"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       const token = tokenOf(o);
       const code = oneOf(o, "code", CODES);
       const message = str(o, "message", LIMITS.message, 0);
       if (!convId || !token || !code || message === null) return null;
       if (isSendRefusal(code) ? message !== "" : message === "") return null;
+      if (Reflect.ownKeys(o).includes("recordShown")) {
+        if (own(o, "recordShown") !== true || code !== "failed" || Reflect.ownKeys(o).includes("record")) return null;
+        return { t, convId, token, code, message, recordShown: true };
+      }
       if (!Reflect.ownKeys(o).includes("record")) return { t, convId, token, code, message };
       const record = ownMessageOf(o, "record", convId);
       if (!record || code !== "failed" || record.status !== "failed") return null;

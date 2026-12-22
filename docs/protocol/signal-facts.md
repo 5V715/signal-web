@@ -2848,7 +2848,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
 | `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11) |
 | `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
-| `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12) |
+| `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12; its use for this state INFERRED) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3016,10 +3016,12 @@ signal-web, as built:
 ### 6.12 Pending outgoing texts (startup speed, Task 3)
 
 Desktop shows a new outgoing message at once, with status `sending`
-(`MessageMetadata.dom.tsx`: after the timestamp, a status icon of class
-`module-message__metadata__status-icon--sending`; its accessible label is
-`icu:AxoOutgoingStatus.Sending` "Sending", _locales/en/messages.json L66-69, "a message that is
-still being sent"). A failed one shows `icu:sendFailed` "Send failed" in place of the time.
+(`MessageMetadata.dom.tsx`: after the timestamp, a bare `<div>` of class
+`module-message__metadata__status-icon--sending` with no label of its own). The string
+`icu:AxoOutgoingStatus.Sending` "Sending" (_locales/en/messages.json L66-69, "Generic
+accessibility label for a message that is still being sent") belongs to the Axo outgoing
+status component, which is not in the checkout: that it is the label shown for this state is
+INFERRED. A failed one shows `icu:sendFailed` "Send failed" in place of the time.
 
 signal-web, as built:
 - On Enter the renderer shows the text at once as a pending bubble, built as the stored message
@@ -3041,12 +3043,18 @@ signal-web, as built:
 - A chat switch, the Lock button, the shell's `wipe` and every screen change drop the pending
   texts; a failure answered after a switch says "Message not sent: ..." in that chat (no text).
 - One render swaps them: while a text send with a token runs, the worker holds the core's
-  `messageAdded` of our own messages of that chat (at most 32; dropped with the session) and
-  sends the stored message inside `textSendDone` (`message`), so the bubble and its stored
-  message are never shown together; other held events go out just before the answer.
+  `messageAdded` of what could be its record (ours, live, sent or failed, no attachments, the
+  sent text as body), by id, and every later event of a held id (the newest copy wins), at
+  most 32 (the oldest is passed on to make room). It sends the stored message inside
+  `textSendDone` (`message`, the newest copy), so the bubble and its stored message are never
+  shown together; the other held ones go out just before the answer. Residual delay: a sync
+  transcript from the phone of the same text, in the same chat, waits until the send's
+  answer (seconds, up to the send's network timeout); anything else passes at once.
+- A failure names its record by id; one passed on already (overflow) is answered with
+  `recordShown`, and the bubble just goes (one message).
 - A text that fails after the network attempt (fix round): the core commits its `Failed`
   record and emits it before the error (as an attachment send does; a failed commit is noted
-  on the error and emits nothing). Its rejection names the record (`recordId` on the Error,
+  on the error, emits nothing and ends the session uncommitted, N1). Its rejection names the record (`recordId` on the Error,
   the same opaque id its message view carries; the text stays fixed) and the worker takes
   exactly that held event, so two identical texts never swap records. The answer
   `textSendFailed` carries it (`record`) and it

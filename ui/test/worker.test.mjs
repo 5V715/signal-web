@@ -2382,14 +2382,11 @@ test("the_core_event_of_a_tokened_send_is_held_and_comes_with_its_answer", async
   core.emit({ type: "messageAdded", message: msg({ id: "b.1", body: "hi" }) });
   core.emit({ type: "messageAdded", message: msg({ id: "me.9", convId: "aci:2", outgoing: true, status: "sent" }) });
   const shown = out.slice(n).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id));
-  assert.deepEqual(shown, ["b.1", "me.9"], "nothing of ours before the answer");
+  // Only what could be this send's record is held: a transcript of another text passes at once.
+  assert.deepEqual(shown, ["me.4", "b.1", "me.9"], "nothing of ours before the answer");
   finish(JSON.stringify({ message: ours, syncOk: true, persistError: null }));
   await a;
-  const tail = out.slice(n).filter((e) => e.t === "messages" || e.t === "textSendDone");
-  assert.deepEqual(tail.slice(-2), [
-    { t: "messages", convId: "aci:1", items: [transcript], append: true },
-    { t: "textSendDone", convId: "aci:1", token: TKN, message: ours },
-  ], "the other held one first, ours only in the answer");
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN, message: ours }, "ours only in the answer");
   assert.equal(out.filter((e) => e.t === "messages" && e.items.some((m) => m.id === "me.5")).length, 0);
 });
 
@@ -2467,4 +2464,88 @@ test("a_record_id_is_parsed_strictly", async () => {
   };
   await h({ t: "sendText", convId: "aci:1", text: "x", token: TKN });
   assert.equal(ran, false);
+});
+
+// ---- Task 3 fix round 1 ------------------------------------------------------------------
+const held = (core, h, text, tail) => {
+  let finish = null;
+  core.client.sendText = () => new Promise((res, rej) => { finish = { res, rej }; });
+  const run = h({ t: "sendText", convId: "aci:1", text, token: TKN });
+  return { run, finish: () => finish, tail };
+};
+
+test("an_update_of_a_held_message_replaces_it_and_the_newest_copy_comes_with_done", async () => {
+  const { core, out, h } = await boot();
+  const added = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const updated = { ...added, status: "delivered" };
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: added });
+  core.emit({ type: "messageUpdated", message: updated });
+  assert.equal(out.slice(n).some((e) => e.t === "messages"), false, "the update of a held one is held too");
+  // The core's answer is older than the held update: the held copy wins.
+  s.finish().res(JSON.stringify({ message: added, syncOk: true, persistError: null }));
+  await s.run;
+  assert.deepEqual(out.slice(n), [{ t: "textSendDone", convId: "aci:1", token: TKN, message: updated }]);
+});
+
+test("an_update_of_a_held_record_replaces_it_on_the_failed_path", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "x" });
+  const newer = { ...rec, ts: 7 };
+  const s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  core.emit({ type: "messageAdded", message: rec });
+  core.emit({ type: "messageUpdated", message: newer });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error",
+    record: newer }]);
+});
+
+test("records_that_cannot_be_this_send_pass_at_once", async () => {
+  const { core, out, h } = await boot();
+  const s = held(core, h, "yo");
+  for (let i = 0; i < 4; i++) await tick();
+  const n = out.length;
+  const pass = [
+    msg({ id: "me.1", outgoing: true, status: "sent", body: "other text" }),
+    msg({ id: "me.2", outgoing: true, status: "failed", body: "yo", attachments: [{ index: 0, contentType: "image/png",
+      fileName: null, size: 1, width: 1, height: 1, blurHash: null, caption: null, kept: false }] }),
+    msg({ id: "me.3", outgoing: true, status: "delivered", body: "yo" }),
+  ];
+  for (const m of pass) core.emit({ type: "messageAdded", message: m });
+  // An update of a message not held passes too.
+  core.emit({ type: "messageUpdated", message: msg({ id: "me.4", outgoing: true, status: "read", body: "yo" }) });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id)), ["me.1", "me.2", "me.3", "me.4"]);
+  s.finish().res(JSON.stringify({ message: msg({ id: "me.9", outgoing: true, status: "sent", body: "yo" }), syncOk: true, persistError: null }));
+  await s.run;
+});
+
+test("an_overflowing_hold_passes_the_oldest_and_a_record_passed_already_drops_the_bubble", async () => {
+  const { core, out, h } = await boot();
+  const same = (id, status = "failed") => msg({ id, outgoing: true, status, body: "x" });
+  // 1: the record is the newest: still held although LIMITS.pendingTexts others came first.
+  let s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  let n = out.length;
+  for (let i = 0; i < LIMITS.pendingTexts + 3; i++) core.emit({ type: "messageAdded", message: same("d." + i, "sent") });
+  core.emit({ type: "messageAdded", message: same("me.6") });
+  assert.equal(out.slice(n).some((e) => e.t === "messages" && e.items[0].id === "me.6"), false);
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.6" }));
+  await s.run;
+  assert.equal(out.at(-1).record.id, "me.6");
+  assert.equal(out.filter((e) => e.t === "messages" && e.items[0].id.startsWith("d.")).length, LIMITS.pendingTexts + 3, "none lost");
+  // 2: the record came first and was passed on to make room: the answer says it was shown.
+  s = held(core, h, "x");
+  for (let i = 0; i < 4; i++) await tick();
+  n = out.length;
+  core.emit({ type: "messageAdded", message: same("me.7") });
+  for (let i = 0; i < LIMITS.pendingTexts; i++) core.emit({ type: "messageAdded", message: same("e." + i, "sent") });
+  s.finish().rej(Object.assign(new Error("network error: y"), { recordId: "me.7" }));
+  await s.run;
+  assert.deepEqual(out.at(-1), { t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error", recordShown: true });
+  assert.equal(out.slice(n).filter((e) => e.t === "messages" && e.items[0].id === "me.7").length, 1, "shown once");
 });

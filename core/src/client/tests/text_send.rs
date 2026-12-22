@@ -60,6 +60,20 @@ fn a_failed_commit_of_the_record_is_noted_and_emits_nothing() {
         failed_events(&c.events, before).is_empty(),
         "no event claims a stored record"
     );
+    // Written halfway: the session ends uncommitted, so no later commit makes the record
+    // durable without its event (N1).
+    assert!(c.client.session().is_err(), "the session ended");
+    let flushes = c.e.backend.flushes.get();
+    assert!(
+        c.pool
+            .run_until(c.client.send_text(&c.bob, "later", None, &[]))
+            .is_err()
+    );
+    assert_eq!(
+        c.e.backend.flushes.get(),
+        flushes,
+        "nothing committed after"
+    );
 }
 
 #[test]

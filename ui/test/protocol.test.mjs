@@ -1829,3 +1829,14 @@ test("text_send_answers_carry_only_our_own_stored_message_of_that_chat", () => {
     }
   }
 });
+
+test("a_failed_answer_may_say_its_record_was_shown_already", () => {
+  const f = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "network error", recordShown: true };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(f), f);
+    for (const bad of [{ ...f, recordShown: false }, { ...f, recordShown: 1 }, { ...f, code: "ended", message: "" },
+      { ...f, record: { ...msg, id: "me.1", outgoing: true, status: "failed" } }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});

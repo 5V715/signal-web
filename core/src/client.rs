@@ -902,7 +902,7 @@ impl From<CoreError> for TextSendError {
 }
 
 /// The id of the `Failed` message a failed send recorded (its event), if any.
-fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
+pub(crate) fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
     if !f.recorded {
         return None;
     }
@@ -3445,7 +3445,8 @@ where
 
     /// A send that failed (`f`): a `Failed` record is durable before the
     /// error is reported, and the UI gets its events; a failed commit is
-    /// noted on the error (never dropped) and emits nothing. Called with
+    /// noted on the error (never dropped), emits nothing and ends the
+    /// session uncommitted ([`Inner::end_uncommitted`]). Called with
     /// no send lock held (as every send's commit).
     async fn failed_send(&self, session: &Session<B>, f: crate::send::SendFailure) -> CoreError {
         self.failed_send_emitted(session, f).await.0
@@ -3468,8 +3469,17 @@ where
                 }
                 (f.error, emitted)
             }
-            Err(_) if f.recorded => (crate::send::with_note(f.error, NOTE_NOT_SAVED), false),
-            Err(_) => (f.error, false),
+            Err(_) => {
+                // Written halfway (the record, the send's own state) with no way to take
+                // it back: no later commit may make it durable without its event. The
+                // session ends as after a failed vault commit (N1).
+                self.inner.end_uncommitted(session);
+                if f.recorded {
+                    (crate::send::with_note(f.error, NOTE_NOT_SAVED), false)
+                } else {
+                    (f.error, false)
+                }
+            }
         }
     }
 
