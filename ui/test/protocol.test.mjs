@@ -207,13 +207,11 @@ test("attachment_actions_and_commands_validate", () => {
       assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
     }
   }
-  // A whole message's attachments (the menu's Download): the id only.
-  assert.deepEqual(parseRendererAction({ t: "saveMessage", msgId: "a.1" }), { t: "saveMessage", msgId: "a.1" });
-  for (const bad of [{ t: "saveMessage" }, { t: "saveMessage", msgId: "" }, { t: "saveMessage", msgId: 1 },
-    { t: "saveMessage", msgId: "x".repeat(LIMITS.id + 1) }, { t: "saveMessage", msgId: "a.1", index: 0 }]) {
+  // Saving is per attachment only (owner ruling 2026-12-22): no whole-message request.
+  for (const bad of [{ t: "saveMessage", msgId: "a.1" }, { t: "saveMessage", msgId: "a.1", index: 0 }]) {
     assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
   }
-  assert.equal(parseShellCommand({ t: "saveMessage", msgId: "a.1" }), null, "never a worker command");
   assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: true }), { t: "setAutoKeep", convId: "c", on: true });
   assert.deepEqual(parseRendererAction({ t: "setAutoKeep", convId: "c", on: false }), { t: "setAutoKeep", convId: "c", on: false });
   for (const bad of [{ t: "setAutoKeep", convId: "c" }, { t: "setAutoKeep", convId: "c", on: 1 }, { t: "setAutoKeep", on: true },

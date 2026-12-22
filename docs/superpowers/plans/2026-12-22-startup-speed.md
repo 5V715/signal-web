@@ -105,6 +105,8 @@ The first-load view covers the service worker install and update fetches, the co
 
 ### Task 4: Notification content setting
 
+> Superseded 2026-12-22: the one-time OS warning was removed (owner ruling; facts 6.13).
+
 Owner, 2026-12-22 13:04: "We should also allow if notification shows content or just new message".
 
 Desktop's setting (`_locales/en/messages.json`):
@@ -184,6 +186,8 @@ Mirror Desktop, `ts/components/CompositionArea.dom.tsx` L536-558 and L976-995:
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
 
 ### Task 7: Every sent and received media item and file can be saved to disk
+
+> Superseded 2026-12-22: Save all was removed; attachments are saved one at a time (owner ruling; facts 6.15).
 
 Owner, 2026-12-22 17:01: "All media and files send/received should be exportable - download to disk".
 

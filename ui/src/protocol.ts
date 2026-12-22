@@ -366,11 +366,6 @@ export type RendererAction =
   | { t: "retryGroupSend"; convId: string; messageId: string }
   /** Save attachment `index` to a file; the shell does the save, the bytes never reach the renderer. */
   | { t: "saveAttachment"; msgId: string; index: number }
-  /**
-   * Save every attachment of message `msgId` (the menu's Download): the shell asks once, with
-   * the count and the total, and saves each file as saveAttachment does.
-   */
-  | { t: "saveMessage"; msgId: string }
   /** Store a theme choice (chats screen); the shell answers with a "theme" update. */
   | { t: "setTheme"; mode: ThemeMode }
   /**
@@ -2207,11 +2202,6 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "saveAttachment": {
       const ref = attRef(o);
       return ref ? { t, msgId: ref.msgId, index: ref.index } : null;
-    }
-    case "saveMessage": {
-      if (!exactKeys(o, ["msgId"])) return null;
-      const msgId = str(o, "msgId", LIMITS.id);
-      return msgId ? { t, msgId } : null;
     }
     case "setAutoKeep": {
       const convId = str(o, "convId", LIMITS.id);

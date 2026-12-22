@@ -5717,7 +5717,6 @@ test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry
 // ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
 const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
-const WARN = "Your device may keep notification text after you lock.";
 const choose = (document, sel, value) => {
   const opts = [...sel.querySelectorAll("option")];
   for (const o of opts) o.selected = false;
@@ -5763,30 +5762,21 @@ test("name_only_shows_sender_and_group", () => {
   assert.equal(contentSelect(document)[0].value, "name", "a fresh chats screen keeps the last setting");
 });
 
-test("name_and_content_shows_text_per_desktop_rules", () => {
-  // The OS warning: once, on the first choice of more than the default; never for the default.
-  const { h, document } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "notifySetting", on: true });
-  const warn = () => elements(document.body).filter((e) => e.textContent === WARN && !e.hidden);
-  choose(document, contentSelect(document)[0], "count");
-  assert.equal(warn().length, 0);
-  choose(document, contentSelect(document)[0], "message");
-  const [w, ...more] = warn();
-  assert.ok(w && more.length === 0, "shown once");
-  assert.equal(w.getAttribute("role"), "status", "announced politely");
-  h.apply({ t: "notifyContent", content: "message" });
-  assert.equal(warn().length, 1, "kept while more than the default is on");
-  h.apply({ t: "notifyContent", content: "count" });
-  assert.equal(warn().length, 0, "gone with the default");
-  choose(document, contentSelect(document)[0], "name");
-  h.apply({ t: "notifyContent", content: "name" });
-  assert.equal(warn().length, 0, "once: not again in this session");
-  // A stored choice reported at unlock does not warn (it was explained when chosen).
-  const r2 = rendererWithPort();
-  r2.h.apply({ t: "screen", screen: "chats" });
-  r2.h.apply({ t: "notifyContent", content: "message" });
-  assert.equal(elements(r2.document.body).filter((e) => e.textContent === WARN && !e.hidden).length, 0);
+test("choosing_name_content_and_actions_applies_at_once_with_no_warning", () => {
+  // Owner ruling 2026-12-22: what the OS is shown is the user's choice; no note about it.
+  for (const value of ["message", "name"]) {
+    const { h, document, sent } = rendererWithPort();
+    h.apply({ t: "screen", screen: "chats" });
+    h.apply({ t: "notifySetting", on: true });
+    const shown = () => elements(document.body).filter((e) => !e.hidden &&
+      (e.classList.contains("notify-note") || e.getAttribute("role")?.endsWith("dialog"))).map((e) => e.textContent);
+    choose(document, contentSelect(document)[0], value);
+    assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: value }]);
+    assert.deepEqual(shown(), [], `${value}: nothing else is shown`);
+    h.apply({ t: "notifyContent", content: value });
+    assert.equal(contentSelect(document)[0].value, value);
+    assert.deepEqual(shown(), [], `${value}: nor once stored`);
+  }
 });
 
 test("setting_persists_in_vault_and_clears_on_lock", () => {
@@ -6409,7 +6399,7 @@ test("every_attachment_kind_offers_save", () => {
     assert.equal(r.document.querySelector(".att-error").textContent,
       over.status === "failed" ? "No longer available" : "Not available in transferred history", JSON.stringify(over));
   }
-  // An album: each item has its own Save; Download saves the message's attachments together.
+  // An album: each item has its own Save.
   const album = msgWith([0, 1, 2].map((index) => att({ index })));
   const r = actionChat([album]);
   const saves = elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Save");
@@ -6418,9 +6408,27 @@ test("every_attachment_kind_offers_save", () => {
     click(r.document, b);
     assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: i });
   });
+});
+
+test("several_attachments_have_no_download_entry", () => {
+  for (const outgoing of [false, true]) {
+    for (const [contentType, fileName] of KINDS) {
+      const atts = [0, 1].map((index) => att({ index, contentType, fileName }));
+      const r = actionChat([{ ...msgWith(atts), outgoing, status: outgoing ? "sent" : "received" }]);
+      click(r.document, r.document.querySelector(".msg-actions"));
+      const labels = menuItems(r.document).map((i) => i.textContent);
+      assert.ok(labels.length > 0, "the menu itself stays");
+      assert.ok(!labels.some((l) => /download|save/i.test(l)), `${contentType}: ${labels}`);
+    }
+  }
+});
+
+test("one_attachment_download_saves_exactly_that_one", () => {
+  const r = actionChat([msgWith([att({ index: 5 })])]);
   click(r.document, r.document.querySelector(".msg-actions"));
+  const before = r.sent.length;
   click(r.document, menuItems(r.document)[0]);
-  assert.deepEqual(r.sent.at(-1), { t: "saveMessage", msgId: "m1" });
+  assert.deepEqual(r.sent.slice(before), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
 });
 
 test("viewer_has_save", () => {

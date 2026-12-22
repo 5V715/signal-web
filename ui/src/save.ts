@@ -9,8 +9,6 @@ export const SAVE_TEXT = Object.freeze({
   download: "Download",
   /** icu:save (L2145-2148): the lightbox's save button and the dialogs' save button. */
   save: "Save",
-  /** icu:SaveMultiDialog__title (L12162-12165): the title of the dialog that saves several. */
-  saveAll: "Save attachments",
   /** icu:dangerousFileType (L1023-1026): a file type Desktop never saves (isFileDangerous). */
   dangerous: "Attachment type not allowed for security reasons",
   /** icu:close (L6409-6411) */
