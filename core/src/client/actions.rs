@@ -40,7 +40,10 @@
 //! the entry too ([`ActionEntry::sync_owed`]; Desktop fails the job,
 //! `util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient
 //! has it, the retry sends the transcript alone, with the same timestamp,
-//! rebuilt from the store under the ACI lock. A send takes the ACI lock for its delivery
+//! rebuilt from the store under the ACI lock. A group entry keeps who has
+//! it so far ([`ActionEntry::delivered`]) and whether our devices have a
+//! transcript ([`ActionEntry::synced`]): every transcript lists them all,
+//! a recipient update once synced (Desktop's `sendSyncMessage`). A send takes the ACI lock for its delivery
 //! (encrypt, PUT, transcript), by the send paths' existing convention, and
 //! no other lock; the certificate fetch and the group refresh run outside
 //! it. Queue changes are made under the commit gate and the persist lock
@@ -326,6 +329,8 @@ pub(super) async fn queue_receipts<B: KvBackend + Clone>(
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             });
         }
     }
@@ -582,6 +587,8 @@ where
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             };
             let edit = match &req {
                 Request::Edit { text, .. } => Some(EditInput {
@@ -754,6 +761,8 @@ where
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             };
             let conv = entry.conv.clone();
             if !change_actions(&session, |q| q.push(entry)).await? {
@@ -1202,6 +1211,7 @@ where
                 Ok(ActionSent::Sent {
                     not_delivered,
                     delivered_any,
+                    delivered,
                     sync,
                 }) => {
                     // A transcript that failed (and none since) keeps the
@@ -1213,7 +1223,8 @@ where
                         self.done(s, &e).await?;
                     } else {
                         let pending = e.conv.starts_with("g:").then_some(not_delivered);
-                        self.reschedule(s, &e, pending, delivered_any, sync).await?;
+                        self.reschedule(s, &e, pending, delivered_any, &delivered, sync)
+                            .await?;
                         return Ok(());
                     }
                 }
@@ -1222,8 +1233,15 @@ where
                     self.give_up(s, &e).await?
                 }
                 Err(f) => {
-                    self.reschedule(s, &e, f.not_delivered, f.delivered_any, f.sync)
-                        .await?;
+                    self.reschedule(
+                        s,
+                        &e,
+                        f.not_delivered,
+                        f.delivered_any,
+                        &f.delivered,
+                        f.sync,
+                    )
+                    .await?;
                     if receipt {
                         passed.insert(e.ts);
                         continue;
@@ -1422,35 +1440,30 @@ where
     }
 
     /// `e` failed: one more attempt, due after the backoff; a group send
-    /// keeps only the members still owed (`not_delivered`); `sync`: whether
-    /// its transcript went this time ([`ActionEntry::sync_owed`]).
+    /// keeps only the members still owed (`not_delivered`) and adds who
+    /// got it this time (`delivered`) to who had it; `sync`: whether its
+    /// transcript went this time ([`ActionEntry::after_attempt`]).
     async fn reschedule(
         &self,
         s: &Session<B>,
         e: &ActionEntry,
         not_delivered: Option<Vec<Aci>>,
         delivered_any: bool,
+        delivered: &[Aci],
         sync: Option<bool>,
     ) -> Result<(), CoreError> {
         let now = self.clock.now_ms();
         let gate = s.receiver.commit_gate().lock().await;
         change_actions(s, |q| {
             if let Some(x) = q.get_mut(e.ts) {
-                x.attempts = x.attempts.saturating_add(1);
-                x.due_ms = now.saturating_add(backoff_ms(x.attempts.saturating_add(1)));
-                x.reached |= delivered_any;
-                if let Some(ok) = sync
-                    && !x.is_receipt()
-                {
-                    x.sync_owed = !ok;
-                }
-                if let Some(nd) = not_delivered {
-                    x.pending = Some(
-                        nd.iter()
-                            .map(|a| uuid::Uuid::from(*a).into_bytes())
-                            .collect(),
-                    );
-                }
+                let due = now.saturating_add(backoff_ms(x.attempts.saturating_add(2)));
+                x.after_attempt(
+                    due,
+                    delivered_any,
+                    delivered,
+                    not_delivered.as_deref(),
+                    sync,
+                );
             }
         })
         .await?;

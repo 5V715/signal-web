@@ -2264,6 +2264,8 @@ mod actions {
             pending: None,
             reached: false,
             sync_owed: false,
+            delivered: vec![],
+            synced: false,
         }
     }
 
@@ -2355,7 +2357,7 @@ mod actions {
             );
             let sent = w.sender.send_action(&r, T0 + 10).await.unwrap();
             assert!(
-                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
+                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true), .. } if not_delivered.is_empty())
             );
             // The edit, applied locally first (the stored message is the
             // edited one), then the delete.
@@ -2444,7 +2446,7 @@ mod actions {
             let syncs = w.syncs().len();
             let r = w.sender.send_action(&e, T0 + 20).await.unwrap();
             assert!(
-                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true), .. } if not_delivered.is_empty()),
                 "{r:?}"
             );
             assert_eq!(w.multi().len(), multis, "nothing to the members");
@@ -2465,6 +2467,169 @@ mod actions {
             let r = w.sender.send_action(&e, T0 + 30).await.unwrap();
             assert!(matches!(r, ActionSent::Sent { sync: None, .. }), "{r:?}");
             assert_eq!(w.syncs().len(), syncs + 1);
+        });
+    }
+
+    /// Our own transcript of `put` (to our device 1).
+    async fn transcript_of(w: &World, put: &Put) -> sp::sync_message::Sent {
+        let own = w.us.aci_str();
+        let remotes = w.us.server.remotes.borrow();
+        sent_of(&open(&w.us, &remotes[&own], 1, put).await.1)
+    }
+
+    fn listed(sent: &sp::sync_message::Sent) -> Vec<String> {
+        let mut v: Vec<String> = sent
+            .unidentified_status
+            .iter()
+            .map(|u| {
+                assert_eq!(u.unidentified, Some(true));
+                u.destination_service_id.clone().unwrap()
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// One attempt of `e` as the queue makes it: send, then record it
+    /// ([`ActionEntry::after_attempt`], as the client's reschedule does).
+    async fn attempt(w: &World, e: &mut ActionEntry, now: u64) -> ActionSent {
+        let r = w.sender.send_action(e, now).await.unwrap();
+        if let ActionSent::Sent {
+            not_delivered,
+            delivered_any,
+            delivered,
+            sync,
+        } = &r
+        {
+            e.after_attempt(now, *delivered_any, delivered, Some(not_delivered), *sync);
+        }
+        r
+    }
+
+    /// Task 2 (item 1): after a partial send whose transcript failed, the
+    /// full transcript that goes once the last member has it lists every
+    /// member reached so far (not only this attempt's), as Desktop's
+    /// `sendSyncMessage` lists every recipient sent to so far.
+    #[test]
+    fn an_owed_full_transcript_lists_every_member_reached_so_far() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            // Members 0 and 1 get it; our transcript fails.
+            w.us.server.script(500, json!({}));
+            let r = attempt(&w, &mut e, T0 + 10).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(false),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.sync_owed && !e.synced);
+            // Member 2 now: the transcript goes, a full one, listing all.
+            w.gs.keys_denied.borrow_mut().clear();
+            let syncs = w.syncs().len();
+            let r = attempt(&w, &mut e, T0 + 60_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let sent = transcript_of(&w, &all[syncs]).await;
+            assert_eq!(sent.is_recipient_update, None, "our devices never had one");
+            let mut want: Vec<String> = (0..3).map(|i| w.sid(i)).collect();
+            want.sort();
+            assert_eq!(listed(&sent), want);
+        });
+    }
+
+    /// Task 2 (item 1): a recipient update that fails is retried as a
+    /// recipient update (our devices have the first transcript), alone once
+    /// every member has it, listing every member reached so far.
+    #[test]
+    fn a_failed_recipient_update_is_retried_as_an_update() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            let r = attempt(&w, &mut e, T0 + 10).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.synced && !e.sync_owed);
+            // Member 2 gets it; the recipient update fails.
+            w.gs.keys_denied.borrow_mut().clear();
+            w.us.server.script(500, json!({}));
+            let r = attempt(&w, &mut e, T0 + 60_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(false),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert!(e.sync_owed && e.synced);
+            assert_eq!(e.pending.as_deref(), Some(&[][..]));
+            // The retry: the update alone, nothing to the members.
+            let (multis, syncs) = (w.multi().len(), w.syncs().len());
+            let r = attempt(&w, &mut e, T0 + 120_000).await;
+            assert!(
+                matches!(
+                    r,
+                    ActionSent::Sent {
+                        sync: Some(true),
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            assert_eq!(w.multi().len(), multis, "nothing to the members");
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let sent = transcript_of(&w, &all[syncs]).await;
+            assert_eq!(sent.is_recipient_update, Some(true), "retried as an update");
+            assert_eq!(sent.timestamp, Some(T0 + 10));
+            let mut want: Vec<String> = (0..3).map(|i| w.sid(i)).collect();
+            want.sort();
+            assert_eq!(listed(&sent), want);
+            assert!(!e.sync_owed);
         });
     }
 

@@ -2322,9 +2322,13 @@ what Desktop **sends** and when.
 - **signal-web, final fix wave (built):** a failed sync transcript keeps the entry
   (`sync_owed`, record `V3`), as Desktop fails the job when the sync message fails
   (`util/wrapWithSyncMessageSend.preload.ts` L83-97): once every recipient has it, the retry
-  sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock, never
-  as a recipient update (stricter than Desktop, which resends to the recipients too; their
-  dedupe makes that a no-op). The 24 h give-up applies as to any entry. A damaged queue record
+  sends the transcript alone, same timestamp, rebuilt from the store under the ACI lock
+  (stricter than Desktop, which resends to the recipients too; their dedupe makes that a
+  no-op). As Desktop's `sendSyncMessage` (`messages/send.preload.ts` L365-389), every group
+  transcript lists every member reached so far in `unidentifiedStatus` (the entry keeps them,
+  `delivered`, at most 1001, as a group's member list), and is a recipient update once our devices have a transcript of
+  it (`isUpdate = synced`; the entry's `synced`): a full transcript owed after a partial send
+  lists them all, and a failed recipient update is retried as an update. The 24 h give-up applies as to any entry. A damaged queue record
   (a version this build knows, or none, that does not decode) no longer blocks every action:
   its bytes move unchanged to a quarantine key (`client/action-queue.quarantine.<n>`, at most
   8; with all taken it stays and actions are refused, `send failed`) and an empty queue starts

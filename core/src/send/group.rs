@@ -488,6 +488,26 @@ pub(super) fn parse_uuids404(body: &[u8], payload: &[Aci]) -> Result<Vec<Aci>, C
     Ok(out)
 }
 
+/// `unidentifiedStatus` of a group action's transcript: every member that
+/// had it before (`before`, in order) and then those of this attempt
+/// (`now`), each once, all sealed (sender key sends always are).
+fn reached_status(
+    before: &[Aci],
+    now: &[Aci],
+) -> Vec<sp::sync_message::sent::UnidentifiedDeliveryStatus> {
+    let mut seen = HashSet::new();
+    before
+        .iter()
+        .chain(now)
+        .filter(|m| seen.insert(**m))
+        .map(|m| sp::sync_message::sent::UnidentifiedDeliveryStatus {
+            destination_service_id: Some(m.service_id_string()),
+            unidentified: Some(true),
+            ..Default::default()
+        })
+        .collect()
+}
+
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// Send a text to group conversation `conv_id` (module docs). `now_ms`
     /// is the sent timestamp's clock reading and libsignal's clock; all
@@ -1131,6 +1151,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Ok(ActionSent::Sent {
                 not_delivered: vec![],
                 delivered_any: false,
+                delivered: vec![],
                 sync: None,
             });
         }
@@ -1176,19 +1197,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .filter(|m| !not_delivered.contains(m))
             .copied()
             .collect();
-        // The transcript once anybody has it (or the group is only us).
+        // The transcript once anybody has it (or the group is only us):
+        // every member that has it so far, a recipient update once our
+        // devices have one (Desktop `isUpdate = synced`,
+        // `messages/send.preload.ts` L365-389).
         let sync = if targets.is_empty() || !delivered.is_empty() {
-            let unidentified = delivered
-                .iter()
-                .map(|m| sp::sync_message::sent::UnidentifiedDeliveryStatus {
-                    destination_service_id: Some(m.service_id_string()),
-                    unidentified: Some(true),
-                    ..Default::default()
-                })
-                .collect();
-            // A recipient update only once our devices have the first.
-            let update = e.reached && !e.sync_owed;
-            let sync = self.transcript(built.sent(e.ts, None, unidentified, update));
+            let unidentified = reached_status(&e.delivered_members(), &delivered);
+            let sync = self.transcript(built.sent(e.ts, None, unidentified, e.synced));
             let own = self.our_name();
             Some(
                 self.send_to(&own, &sync.0, e.ts, now_ms, true)
@@ -1202,12 +1217,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             None => Ok(ActionSent::Sent {
                 not_delivered,
                 delivered_any: !delivered.is_empty(),
+                delivered,
                 sync,
             }),
             Some(error) => Err(ActionFailure {
                 error,
                 not_delivered: Some(not_delivered),
                 delivered_any: !delivered.is_empty(),
+                delivered,
                 sync,
             }),
         }
@@ -1215,8 +1232,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
     /// The transcript of group action `e` alone, to our own devices (every
     /// member has it, [`super::queue::ActionEntry::sync_owed`]): built from
-    /// the store and sent under the ACI lock, a full transcript (never a
-    /// recipient update: our devices never got the first).
+    /// the store and sent under the ACI lock, listing every member that has
+    /// it ([`super::queue::ActionEntry::delivered`]); a full transcript when
+    /// our devices never got one, else again the recipient update that
+    /// failed ([`super::queue::ActionEntry::synced`]).
     async fn group_action_sync_only(
         &self,
         e: &super::queue::ActionEntry,
@@ -1238,7 +1257,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let Some(built) = self.resolve(e, &base, server_now).await? else {
             return Ok(ActionSent::Cancelled);
         };
-        let sync = self.transcript(built.sent(e.ts, None, vec![], false));
+        let unidentified = reached_status(&e.delivered_members(), &[]);
+        let sync = self.transcript(built.sent(e.ts, None, unidentified, e.synced));
         let own = self.our_name();
         let ok = self
             .send_to(&own, &sync.0, e.ts, now_ms, true)
@@ -1247,6 +1267,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         Ok(ActionSent::Sent {
             not_delivered: vec![],
             delivered_any: false,
+            delivered: vec![],
             sync: Some(ok),
         })
     }

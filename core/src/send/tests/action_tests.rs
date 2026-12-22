@@ -23,6 +23,8 @@ fn entry(conv: &str, ts: u64, kind: ActionKind) -> ActionEntry {
         pending: None,
         reached: false,
         sync_owed: false,
+        delivered: vec![],
+        synced: false,
     }
 }
 
@@ -76,7 +78,7 @@ fn sync_transcripts_sent_for_each() {
             .await
             .unwrap();
         assert!(
-            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true), .. } if not_delivered.is_empty())
         );
         let puts = us.server.accepted();
         assert_eq!(puts.len(), 2);
@@ -328,12 +330,14 @@ fn outcomes_debug_shows_no_member_ids() {
     let sent = ActionSent::Sent {
         not_delivered: vec![a],
         delivered_any: true,
+        delivered: vec![a],
         sync: Some(true),
     };
     let fail = ActionFailure {
         error: CoreError::Network("network".into()),
         not_delivered: Some(vec![a]),
         delivered_any: false,
+        delivered: vec![a],
         sync: Some(false),
     };
     for d in [format!("{sent:?}"), format!("{fail:?}")] {
@@ -546,7 +550,7 @@ fn a_sync_owed_entry_sends_only_the_transcript() {
         us.server.script(500, json!({}));
         let r = us.sender.send_action(&del, T0 + 1).await.unwrap();
         assert!(
-            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(false) } if not_delivered.is_empty()),
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(false), .. } if not_delivered.is_empty()),
             "{r:?}"
         );
         let n = us.server.accepted().len();
@@ -555,7 +559,7 @@ fn a_sync_owed_entry_sends_only_the_transcript() {
         del.sync_owed = true;
         let r = us.sender.send_action(&del, T0 + 60_000).await.unwrap();
         assert!(
-            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+            matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true), .. } if not_delivered.is_empty()),
             "{r:?}"
         );
         let puts = us.server.accepted();

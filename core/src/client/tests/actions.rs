@@ -540,6 +540,8 @@ fn a_full_queue_refuses_before_anything_is_stored() {
                 pending: None,
                 reached: false,
                 sync_owed: false,
+                delivered: vec![],
+                synced: false,
             })
             .collect(),
     };
@@ -1157,6 +1159,8 @@ fn quarantined_bytes_go_when_their_entries_life_is_over() {
         pending: None,
         reached: false,
         sync_owed: false,
+        delivered: vec![],
+        synced: false,
     };
     let q = ActionQueue {
         entries: vec![entry(1, at - 3 * hour), entry(2, at - hour)],
@@ -1315,6 +1319,8 @@ fn a_group_reaction_that_reached_somebody_stays_on_give_up() {
             pending: Some(vec![[9; 16]]),
             reached: true,
             sync_owed: false,
+            delivered: vec![],
+            synced: false,
         }],
     };
     c.pool.run_until(async {
@@ -2553,5 +2559,103 @@ fn a_stored_mention_of_length_other_than_one_takes_no_edit() {
     c.put(&ok);
     let v = MessageView::from(&c.stored(&ok));
     assert!(v.can_edit && v.edit_any_time);
+    c.pool.run_until(c.client.lock());
+}
+
+// ------------------------------------------------------- Task 2 (item 4)
+
+/// A reaction through the client's whole retry path: queued and applied
+/// locally, its first send fails (Bob unknown for now) and backs off, the
+/// retry reaches Bob while our transcript fails (owed, as Desktop fails the
+/// job), and the next retry sends the transcript alone. The reaction stays.
+#[test]
+fn a_reaction_goes_through_the_client_retry_path() {
+    let mut c = connected();
+    let me = c.me();
+    let b = c.theirs(T0 - 500);
+    c.e.world.unregistered.borrow_mut().insert(c.bob.clone());
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&b.id, THUMBS, false));
+    assert_eq!(status(r), "queued");
+    assert_eq!(our_reaction(&c.stored(&b), &me).unwrap().emoji, THUMBS);
+    let e = c.queue().entries[0].clone();
+    assert!(
+        e.attempts == 1 && !e.reached && !e.sync_owed && !e.synced,
+        "{e:?}"
+    );
+    assert_eq!(c.sends(), 0);
+    // The retry when due: Bob gets it, our transcript fails.
+    c.e.world.unregistered.borrow_mut().clear();
+    c.e.world.own_keys_status.set(Some(500));
+    c.e.clock.advance(backoff_ms(2));
+    c.pool.run_until_stalled();
+    assert_eq!(c.sends(), 1, "Bob got it");
+    let e = c.queue().entries[0].clone();
+    assert!(
+        e.attempts == 2 && e.reached && e.sync_owed && !e.synced,
+        "{e:?}"
+    );
+    assert!(e.delivered.is_empty(), "a direct chat keeps no members");
+    // The transcript alone, same timestamp; then done.
+    let before = c.own_fetches();
+    c.e.world.own_keys_status.set(None);
+    c.e.clock.advance(backoff_ms(3));
+    c.pool.run_until_stalled();
+    assert_eq!(c.sends(), 1, "not to Bob again");
+    assert_eq!(c.own_fetches(), before + 1, "the transcript went");
+    assert!(c.queue().entries.is_empty());
+    assert_eq!(our_reaction(&c.stored(&b), &me).unwrap().emoji, THUMBS);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A group reaction through the client's whole retry path: queued and
+/// applied locally, every attempt fails (this test server has no group
+/// endpoints) and backs off by Desktop's steps, the entry (with what it
+/// records of who has it) survives a lock in the vault, and after a day it
+/// gives up: having reached nobody, our reaction falls back to the one
+/// before it.
+#[test]
+fn a_group_reaction_goes_through_the_client_retry_path() {
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0x74; 32], &[x], |_| {});
+    let mut t = msg(&gid, &x.service_id_string(), T0 - 100, "hi", false);
+    t.reactions = vec![Reaction {
+        reactor: me.clone(),
+        emoji: HEART.into(),
+        sent_ts: T0 - 90,
+    }];
+    c.put_group_msg(&t);
+    let r = c
+        .pool
+        .run_until(c.client.send_reaction(&t.id, THUMBS, false));
+    assert_eq!(status(r), "queued");
+    assert_eq!(our_reaction(&c.stored(&t), &me).unwrap().emoji, THUMBS);
+    let first = c.queue().entries[0].clone();
+    assert_eq!(first.attempts, 1);
+    assert_eq!(first.due_ms, c.e.clock.now_ms() + backoff_ms(2));
+    for n in 2..5u32 {
+        c.e.clock.advance(backoff_ms(n));
+        c.pool.run_until_stalled();
+        let e = c.queue().entries[0].clone();
+        assert_eq!(e.attempts, n, "retried when due");
+        assert_eq!(e.due_ms, c.e.clock.now_ms() + backoff_ms(n + 1));
+        assert!(!e.reached && e.delivered.is_empty() && !e.synced);
+    }
+    // In the vault across a lock, as it was.
+    let kept = c.queue().entries[0].clone();
+    c.relock_and_connect();
+    c.connect();
+    let back = c.queue().entries[0].clone();
+    assert_eq!((back.ts, back.created_ms), (kept.ts, kept.created_ms));
+    assert!(back.attempts >= kept.attempts);
+    // A day after it was queued: given up, the reaction falls back.
+    c.e.clock.advance(DAY);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty(), "given up");
+    let r = our_reaction(&c.stored(&t), &me).unwrap();
+    assert_eq!((r.emoji.as_str(), r.sent_ts), (HEART, T0 - 90));
     c.pool.run_until(c.client.lock());
 }
