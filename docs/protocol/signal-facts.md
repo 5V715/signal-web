@@ -2853,6 +2853,9 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
 | `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
 | `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
+| `icu:loading` | 442-445 | `Loading...` | the shell's dialog while a "save all" fetches its files (6.15; also 6.11) |
+| (none) | - | `These attachments are too large to save together ({size}, at most {max}). Save them one at a time.` | signal-web's own: the shell's notice when a "save all" is over `MAX_SAVE_ALL_BYTES` (6.15, DIFFERS) |
+| (none) | - | `Save {n} attachments ({size})?` and `They were sent in a message. Only open files you expect. Your browser may ask whether this site may download several files.` | signal-web's own: the "save all" confirm (6.15, DIFFERS) |
 | `icu:retryDeleteForEveryone--tryAgain` | 3155-3158 | `Try again` | its action (retries) |
 | `icu:DiscardDraftDialog__title` | 7554-7557 | `Discard draft?` | editing over a draft |
 | `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
@@ -3466,16 +3469,21 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   (`saveFileName`).
 - `saveMessage`: at most `MAX_ATTACHMENTS_PER_MESSAGE` (32, the views' limit) and
   `MAX_SAVE_ALL_BYTES` (256 MiB, the declared sizes; the core checks each size on decrypt). Over
-  it, nothing is fetched and the shell says so. The files are fetched one at a time; the first
-  failure stops it, wipes what came and shows the error on that tile. Then one dialog, "Save
-  attachments", "Save N attachments (size)?", and on its click each file is saved from the
-  shell page. A lock, a failure or Cancel wipes every buffer.
+  it, nothing is fetched and the shell says so. While the files are fetched, one at a time, the
+  shell shows `icu:loading` "Loading..." in a dialog (the renderer is inert, so no click is
+  dropped unseen) whose Cancel stops it; the first failure stops it, wipes what came and shows
+  the error on that tile. Then one dialog, "Save attachments", "Save N attachments (size)?",
+  and its one click saves every file from the shell page. A lock, a failure, Cancel or opening
+  another conversation wipes every buffer (single saves in flight are dropped on a chat switch
+  too). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
+  renderer cannot keep one up.
 - Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
   downloaded and decrypted (`Client::open_attachment`; core test
   `sent_attachment_can_be_saved`). A sync transcript from our phone stores the same pointer.
 - **DIFFERS:** no folder choice (a browser saves to its downloads folder, and renames on a
-  clash); "Save N attachments (size)?" and its note are signal-web's own text (Desktop's OS
-  dialog has none). A browser may ask whether the site may download several files, or block
+  clash); "Save N attachments (size)?" and its note, and the too-large notice ("These
+  attachments are too large to save together (size, at most 256 MiB). Save them one at a
+  time."), are signal-web's own text (Desktop's OS dialog has none, and Desktop has no cap). A browser may ask whether the site may download several files, or block
   the second and later ones (Chrome's automatic-downloads setting; INFERRED, not testable
   here): the URLs of a "save all" stay valid for `SAVE_ALL_REVOKE_MS` (60 s) so a late "Allow"
   still works, and a lock revokes them at once.
@@ -3485,6 +3493,9 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   the core decrypted), so its Save says "No longer available" (not the history import's "Not
   available in transferred history"). Desktop saves both from disk. The user picked that file
   from their own disk.
+- **DIFFERS:** the view does not say whether a message came from the history import, so our
+  own imported "Not sent" message with an unavailable attachment also reads "No longer
+  available" (true, but not "Not available in transferred history").
 - **DIFFERS:** "No longer available" also for a sent attachment not kept once the CDN no
   longer holds our upload ("gone"); Desktop keeps its own copy on disk. Keep (or the kept media
   cap) is the way to hold it.

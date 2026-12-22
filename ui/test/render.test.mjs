@@ -6457,28 +6457,22 @@ test("view_once_and_deleted_cannot_be_saved", () => {
   const r = actionChat([vo]);
   assert.equal(button(r.document, "Save"), undefined);
   const b = r.document.querySelector(".msg-actions");
-  if (b) {
-    click(r.document, b);
-    assert.ok(!menuItems(r.document).some((i) => i.textContent === "Download"), "view-once");
-  }
+  assert.ok(b, "view-once: the menu (Reply, React)");
+  click(r.document, b);
+  assert.deepEqual(menuItems(r.document).map((i) => i.textContent), ["Reply", "React"], "view-once: no Download");
   // Deleted for everyone: a tombstone (no attachments) has no Save and no Download.
   const del = { ...msgWith([]), outgoing: true, status: "sent", sender: "me", deleted: true, deleteFailed: true, ts: Date.now() };
   const d = actionChat([del]);
   assert.equal(button(d.document, "Save"), undefined);
   const db = d.document.querySelector(".msg-actions");
-  if (db) {
-    click(d.document, db);
-    assert.ok(!menuItems(d.document).some((i) => i.textContent === "Download"), "deleted");
-  }
+  assert.ok(db, "our failed delete: the menu (Retry Delete for Everyone)");
+  click(d.document, db);
+  assert.deepEqual(menuItems(d.document).map((i) => i.textContent), ["Retry Delete for Everyone"], "deleted: no Download");
   // A shown message deleted for everyone: its tiles and Download go.
   const live = actionChat([msgWith([att()])]);
   live.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([]), deleted: true }] });
   assert.equal(button(live.document, "Save"), undefined);
-  const lb = live.document.querySelector(".msg-actions");
-  if (lb) {
-    click(live.document, lb);
-    assert.ok(!menuItems(live.document).some((i) => i.textContent === "Download"), "deleted later");
-  }
+  assert.equal(live.document.querySelector(".msg-actions"), null, "a received tombstone: no menu, so no Download");
 });
 
 test("picker_pages_keep_full_steps_and_scroll_as_desktop", () => {

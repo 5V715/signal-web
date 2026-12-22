@@ -125,6 +125,8 @@ export const SAVE_REVOKE_MS = 1000;
 export const SAVE_ALL_REVOKE_MS = 60_000;
 /** The most bytes (declared sizes, which the core checks on decrypt) a "save all" holds at once. */
 export const MAX_SAVE_ALL_BYTES = 256 * 1024 * 1024;
+/** After a save notice closes, no notice opens again for this long (a renderer cannot keep one up). */
+export const SAVE_NOTICE_COOLDOWN_MS = 1500;
 
 /** Longest saved file name (code points). */
 export const MAX_FILE_NAME = 120;
@@ -224,9 +226,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let membersAsked = false;
   let membersTimer: ReturnType<typeof setTimeout> | null = null;
   let membersWaiting: string | null = null;
-  // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
-  // started in one conversation may still finish after another was opened
-  // (deliberate: the user asked for it); a lock or unlink forgets it.
+  // Saves asked for and not yet answered: key(msgId, index) -> file name. Opening another
+  // conversation, a lock or an unlink forgets them (their late bytes are wiped).
   const pendingSaves = new Map<string, string | null>();
   // Displays asked for and not yet answered: key(msgId, index).
   const pendingViews = new Set<string>();
@@ -254,6 +255,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let saveAll: { msgId: string; items: { index: number; name: string | null }[]; got: { name: string; bytes: ArrayBuffer }[] } | null = null;
   // Blob URLs of a "save all" not revoked yet (a lock revokes them at once).
   const saveUrls = new Set<string>();
+  // The open "save all" Loading... dialog, and the open save notice (both are `dialog` then);
+  // when a notice was last closed (none again within SAVE_NOTICE_COOLDOWN_MS).
+  let loadingDialog: HTMLElement | null = null;
+  let noticeDialog: HTMLElement | null = null;
+  let noticeClosedAt = -Infinity;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
   const objectUrls = env.objectUrls ?? {
     create: (b: Blob) => URL.createObjectURL(b),
@@ -432,7 +438,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function closeDialog(): void {
     if (dialog) renderer?.setInert(false);
     dialog?.remove();
+    const closed = dialog;
     dialog = null;
+    // A notice closed: none again for SAVE_NOTICE_COOLDOWN_MS (a renderer cannot keep one up).
+    if (closed !== null && closed === noticeDialog) noticeClosedAt = Date.now();
+    noticeDialog = null;
+    // The "save all" Loading... dialog closed (its Cancel, Escape, a lock): that save stops.
+    if (closed !== null && closed === loadingDialog) {
+      loadingDialog = null;
+      dropSaveAll();
+    }
     // Cancel, Escape, a lock or a stop: the bytes are wiped and dropped (Save
     // takes them first).
     if (saveOffer) for (const b of saveOffer) wipe(b);
@@ -547,7 +562,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /** A shell notice about a save that will not happen (fixed text only), with Close. */
   function saveNotice(text: string): void {
-    if (dialog) return;
+    if (dialog || Date.now() - noticeClosedAt < SAVE_NOTICE_COOLDOWN_MS) return;
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
     const box = doc.createElement("div");
@@ -570,6 +585,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     box.append(p, row);
     overlay.appendChild(box);
     openDialog(overlay);
+    noticeDialog = overlay;
     close.focus?.();
   }
 
@@ -987,6 +1003,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     saveAll = { msgId, items: items.map(([index, a]) => ({ index, name: a.name })), got: [] };
+    showSaveLoading();
     nextSaveAll();
   }
 
@@ -1006,8 +1023,53 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /** The running "save all" ends: every buffer it holds is wiped. */
   function dropSaveAll(): void {
-    if (saveAll) for (const g of saveAll.got) wipe(g.bytes);
+    const job = saveAll;
     saveAll = null;
+    if (job) {
+      for (const g of job.got) wipe(g.bytes);
+      // The file still being fetched is no longer asked for: its bytes are wiped on arrival.
+      const item = job.items[job.got.length];
+      if (item) pendingSaves.delete(attKey(job.msgId, item.index));
+    }
+    if (loadingDialog !== null && dialog === loadingDialog) closeDialog();
+    loadingDialog = null;
+  }
+
+  /**
+   * Desktop's icu:loading in a shell dialog while a "save all" fetches its files (up to
+   * MAX_SAVE_ALL_BYTES): the renderer is inert meanwhile, so no click is silently dropped.
+   * Cancel (or Escape) stops the save.
+   */
+  function showSaveLoading(): void {
+    if (dialog) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "save-loading-text");
+    const ind = loadingIndicator(doc, LOADING_TEXT, "", false);
+    const label = ind.querySelector(".loading-text");
+    // The dialog's name; the bar keeps its own aria-labelledby to the same text.
+    if (label) {
+      ind.querySelector("[role=progressbar]")?.setAttribute("aria-labelledby", "save-loading-text");
+      label.id = "save-loading-text";
+    }
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = SAVE_TEXT.cancel;
+    cancel.addEventListener("click", closeDialog);
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.appendChild(cancel);
+    box.append(ind, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    loadingDialog = overlay;
+    cancel.focus?.();
   }
 
   /** A single save of a shown attachment (Save, or a message with one attachment). */
@@ -1108,6 +1170,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         membersWaiting = null;
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
         shownFailed.clear();
+        // Saves of the old chat are dropped (their late bytes are wiped), with their dialog.
+        dropSaveAll();
+        pendingSaves.clear();
+        if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "refreshGroup":
@@ -1633,6 +1699,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
               return;
             }
             saveAll = null;
+            if (loadingDialog !== null && dialog === loadingDialog) {
+              loadingDialog = null; // done: closing it must not drop the files
+              closeDialog();
+            }
             confirmSaveAll(job.got);
             return;
           }

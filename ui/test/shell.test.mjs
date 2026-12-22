@@ -3737,3 +3737,99 @@ test("renderer_cannot_trigger_save_without_shell_confirm", async () => {
     assert.deepEqual(d.w.sent, [{ t: "openAttachment", msgId: "m1", index: 1, purpose: "save" }], `${name}: another file still saves`);
   }
 });
+
+// ---- Task 7 minors ----------------------------------------------------------------------------
+
+const saveLoading = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=save-loading-text]");
+
+test("save_all_shows_loading_until_the_confirm", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  const l = saveLoading(env);
+  assert.ok(l, "a shell Loading... dialog while the files are fetched");
+  assert.equal(l.querySelector("#save-loading-text").textContent, "Loading...", "icu:loading");
+  assert.ok(l.querySelector("[role=progressbar]"));
+  assert.equal(r.inert, true, "no silently dropped repeat clicks: the renderer is inert");
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.equal(w.sent.length, 1);
+  w.emit(bytesOf(0, 2));
+  assert.ok(saveLoading(env), "still loading");
+  w.emit(bytesOf(1, 2));
+  assert.ok(saveLoading(env) === null);
+  assert.ok(saveAllDialog(env));
+  assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+  // Its Cancel stops the save: what came is wiped, later bytes too, no confirm.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    click(env, saveLoading(env).querySelector("button.cancel"));
+    assert.ok(saveLoading(env) === null);
+    assert.equal(r.inert, false);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    const late = bytesOf(1, 2);
+    w.emit(late);
+    assert.ok(new Uint8Array(late.bytes).every((x) => x === 0));
+    assert.ok(saveAllDialog(env) === null);
+  }
+  // A failure closes it.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    w.emit({ t: "attachmentError", msgId: "m1", index: 0, code: "network" });
+    assert.ok(saveLoading(env) === null);
+    assert.equal(r.inert, false);
+  }
+});
+
+test("a_save_notice_cannot_be_reopened_at_once", async () => {
+  const { env, w, r } = await chatWithAttachments("setup.exe", "ok.png");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  click(env, saveNote(env).querySelector("button"));
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "saveMessage", msgId: "m1" });
+  assert.ok(saveNote(env) === null, "not again right after Close");
+  assert.deepEqual(w.sent, []);
+  await sleep(S.SAVE_NOTICE_COOLDOWN_MS + 50);
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.ok(saveNote(env), "after the cooldown");
+  // Escape counts as a close too.
+  const ev = new env.doc.defaultView.Event("keydown");
+  ev.key = "Escape";
+  env.doc.querySelector(".overlay").dispatchEvent(ev);
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  assert.ok(saveNote(env) === null);
+});
+
+test("a_chat_switch_drops_saves_in_flight", async () => {
+  // Save all: the old chat's files are dropped and wiped; no dialog appears.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png", "b.png");
+    r.act({ t: "saveMessage", msgId: "m1" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    r.act({ t: "openConversation", id: "d" });
+    assert.ok(saveLoading(env) === null);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    const b = bytesOf(1, 2);
+    w.emit(b);
+    assert.ok(new Uint8Array(b.bytes).every((x) => x === 0));
+    assert.ok(env.doc.querySelector("[role=dialog]") === null);
+  }
+  // A single save the same.
+  {
+    const { env, w, r } = await chatWithAttachments("a.png");
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    r.act({ t: "openConversation", id: "d" });
+    const a = bytesOf(0, 2);
+    w.emit(a);
+    assert.ok(saveDialog(env) === null);
+    assert.ok(new Uint8Array(a.bytes).every((x) => x === 0));
+    // A new save in the new chat is not blocked by the dropped one.
+    w.emit({ t: "messages", convId: "d", items: [msgWith("m9", "d", att(0, "n.png"))], append: false });
+    w.sent.length = 0;
+    r.act({ t: "saveAttachment", msgId: "m9", index: 0 });
+    assert.deepEqual(w.sent, [{ t: "openAttachment", msgId: "m9", index: 0, purpose: "save" }]);
+  }
+});

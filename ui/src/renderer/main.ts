@@ -3497,16 +3497,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       }
       case "attachmentError": {
-        if (!shownAttachment(u.msgId, u.index)) return;
+        const found = shownAttachment(u.msgId, u.index);
+        if (!found) return;
         // The answer to the user's own cancel: the click already put the tile back,
         // and a new Show or Keep since then must not be reset by this late answer.
         if (u.code === "cancelled") return;
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
-        // Our own message that was never sent has no file on the CDN (the core's placeholder):
-        // "no longer available", not "not in transferred history".
-        const found = shownAttachment(u.msgId, u.index);
-        const code = u.code === "unavailable" && found?.m.outgoing === true && found.m.status === "failed" ? "gone" : u.code;
+        // Our own failed message: mostly one never sent, whose placeholder has no file on the
+        // CDN ("no longer available", not "not in transferred history"). The view does not say
+        // whether it came from the history import, so an imported failed one reads the same
+        // (DIFFERS, facts 6.15).
+        const code = u.code === "unavailable" && found.m.outgoing && found.m.status === "failed" ? "gone" : u.code;
         st.tiles.set(key, { url: t?.url ?? null, loading: false, error: code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
