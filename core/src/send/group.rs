@@ -109,8 +109,8 @@ use zeroize::{Zeroize, Zeroizing};
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use super::{
-    MAX_BODY_BYTES, Mismatch, Requester, SendFailure, SendOutcome, Sender, device_id,
-    padded_plaintext, perr, proto_err, store_err, systime, with_note,
+    Mismatch, Requester, SendFailure, SendOutcome, Sender, device_id, padded_plaintext, perr,
+    proto_err, store_err, systime, with_note,
 };
 use crate::CoreError;
 use crate::expiry;
@@ -224,6 +224,20 @@ fn check_c3(state: &StoredGroupState) -> Result<(), CoreError> {
     }
 }
 
+/// C3 for our reactions, edits and deletes: the group has not ended and
+/// we are a full member. Announcement-only groups take them from every
+/// member (Desktop checks `announcementsOnly` only in `canReply`).
+pub(crate) fn check_c3_action(state: &StoredGroupState) -> Result<(), CoreError> {
+    if state.terminated {
+        return Err(perr("group ended"));
+    }
+    match state.our_status {
+        MembershipStatus::NotMember => Err(perr("not a member")),
+        MembershipStatus::Pending => Err(perr("pending")),
+        MembershipStatus::Member { .. } => Ok(()),
+    }
+}
+
 fn endorsements_ok(state: &StoredGroupState, now_secs: u64) -> bool {
     state
         .endorsements
@@ -251,11 +265,23 @@ fn wipe_content(c: &mut sp::Content) {
     }
     match c.content.as_mut() {
         Some(sp::content::Content::DataMessage(dm)) => wipe_data(dm),
-        Some(sp::content::Content::SyncMessage(sm)) => {
-            if let Some(sp::sync_message::Content::Sent(sent)) = sm.content.as_mut()
-                && let Some(dm) = sent.message.as_mut()
-            {
+        Some(sp::content::Content::EditMessage(em)) => {
+            if let Some(dm) = em.data_message.as_mut() {
                 wipe_data(dm);
+            }
+        }
+        Some(sp::content::Content::SyncMessage(sm)) => {
+            if let Some(sp::sync_message::Content::Sent(sent)) = sm.content.as_mut() {
+                if let Some(dm) = sent.message.as_mut() {
+                    wipe_data(dm);
+                }
+                if let Some(dm) = sent
+                    .edit_message
+                    .as_mut()
+                    .and_then(|em| em.data_message.as_mut())
+                {
+                    wipe_data(dm);
+                }
             }
         }
         _ => {}
@@ -476,33 +502,44 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         text: &str,
         now_ms: u64,
     ) -> Result<GroupSendOutcome, CoreError> {
-        if text.is_empty() {
-            return Err(perr("empty message"));
-        }
-        if text.len() > MAX_BODY_BYTES {
-            return Err(perr("message body too long"));
-        }
-        self.send_group_message(conv_id, text, vec![], now_ms, None)
+        self.send_group_composed(conv_id, text, &super::compose::Compose::default(), now_ms)
+            .await
+    }
+
+    /// [`Self::send_group_text`] with a reply's quote and the body's
+    /// ranges: the one entry point of group texts (the text checks live
+    /// here, [`super::check_text`]).
+    pub(crate) async fn send_group_composed(
+        &self,
+        conv_id: &str,
+        text: &str,
+        compose: &super::compose::Compose,
+        now_ms: u64,
+    ) -> Result<GroupSendOutcome, CoreError> {
+        super::check_text(text)?;
+        self.send_group_message(conv_id, text, vec![], compose, now_ms, None)
             .await
             .map_err(|f| f.error)
     }
 
     /// [`Self::send_group_text`] of `body` (may be empty) with
-    /// `attachments` (pointers to uploaded blobs, sent as stored). `retry`:
-    /// the stored `Failed` message this send replaces, with its id and
-    /// timestamp (an attachment message whose upload failed).
+    /// `attachments` (pointers to uploaded blobs, sent as stored) and
+    /// `compose` (quote and ranges). `retry`: the stored `Failed` message
+    /// this send replaces, with its id and timestamp (an attachment message
+    /// whose upload failed).
     pub(crate) async fn send_group_message(
         &self,
         conv_id: &str,
         body: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &super::compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<GroupSendOutcome, SendFailure> {
         let lock = self.group_lock(conv_id);
         let result = {
             let _one = lock.lock().await;
-            self.send_group_serialized(conv_id, body, attachments, now_ms, retry)
+            self.send_group_serialized(conv_id, body, attachments, compose, now_ms, retry)
                 .await
         };
         self.release_group_lock(conv_id, lock);
@@ -591,9 +628,20 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// `BeforeSend` refresh (twice if the endorsements are short), C3
     /// again. The refreshed group and server time (seconds).
     async fn ready_group(&self, conv_id: &str, now_ms: u64) -> Result<(GroupInfo, u64), CoreError> {
+        self.ready_group_for(conv_id, now_ms, check_c3).await
+    }
+
+    /// [`Self::ready_group`] with the C3 check `c3` ([`check_c3`] for
+    /// messages, [`check_c3_action`] for reactions, edits and deletes).
+    async fn ready_group_for(
+        &self,
+        conv_id: &str,
+        now_ms: u64,
+        c3: fn(&StoredGroupState) -> Result<(), CoreError>,
+    ) -> Result<(GroupInfo, u64), CoreError> {
         // C3 before any network, on what we know.
         if let Some(s) = &self.load_group(conv_id).await?.state {
-            check_c3(s)?;
+            c3(s)?;
         }
         let groups = self.groups.clone().ok_or_else(state_unavailable)?;
         // BeforeSend, then once more if the endorsements are still short.
@@ -603,7 +651,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             refreshes += 1;
             let group = self.load_group(conv_id).await?;
             let state = group.state.as_ref().ok_or_else(state_unavailable)?;
-            check_c3(state)?;
+            c3(state)?;
             let now_secs = self
                 .server_time
                 .fresh_now_ms(now_ms)
@@ -630,7 +678,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// Our sender certificate for a send to `recipients` (none needed for
-    /// nobody). Caller holds the ACI lock.
+    /// nobody). Called before the ACI lock: a fetch is a network call.
     async fn group_cert(
         &self,
         recipients: &[Aci],
@@ -650,7 +698,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
     /// The group `DataMessage` (body unless empty, the attachment pointers
     /// that have a CDN locator, sent timestamp, the group's timer, our
-    /// profile key, `groupV2 { masterKey, revision }`).
+    /// profile key, `groupV2 { masterKey, revision }`, the quote and
+    /// ranges of `compose`).
+    #[allow(clippy::too_many_arguments)]
     fn group_data(
         &self,
         body: &str,
@@ -659,8 +709,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         group: &GroupInfo,
         revision: u32,
         attachments: &[AttachmentRef],
+        compose: &super::compose::Compose,
     ) -> WipedContent {
-        WipedContent::data(sp::DataMessage {
+        let mut dm = sp::DataMessage {
             body: Some(body.to_owned()).filter(|b| !b.is_empty()),
             attachments: super::attachment::pointers(attachments),
             profile_key: Some(self.profile_key.to_vec()),
@@ -672,7 +723,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 group_change: None,
             }),
             ..Default::default()
-        })
+        };
+        compose.apply(&mut dm);
+        WipedContent::data(dm)
     }
 
     /// [`Self::send_group_text`] under the group's send lock.
@@ -681,6 +734,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         text: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &super::compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<GroupSendOutcome, SendFailure> {
@@ -690,11 +744,18 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         let recipients = self.others(state);
         let timer = state.timer_secs.filter(|t| *t > 0);
 
+        // The sender certificate before the ACI lock: its fetch is a
+        // network call (a stored one serves without a request).
+        let cert = self.group_cert(&recipients, now_ms).await?;
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err().into());
         }
-        let cert = self.group_cert(&recipients, now_ms).await?;
+        // A resend of a record deleted for everyone (or gone) since is
+        // never sent ([`super::resend_still_wanted`]).
+        if let Some(r) = retry {
+            super::resend_still_wanted(self.receiver.store(), conv_id, r).await?;
+        }
 
         let (ts, skdm_ts) = match retry {
             // The replaced message keeps its timestamp; the distribution
@@ -712,7 +773,25 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 (ts, skdm_ts)
             }
         };
-        let data = self.group_data(text, ts, timer, &group, state.revision, &attachments);
+        // The quote as it may go now (module `compose`, `fresh`): read
+        // under the ACI lock, before anything is built or sent.
+        let compose = super::compose::fresh(
+            self.receiver.store(),
+            conv_id,
+            compose,
+            retry,
+            self.server_time.fresh_now_ms(now_ms),
+        )
+        .await?;
+        let data = self.group_data(
+            text,
+            ts,
+            timer,
+            &group,
+            state.revision,
+            &attachments,
+            &compose,
+        );
         let mut message = Message {
             id: format!("{}.{ts}", self.our_name()),
             conv_id: conv_id.to_owned(),
@@ -730,10 +809,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             revisions: vec![],
             edited_at: None,
             index_ts: vec![],
-            quote: None,
-            ranges: vec![],
+            quote: compose.quote,
+            ranges: compose.ranges,
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
 
         let target = GroupTarget {
@@ -759,6 +841,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 // Stored with everybody not known to have it: a retry can
                 // reach them.
                 message.status = MessageStatus::Failed;
+                message.delivered_some =
+                    Some(recipients.iter().any(|m| !not_delivered.contains(m)));
                 message.not_delivered = not_delivered;
                 let stored = self.persist_group_send(message, retry.is_some()).await;
                 return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
@@ -772,6 +856,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if !recipients.is_empty() && delivered.is_empty() {
             message.status = MessageStatus::Failed;
         }
+        message.delivered_some = Some(recipients.is_empty() || !delivered.is_empty());
         message.not_delivered = not_delivered.clone();
         // The transcript to our devices once anybody has it (or the group
         // is only us). Its failure leaves the message as it is.
@@ -861,20 +946,49 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if targets.is_empty() {
             // Everybody left: nothing to send; the list is cleared.
             self.receiver
-                .update_outgoing_group(conv_id, message_id, vec![], false)
+                .update_outgoing_group(conv_id, message_id, vec![], false, false)
                 .await?;
             return Err(nothing());
         }
 
+        // The sender certificate before the ACI lock (a network call).
+        let cert = self.group_cert(&targets, now_ms).await?;
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        let cert = self.group_cert(&targets, now_ms).await?;
+        // The record as it is now, read again under the ACI lock: one
+        // deleted for everyone (or gone) since is never sent, and its
+        // body and attachments go as they are now.
+        let stored =
+            match crate::receive::get_message(self.receiver.store(), conv_id, message_id).await {
+                Ok(Some(m)) if !m.deleted && m.ts == stored.ts => m,
+                Ok(_) | Err(CoreError::Decode(_)) => return Err(nothing()),
+                Err(e) => return Err(e),
+            };
         let ts = stored.ts;
         // The distribution messages get a fresh timestamp.
         let skdm_ts = now_ms.max(self.last_ts.get() + 1);
         self.last_ts.set(skdm_ts);
+        // Sent as stored now: read again under the ACI lock (a quote
+        // wiped during the refresh goes without its content).
+        let compose = super::compose::fresh(
+            self.receiver.store(),
+            conv_id,
+            &super::compose::Compose::default(),
+            Some(&stored),
+            self.server_time.fresh_now_ms(now_ms),
+        )
+        .await?;
+        // Whether it goes with the stored copy wiped (stored so after it).
+        let wiped = compose
+            .quote
+            .as_ref()
+            .is_some_and(|q| q.kind == crate::model::QuoteKind::Removed)
+            && stored
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed);
         let data = self.group_data(
             &stored.body,
             ts,
@@ -882,6 +996,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             &group,
             state.revision,
             &stored.attachments,
+            &compose,
         );
 
         let target = GroupTarget {
@@ -906,7 +1021,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 if not_delivered.len() < targets.len()
                     && let Err(pe) = self
                         .receiver
-                        .update_outgoing_group(conv_id, message_id, not_delivered, true)
+                        .update_outgoing_group(conv_id, message_id, not_delivered, true, wiped)
                         .await
                 {
                     return Err(with_note(
@@ -936,7 +1051,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         drop(data);
         let (message, events, mut persist_error) = match self
             .receiver
-            .update_outgoing_group(conv_id, message_id, still.clone(), !delivered.is_empty())
+            .update_outgoing_group(
+                conv_id,
+                message_id,
+                still.clone(),
+                !delivered.is_empty(),
+                wiped,
+            )
             .await
         {
             Ok((m, ev)) => (m, ev, None),
@@ -953,6 +1074,179 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             message,
             events,
             persist_error,
+        })
+    }
+
+    /// [`super::action`]: send the queued action `e` to group `e.conv`
+    /// under the group's send lock (C3, refresh and endorsements as a
+    /// text; the certificate before the ACI lock), built from the store
+    /// under the ACI lock, to every member but us, or for a retry to the
+    /// members of `e.pending` still in the group; then the transcript once
+    /// anybody got it (or the group is only us). Nothing is stored here.
+    pub(crate) async fn send_group_action(
+        &self,
+        e: &super::queue::ActionEntry,
+        now_ms: u64,
+    ) -> Result<super::action::ActionSent, super::action::ActionFailure> {
+        let lock = self.group_lock(&e.conv);
+        let result = {
+            let _one = lock.lock().await;
+            self.group_action_serialized(e, now_ms).await
+        };
+        self.release_group_lock(&e.conv, lock);
+        result
+    }
+
+    async fn group_action_serialized(
+        &self,
+        e: &super::queue::ActionEntry,
+        now_ms: u64,
+    ) -> Result<super::action::ActionSent, super::action::ActionFailure> {
+        use super::action::{ActionFailure, ActionSent, Base};
+        let conv_id = e.conv.as_str();
+        let (group, now_secs) = self
+            .ready_group_for(conv_id, now_ms, check_c3_action)
+            .await?;
+        let state = group.state.as_ref().ok_or_else(state_unavailable)?;
+        let endorsements = state.endorsements.as_ref().ok_or_else(state_unavailable)?;
+        let members = self.others(state);
+        let targets: Vec<Aci> = match &e.pending {
+            None => members.clone(),
+            Some(p) => {
+                let mut seen = HashSet::new();
+                p.iter()
+                    .map(|b| Aci::from_uuid_bytes(*b))
+                    .filter(|m| members.contains(m) && seen.insert(*m))
+                    .collect()
+            }
+        };
+        if e.pending.is_some() && targets.is_empty() {
+            if e.sync_owed {
+                // Every member has it (or left): our own devices alone
+                // are owed its transcript.
+                return self.group_action_sync_only(e, &group, state, now_ms).await;
+            }
+            // Everybody left it was still owed to: done.
+            return Ok(ActionSent::Sent {
+                not_delivered: vec![],
+                delivered_any: false,
+                sync: None,
+            });
+        }
+        // The sender certificate before the ACI lock (a network call).
+        let cert = self.group_cert(&targets, now_ms).await?;
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err().into());
+        }
+        let base = Base {
+            timer: state.timer_secs.filter(|t| *t > 0),
+            version: 0,
+            group: Some((group.master_key, state.revision)),
+        };
+        let server_now = self.server_time.fresh_now_ms(now_ms);
+        let Some(built) = self.resolve(e, &base, server_now).await? else {
+            return Ok(ActionSent::Cancelled);
+        };
+        // The distribution messages get a fresh timestamp.
+        let skdm_ts = self.next_ts(now_ms);
+        let data = built.content();
+        let target = GroupTarget {
+            conv_id,
+            group: &group,
+            endorsements,
+            now_secs,
+            members: &members,
+            targets: &targets,
+        };
+        let (outcome, _holders_error) = self
+            .deliver_group(&target, cert.as_ref(), &data, e.ts, skdm_ts, now_ms)
+            .await;
+        drop(data);
+        let (not_delivered, error) = match outcome {
+            Ok((n, _)) => (n, None),
+            Err(DeliverError {
+                error,
+                not_delivered,
+            }) => (not_delivered, Some(error)),
+        };
+        let delivered: Vec<Aci> = targets
+            .iter()
+            .filter(|m| !not_delivered.contains(m))
+            .copied()
+            .collect();
+        // The transcript once anybody has it (or the group is only us).
+        let sync = if targets.is_empty() || !delivered.is_empty() {
+            let unidentified = delivered
+                .iter()
+                .map(|m| sp::sync_message::sent::UnidentifiedDeliveryStatus {
+                    destination_service_id: Some(m.service_id_string()),
+                    unidentified: Some(true),
+                    ..Default::default()
+                })
+                .collect();
+            // A recipient update only once our devices have the first.
+            let update = e.reached && !e.sync_owed;
+            let sync = self.transcript(built.sent(e.ts, None, unidentified, update));
+            let own = self.our_name();
+            Some(
+                self.send_to(&own, &sync.0, e.ts, now_ms, true)
+                    .await
+                    .is_ok(),
+            )
+        } else {
+            None
+        };
+        match error {
+            None => Ok(ActionSent::Sent {
+                not_delivered,
+                delivered_any: !delivered.is_empty(),
+                sync,
+            }),
+            Some(error) => Err(ActionFailure {
+                error,
+                not_delivered: Some(not_delivered),
+                delivered_any: !delivered.is_empty(),
+                sync,
+            }),
+        }
+    }
+
+    /// The transcript of group action `e` alone, to our own devices (every
+    /// member has it, [`super::queue::ActionEntry::sync_owed`]): built from
+    /// the store and sent under the ACI lock, a full transcript (never a
+    /// recipient update: our devices never got the first).
+    async fn group_action_sync_only(
+        &self,
+        e: &super::queue::ActionEntry,
+        group: &GroupInfo,
+        state: &StoredGroupState,
+        now_ms: u64,
+    ) -> Result<super::action::ActionSent, super::action::ActionFailure> {
+        use super::action::{ActionSent, Base};
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err().into());
+        }
+        let base = Base {
+            timer: state.timer_secs.filter(|t| *t > 0),
+            version: 0,
+            group: Some((group.master_key, state.revision)),
+        };
+        let server_now = self.server_time.fresh_now_ms(now_ms);
+        let Some(built) = self.resolve(e, &base, server_now).await? else {
+            return Ok(ActionSent::Cancelled);
+        };
+        let sync = self.transcript(built.sent(e.ts, None, vec![], false));
+        let own = self.our_name();
+        let ok = self
+            .send_to(&own, &sync.0, e.ts, now_ms, true)
+            .await
+            .is_ok();
+        Ok(ActionSent::Sent {
+            not_delivered: vec![],
+            delivered_any: false,
+            sync: Some(ok),
         })
     }
 

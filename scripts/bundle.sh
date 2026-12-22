@@ -58,6 +58,10 @@ if [ "${SKIP_WASM:-}" = 1 ]; then
   echo "bundle.sh: SKIP_WASM=1, copying core from $PKG (test bundle, not a release)" >&2
 else
   PKG=${CORE_PKG:-$ROOT/core/pkg}
+  # Any of these makes cargo ignore .cargo/config.toml's wasm rustflags (the
+  # 8 MiB stack): refuse rather than build a 1 MiB-stack core.
+  [ -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS:-}" ] \
+    || die "RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS / CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS) set: it would drop the wasm stack size of .cargo/config.toml"
   (cd "$ROOT" && wasm-pack build core --target web --release)
 fi
 [ -f "$PKG/signal_web_core.js" ] || die "$PKG/signal_web_core.js missing"

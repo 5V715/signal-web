@@ -409,6 +409,37 @@ pub(crate) enum Original {
     Found(Box<Message>),
 }
 
+/// The quote of a reply we send to `orig` (Desktop's `makeQuote`,
+/// signal-facts 6.2): the newest version's timestamp, the original's
+/// author, and its content copied as a received quote is
+/// ([`copy_from`]: current body and ranges, bounded; first attachment's
+/// raw type and name: no `image/gif` for a GIF, as Desktop's `copyQuote`
+/// without a thumbnail, signal-facts 6.2). `None` when the author is not an ACI. The caller
+/// checks that `orig` may be replied to.
+pub(crate) fn reply_quote(orig: &Message) -> Option<Quote> {
+    let author = parse_aci(None, Some(&orig.sender))?;
+    let mut q = Quote {
+        target_ts: orig.edited_at.unwrap_or(orig.ts),
+        author,
+        text: String::new(),
+        ranges: vec![],
+        attachments: orig
+            .attachments
+            .first()
+            .map(|_| QuotedAttachment {
+                content_type: String::new(),
+                file_name: None,
+            })
+            .into_iter()
+            .collect(),
+        kind: QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
+    };
+    copy_from(&mut q, orig);
+    quote_in_bounds(&q).then_some(q)
+}
+
 /// Copy the original's content into `q` (module docs), and clear the flag.
 pub(crate) fn copy_from(q: &mut Quote, orig: &Message) {
     // The version the quote names: an older one has no ranges (DIFFERS from
@@ -888,6 +919,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(mut q) = message.quote.take() else {
             return Ok(Settle::Unindexed);
         };
+        if q.kind == QuoteKind::Removed {
+            // Our own reply whose original was found gone as it was sent
+            // (`send::compose::fresh`): stored as sent, never re-copied.
+            // (A received quote is never `Removed`.)
+            message.quote = Some(q);
+            return Ok(Settle::Unindexed);
+        }
         if q.group_id.is_some() {
             // The private-reply rules (`handleDataMessage` L442-460).
             let expected = if message.outgoing {

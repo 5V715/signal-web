@@ -817,3 +817,113 @@ test("reopened_chat_gets_retry_copies_again_for_its_waiting_items", () => {
     ArrayBuffer.prototype.slice = orig;
   }
 });
+
+// ---- mentions in the composer (PR 4, Task 5; facts 6.3) ----------------------------------
+
+const OBJ = "\uFFFC";
+const HA = "0123456789abcdef0123456789abcdef", HB = "fedcba9876543210fedcba9876543210";
+
+test("mention_query_follows_desktops_trigger", () => {
+  assert.deepEqual(C.mentionQuery("hi @"), { at: 3, query: "" });
+  assert.deepEqual(C.mentionQuery("@an"), { at: 0, query: "an" });
+  assert.deepEqual(C.mentionQuery("(@Zoë-Ann"), { at: 1, query: "Zoë-Ann" });
+  assert.equal(C.mentionQuery("mail@an"), null, "not inside a word");
+  assert.equal(C.mentionQuery("@an "), null, "a space ends it");
+  assert.equal(C.mentionQuery("plain"), null);
+});
+
+test("member_search_is_word_prefix_without_case_or_diacritics", () => {
+  const members = [{ handle: HA, name: "Ana Lima" }, { handle: HB, name: "Émile" }];
+  assert.deepEqual(C.matchMembers(members, "").map((m) => m.name), ["Ana Lima", "Émile"], "all, in order");
+  assert.deepEqual(C.matchMembers(members, "li").map((m) => m.name), ["Ana Lima"]);
+  assert.deepEqual(C.matchMembers(members, "EMI").map((m) => m.name), ["Émile"]);
+  assert.deepEqual(C.matchMembers(members, "ma").map((m) => m.name), [], "not inside a word");
+});
+
+test("mentions_build_placeholders_at_utf16_offsets", () => {
+  const m = new C.Mentions();
+  let v = m.insert("😀 @a", 3, 5, { handle: HA, name: "Ana" });
+  assert.deepEqual(v, { value: "😀 @Ana ", caret: 8 });
+  v = m.insert(v.value + "and @", v.value.length + 4, v.value.length + 5, { handle: HB, name: "Bo" });
+  assert.equal(v.value, "😀 @Ana and @Bo ");
+  const { text, mentions } = m.build(v.value + "!");
+  assert.deepEqual({ text, mentions }, {
+    text: `😀 ${OBJ} and ${OBJ} !`,
+    mentions: [{ start: 3, length: 1, member: HA }, { start: 9, length: 1, member: HB }],
+  });
+});
+
+test("an_edit_inside_a_mention_drops_it_and_text_around_it_shifts_it", () => {
+  const m = new C.Mentions();
+  const { value } = m.insert("x @", 2, 3, { handle: HA, name: "Ana" });
+  assert.equal(value, "x @Ana ");
+  // Text typed before it moves it.
+  m.sync("yy x @Ana ");
+  assert.deepEqual(m.build("yy x @Ana !").mentions, [{ start: 5, length: 1, member: HA }]);
+  // A character deleted inside it: it is plain text from then on.
+  m.sync("yy x @An !");
+  const b = m.build("yy x @An !");
+  assert.deepEqual({ text: b.text, mentions: b.mentions }, { text: "yy x @An !", mentions: [] });
+  // Text typed right after it keeps it.
+  const n = new C.Mentions();
+  n.insert("@", 0, 1, { handle: HB, name: "Bo" });
+  n.sync("@Bo, ");
+  assert.deepEqual(n.build("@Bo, ").mentions, [{ start: 0, length: 1, member: HB }]);
+  // Cleared: nothing left.
+  n.sync("");
+  assert.equal(n.count, 0);
+});
+
+test("at_most_250_mentions", () => {
+  const m = new C.Mentions();
+  let v = "";
+  for (let i = 0; i < 251; i++) {
+    const r = m.insert(v + "@", v.length, v.length + 1, { handle: HA, name: "A" });
+    v = r.value;
+  }
+  assert.equal(m.count, 250);
+  assert.equal(m.build(v).mentions.length, 250);
+});
+
+test("typing_right_before_a_mention_keeps_it_when_the_caret_says_where", () => {
+  const m = new C.Mentions();
+  m.insert("x @", 2, 3, { handle: HA, name: "Ana" });
+  // "@" typed at 2, before the mention: by prefix and suffix alone it looks like a change inside it.
+  m.sync("x @@Ana ", 3);
+  assert.deepEqual(m.build("x @@Ana ").mentions, [{ start: 3, length: 1, member: HA }]);
+  assert.equal(m.build("x @@Ana ").text, `x @${OBJ} `);
+  // A deletion right before it (Backspace, caret after the deletion).
+  m.sync("x @Ana ", 2);
+  assert.deepEqual(m.build("x @Ana ").mentions, [{ start: 2, length: 1, member: HA }]);
+});
+
+test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () => {
+  const m = new C.Mentions();
+  // Body "a \uFFFC secret": a mention at 2 shown as "@Bo", a spoiler at 4.
+  m.edit("a @Bo secret", "a \uFFFC secret",
+    [{ start: 2, length: 1, kind: "mention" }, { start: 4, length: 6, kind: "spoiler" }],
+    [{ at: 2, text: "@Bo", from: 2, length: 1, keep: true }]);
+  let b = m.build("A @Bo secret");
+  assert.equal(b.text, `A ${OBJ} secret`);
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }, { start: 4, from: 4 }]);
+  assert.equal(b.lostSpoiler, false);
+  assert.equal(b.unchanged, false);
+  assert.equal(m.build("a @Bo secret").unchanged, true);
+  // One change at a time (the textarea's input events): inside the spoiler now.
+  m.sync("a @Bo sekret");
+  b = m.build("a @Bo sekret");
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }]);
+  assert.equal(b.lostSpoiler, true);
+});
+
+test("an_edit_with_more_keeps_than_the_limit_is_refused_not_cut", () => {
+  // 251 starts can only come from a forged view (the core lists at most 250); never truncated.
+  const n = 251;
+  const body = "ab".repeat(n);
+  const ranges = Array.from({ length: n }, (_, i) => ({ start: 2 * i, length: 1, kind: i === n - 1 ? "spoiler" : "bold" }));
+  const m = new C.Mentions();
+  m.edit(body, body, ranges, []);
+  const b = m.build(body + "!");
+  assert.equal(b.tooMany, true);
+  assert.equal(b.keep.length, n, "nothing dropped silently");
+});

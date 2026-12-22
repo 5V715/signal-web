@@ -173,12 +173,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.held_edits.borrow().len()
     }
 
-    /// Forget every held early edit and delete, and the record of wiped
-    /// media.
+    /// Forget every held early edit, delete, reaction and read sync, and
+    /// the record of wiped media.
     pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
         self.held_reactions.borrow_mut().clear();
+        self.clear_held_reads();
         self.deleted_media.take();
     }
 
@@ -443,6 +444,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ts: newest_ts(&msg),
             body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
             attachments: msg.attachments.clone(),
+            // Its own ranges go with it (Desktop's `editHistory`).
+            ranges: std::mem::take(&mut msg.ranges),
         };
         // The first revision is the original, whose timestamp is the id's
         // (for a live message; an imported one may have lost its oldest).
@@ -450,17 +453,29 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // The old ranges belong to the old body: they never apply to the new
         // one; the edit's own ranges replace them.
         msg.ranges = e.ranges.clone();
-        if !e.has_quote && msg.quote.is_some() {
-            drop_quote_index(&self.store, &msg).await?;
+        // The index entry of a dropped quote goes after the message write
+        // (as `update_outgoing_group`): a failed write leaves the copy
+        // indexed, so a later delete of its original still finds it.
+        let indexed = (!e.has_quote && msg.quote.is_some()).then(|| msg.clone());
+        if indexed.is_some() {
             if let Some(q) = msg.quote.as_mut() {
                 q.text.zeroize();
             }
             msg.quote = None;
         }
         msg.edited_at = Some(e.edit_ts);
+        // A newer version supersedes an edit of ours that gave up (ours from
+        // this device or from the phone).
+        msg.edit_failed = None;
         msg.index_ts.retain(|t| *t != e.edit_ts);
         self.store.put(NS_EDITIDX, &new_key, &msg.id).await?;
         put_message(&self.store, &msg).await?;
+        if let Some(mut old) = indexed {
+            drop_quote_index(&self.store, &old).await?;
+            if let Some(q) = old.quote.as_mut() {
+                q.text.zeroize();
+            }
+        }
         Ok(Outcome::Applied(Box::new(msg)))
     }
 

@@ -144,6 +144,14 @@ RELAY_STATIC_DIR=dist RELAY_ALLOWED_ORIGINS=http://localhost:8080 \
 Open exactly the origin you allowed: `http://127.0.0.1:8080` is a different
 origin and the relay refuses its tunnels (list both if you use both).
 
+The wasm core links with an 8 MiB stack (`-zstack-size=8388608`, set for
+`wasm32-unknown-unknown` in `.cargo/config.toml`; rust-lld's default is 1 MiB,
+too little for the send paths). Cargo ignores that file's `rustflags` when
+`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` or
+`CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS` is set, so `scripts/bundle.sh`
+and the CI refuse to build wasm with any of them set; add extra flags to
+`.cargo/config.toml` instead.
+
 ### Test vault
 
 The browser stores nothing; it pairs with a vault (repository `5V715/vault`:

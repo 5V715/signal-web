@@ -65,6 +65,14 @@ export const NOTIFY_NOT_NOW_COOLDOWN_MS = 10_000;
 /** sendText token bucket: a compromised renderer cannot flood the network. */
 export const SEND_RATE_PER_S = 5;
 export const SEND_BURST = 5;
+/**
+ * Chats whose shown message ids (reply targets) and member handles (mention targets) the shell
+ * remembers, most recent first: an attachment reply or mention queued in one chat may be sent
+ * after another was opened (the send queue survives a chat switch).
+ */
+export const TARGET_CHATS = 16;
+/** Reply targets remembered per chat (the oldest go first). */
+export const TARGET_IDS = 10_000;
 
 /** http(s) URL in serialized (punycode host) form, or null. */
 export function confirmableUrl(raw: string): URL | null {
@@ -164,6 +172,19 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
+  // Per chat (at most TARGET_CHATS, the latest used last): the message ids the renderer was
+  // given while it was open (at most TARGET_IDS each), the only ids a reply may quote; and the
+  // member handles of the latest "members" answer for it, the only handles a mention may name.
+  const replyIds = new Map<string, Set<string>>();
+  const handles = new Map<string, Set<string>>();
+  // Groups with a "members" request forwarded and not answered yet (one per chat).
+  const membersPending = new Set<string>();
+  // One "members" request per chat open (a renderer cannot mint handles at will), and at most
+  // one per PICTURES_INTERVAL_MS across chats: a request inside the window waits in
+  // `membersWaiting` and goes when it closes, if its chat is still the open one.
+  let membersAsked = false;
+  let membersTimer: ReturnType<typeof setTimeout> | null = null;
+  let membersWaiting: string | null = null;
   // Saves asked for and not yet answered: key(msgId, index) -> file name. A save
   // started in one conversation may still finish after another was opened
   // (deliberate: the user asked for it); a lock or unlink forgets it.
@@ -239,6 +260,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     openConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
+    replyIds.clear();
+    handles.clear();
+    membersPending.clear();
+    membersAsked = false;
+    membersWaiting = null;
+    if (membersTimer !== null) clearTimeout(membersTimer);
+    membersTimer = null;
     pendingSaves.clear();
     pendingViews.clear();
     backlogPending = false;
@@ -708,6 +736,45 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     worker?.post(cmd);
   }
 
+  /** `map`'s entry for `convId`, made the latest; the oldest chat beyond TARGET_CHATS is dropped. */
+  function chatEntry(map: Map<string, Set<string>>, convId: string, fresh = false): Set<string> {
+    const cur = fresh ? undefined : map.get(convId);
+    map.delete(convId);
+    const set = cur ?? new Set<string>();
+    map.set(convId, set);
+    while (map.size > TARGET_CHATS) map.delete(map.keys().next().value as string);
+    return set;
+  }
+
+  /** A reply target of `convId`: absent, or a message shown in that chat. */
+  function replyOk(convId: string, replyTo: string | undefined): boolean {
+    return replyTo === undefined || replyIds.get(convId)?.has(replyTo) === true;
+  }
+
+  /** Mentions of `convId`: absent, or each naming a handle of that chat's latest members answer. */
+  function mentionsOk(convId: string, mentions: readonly { member: string }[] | undefined): boolean {
+    if (mentions === undefined) return true;
+    const known = handles.get(convId);
+    return known !== undefined && mentions.every((m) => known.has(m.member));
+  }
+
+  /**
+   * A message action (react, edit, delete, retry): only for a message shown in the open chat,
+   * with mentions it was given handles for, one send token each (the core checks the rest:
+   * ours, the limits, the group state). Anything refused here is answered with a fixed code,
+   * so the renderer's action does not stay pending.
+   */
+  function forwardAction(a: Extract<RendererAction, { t: "react" | "edit" | "delete" | "retry" }>): void {
+    if (screen !== "chats") return;
+    const refuse = (error: "bad target" | "bad mention" | "send failed"): void => {
+      renderer?.post({ t: "actionFailed", action: a.t, convId: a.convId, msgId: a.msgId, error });
+    };
+    if (a.convId !== openConv || !shownMsgs.has(a.msgId)) return refuse("bad target");
+    if (a.t === "edit" && !mentionsOk(a.convId, a.mentions)) return refuse("bad mention");
+    if (!takeSendToken()) return refuse("send failed");
+    toWorker(a);
+  }
+
   /** The file name of attachment `index` of a shown message (undefined: not addressable). */
   function shownAttachment(msgId: string, index: number): string | null | undefined {
     if (screen !== "chats") return undefined;
@@ -790,6 +857,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen !== "chats" || !known.has(a.id)) return;
         openConv = a.id;
         refreshAllowed = groups.has(a.id);
+        membersAsked = false;
+        membersWaiting = null;
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
         toWorker({ t: "openConversation", convId: a.id });
         return;
@@ -815,16 +884,45 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         toWorker({ t: "retryGroupSend", convId: a.convId, messageId: a.messageId });
         return;
       }
-      case "sendText":
+      case "sendText": {
         if (screen !== "chats" || a.convId !== openConv) return;
         if (groups.has(a.convId) && groups.get(a.convId) !== "ok") return;
+        // The quote and the mentions name only what this chat showed / was given (the core
+        // resolves them once more); refused as the core would refuse them.
+        const bad = !replyOk(a.convId, a.replyTo) ? "bad reply target" : !mentionsOk(a.convId, a.mentions) ? "bad mention" : null;
+        if (bad !== null) {
+          renderer?.post({ t: "error", where: "send", code: "failed", message: bad });
+          return;
+        }
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, message dropped" });
           return;
         }
-        toWorker({ t: "sendText", convId: a.convId, text: a.text });
+        const cmd: ShellCommand = { t: "sendText", convId: a.convId, text: a.text };
+        if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
+        if (a.mentions !== undefined) cmd.mentions = a.mentions;
+        toWorker(cmd);
+        return;
+      }
+      case "react":
+      case "edit":
+      case "delete":
+      case "retry":
+        forwardAction(a);
+        return;
+      case "members":
+        // The open group only, once per open, one request at a time (no network: the core
+        // reads its store), at most one per window across chats.
+        if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || membersPending.has(a.convId) ||
+          membersAsked) return;
+        membersAsked = true;
+        if (membersTimer !== null) membersWaiting = a.convId;
+        else sendMembers(a.convId);
         return;
       case "lock":
+        // The reply targets and mention handles go at once, before the worker reports the lock.
+        replyIds.clear();
+        handles.clear();
         if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
         return;
       case "openLink":
@@ -943,10 +1041,19 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: "upload in progress", notSaved: false });
       return;
     }
-    const cmd: ShellCommand = {
+    // A quote or mention only of what that chat showed / was given (also after a switch).
+    const bad = !replyOk(a.convId, a.replyTo) ? "bad reply target" : !mentionsOk(a.convId, a.mentions) ? "bad mention" : null;
+    if (bad !== null) {
+      wipeSend(bytes);
+      renderer?.post({ t: "attachmentSendFailed", convId: a.convId, error: bad, notSaved: false });
+      return;
+    }
+    const cmd: Extract<ShellCommand, { t: "sendAttachment" }> = {
       t: "sendAttachment", convId: a.convId, bytes, fileName: a.fileName, width: a.width, height: a.height,
       caption: a.caption, retryOf: a.retryOf,
     };
+    if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
+    if (a.mentions !== undefined) cmd.mentions = a.mentions;
     try {
       w.post(cmd, [bytes]);
     } catch {
@@ -954,6 +1061,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     sendingConv = a.convId;
+  }
+
+  /** Ask for `convId`'s members and open the window; a request waiting at its end goes then. */
+  function sendMembers(convId: string): void {
+    membersPending.add(convId);
+    toWorker({ t: "members", convId });
+    membersTimer = setTimeout(() => {
+      membersTimer = null;
+      const next = membersWaiting;
+      membersWaiting = null;
+      if (next !== null && next === openConv && screen === "chats" && !stopped) sendMembers(next);
+    }, PICTURES_INTERVAL_MS);
   }
 
   /**
@@ -1067,8 +1186,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       }
       case "messageRemoved":
         if (e.convId === openConv) shownMsgs.delete(e.messageId);
+        replyIds.get(e.convId)?.delete(e.messageId);
         renderer?.post(e);
         return;
+      case "actionDone":
+      case "actionFailed":
+        // Ids the renderer was given and fixed codes only; for any known chat (open or not).
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
+        return;
+      case "members": {
+        // Only an asked-for answer; its handles become that chat's mention targets. A failed
+        // one changes none of them (the last good answer's handles stay valid).
+        if (!membersPending.delete(e.convId)) return;
+        if ("items" in e) {
+          const set = chatEntry(handles, e.convId, true);
+          for (const m of e.items) set.add(m.handle);
+        }
+        if (screen === "chats" && e.convId === openConv) renderer?.post(e);
+        return;
+      }
       case "historyProgress":
         historyPhase = e.phase;
         renderer?.post(e);
@@ -1121,7 +1257,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "messages": {
         if (e.convId === openConv) {
           // An update of a message the renderer does not hold is dropped there; not recorded here.
-          for (const m of e.items) if (e.update !== true || shownMsgs.has(m.id)) shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+          const ids = chatEntry(replyIds, e.convId);
+          for (const m of e.items) {
+            if (e.update === true && !shownMsgs.has(m.id)) continue;
+            shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+            ids.delete(m.id);
+            ids.add(m.id);
+            if (ids.size > TARGET_IDS) ids.delete(ids.values().next().value as string);
+          }
         }
         renderer?.post(e);
         return;

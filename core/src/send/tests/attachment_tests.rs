@@ -178,7 +178,7 @@ pub(super) async fn send_started(
         started: &started,
     };
     let r = sender
-        .send_attachment(conv, a, caption, retry, &ctx)
+        .send_attachment(conv, a, caption, &Default::default(), retry, &ctx)
         .await
         .map_err(|f| f.error);
     (r, ids.into_inner())
@@ -350,7 +350,7 @@ fn stored_message_renders_like_received() {
         let bytes = crate::model::encode_message(&stored).unwrap();
         assert!(matches!(
             MessageRecord::decode(&bytes).unwrap(),
-            MessageRecord::V7(_)
+            MessageRecord::V8(_)
         ));
         // What Bob received, converted by the receive path, is exactly
         // what we stored: the view (and opening) takes the same path.
@@ -399,7 +399,7 @@ fn cancel_mid_upload_stores_failed_no_kept() {
         };
         let e = us
             .sender
-            .send_attachment(&bob, &a, Some("never"), None, &ctx)
+            .send_attachment(&bob, &a, Some("never"), &Default::default(), None, &ctx)
             .await
             .unwrap_err()
             .error;
@@ -866,7 +866,7 @@ fn identity_change_after_upload_stores_failed_for_retry() {
         };
         let f = us
             .sender
-            .send_attachment(&bob, &a, Some("hi"), None, &ctx)
+            .send_attachment(&bob, &a, Some("hi"), &Default::default(), None, &ctx)
             .await
             .unwrap_err();
         assert!(
@@ -1092,5 +1092,153 @@ fn retry_guard_uses_normalized_conversation_id() {
         assert_eq!(gated.calls.get(), 1);
         assert_eq!(first.unwrap().outcome.message.status, MessageStatus::Sent);
         assert!(us.sender.retries_in_progress.borrow().is_empty());
+    });
+}
+
+/// An uploader that, mid-upload, deletes a stored original for everyone
+/// (a delete handled while the bytes go out), then accepts the blob.
+struct WipeUp {
+    store: Rc<crate::store::EncryptedStore<MemoryBackend>>,
+    conv: String,
+    id: String,
+    /// Instead of deleting it: expire it by this time (`Some`) or make its
+    /// record undecodable (`Some(None)`).
+    spoil: Option<Option<u64>>,
+}
+
+#[async_trait(?Send)]
+impl Uploader for WipeUp {
+    async fn upload(
+        &self,
+        _form: &UploadForm,
+        ciphertext: &[u8],
+        progress: &dyn Fn(u64),
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<(), CoreError> {
+        match self.spoil {
+            None => super::wipe_original(&self.store, &self.conv, &self.id).await,
+            Some(at) => super::spoil_original(&self.store, &self.conv, &self.id, at).await,
+        }
+        progress(ciphertext.len() as u64);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_original_deleted_during_the_upload_is_not_quoted() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let bob = bob_name();
+    pool.run_until(async {
+        with_phone(&us).await;
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        let orig = super::original(&bob, &bob, T0 - 100);
+        super::put_original(&us.store, &orig).await;
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        let up = WipeUp {
+            store: us.store.clone(),
+            conv: bob.clone(),
+            id: orig.id.clone(),
+            spoil: None,
+        };
+        let a = att(png(900), None, 1, 1);
+        let now_ms = move || NOW;
+        let progress = |_n: u64| {};
+        let started = |_: &str| {};
+        let ctx = UploadCtx {
+            uploader: &up,
+            progress: &progress,
+            cancel: &|| false,
+            now_ms: &now_ms,
+            started: &started,
+        };
+        let out = us
+            .sender
+            .send_attachment(&bob, &a, Some("pic"), &compose, None, &ctx)
+            .await
+            .map_err(|f| f.error)
+            .unwrap();
+        super::assert_quote_wiped(&bob_got(&us, &bob, 0).await, &bob, T0 - 100);
+        let own = auth_puts_to(&us, &us.aci_str());
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &own[0]).await;
+        super::assert_quote_wiped(&sent_of(&c).message.unwrap(), &bob, T0 - 100);
+        let stored = crate::receive::get_message(&us.store, &bob, &out.outcome.message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+    });
+}
+
+#[test]
+fn a_resend_whose_original_expired_or_rotted_meanwhile_stores_what_went_out() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    let mut pool = LocalPool::new();
+    // Server time NOW + SERVER_AHEAD: the sweep's clock.
+    let us = pool.run_until(us_ahead());
+    let bob = bob_name();
+    pool.run_until(async {
+        with_phone(&us).await;
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        for (i, spoil) in [Some(NOW), None].into_iter().enumerate() {
+            let orig = super::original(&bob, &bob, T0 - 100 + i as u64);
+            super::put_original(&us.store, &orig).await;
+            let compose = Compose {
+                quote: crate::receive::reply_quote(&orig),
+                ranges: vec![],
+            };
+            // The upload's pending record is resent once the bytes are up
+            // (`retry` = the pending record): meanwhile the original ran out
+            // or rotted.
+            let up = WipeUp {
+                store: us.store.clone(),
+                conv: bob.clone(),
+                id: orig.id.clone(),
+                spoil: Some(spoil),
+            };
+            let a = att(png(900), None, 1, 1);
+            let now_ms = move || NOW + i as u64;
+            let progress = |_n: u64| {};
+            let started = |_: &str| {};
+            let ctx = UploadCtx {
+                uploader: &up,
+                progress: &progress,
+                cancel: &|| false,
+                now_ms: &now_ms,
+                started: &started,
+            };
+            let out = us
+                .sender
+                .send_attachment(&bob, &a, Some("pic"), &compose, None, &ctx)
+                .await
+                .map_err(|f| f.error)
+                .unwrap();
+            super::assert_quote_wiped(&bob_got(&us, &bob, i).await, &bob, orig.ts);
+            let own = auth_puts_to(&us, &us.aci_str());
+            {
+                let remotes = us.server.remotes.borrow();
+                let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &own[i]).await;
+                super::assert_quote_wiped(&sent_of(&c).message.unwrap(), &bob, orig.ts);
+            }
+            let stored = crate::receive::get_message(&us.store, &bob, &out.outcome.message.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let q = stored.quote.unwrap();
+            assert_eq!(q.kind, QuoteKind::Removed, "stored as sent");
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            // No index entry is left for the wiped copy.
+            let by = crate::receive::read_quoted_by(&us.store, &orig.id)
+                .await
+                .unwrap();
+            assert!(by.ids.is_empty(), "{:?}", by.ids.len());
+        }
     });
 }

@@ -453,7 +453,7 @@ fn commit_failure_prevents_send() {
     // The vault cannot commit: the ratchet step is not durable, so nothing
     // may leave the device.
     v.st.knobs.fail.store(true, Ordering::SeqCst);
-    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?"));
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
     assert!(r.is_err(), "send must fail when the commit fails: {r:?}");
     assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
     let s = seen1.clone();
@@ -468,11 +468,223 @@ fn commit_failure_prevents_send() {
     let (c2, _s2) = v.pair();
     let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
     run(&mut v.pool, &v.st, connected(w.clone(), 2));
-    let out: Value =
-        serde_json::from_str(&run(&mut v.pool, &v.st, c2.send_text(&bob, "second try")).unwrap())
-            .unwrap();
+    let out: Value = serde_json::from_str(
+        &run(
+            &mut v.pool,
+            &v.st,
+            c2.send_text(&bob, "second try", None, &[]),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert!(out["persistError"].is_null(), "{out}");
     assert_eq!(sends(&w), 1);
+}
+
+/// N1 over the vault: a change written halfway on the connection's worker
+/// (`Inner::end_uncommitted`, as a give-up or completion that fails
+/// partway calls it) ends the vault session from the loop's own end, and
+/// the shell hears what a failed commit says: `Closed("commit failed")`.
+/// Nothing more is sent; a new session works.
+#[test]
+fn a_session_ended_uncommitted_closes_as_a_failed_commit() {
+    use crate::send::tests::Remote;
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (_push, _events, done) = connect_vault(&mut v, &c1);
+    let bob = random_aci().service_id_string();
+    let remote = run(&mut v.pool, &v.st, Remote::new(&[1]));
+    w.recipients
+        .borrow_mut()
+        .insert(bob.clone(), remote.keys_json(None));
+    let sends = |w: &World| w.requests_to("PUT", &format!("/v1/messages/{bob}")).len();
+    let connected = |w: Rc<World>, n: usize| {
+        eventually("signal connected", move || {
+            w.requests_to("GET", "/v2/keys?identity=aci").len() >= n
+        })
+    };
+    run(&mut v.pool, &v.st, connected(w.clone(), 1));
+
+    let session = c1.session().unwrap();
+    c1.inner.end_uncommitted(&session);
+    drop(session);
+    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
+    assert!(
+        matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
+        "{r:?}"
+    );
+    let s = seen1.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed", move || s.closed().is_some()),
+    );
+    assert_eq!(seen1.closed().as_deref(), Some("commit failed"));
+    let d = done.clone();
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("loop ended", move || d.get()),
+    );
+    assert!(!c1.is_linked(), "torn down");
+    assert!(c1.store().is_err());
+    assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
+
+    // A fresh session starts from the committed state and sends fine.
+    let (c2, _s2) = v.pair();
+    let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
+    run(&mut v.pool, &v.st, connected(w.clone(), 2));
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c2.send_text(&bob, "second try", None, &[]),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(sends(&w), 1);
+}
+
+impl Seen {
+    fn closed_count(&self) -> usize {
+        self.states
+            .borrow()
+            .iter()
+            .filter(|s| matches!(s, PairState::Closed(_)))
+            .count()
+    }
+}
+
+/// How the session of `c1` ends after it ended uncommitted, by `end` (run
+/// with the loop connected): `wanted` is the one `Closed` reason. Then the
+/// keys are gone, and a new pairing connects and sends.
+fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
+    use crate::send::tests::Remote;
+    let mut v = venv();
+    let w = v.e.world.clone();
+    let (c1, seen1) = v.pair();
+    let _phone = run(&mut v.pool, &v.st, link_vault(&v.e, &c1));
+    let (_push, _events, done) = connect_vault(&mut v, &c1);
+    let bob = random_aci().service_id_string();
+    let remote = run(&mut v.pool, &v.st, Remote::new(&[1]));
+    w.recipients
+        .borrow_mut()
+        .insert(bob.clone(), remote.keys_json(None));
+    let connected = |w: Rc<World>, n: usize| {
+        eventually("signal connected", move || {
+            w.requests_to("GET", "/v2/keys?identity=aci").len() >= n
+        })
+    };
+    run(&mut v.pool, &v.st, connected(w.clone(), 1));
+    // A buffered write the half-written change left behind.
+    let store = c1.store().unwrap();
+    run(&mut v.pool, &v.st, store.put("client", "left-behind", &1u8)).unwrap();
+    drop(store);
+
+    // Every write that reached the vault's storage so far: none may follow
+    // once the session ended uncommitted (its buffered writes are dropped,
+    // never committed), whoever ends it. Settle first: an earlier commit's
+    // writes and its garbage collection may still be landing (counted until
+    // they stop; bounded, so a vault that never goes quiet fails).
+    let mut written = v.st.knobs.mutations();
+    let mut settled = false;
+    for _ in 0..40 {
+        run(&mut v.pool, &v.st, async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        });
+        let now = v.st.knobs.mutations();
+        if now == written {
+            settled = true;
+            break;
+        }
+        written = now;
+    }
+    assert!(
+        settled,
+        "vault storage never went quiet (6 s): cannot pin the flush count"
+    );
+    end(&mut v, &c1);
+    // Bounded: `eventually` panics after 10 s (a hang).
+    let (s, d) = (seen1.clone(), done.clone());
+    run(
+        &mut v.pool,
+        &v.st,
+        eventually("closed and loop ended", move || {
+            s.closed().is_some() && d.get()
+        }),
+    );
+    run(&mut v.pool, &v.st, async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+    assert_eq!(seen1.closed_count(), 1, "one Closed");
+    assert_eq!(seen1.closed().as_deref(), Some(wanted));
+    assert_eq!(
+        v.st.knobs.mutations(),
+        written,
+        "no commit after the half-write"
+    );
+    assert!(c1.inner.session.borrow().is_none(), "keys torn down");
+    assert!(c1.inner.store.borrow().is_none());
+    assert!(c1.remote_backend().is_none(), "no vault backend");
+    assert!(c1.inner.running.borrow().is_none());
+    let sends = w.requests_to("PUT", &format!("/v1/messages/{bob}")).len();
+    assert_eq!(sends, 0, "no ciphertext reached Signal");
+
+    let (c2, _s2) = v.pair();
+    let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
+    run(&mut v.pool, &v.st, connected(w.clone(), 2));
+    let r = run(&mut v.pool, &v.st, c2.send_text(&bob, "next", None, &[]));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// The vault session ends on its own (here: the network drops) while a
+/// give-up on the loop fails halfway: the vault's `deactivate` owns the
+/// loop's end, the loop must not wait for the vault in turn. Its own
+/// reason stands.
+#[test]
+fn a_vault_end_during_a_half_written_give_up_does_not_hang() {
+    ends_once_then_works(
+        |v, c1| {
+            // The give-up's write failed: uncommitted, but the loop's stop
+            // is not fired yet when the vault's end takes it.
+            let s = c1.session().unwrap();
+            s.receiver.end_uncommitted();
+            c1.inner.ended_uncommitted.set(true);
+            // A commit racing the end (another task's) is refused: the
+            // flush count stays pinned (checked by the caller).
+            let r = run(&mut v.pool, &v.st, s.receiver.commit());
+            assert!(r.is_err(), "{r:?}");
+            drop(s);
+            sever_all();
+        },
+        "disconnected",
+    );
+}
+
+/// A user lock right after the half-write, before the loop ended.
+#[test]
+fn a_lock_during_a_half_written_give_up_does_not_hang() {
+    ends_once_then_works(
+        |v, c1| {
+            let s = c1.session().unwrap();
+            c1.inner.end_uncommitted(&s);
+            drop(s);
+            run(&mut v.pool, &v.st, c1.lock());
+        },
+        "commit failed",
+    );
+}
+
+/// The loop's end owns the teardown (nobody else ends the session).
+#[test]
+fn a_half_written_give_up_alone_ends_the_session_once() {
+    ends_once_then_works(
+        |_, c1| {
+            let s = c1.session().unwrap();
+            c1.inner.end_uncommitted(&s);
+        },
+        "commit failed",
+    );
 }
 
 /// A flush from another task must not commit a half-handled envelope: while an

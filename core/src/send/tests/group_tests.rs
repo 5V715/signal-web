@@ -253,6 +253,9 @@ struct FakeRefresh {
     master_key: [u8; 32],
     calls: Cell<usize>,
     next: RefCell<VecDeque<StoredGroupState>>,
+    /// A message of the group to delete for everyone during the next
+    /// refresh (a delete handled while the send waits for the network).
+    wipe: RefCell<Option<String>>,
 }
 
 #[async_trait(?Send)]
@@ -262,6 +265,10 @@ impl GroupStateRefresh for FakeRefresh {
         let next = self.next.borrow_mut().pop_front();
         if let Some(state) = next {
             put_state(&self.store, self.master_key, state).await;
+        }
+        let wipe = self.wipe.borrow_mut().take();
+        if let Some(id) = wipe {
+            super::wipe_original(&self.store, _conv_id, &id).await;
         }
         Ok(())
     }
@@ -493,6 +500,7 @@ async fn world(n: usize, devices: &[u32]) -> World {
         master_key,
         calls: Cell::new(0),
         next: RefCell::default(),
+        wipe: RefCell::default(),
     });
     let sender = Sender::new(
         rx.clone(),
@@ -1999,4 +2007,755 @@ fn group_refusal_after_upload_stores_failed_for_retry() {
         assert_eq!(msgs[0].attachments[0].key, [0; 64]);
         assert!(msgs[0].not_delivered.is_empty());
     });
+}
+
+#[test]
+fn group_send_and_retry_carry_quote_and_ranges() {
+    use crate::model::BodyRange;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let w = world(2, &[1]).await;
+        // Member 1 does not get it at first.
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        let (author, mentioned) = (w.sid(0), w.sid(1));
+        super::put_sample_original(&w.us.store, &w.conv, &author, &mentioned, T0 - 50).await;
+        let compose = Compose {
+            quote: Some(super::sample_quote(&author, &mentioned, T0 - 50)),
+            ranges: vec![BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: mentioned.clone(),
+            }],
+        };
+        let out = w
+            .sender
+            .send_text_composed(&w.conv, "hi \u{FFFC}", &compose, T0)
+            .await
+            .unwrap();
+        assert_eq!(out.message.not_delivered.len(), 1);
+        // The member stores quote and ranges as sent.
+        assert_eq!(w.read(0, 1).await, vec!["hi \u{FFFC}".to_owned()]);
+        let theirs = {
+            let remotes = w.us.server.remotes.borrow();
+            crate::receive::list_messages(&remotes[&w.sid(0)].dev(1).store, &w.conv)
+                .await
+                .unwrap()
+        };
+        assert_eq!(theirs[0].ranges, compose.ranges);
+        let q = theirs[0].quote.clone().unwrap();
+        assert_eq!((q.target_ts, q.author.as_str()), (T0 - 50, author.as_str()));
+        assert_eq!(q.text, "see \u{FFFC}");
+        // The transcript to our phone carries them.
+        let own = w.us.aci_str();
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[0]).await.1)
+        };
+        super::assert_wire_compose(&sent.message.unwrap(), &author, &mentioned, T0 - 50);
+
+        // A retry sends the stored quote and ranges again.
+        w.gs.keys_denied.borrow_mut().clear();
+        let r = w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        assert!(r.not_delivered.is_empty());
+        assert_eq!(w.read(1, 1).await, vec!["hi \u{FFFC}".to_owned()]);
+        let theirs = {
+            let remotes = w.us.server.remotes.borrow();
+            crate::receive::list_messages(&remotes[&w.sid(1)].dev(1).store, &w.conv)
+                .await
+                .unwrap()
+        };
+        assert_eq!(theirs[0].ranges, compose.ranges);
+        assert_eq!(theirs[0].quote.as_ref().unwrap().text, "see \u{FFFC}");
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[1]).await.1)
+        };
+        super::assert_wire_compose(&sent.message.unwrap(), &author, &mentioned, T0 - 50);
+    });
+}
+
+#[test]
+fn group_send_and_retry_drop_a_quote_deleted_meanwhile() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let w = world(2, &[1]).await;
+        let author = w.sid(0);
+        let own = w.us.aci_str();
+        // A send whose original is deleted during the group refresh.
+        let orig = super::original(&w.conv, &author, T0 - 100);
+        super::put_original(&w.us.store, &orig).await;
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        *w.refresh.wipe.borrow_mut() = Some(orig.id.clone());
+        w.sender
+            .send_text_composed(&w.conv, "late", &compose, T0)
+            .await
+            .unwrap();
+        let wr = &w;
+        let theirs = |i: usize| async move {
+            let store = wr.us.server.remotes.borrow()[&wr.sid(i)]
+                .dev(1)
+                .store
+                .clone();
+            crate::receive::list_messages(&store, &wr.conv)
+                .await
+                .unwrap()
+        };
+        w.read(0, 1).await;
+        let got = theirs(0).await;
+        let q = got[0].quote.clone().unwrap();
+        assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(&open(&w.us, &remotes[&own], 1, &w.syncs()[0]).await.1)
+        };
+        super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 100);
+
+        // A retry whose original is deleted during its refresh.
+        let w = world(2, &[1]).await;
+        let author = w.sid(0);
+        let own = w.us.aci_str();
+        let wr = &w;
+        let theirs = |i: usize| async move {
+            let store = wr.us.server.remotes.borrow()[&wr.sid(i)]
+                .dev(1)
+                .store
+                .clone();
+            crate::receive::list_messages(&store, &wr.conv)
+                .await
+                .unwrap()
+        };
+        let orig = super::original(&w.conv, &author, T0 - 50);
+        super::put_original(&w.us.store, &orig).await;
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+        let out = w
+            .sender
+            .send_text_composed(&w.conv, "first try", &compose, T0 + 10)
+            .await
+            .unwrap();
+        assert_eq!(out.message.not_delivered.len(), 1);
+        w.gs.keys_denied.borrow_mut().clear();
+        *w.refresh.wipe.borrow_mut() = Some(orig.id.clone());
+        w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+        w.read(1, 1).await;
+        let got = theirs(1).await;
+        let r = got.iter().find(|m| m.body == "first try").unwrap();
+        let q = r.quote.clone().unwrap();
+        assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+        let syncs = w.syncs();
+        let sent = {
+            let remotes = w.us.server.remotes.borrow();
+            sent_of(
+                &open(&w.us, &remotes[&own], 1, syncs.last().unwrap())
+                    .await
+                    .1,
+            )
+        };
+        super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 50);
+        assert_eq!(
+            w.stored(&out.message.id).await.quote.unwrap().kind,
+            QuoteKind::Removed
+        );
+    });
+}
+
+#[test]
+fn the_sender_certificate_is_fetched_before_the_aci_lock() {
+    block_on(async {
+        let w = world(2, &[1]).await;
+        *w.us.server.cert_probe.borrow_mut() = Some(w.rx.clone());
+        w.send("one", T0).await.unwrap();
+        assert_eq!(w.us.server.cert_gets.get(), 1);
+        assert!(
+            !w.us.server.cert_under_aci.get(),
+            "no fetch under the ACI lock"
+        );
+        // The stored certificate serves the next send, as before.
+        w.send("two", T0 + 10).await.unwrap();
+        assert_eq!(w.us.server.cert_gets.get(), 1);
+        assert!(!w.us.server.cert_under_aci.get());
+    });
+}
+
+#[test]
+fn a_group_retry_whose_original_expired_or_rotted_stores_what_went_out() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    for spoil in [Some(T0), None] {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let author = w.sid(0);
+            let own = w.us.aci_str();
+            let orig = super::original(&w.conv, &author, T0 - 50);
+            super::put_original(&w.us.store, &orig).await;
+            let compose = Compose {
+                quote: crate::receive::reply_quote(&orig),
+                ranges: vec![],
+            };
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w
+                .sender
+                .send_text_composed(&w.conv, "first try", &compose, T0 - 10)
+                .await
+                .unwrap();
+            assert_eq!(out.message.not_delivered.len(), 1);
+            // The original runs out (server time T0) or rots before the retry.
+            super::spoil_original(&w.us.store, &w.conv, &orig.id, spoil).await;
+            w.gs.keys_denied.borrow_mut().clear();
+            w.retry(&out.message.id, T0 + 60_000).await.unwrap();
+            w.read(1, 1).await;
+            let store = w.us.server.remotes.borrow()[&w.sid(1)].dev(1).store.clone();
+            let got = crate::receive::list_messages(&store, &w.conv)
+                .await
+                .unwrap();
+            let q = got
+                .iter()
+                .find(|m| m.body == "first try")
+                .unwrap()
+                .quote
+                .clone()
+                .unwrap();
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            let sent = {
+                let remotes = w.us.server.remotes.borrow();
+                sent_of(
+                    &open(&w.us, &remotes[&own], 1, w.syncs().last().unwrap())
+                        .await
+                        .1,
+                )
+            };
+            super::assert_quote_wiped(&sent.message.unwrap(), &author, T0 - 50);
+            let q = w.stored(&out.message.id).await.quote.unwrap();
+            assert_eq!(q.kind, QuoteKind::Removed, "stored as sent");
+            assert!(q.text.is_empty() && q.attachments.is_empty() && q.ranges.is_empty());
+            let by = crate::receive::read_quoted_by(&w.us.store, &orig.id)
+                .await
+                .unwrap();
+            assert!(by.ids.is_empty());
+        });
+    }
+}
+
+/// Queued reactions, edits and deletes to a group (signal-facts 6.4-6.6):
+/// sender key fan-out to every member, decrypted and applied by each
+/// member's receive code; retries reach only who is still owed.
+mod actions {
+    use super::*;
+    use crate::send::action::ActionSent;
+    use crate::send::queue::{ActionEntry, ActionKind};
+
+    const THUMBS: &str = "\u{1F44D}";
+
+    fn entry(w: &World, ts: u64, kind: ActionKind) -> ActionEntry {
+        ActionEntry {
+            conv: w.conv.clone(),
+            ts,
+            kind,
+            created_ms: ts,
+            attempts: 0,
+            due_ms: 0,
+            pending: None,
+            reached: false,
+            sync_owed: false,
+        }
+    }
+
+    impl World {
+        /// Every event a fresh receiver on device `device` of member `i`
+        /// gets from all accepted deliveries, in order.
+        async fn read_events(&self, i: usize, device: u32) -> Vec<Event> {
+            let sid = self.sid(i);
+            let remotes = self.us.server.remotes.borrow();
+            let d = remotes[&sid].dev(device);
+            // The member knows the group (a reaction needs its members).
+            put_state(&d.store, self.master_key, self.state(&self.others)).await;
+            let rx = Receiver::new(
+                d.store.clone(),
+                self.others[i],
+                device,
+                d.stores.clone(),
+                None,
+            )
+            .unwrap()
+            .with_trust_roots(vec![self.us.root.as_ref().unwrap().public_key]);
+            let mut out = vec![];
+            for delivery in self.gs.log.borrow().iter() {
+                let (content, ts) = match delivery {
+                    Delivery::Skdm(put) if put.sid == sid => {
+                        let msgs = put.body["messages"].as_array().unwrap();
+                        let Some(m) = msgs.iter().find(|m| m["destinationDeviceId"] == device)
+                        else {
+                            continue;
+                        };
+                        (
+                            STANDARD.decode(m["content"].as_str().unwrap()).unwrap(),
+                            put.body["timestamp"].as_u64().unwrap(),
+                        )
+                    }
+                    Delivery::Multi(body, ts) => {
+                        let parsed = SealedSenderV2SentMessage::parse(body).unwrap();
+                        let Some(r) = parsed.recipients.get(&ServiceId::from(self.others[i]))
+                        else {
+                            continue;
+                        };
+                        let parts = parsed.received_message_parts_for_recipient(r);
+                        (parts.as_ref().concat(), *ts)
+                    }
+                    Delivery::Skdm(_) => continue,
+                };
+                let env = sp::Envelope {
+                    r#type: Some(sp::envelope::Type::UnidentifiedSender as i32),
+                    destination_service_id: Some(sid.clone()),
+                    client_timestamp: Some(ts),
+                    content: Some(content),
+                    server_timestamp: Some(T0 + 5),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                out.extend(rx.handle(&env, T0 + 5).await.unwrap());
+            }
+            out
+        }
+    }
+
+    fn updates(events: &[Event]) -> Vec<crate::model::MessageView> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MessageUpdated { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn group_sends_use_sender_keys() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let id = out.message.id.clone();
+            let multis = w.multi().len();
+            let r = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Reaction {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                    emoji: THUMBS.into(),
+                    remove: false,
+                    prev: None,
+                },
+            );
+            let sent = w.sender.send_action(&r, T0 + 10).await.unwrap();
+            assert!(
+                matches!(sent, ActionSent::Sent { ref not_delivered, delivered_any: true, sync: Some(true) } if not_delivered.is_empty())
+            );
+            // The edit, applied locally first (the stored message is the
+            // edited one), then the delete.
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![crate::model::Revision {
+                ts: m.ts,
+                body: m.body.clone(),
+                attachments: vec![],
+                ranges: vec![],
+            }];
+            m.body = "hello!".into();
+            m.edited_at = Some(T0 + 20);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let e = entry(&w, T0 + 20, ActionKind::Edit { target: id.clone() });
+            w.sender.send_action(&e, T0 + 20).await.unwrap();
+            let d = entry(
+                &w,
+                T0 + 30,
+                ActionKind::Delete {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            w.sender.send_action(&d, T0 + 30).await.unwrap();
+            // One multi-recipient (sender key) send each, to both members.
+            let m = w.multi()[multis..].to_vec();
+            assert_eq!(m.len(), 3);
+            for (send, ts) in m.iter().zip([T0 + 10, T0 + 20, T0 + 30]) {
+                assert_eq!(want_acis(&send.recipients), want_acis(&w.others));
+                assert!(send.token_ok);
+                assert!(send.path.contains(&format!("ts={ts}&")));
+            }
+            w.assert_never_identified_to_members();
+            // Each member's receive code applies all three to our message.
+            for i in 0..2 {
+                let ev = w.read_events(i, 1).await;
+                let up = updates(&ev);
+                assert_eq!(up.len(), 3, "member {i}: {up:?}");
+                let chips = &up[0].reactions.as_ref().expect("reaction").chips;
+                assert_eq!(chips[0].emoji, THUMBS);
+                assert_eq!((up[1].body.as_str(), up[1].edited), ("hello!", true));
+                assert!(up[2].deleted && up[2].body.is_empty());
+            }
+            // Our phone gets a transcript of each, with the group context.
+            let syncs = w.syncs();
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let mut last = None;
+            for p in &syncs[syncs.len() - 3..] {
+                last = Some(sent_of(&open(&w.us, &remotes[&own], 1, p).await.1));
+            }
+            let sent = last.unwrap();
+            assert_eq!(sent.timestamp, Some(T0 + 30));
+            assert_eq!(sent.destination_service_id, None);
+            let dm = sent.message.unwrap();
+            assert_eq!(
+                dm.group_v2.unwrap().master_key.as_deref(),
+                Some(&w.master_key[..])
+            );
+            assert_eq!(dm.delete.unwrap().target_sent_timestamp, Some(out.ts));
+            assert_eq!(sent.unidentified_status.len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_sync_owed_group_entry_sends_only_the_transcript() {
+        // I1: every member has it (`pending` empty); our devices are owed
+        // the transcript, which goes alone, as a full one (not a recipient
+        // update: they never got the first).
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            e.attempts = 1;
+            e.reached = true;
+            e.sync_owed = true;
+            e.pending = Some(vec![]);
+            let multis = w.multi().len();
+            let syncs = w.syncs().len();
+            let r = w.sender.send_action(&e, T0 + 20).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: false, sync: Some(true) } if not_delivered.is_empty()),
+                "{r:?}"
+            );
+            assert_eq!(w.multi().len(), multis, "nothing to the members");
+            let all = w.syncs();
+            assert_eq!(all.len(), syncs + 1);
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let sent = sent_of(&open(&w.us, &remotes[&own], 1, &all[syncs]).await.1);
+            assert_eq!(sent.timestamp, Some(T0 + 10));
+            assert_eq!(sent.is_recipient_update, None);
+            assert_eq!(
+                sent.message.unwrap().delete.unwrap().target_sent_timestamp,
+                Some(out.ts)
+            );
+            drop(remotes);
+            // Not owed: an empty `pending` is done, nothing sent.
+            e.sync_owed = false;
+            let r = w.sender.send_action(&e, T0 + 30).await.unwrap();
+            assert!(matches!(r, ActionSent::Sent { sync: None, .. }), "{r:?}");
+            assert_eq!(w.syncs().len(), syncs + 1);
+        });
+    }
+
+    #[test]
+    fn a_group_action_retry_reaches_only_who_is_owed() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            // Member 2 cannot be reached (no session, its keys refused).
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("hello", T0).await.unwrap();
+            let mut e = entry(
+                &w,
+                T0 + 10,
+                ActionKind::Delete {
+                    target: out.message.id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            let r = w.sender.send_action(&e, T0 + 10).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, delivered_any: true, .. } if *not_delivered == vec![w.others[2]])
+            );
+            let multis = w.multi().len();
+            let singles = w.skdm_puts().len();
+            // Retry as the queue does: only member 2, same timestamp.
+            e.attempts = 1;
+            e.reached = true;
+            e.pending = Some(vec![uuid::Uuid::from(w.others[2]).into_bytes()]);
+            w.gs.keys_denied.borrow_mut().clear();
+            let r = w.sender.send_action(&e, T0 + 60_000).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+            );
+            let multi = w.multi()[multis..].to_vec();
+            let singles: Vec<Put> = w.skdm_puts()[singles..]
+                .iter()
+                .filter(|p| p.status == 200)
+                .cloned()
+                .collect();
+            for m in &multi {
+                assert_eq!(want_acis(&m.recipients), want_acis(&w.others[2..]));
+                assert!(m.path.contains(&format!("ts={}&", T0 + 10)));
+            }
+            for p in &singles {
+                assert_eq!(p.sid, w.sid(2), "only member 2");
+            }
+            assert!(!multi.is_empty() || !singles.is_empty(), "sent to member 2");
+            let ev = w.read_events(2, 1).await;
+            let up = updates(&ev);
+            assert_eq!(up.len(), 0, "member 2 never had the text: {up:?}");
+            assert!(
+                w.read_events(0, 1)
+                    .await
+                    .iter()
+                    .any(|e| matches!(e, Event::MessageUpdated { message } if message.deleted))
+            );
+            // A pending member who left is dropped: nothing to send.
+            let mut gone = e.clone();
+            gone.ts = T0 + 11;
+            gone.pending = Some(vec![[0x77; 16]]);
+            let before = (w.multi().len(), w.skdm_puts().len());
+            let r = w.sender.send_action(&gone, T0 + 61_000).await.unwrap();
+            assert!(
+                matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+            );
+            assert_eq!((w.multi().len(), w.skdm_puts().len()), before);
+        });
+    }
+
+    #[test]
+    fn a_group_retry_of_a_message_deleted_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(1));
+            let out = w.send("secret", T0).await.unwrap();
+            assert_eq!(out.not_delivered, vec![w.others[1]]);
+            w.gs.keys_denied.borrow_mut().clear();
+            // Deleted for everyone while the retry waits for the refresh
+            // (before its ACI lock).
+            *w.refresh.wipe.borrow_mut() = Some(out.message.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let e = w.retry(&out.message.id, T0 + 1000).await.unwrap_err();
+            assert_eq!(perr_text(&e), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            assert!(w.read(1, 1).await.is_empty(), "member 1 never got it");
+            let stored = w.stored(&out.message.id).await;
+            assert!(stored.deleted && stored.body.is_empty());
+        });
+    }
+
+    #[test]
+    fn announcement_only_groups_take_actions_of_non_admins() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let mut s = w.state(&w.others.clone());
+            s.announcements_only = true;
+            s.our_status = MembershipStatus::Member { admin: false };
+            w.store_state(s).await;
+            // A text is refused (C3), as Desktop's `canReply`.
+            let e = w.send("not allowed", T0 + 5).await.unwrap_err();
+            assert_eq!(perr_text(&e), "admins only");
+            for (ts, kind) in [
+                (
+                    T0 + 10,
+                    ActionKind::Reaction {
+                        target: out.message.id.clone(),
+                        target_ts: out.ts,
+                        emoji: THUMBS.into(),
+                        remove: false,
+                        prev: None,
+                    },
+                ),
+                (
+                    T0 + 20,
+                    ActionKind::Delete {
+                        target: out.message.id.clone(),
+                        target_ts: out.ts,
+                    },
+                ),
+            ] {
+                let r = w
+                    .sender
+                    .send_action(&entry(&w, ts, kind), ts)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(r, ActionSent::Sent { ref not_delivered, .. } if not_delivered.is_empty())
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_superseded_edit_goes_with_its_own_ranges() {
+        use crate::model::BodyRange;
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("plain", T0).await.unwrap();
+            let id = out.message.id.clone();
+            // Edits A (with a mention) and B applied locally; A failed and
+            // is retried after B.
+            let mention = BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: w.sid(0),
+            };
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![
+                crate::model::Revision {
+                    ts: m.ts,
+                    body: "plain".into(),
+                    attachments: vec![],
+                    ranges: vec![],
+                },
+                crate::model::Revision {
+                    ts: T0 + 10,
+                    body: "hi \u{FFFC}".into(),
+                    attachments: vec![],
+                    ranges: vec![mention],
+                },
+            ];
+            m.body = "bye".into();
+            m.edited_at = Some(T0 + 20);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let mut a = entry(&w, T0 + 10, ActionKind::Edit { target: id.clone() });
+            a.attempts = 1;
+            w.sender.send_action(&a, T0 + 30).await.unwrap();
+            let own = w.us.aci_str();
+            let remotes = w.us.server.remotes.borrow();
+            let sent = sent_of(
+                &open(&w.us, &remotes[&own], 1, w.syncs().last().unwrap())
+                    .await
+                    .1,
+            );
+            let em = sent.edit_message.unwrap();
+            assert_eq!(em.target_sent_timestamp, Some(m.ts));
+            let dm = em.data_message.unwrap();
+            assert_eq!(dm.body.as_deref(), Some("hi \u{FFFC}"));
+            assert_eq!(dm.body_ranges.len(), 1, "A's mention");
+            assert_eq!(
+                dm.body_ranges[0].associated_value,
+                Some(sp::body_range::AssociatedValue::MentionAciBinary(
+                    uuid::Uuid::from(w.others[0]).as_bytes().to_vec()
+                ))
+            );
+            assert_eq!(dm.required_protocol_version, Some(6));
+        });
+    }
+
+    #[test]
+    fn a_group_resend_of_a_message_deleted_meanwhile_sends_nothing() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            // A failed attachment message of ours whose upload just
+            // finished; deleted during the refresh before the resend.
+            let mut pending = super::super::original(&w.conv, &w.us.aci_str(), T0 - 300);
+            pending.outgoing = true;
+            pending.status = MessageStatus::Failed;
+            super::super::put_original(&w.us.store, &pending).await;
+            *w.refresh.wipe.borrow_mut() = Some(pending.id.clone());
+            let before = (w.multi().len(), w.skdm_puts().len(), w.syncs().len());
+            let r = w
+                .sender
+                .send_group_message(
+                    &w.conv,
+                    &pending.body,
+                    pending.attachments.clone(),
+                    &crate::send::compose::Compose::of(&pending),
+                    T0,
+                    Some(&pending),
+                )
+                .await;
+            let f = r.unwrap_err();
+            assert_eq!(perr_text(&f.error), "nothing to retry");
+            assert_eq!(
+                (w.multi().len(), w.skdm_puts().len(), w.syncs().len()),
+                before,
+                "nothing went out"
+            );
+            assert!(w.stored(&pending.id).await.deleted);
+        });
+    }
+
+    #[test]
+    fn a_delete_after_a_partly_delivered_edit_matches_everywhere() {
+        block_on(async {
+            let w = world(2, &[1]).await;
+            let out = w.send("hello", T0).await.unwrap();
+            let id = out.message.id.clone();
+            // The edit, applied locally, reached member 0 only.
+            let mut m = w.stored(&id).await;
+            m.revisions = vec![crate::model::Revision {
+                ts: m.ts,
+                body: "hello".into(),
+                attachments: vec![],
+                ranges: vec![],
+            }];
+            m.body = "hello!".into();
+            m.edited_at = Some(T0 + 10);
+            crate::receive::put_message(&w.us.store, &m).await.unwrap();
+            let mut e = entry(&w, T0 + 10, ActionKind::Edit { target: id.clone() });
+            e.pending = Some(vec![uuid::Uuid::from(w.others[0]).into_bytes()]);
+            e.attempts = 1;
+            w.sender.send_action(&e, T0 + 10).await.unwrap();
+            // The delete names the original's timestamp.
+            let d = entry(
+                &w,
+                T0 + 20,
+                ActionKind::Delete {
+                    target: id.clone(),
+                    target_ts: out.ts,
+                },
+            );
+            w.sender.send_action(&d, T0 + 20).await.unwrap();
+            // Member 0 (it has the edit) and member 1 (only the original)
+            // both wipe it.
+            for i in 0..2 {
+                let up = updates(&w.read_events(i, 1).await);
+                assert!(up.last().is_some_and(|v| v.deleted), "member {i}: {up:?}");
+                assert_eq!(up.iter().any(|v| v.edited), i == 0, "member {i} edit");
+            }
+        });
+    }
+
+    #[test]
+    fn a_group_send_records_whether_it_reached_anybody() {
+        block_on(async {
+            let w = world(3, &[1]).await;
+            w.gs.keys_denied.borrow_mut().insert(w.sid(2));
+            let out = w.send("partial", T0).await.unwrap();
+            assert_eq!(w.stored(&out.message.id).await.delivered_some, Some(true));
+            for i in 0..3 {
+                w.gs.keys_denied.borrow_mut().insert(w.sid(i));
+            }
+            // Members 0 and 1 have sessions now: deny the payload instead.
+            w.gs.multi_script
+                .borrow_mut()
+                .push_back((500, String::new()));
+            let e = w.send("nobody", T0 + 10).await.unwrap_err();
+            assert!(matches!(e, CoreError::Network(_)), "{e:?}");
+            let lost = stored_messages(&w)
+                .await
+                .into_iter()
+                .find(|m| m.status == MessageStatus::Failed)
+                .unwrap();
+            assert_eq!(lost.delivered_some, Some(false));
+        });
+    }
 }

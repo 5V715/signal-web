@@ -39,7 +39,10 @@ const CDN0_HOST: &str = "cdn.signal.org";
 /// Signal server time in `X-Signal-Timestamp` of transfer-archive answers.
 const SERVER_NOW: u64 = 1_800_000_123_456;
 
+mod actions;
+mod compose;
 mod pictures;
+mod receipts;
 mod vault;
 pub(crate) mod vaultkit;
 
@@ -110,6 +113,11 @@ struct World {
     own_keys_status: Cell<Option<u16>>,
     /// The next this many own-key fetches answer this status (then normal).
     own_keys_fail_next: Cell<(u16, usize)>,
+    /// Accounts the server does not know: their key fetches answer 404.
+    unregistered: RefCell<std::collections::HashSet<String>>,
+    /// While set, `PUT /v1/messages/…` with `urgent: false` (receipts)
+    /// answers this status.
+    fail_not_urgent: Cell<Option<u16>>,
     /// Chat sockets without an `Authorization` header (link, sealed
     /// sender) whose client side went away.
     unauth_ended: Cell<usize>,
@@ -226,7 +234,7 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
     let body = r.body.clone().unwrap_or_default();
     w.requests
         .borrow_mut()
-        .push((verb.clone(), path.clone(), r.headers.clone(), body));
+        .push((verb.clone(), path.clone(), r.headers.clone(), body.clone()));
     let id = r.id.unwrap();
     if verb == "GET" && path.starts_with("/v1/devices/transfer_archive?") {
         // Nothing queued: the long poll stays open.
@@ -271,7 +279,23 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
             (200, json!({"count": c, "pqCount": pq}))
         }
         ("PUT", p) if p.starts_with("/v2/keys?identity=") => (200, json!({})),
+        ("PUT", p)
+            if p.starts_with("/v1/messages/")
+                && w.fail_not_urgent.get().is_some()
+                && serde_json::from_slice::<Value>(&body)
+                    .is_ok_and(|v| v["urgent"] == json!(false)) =>
+        {
+            (w.fail_not_urgent.get().unwrap(), json!({}))
+        }
         ("PUT", p) if p.starts_with("/v1/messages/") => (200, json!({})),
+        ("GET", p)
+            if p.starts_with("/v2/keys/") && p.ends_with("/*") && {
+                let sid = &p["/v2/keys/".len()..p.len() - 2];
+                w.unregistered.borrow().contains(sid)
+            } =>
+        {
+            (404, json!({}))
+        }
         ("GET", p) if p.starts_with("/v4/attachments/form/upload?") => (
             200,
             serde_json::from_str(&crate::upload::tests::cdn2_json()).unwrap(),
@@ -525,6 +549,8 @@ struct TestBackend {
     gets: Rc<RefCell<Vec<Vec<u8>>>>,
     /// Every `flush` (a vault commit) fails while set.
     fail_flush: Rc<Cell<bool>>,
+    /// The next `delete` of this physical key fails (once).
+    fail_delete: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
 #[derive(Default)]
@@ -620,6 +646,10 @@ impl KvBackend for TestBackend {
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
         self.before(k).await;
+        if self.fail_delete.borrow().as_deref() == Some(k) {
+            self.fail_delete.borrow_mut().take();
+            return Err(CoreError::Storage("injected failure".into()));
+        }
         self.ops.borrow_mut().push(("delete", k.to_vec()));
         self.inner.delete(k).await
     }
@@ -891,14 +921,22 @@ impl Requester for AliceNet {
 
 impl Alice {
     async fn new() -> Self {
+        Self::with(random_aci(), IdentityKeyPair::generate(&mut SystemRng)).await
+    }
+
+    /// Our own phone (device 1, our account's identity): it sends us sync
+    /// messages.
+    async fn own_phone(phone: &Phone) -> Self {
+        Self::with(phone.aci, phone.aci_identity).await
+    }
+
+    async fn with(aci: Aci, identity: IdentityKeyPair) -> Self {
         let store = Rc::new(
             EncryptedStore::create_with(MemoryBackend::new(), "x", TEST_PARAMS)
                 .await
                 .unwrap(),
         );
-        let identity = IdentityKeyPair::generate(&mut SystemRng);
         let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 4321);
-        let aci = random_aci();
         let receiver = Rc::new(Receiver::new(store, aci, 1, stores.clone(), None).unwrap());
         let net = Rc::new(RefCell::new(AliceState::default()));
         let sender =
@@ -942,6 +980,23 @@ impl Alice {
         let to = phone.aci.service_id_string();
         self.sender
             .send_content_for_test(&to, &content, ts)
+            .await
+            .unwrap();
+        self.pushed(phone, ts)
+    }
+
+    /// Encrypt any `content` to our device and return the server push.
+    async fn content_to(
+        &self,
+        w: &World,
+        phone: &Phone,
+        content: &sp::Content,
+        ts: u64,
+    ) -> Vec<u8> {
+        self.prepare_keys(w, phone);
+        let to = phone.aci.service_id_string();
+        self.sender
+            .send_content_for_test(&to, content, ts)
             .await
             .unwrap();
         self.pushed(phone, ts)
@@ -1119,8 +1174,12 @@ fn link_flow_end_to_end_with_fake_server() {
     // A note to self: delivered (no other devices), events emitted.
     let before = events.borrow().len();
     let me = phone.aci.service_id_string();
-    let sent: Value =
-        serde_json::from_str(&pool.run_until(client.send_text(&me, "note")).unwrap()).unwrap();
+    let sent: Value = serde_json::from_str(
+        &pool
+            .run_until(client.send_text(&me, "note", None, &[]))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(sent["message"]["body"], "note");
     assert_eq!(sent["message"]["status"], "sent");
     assert_eq!(sent["syncOk"], true);
@@ -1210,7 +1269,10 @@ fn auth_401_emits_unlinked_and_stops() {
     // Store wiped; the client refuses work.
     assert!(!pool.run_until(C::is_initialized(&e.backend)).unwrap());
     assert!(pool.run_until(client.conversations()).is_err());
-    assert!(pool.run_until(client.send_text("x", "y")).is_err());
+    assert!(
+        pool.run_until(client.send_text("x", "y", None, &[]))
+            .is_err()
+    );
     let (sink, _) = events_sink();
     assert!(client.connect(sink).is_err());
 }
@@ -1635,6 +1697,9 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
     crate::receive::put_message(&store, &m).await.unwrap();
@@ -4310,6 +4375,9 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4479,6 +4547,9 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         })
         .collect();
     msgs.push(Message {
@@ -4502,6 +4573,9 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     });
     pool.run_until(async {
         crate::receive::put_conversation(
@@ -4547,6 +4621,9 @@ fn mark_conversation_read_commits_once_and_syncs_own_devices() {
     // Signal server time is known: the timers start at it.
     push_timestamp(&push_tx, SERVER_NOW);
     pool.run_until_stalled();
+    // Read syncs only: receipts (on at link) are `receipts.rs`'s.
+    pool.run_until(client.set_read_receipts_for_test(false))
+        .unwrap();
     let (peer, ids) = put_unread(&mut pool, &client, 2);
     events.borrow_mut().clear();
     let own_keys = format!("/v2/keys/{}/*", phone.aci.service_id_string());
@@ -4771,6 +4848,9 @@ fn read_sync_chunk_refused_with_4xx_is_dropped_after_five_tries_429_never() {
     // 403 (mapped to a network error by the send path, but permanent):
     // two chunks queued; the first is refused five times, dropped and
     // counted, and the second goes out right after.
+    // Read syncs only (receipts would add sends and commits).
+    pool.run_until(client.set_read_receipts_for_test(false))
+        .unwrap();
     let n_reads = MAX_READS_PER_SYNC as u32 + 1;
     let (peer, _) = put_unread(&mut pool, &client, n_reads);
     w.own_keys_fail_next
@@ -5662,6 +5742,9 @@ fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             };
             store.put("msgidx", id, &bob).await.unwrap();
             crate::receive::put_message(&store, &m).await.unwrap();
@@ -7619,6 +7702,9 @@ fn messages_show_not_delivered_names_never_ids() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     pool.run_until(async {
         let mut c = crate::model::ContactNames::default();
@@ -7690,6 +7776,9 @@ fn group_page_carries_sender_names() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     pool.run_until(async {
         for (id, name) in [(&ann, "Ann"), (&bea, "Bea")] {
@@ -8059,6 +8148,9 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     pool.run_until(async {
         store.put("msgidx", &m.id, &conv).await.unwrap();
@@ -8146,6 +8238,8 @@ fn send_attachment_json_has_the_send_text_shape_and_reports_progress() {
             outgoing(png_file(950, 8)),
             Some("cap"),
             None,
+            &[],
+            None,
             |sent, total| progress.borrow_mut().push((sent, total)),
             &mut |_| {},
         ))
@@ -8190,6 +8284,8 @@ fn one_attachment_upload_per_conversation() {
             outgoing(png_file(300, 9)),
             None,
             None,
+            &[],
+            None,
             |_, _| {},
             &mut |_| {},
         ))
@@ -8210,6 +8306,8 @@ fn one_attachment_upload_per_conversation() {
         &me,
         outgoing(png_file(300, 9)),
         None,
+        None,
+        &[],
         None,
         |_, _| {},
         &mut |_| {},
@@ -8233,6 +8331,8 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             outgoing(png_file(500, 10)),
             None,
             None,
+            &[],
+            None,
             |_, _| client.cancel_attachment_send(other),
             &mut |_| {},
         ))
@@ -8244,6 +8344,8 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             &me,
             outgoing(png_file(500, 11)),
             None,
+            None,
+            &[],
             None,
             |_, _| client.cancel_attachment_send(&me.to_uppercase()),
             &mut |_| {},
@@ -8261,6 +8363,8 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
         &me,
         outgoing(png_file(500, 12)),
         None,
+        None,
+        &[],
         None,
         |_, _| {},
         &mut |_| {},
@@ -8353,6 +8457,8 @@ fn attachment_send_on_a_locked_client_is_locked() {
             &me,
             outgoing(png_file(100, 1)),
             None,
+            None,
+            &[],
             None,
             |_, _| {},
             &mut |_| {},
@@ -8463,6 +8569,8 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
         outgoing(png_file(700, 21)),
         Some("pending"),
         None,
+        &[],
+        None,
         |_, _| {
             if !progressed.get() {
                 let ops = e.backend.ops.borrow();
@@ -8545,6 +8653,8 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
             &me,
             outgoing(png_file(700, 21)),
             Some("pending"),
+            None,
+            &[],
             Some(&id),
             |_, _| {},
             &mut |_| {},
@@ -8644,6 +8754,8 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         outgoing(png_file(950, 31)),
         None,
         None,
+        &[],
+        None,
         |_, _| p1.set(true),
         Box::leak(Box::new(|_: &str| {})),
     ));
@@ -8666,6 +8778,8 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         &me,
         outgoing(png_file(300, 32)),
         None,
+        None,
+        &[],
         None,
         |_, _| p2.set(true),
         Box::leak(Box::new(|_: &str| {})),
@@ -8710,6 +8824,8 @@ fn paused_send<'a>(
             me,
             outgoing(png_file(600, 41)),
             None,
+            None,
+            &[],
             None,
             |_, _| progressed.set(true),
             Box::leak(Box::new(|_: &str| {})),
@@ -8839,6 +8955,8 @@ fn started_reports_the_placeholder_before_upload() {
             outgoing(png_file(700, 52)),
             None,
             None,
+            &[],
+            None,
             |_, _| {},
             &mut |id| ids.borrow_mut().push(id.to_owned()),
         ))
@@ -8910,6 +9028,8 @@ fn started_not_called_when_refused() {
             outgoing(png_file(300, 56)),
             None,
             None,
+            &[],
+            None,
             |_, _| {},
             &mut started,
         ))
@@ -8945,6 +9065,8 @@ fn started_on_retry_is_the_retried_id() {
             &me,
             outgoing(png_file(500, 57)),
             None,
+            None,
+            &[],
             Some(&failed),
             |_, _| {},
             &mut |id| {
@@ -9166,6 +9288,9 @@ fn remove_refuses_sent_incoming_and_missing() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         store
             .put(crate::receive::NS_MSGIDX, &incoming, &me)
@@ -9300,6 +9425,9 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     };
     pool.run_until(async {
         crate::receive::put_conversation(&store, &group_conv(&conv))
@@ -9740,6 +9868,9 @@ fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             };
             store.put("msgidx", &orig.id, &group_conv).await.unwrap();
             crate::receive::put_message(&store, &orig).await.unwrap();
@@ -9846,6 +9977,9 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         for n in 0..50u64 {
             // The original (every fifth one deleted, one edited and quoted
@@ -9857,6 +9991,7 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
                     ts,
                     body: "old".into(),
                     attachments: vec![],
+                    ranges: vec![],
                 }];
                 orig.edited_at = Some(ts + 1_000_000);
                 crate::receive::put_edit_index(&store, &orig).await.unwrap();

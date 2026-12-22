@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V7`: the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error | `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V8`: the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated | `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -35,6 +35,7 @@
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
+//! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V3`: the `V2` entries + `sync_owed` (a transcript to our own devices is still owed) | `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; an unreadable record is moved unchanged to `client/action-queue.quarantine.<n>` and an empty queue starts) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
 //! | [`SenderCertRecord`] (namespace `sendercert`, key `current`) | `V1` (the verified serialized sender certificate) | none (unknown versions are errors; the certificate is refetched) |
 //! | `HistoryMarker` (`import/requested`) | `V3`: the byte 3, the window (days u32 BE, 0 = everything) at link time; + wait start (server ms, u64 BE) once the wait starts | `V2` (the byte 2 + wait start), `V1` (the byte 1), both window everything; anything else (also a window that is no preset) reads as `Corrupt` and is cleared with the stale key |
@@ -210,6 +211,11 @@ pub struct Revision {
     /// Edits keep the original's attachments (signal-facts 3.6), so this is
     /// the attachment list at the time of this version.
     pub attachments: Vec<AttachmentRef>,
+    /// The body ranges of this version (Desktop keeps them per version:
+    /// `editHistory[].bodyRanges`); empty for records older than `V8`.
+    /// Not part of the `V5` layout: the `V8` record appends them.
+    #[serde(skip)]
+    pub ranges: Vec<BodyRange>,
 }
 
 impl fmt::Debug for Revision {
@@ -221,6 +227,7 @@ impl fmt::Debug for Revision {
                 "attachments",
                 &format_args!("<{} redacted>", self.attachments.len()),
             )
+            .field("ranges", &self.ranges.len())
             .finish()
     }
 }
@@ -229,6 +236,58 @@ impl fmt::Debug for Revision {
 /// five styles) are kept in a message or a quote. Desktop's `MAX_PER_TYPE`
 /// (`docs/protocol/signal-facts.md` section 4.7).
 pub const MAX_RANGES: usize = 250;
+
+/// Most distinct range starts the newest body of a message we may edit has
+/// (Task 5 fix round 2, controller ruling): every one can be kept by an
+/// edit (at most [`MAX_RANGES`] keeps), and the view's
+/// [`MessageView::edit_ranges`] stays within the UI parser's bound. A body
+/// with more takes no edit (fails closed).
+pub const MAX_EDIT_STARTS: usize = MAX_RANGES;
+
+/// The newest body's ranges start at no more than [`MAX_EDIT_STARTS`]
+/// distinct offsets, and each could be kept by an edit (no two mentions
+/// share a start).
+pub(crate) fn edit_starts_ok(m: &Message) -> bool {
+    let mut starts: Vec<u32> = m
+        .ranges
+        .iter()
+        .map(|r| match r {
+            BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+        })
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.len() > MAX_EDIT_STARTS {
+        return false;
+    }
+    // Fix round 3 (fail closed): every stored range passes the checks an edit's keeps get
+    // (`edit_ranges`, `client::actions::kept_ranges`): not empty, inside the body, a mention
+    // of length 1 over U+FFFC. A range that does not (stored unvalidated, e.g. from our
+    // other device) could not be kept, so an edit would drop it: a spoiler shown clamped
+    // would go uncovered. Such a message takes no edit.
+    // Two mentions at one start could not both be kept (one U+FFFC holds
+    // one mention): no edit.
+    let mut mention_starts = std::collections::HashSet::new();
+    let units: Vec<u16> = m.body.encode_utf16().collect();
+    m.ranges.iter().all(|r| {
+        if let BodyRange::Mention { start, .. } = r
+            && !mention_starts.insert(*start)
+        {
+            return false;
+        }
+        let (start, length) = match r {
+            BodyRange::Mention { start, length, .. } | BodyRange::Style { start, length, .. } => {
+                (*start as usize, *length as usize)
+            }
+        };
+        let inside = length > 0 && start.checked_add(length).is_some_and(|e| e <= units.len());
+        inside
+            && match r {
+                BodyRange::Mention { .. } => length == 1 && units[start] == 0xFFFC,
+                BodyRange::Style { .. } => true,
+            }
+    })
+}
 
 /// At most this many bytes of quote text are kept (the body limit,
 /// [`crate::receive`]'s `MAX_BODY_BYTES`). Desktop has no bound on received
@@ -621,6 +680,9 @@ impl fmt::Debug for Message {
             .field("quote", &self.quote)
             .field("ranges", &self.ranges)
             .field("reactions", &self.reactions)
+            .field("delete_failed", &self.delete_failed.is_some())
+            .field("edit_failed", &self.edit_failed.is_some())
+            .field("delivered_some", &self.delivered_some)
             .finish()
     }
 }
@@ -664,6 +726,13 @@ impl fmt::Debug for MessageView {
             .field("not_kept", &self.not_kept)
             .field("edited", &self.edited)
             .field("deleted", &self.deleted)
+            .field("delete_failed", &self.delete_failed)
+            .field("edit_failed", &self.edit_failed)
+            .field("can_react", &self.can_react)
+            .field("can_edit", &self.can_edit)
+            .field("can_delete", &self.can_delete)
+            .field("edit_any_time", &self.edit_any_time)
+            .field("edit_ranges", &self.edit_ranges)
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
             .field("reactions", &self.reactions)
@@ -748,6 +817,26 @@ pub struct Message {
     /// empty for records older than `V7`. A tombstone has none.
     #[serde(skip)]
     pub reactions: Vec<Reaction>,
+    /// Our delete for everyone of this message failed for good (Desktop's
+    /// `deletedForEveryoneFailed`): the sent timestamp it named (the
+    /// version it targeted), so "Retry Delete for Everyone" names it again.
+    /// Kept apart from [`Self::status`] (receipts never touch it). Only on
+    /// our own tombstones; `None` for records older than `V8`.
+    #[serde(skip)]
+    pub delete_failed: Option<u64>,
+    /// Our edit with this sent timestamp gave up (Desktop marks the
+    /// message failed after the edit's retries): "Retry Send" sends that
+    /// edit again. Apart from [`Self::status`], which stays the original's.
+    /// Only on our own, edited, not deleted messages; `None` for records
+    /// older than `V8`.
+    #[serde(skip)]
+    pub edit_failed: Option<u64>,
+    /// Our own message reached somebody (`Some(true)`) or nobody
+    /// (`Some(false)`) when this device sent it; `None`: not known (sent
+    /// elsewhere, imported, or a record older than `V8`). Only on outgoing
+    /// messages.
+    #[serde(skip)]
+    pub delivered_some: Option<bool>,
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -815,6 +904,54 @@ pub struct MessageView {
     /// false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deleted: bool,
+    /// Our delete for everyone of this tombstone gave up
+    /// ([`Message::delete_failed`]: "Retry Delete for Everyone"); only on
+    /// our own tombstones. A boolean, never the timestamp; left out of the
+    /// JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delete_failed: bool,
+    /// Our newest edit of this message gave up ([`Message::edit_failed`]
+    /// naming [`Message::edited_at`]: the edit's "Not sent" and "Retry
+    /// Send"); only on our own edited, live messages. A boolean, never the
+    /// timestamp; left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edit_failed: bool,
+    /// Our own live message takes a reaction (and a reply's menu entry
+    /// follows Desktop's `canReact`): this device's send reached somebody
+    /// ([`reached_nobody`] is false). Only on our own live messages; an
+    /// incoming live message always does (the UI's rule). Left out of the
+    /// JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_react: bool,
+    /// Our own message passes every rule of an edit but the 24 h window,
+    /// which the UI applies with its clock from [`Self::ts`] (Desktop's
+    /// `canEditMessage` and `isWithinMaxEdits`, as `client::actions`
+    /// checks them: live, with a body, fewer than [`MAX_REVISIONS`]
+    /// revisions, reached somebody). Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_edit: bool,
+    /// Our own message passes every rule of a delete for everyone but the
+    /// 24 h window (the UI's clock, from [`Self::ts`]): live, not in Note
+    /// to Self, reached somebody (Desktop's `canSendDeleteForEveryone`
+    /// and the menu's `someSendStatus(isSent)`). Left out of the JSON when
+    /// false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_delete: bool,
+    /// With [`Self::can_edit`] only, in Note to Self: the 24 h window does
+    /// not apply (Desktop's `canEditMessage`, `isNoteToSelf`). Left out of
+    /// the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edit_any_time: bool,
+    /// With [`Self::can_edit`] only: where the newest body's stored ranges
+    /// are and what kind each is, so the UI can ask an edit to keep them
+    /// (`KeepIn`; offsets and kinds only, never an ACI). A mention is
+    /// listed only in a group and only for a member still in it (Desktop
+    /// turns the others into plain text in the edit draft). Filled for the
+    /// UI's views ([`crate::receive::with_member_names`]); left out of the
+    /// JSON when empty.
+    /// Boxed: a view travels through many (large, debug-built) futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_ranges: Option<Box<Vec<EditRangeView>>>,
     /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
     /// without overlaps within a kind ([`valid_ranges`]); other styles are
     /// not shown. [`MessageView::from`] names every mention "Unknown
@@ -1067,6 +1204,72 @@ impl fmt::Debug for RangeView {
     }
 }
 
+/// What an edit can keep of a stored body range ([`EditRangeView`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditRangeKind {
+    Mention,
+    Bold,
+    Italic,
+    Spoiler,
+    Strikethrough,
+    Monospace,
+}
+
+/// A stored range of the newest body, for an edit to keep: UTF-16 `start`
+/// and `length` within the body, and its kind. No ACI, no name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditRangeView {
+    pub start: u32,
+    pub length: u32,
+    pub kind: EditRangeKind,
+}
+
+/// The ranges of `m`'s newest body an edit can keep ([`MessageView::edit_ranges`]):
+/// those inside the body, a mention only when `member` says its ACI is
+/// still a full member; sorted by start, then kind.
+pub(crate) fn edit_ranges(m: &Message, member: impl Fn(&str) -> bool) -> Vec<EditRangeView> {
+    let len = m.body.encode_utf16().count();
+    let mut out: Vec<EditRangeView> = m
+        .ranges
+        .iter()
+        .filter_map(|r| {
+            let (start, length, kind) = match r {
+                BodyRange::Mention { start, length, aci } => {
+                    if !member(aci) {
+                        return None;
+                    }
+                    (*start, *length, EditRangeKind::Mention)
+                }
+                BodyRange::Style {
+                    start,
+                    length,
+                    style,
+                } => (
+                    *start,
+                    *length,
+                    match style {
+                        Style::Bold => EditRangeKind::Bold,
+                        Style::Italic => EditRangeKind::Italic,
+                        Style::Spoiler => EditRangeKind::Spoiler,
+                        Style::Strikethrough => EditRangeKind::Strikethrough,
+                        Style::Monospace => EditRangeKind::Monospace,
+                    },
+                ),
+            };
+            let end = (start as usize).checked_add(length as usize)?;
+            (length > 0 && end <= len).then_some(EditRangeView {
+                start,
+                length,
+                kind,
+            })
+        })
+        .collect();
+    out.sort_by_key(|r| (r.start, r.kind as u8));
+    out.dedup();
+    out
+}
+
 /// The label of a quote's attachment (Desktop's `getTypeLabel`, facts 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1198,9 +1401,12 @@ pub(crate) struct ValidRange {
 ///   the end, or ends past it.
 /// - The cap of [`MAX_RANGES`] per kind counts the ranges in list order
 ///   after the ACI check, as Desktop's `filterAndClean`.
-/// - Within a kind, a range overlapping an earlier **kept** one is dropped
-///   (sorted by start, a longer range first on a tie, then list order). A
-///   spoiler may cover a mention.
+/// - A mention overlapping an earlier **kept** one is dropped (sorted by
+///   start, a longer range first on a tie, then list order), as Desktop.
+///   Overlapping **spoilers** merge into their union (final ruling,
+///   stricter than Desktop, which drops the later one: no covered text is
+///   ever shown uncovered); touching ones stay apart. A spoiler may cover a
+///   mention.
 ///
 /// The result is sorted by start (same tie rule).
 pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> {
@@ -1264,15 +1470,32 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             .then(b.length.cmp(&a.length))
             .then(a.idx.cmp(&b.idx))
     });
-    // The end of the last kept range of each kind (mention, spoiler).
-    let mut last_end = [0u64; 2];
-    let mut out = Vec::with_capacity(cands.len());
+    // The end of the last kept mention; the last kept spoiler (its index
+    // in `out` and end).
+    let mut mention_end = 0u64;
+    let mut spoiler: Option<(usize, u64)> = None;
+    let mut out: Vec<ValidRange> = Vec::with_capacity(cands.len());
     for c in cands {
-        let kind = usize::from(c.range.mention.is_none());
-        if c.start < last_end[kind] {
-            continue;
+        let end = c.start + c.length;
+        if c.range.mention.is_some() {
+            if c.start < mention_end {
+                continue;
+            }
+            mention_end = end;
+        } else {
+            if let Some((i, last)) = spoiler.as_mut()
+                && c.start < *last
+            {
+                // Overlapping spoilers merge into their union.
+                if end > *last {
+                    *last = end;
+                    out[*i].length =
+                        u32::try_from(end - u64::from(out[*i].start)).unwrap_or(u32::MAX);
+                }
+                continue;
+            }
+            spoiler = Some((out.len(), end));
         }
-        last_end[kind] = c.start + c.length;
         out.push(c.range);
     }
     out
@@ -1456,6 +1679,16 @@ impl NotKept {
     }
 }
 
+/// Our own message that this device's send reached nobody, as far as the
+/// record says ([`Message::delivered_some`]; `client::actions`'
+/// `never_reached` without the group state): `Failed` and recorded as
+/// reaching nobody, or `Failed` with no record of it (a record from before
+/// `V8`; the group state that would decide it is not read for a view, so
+/// the view offers less, never more, than the core allows).
+fn reached_nobody(m: &Message) -> bool {
+    m.status == MessageStatus::Failed && !m.delivered_some.unwrap_or(false)
+}
+
 impl From<&Message> for MessageView {
     fn from(m: &Message) -> Self {
         // A tombstone shows no content, whatever the record still holds.
@@ -1498,6 +1731,29 @@ impl From<&Message> for MessageView {
             not_kept: m.not_kept,
             edited: m.edited_at.is_some() && !m.deleted,
             deleted: m.deleted,
+            delete_failed: m.delete_failed.is_some() && m.deleted && m.outgoing,
+            edit_failed: m.edit_failed.is_some()
+                && m.edit_failed == m.edited_at
+                && m.outgoing
+                && !m.deleted,
+            can_react: m.outgoing && !m.deleted && !reached_nobody(m),
+            can_edit: m.outgoing
+                && !m.deleted
+                && !m.body.is_empty()
+                && m.revisions.len() < MAX_REVISIONS
+                && !reached_nobody(m)
+                && edit_starts_ok(m),
+            // Note to Self: the conversation is our own ACI, the sender of
+            // our own messages (`client::actions`: `conv_id == me`).
+            can_delete: m.outgoing && !m.deleted && m.conv_id != m.sender && !reached_nobody(m),
+            edit_any_time: m.outgoing
+                && !m.deleted
+                && !m.body.is_empty()
+                && m.revisions.len() < MAX_REVISIONS
+                && !reached_nobody(m)
+                && edit_starts_ok(m)
+                && m.conv_id == m.sender,
+            edit_ranges: None,
             // Names are unknown here, never ids; a spoiler needs none, so
             // hiding does not depend on the names being filled in.
             ranges: if m.deleted {
@@ -1541,6 +1797,7 @@ pub enum MessageRecord {
     V5(Message),
     V6(Message),
     V7(Message),
+    V8(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -1555,9 +1812,9 @@ pub enum ConversationRecord {
 /// Version tag of `V1` records (postcard discriminant 1).
 pub(crate) const V1: u8 = 1;
 /// Version tag of `V2` records (postcard discriminant 2).
-const V2: u8 = 2;
+pub(crate) const V2: u8 = 2;
 /// Version tag of `V3` records (postcard discriminant 3).
-const V3: u8 = 3;
+pub(crate) const V3: u8 = 3;
 /// Version tag of `V4` records (postcard discriminant 4).
 const V4: u8 = 4;
 /// Version tag of `V5` records (postcard discriminant 5).
@@ -1566,6 +1823,8 @@ const V5: u8 = 5;
 const V6: u8 = 6;
 /// Version tag of `V7` records (postcard discriminant 7).
 const V7: u8 = 7;
+/// Version tag of `V8` records (postcard discriminant 8).
+const V8: u8 = 8;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -2297,6 +2556,9 @@ mod v1 {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             }
         }
     }
@@ -2421,7 +2683,21 @@ fn v7_invariants_hold(m: &Message) -> bool {
         && (!m.deleted || m.reactions.is_empty())
 }
 
-/// `MessageRecord::V7(m)` as stored bytes (postcard): the `V2` payload,
+/// The `V8` invariants: `V7`'s, each revision's ranges within their bounds,
+/// and a failed delete only on our own tombstone.
+fn v8_invariants_hold(m: &Message) -> bool {
+    v7_invariants_hold(m)
+        && m.revisions.iter().all(|r| ranges_in_bounds(&r.ranges))
+        && (m.delete_failed.is_none() || (m.deleted && m.outgoing))
+        && (m.edit_failed.is_none() || (m.outgoing && !m.deleted && m.edited_at.is_some()))
+        && (m.delivered_some.is_none() || m.outgoing)
+}
+
+/// `MessageRecord::V8(m)` as stored bytes (postcard): the `V7` payload
+/// (below), then each revision's body ranges (one list per revision, in
+/// order) and `delete_failed` (`Option<u64>`).
+///
+/// The `V7` payload: the `V2` payload,
 /// then `not_delivered` as 16-byte ACIs, then `not_kept`, then the
 /// revisions, `edited_at`, `deleted` and `index_ts` (the `V5` tuple), then
 /// the quote (`Option`), the body ranges (the `V6` tuple) and the reactions.
@@ -2433,9 +2709,14 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             "message record: too many entries".into(),
         ));
     }
-    if !v7_invariants_hold(m) {
+    if !v8_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
+    let revision_ranges: Vec<Vec<persist::RangeV6<'_>>> = m
+        .revisions
+        .iter()
+        .map(|r| r.ranges.iter().map(Into::into).collect())
+        .collect();
     let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
     let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
     let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
@@ -2447,7 +2728,7 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .collect();
     encode_tagged(
         "message",
-        V7,
+        V8,
         &(
             persist::MessageV2::from(m),
             not_delivered,
@@ -2459,6 +2740,10 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             quote,
             ranges,
             reactions,
+            revision_ranges,
+            m.delete_failed,
+            m.edit_failed,
+            m.delivered_some,
         ),
     )
 }
@@ -2469,7 +2754,8 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V7`; `V6` with no reactions; `V5`
+    /// Decode a stored message record (`V8`; `V7` with no revision ranges
+    /// and no failed delete; `V6` with no reactions; `V5`
     /// with no quote and no ranges; `V4` with no revisions, not
     /// edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
@@ -2477,6 +2763,53 @@ impl MessageRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
+            Layout::Version(V8) => {
+                type V8Payload = (
+                    Message,
+                    V5Tail,
+                    Option<Quote>,
+                    Vec<BodyRange>,
+                    Vec<Reaction>,
+                    Vec<Vec<BodyRange>>,
+                    Option<u64>,
+                    Option<u64>,
+                    Option<bool>,
+                );
+                let (
+                    mut m,
+                    v5,
+                    quote,
+                    ranges,
+                    reactions,
+                    revision_ranges,
+                    delete_failed,
+                    edit_failed,
+                    delivered_some,
+                ) = exact::<V8Payload>(WHAT, &bytes[1..])?;
+                // Bounds before anything is built from the lists.
+                if !ranges_in_bounds(&ranges)
+                    || !quote.as_ref().is_none_or(quote_in_bounds)
+                    || !reactions_in_bounds(&reactions)
+                    || revision_ranges.len() != v5.revisions.len()
+                    || !revision_ranges.iter().all(|r| ranges_in_bounds(r))
+                {
+                    return Err(record_err(WHAT, "too many entries"));
+                }
+                v5.apply(&mut m)?;
+                for (r, rr) in m.revisions.iter_mut().zip(revision_ranges) {
+                    r.ranges = rr;
+                }
+                m.quote = quote;
+                m.ranges = ranges;
+                m.reactions = reactions;
+                m.delete_failed = delete_failed;
+                m.edit_failed = edit_failed;
+                m.delivered_some = delivered_some;
+                if !v8_invariants_hold(&m) {
+                    return Err(record_err(WHAT, "inconsistent"));
+                }
+                Ok(Self::V8(m))
+            }
             Layout::Version(V7) => {
                 let (mut m, v5, quote, ranges, reactions) = exact::<(
                     Message,
@@ -2570,6 +2903,9 @@ impl MessageRecord {
                     ranges: vec![],
                     reactions: vec![],
                     deleted: false,
+                    delete_failed: None,
+                    delivered_some: None,
+                    edit_failed: None,
                 })
             }),
         }
@@ -2584,7 +2920,8 @@ impl MessageRecord {
             | Self::V4(m)
             | Self::V5(m)
             | Self::V6(m)
-            | Self::V7(m) => m,
+            | Self::V7(m)
+            | Self::V8(m) => m,
         }
     }
 }
@@ -3515,6 +3852,42 @@ pub struct HistoryStatus {
 
 #[cfg(test)]
 mod tests {
+    /// The `V7` writer (before `V8`): the record as it was written then,
+    /// with the same checks. The tests of the older layouts build on it.
+    fn encode_v7(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !v7_invariants_hold(m)
+            || m.not_delivered.len() > MAX_LIST_ENTRIES
+            || !revisions_in_bounds(&m.revisions)
+        {
+            return Err(CoreError::Storage("message record: inconsistent".into()));
+        }
+        let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
+        let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
+        let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
+        let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
+        let not_delivered: Vec<[u8; 16]> = m
+            .not_delivered
+            .iter()
+            .map(|a| uuid::Uuid::from(*a).into_bytes())
+            .collect();
+        encode_tagged(
+            "message",
+            V7,
+            &(
+                persist::MessageV2::from(m),
+                not_delivered,
+                NotKept::to_byte(m.not_kept),
+                revisions,
+                m.edited_at,
+                m.deleted,
+                &m.index_ts,
+                quote,
+                ranges,
+                reactions,
+            ),
+        )
+    }
+
     use super::*;
     use base64::Engine as _;
     use serde_json::{Value, json};
@@ -3572,6 +3945,9 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         }
     }
 
@@ -3676,6 +4052,9 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.sender_name, None);
@@ -3722,6 +4101,9 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let mut v = MessageView::from(&m);
         assert_eq!(v.not_delivered, 2);
@@ -3769,6 +4151,9 @@ mod tests {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(
             j(&Event::MessageAdded {
@@ -4017,7 +4402,7 @@ mod tests {
         );
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // Rewriting it gives a V7 record with the same content.
-        let again = encode_message(&m).unwrap();
+        let again = encode_v7(&m).unwrap();
         assert_eq!(again[0], 7);
         assert_eq!(decode_message(&again).unwrap(), m);
         // Corrupt V1 records still fail.
@@ -4070,7 +4455,7 @@ mod tests {
         let mut m = message(vec![attachment(6), plain]);
         m.expires_in_ms = Some(86_400_000);
         m.expires_at = Some(1_700_086_400_000);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4078,10 +4463,10 @@ mod tests {
         );
         // Timer started or not, both directions.
         m.expires_at = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         m.expires_in_ms = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         let mut cut = bytes.to_vec();
         cut.pop();
@@ -4160,13 +4545,13 @@ mod tests {
         assert!(decode_message(&trailing).is_err());
         // Rewriting a V2 record gives V7 with an empty list.
         let old = decode_message(&v2).unwrap();
-        let again = encode_message(&old).unwrap();
+        let again = encode_v7(&old).unwrap();
         assert_eq!(again[0], 7);
         assert!(decode_message(&again).unwrap().not_delivered.is_empty());
 
         // Bounded: at most MAX_LIST_ENTRIES, written or read.
         m.not_delivered = vec![a; MAX_LIST_ENTRIES + 1];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let over: Vec<[u8; 16]> = vec![[0xa1; 16]; MAX_LIST_ENTRIES + 1];
         m.not_delivered.clear();
         let big =
@@ -4175,7 +4560,7 @@ mod tests {
         let big = encode_tagged("message", V4, &(persist::MessageV2::from(&m), over, 0u8)).unwrap();
         assert!(decode_message(&big).is_err());
         m.not_delivered = vec![a; MAX_LIST_ENTRIES];
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
 
         // Debug shows a count, never the ids.
         m.not_delivered = vec![a, b];
@@ -4208,6 +4593,7 @@ mod tests {
             ts,
             body: body.into(),
             attachments,
+            ranges: vec![],
         }
     }
 
@@ -4239,7 +4625,7 @@ mod tests {
             revision(1_700_000_100_000, "second", vec![attachment(1)]),
         ];
         m.edited_at = Some(1_700_000_200_000);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4250,7 +4636,7 @@ mod tests {
         m.attachments.clear();
         m.revisions.clear();
         m.edited_at = None;
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap(), m);
         // Exactly MAX_REVISIONS is fine.
         m.deleted = false;
@@ -4258,7 +4644,7 @@ mod tests {
             .map(|i| revision(1_700_000_000_000 + i, "r", vec![]))
             .collect();
         m.edited_at = Some(1_700_000_300_000);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         assert_eq!(MAX_REVISIONS, 10, "Desktop MESSAGE_MAX_EDIT_COUNT");
     }
 
@@ -4289,7 +4675,7 @@ mod tests {
             MessageRecord::V4(m.clone())
         );
         // Rewriting gives V7.
-        assert_eq!(encode_message(&decode_message(&v4).unwrap()).unwrap()[0], 7);
+        assert_eq!(encode_v7(&decode_message(&v4).unwrap()).unwrap()[0], 7);
     }
 
     #[test]
@@ -4300,7 +4686,7 @@ mod tests {
             .collect();
         // Written: an error.
         m.revisions = revs.clone();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         // Read: an error.
         m.revisions.clear();
         m.edited_at = Some(1_700_000_300_000);
@@ -4317,12 +4703,12 @@ mod tests {
         let bad = [revision(1, "r", many)];
         assert!(decode_message(&v5_bytes(&m, &bad)).is_err());
         m.revisions = bad.to_vec();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let long = "x".repeat(crate::receive::MAX_BODY_BYTES + 1);
         let bad = [revision(1, &long, vec![])];
         assert!(decode_message(&v5_bytes(&m, &bad)).is_err());
         m.revisions = bad.to_vec();
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
     }
 
     // ---------------------------------------------------- V6: quote, ranges
@@ -4407,7 +4793,7 @@ mod tests {
     #[test]
     fn v6_roundtrip_with_quote_and_ranges() {
         let mut m = full_v6_message();
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -4419,7 +4805,7 @@ mod tests {
         plain.quote = None;
         plain.ranges.clear();
         let v5 = v5_bytes(&plain, &[]);
-        let v6 = encode_message(&plain).unwrap();
+        let v6 = encode_v7(&plain).unwrap();
         assert_eq!(&v6[1..=v5.len() - 1], &v5[1..]);
         assert_eq!(
             &v6[v5.len()..],
@@ -4430,10 +4816,10 @@ mod tests {
         let q = m.quote.as_mut().unwrap();
         q.kind = QuoteKind::GiftBadge;
         q.attachments[0].file_name = None;
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // Strict: trailing bytes, a cut record, a bad enum value, a bad
         // `Option` tag.
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let mut trailing = bytes.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
@@ -4442,10 +4828,10 @@ mod tests {
         assert!(decode_message(&cut).is_err());
         let mut p = plain.clone();
         p.ranges = vec![style(0, 1, Style::Bold)];
-        let mut bad = encode_message(&p).unwrap().to_vec();
+        let mut bad = encode_v7(&p).unwrap().to_vec();
         *bad.last_mut().unwrap() = 5; // Style has five variants (0..=4)
         assert!(decode_message(&bad).is_err(), "unknown style");
-        let mut bad = encode_message(&plain).unwrap().to_vec();
+        let mut bad = encode_v7(&plain).unwrap().to_vec();
         let n = bad.len();
         bad[n - 2] = 2; // Option tag is 0 or 1
         assert!(decode_message(&bad).is_err(), "bad option tag");
@@ -4473,7 +4859,7 @@ mod tests {
             MessageRecord::V5(m.clone())
         );
         // Rewriting gives V7.
-        assert_eq!(encode_message(&decode_message(&v5).unwrap()).unwrap()[0], 7);
+        assert_eq!(encode_v7(&decode_message(&v5).unwrap()).unwrap()[0], 7);
         // V5 stays strict: a V5 payload with the V6 tail is trailing bytes.
         let mut long = v5.to_vec();
         long.extend_from_slice(&[0, 0]);
@@ -4486,15 +4872,11 @@ mod tests {
         assert_eq!(MAX_QUOTED_ATTACHMENTS, 1);
         // `m` is refused when written and when read.
         let refused = |m: &Message, why: &str| {
-            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(encode_v7(m).is_err(), "write: {why}");
             assert!(decode_message(&v6_bytes(m)).is_err(), "read: {why}");
         };
         let accepted = |m: &Message, why: &str| {
-            assert_eq!(
-                decode_message(&encode_message(m).unwrap()).unwrap(),
-                *m,
-                "{why}"
-            );
+            assert_eq!(decode_message(&encode_v7(m).unwrap()).unwrap(), *m, "{why}");
             assert_eq!(decode_message(&v6_bytes(m)).unwrap(), *m, "{why}");
         };
         let many = |n: usize, f: fn(u32) -> BodyRange| -> Vec<BodyRange> {
@@ -4586,7 +4968,7 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut with_quote = tomb();
@@ -4594,12 +4976,12 @@ mod tests {
         let mut with_ranges = tomb();
         with_ranges.ranges = vec![style(0, 1, Style::Spoiler)];
         for t in [&with_quote, &with_ranges] {
-            assert!(encode_message(t).is_err());
+            assert!(encode_v7(t).is_err());
             assert!(decode_message(&v6_bytes(t)).is_err());
         }
         // A live message with both is fine (the invariant is the tombstone's).
         let live = full_v6_message();
-        assert!(encode_message(&live).is_ok());
+        assert!(encode_v7(&live).is_ok());
         // The view of a tombstone shows neither, whatever the record holds.
         let mut v = MessageView::from(&with_quote);
         assert!(v.quote.is_none() && v.ranges.is_empty());
@@ -4645,9 +5027,9 @@ mod tests {
             mention(4, 0, ACI_A),        // empty: dropped
             mention(u32::MAX, 5, ACI_A), // overflows: dropped
             style(5, 7, Style::Spoiler),
-            style(8, 3, Style::Spoiler), // overlaps the spoiler: dropped
+            style(8, 3, Style::Spoiler),   // inside the spoiler: merged
             style(30, 20, Style::Spoiler), // out of range: dropped
-            style(0, 3, Style::Spoiler), // covers the first mention: kept
+            style(0, 3, Style::Spoiler),   // covers the first mention: kept
         ];
         let v = MessageView::from(&m);
         assert_eq!(
@@ -4707,7 +5089,7 @@ mod tests {
         assert!(q.text.is_empty() && q.ranges.is_empty() && q.attachments.is_empty());
         assert!(q.referenced_not_found);
         m.quote = Some(q.clone());
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(decode_message(&bytes).unwrap().quote, Some(q.clone()));
         // Any content with `Removed` breaks the invariant (write and read).
         for bad in [
@@ -4732,7 +5114,7 @@ mod tests {
             },
         ] {
             m.quote = Some(bad);
-            assert!(encode_message(&m).is_err());
+            assert!(encode_v7(&m).is_err());
         }
     }
 
@@ -4967,7 +5349,7 @@ mod tests {
         q.group_id = Some([0x5a; 32]);
         q.referenced_not_found = true;
         m.quote = Some(q);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let d = decode_message(&bytes).unwrap();
         assert_eq!(d, m);
         let q = d.quote.unwrap();
@@ -4994,7 +5376,7 @@ mod tests {
 
     #[test]
     fn v6_rejects_unknown_tags_and_invalid_utf8() {
-        let ok = |m: &Message| encode_message(m).unwrap().to_vec();
+        let ok = |m: &Message| encode_v7(m).unwrap().to_vec();
         // An unknown BodyRange variant (0 mention, 1 style).
         let mut m = message(vec![]);
         m.ranges = vec![style(0, 1, Style::Bold)];
@@ -5084,9 +5466,10 @@ mod tests {
             mention(8, 2, ACI_B),
         ];
         assert_eq!(range_summary(&MessageView::from(&m)), [(8, 2, "mention")]);
-        // A clamped spoiler is an ordinary one for the overlap rule.
+        // A clamped spoiler is an ordinary one for the overlap rule (a
+        // merge into the union).
         m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
-        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 3, "spoiler")]);
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 8, "spoiler")]);
         // The quote's text is the stored (cut) text: a spoiler that ran
         // past its end is clamped to it, never shown in full.
         let mut q = quote("abcd");
@@ -5094,6 +5477,45 @@ mod tests {
         m.quote = Some(q);
         let qv = MessageView::from(&m).quote.unwrap();
         assert_eq!((qv.ranges[0].start, qv.ranges[0].length), (1, 3));
+    }
+
+    #[test]
+    fn overlapping_spoilers_merge_into_their_union() {
+        // Final ruling (stricter than Desktop, which drops the later one):
+        // no text a spoiler covers is ever shown uncovered.
+        let mut m = message(vec![]);
+        m.body = "0123456789".into();
+        m.ranges = vec![style(0, 5, Style::Spoiler), style(3, 5, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 8, "spoiler")]);
+        // A chain, out of order, one inside another.
+        m.ranges = vec![
+            style(2, 2, Style::Spoiler),
+            style(0, 3, Style::Spoiler),
+            style(3, 3, Style::Spoiler),
+            style(1, 1, Style::Spoiler),
+        ];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(0, 6, "spoiler")]);
+        // Touching ones stay apart; a clamped one merges as any.
+        m.ranges = vec![style(0, 3, Style::Spoiler), style(3, 2, Style::Spoiler)];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(0, 3, "spoiler"), (3, 2, "spoiler")]
+        );
+        m.ranges = vec![style(2, 3, Style::Spoiler), style(4, 100, Style::Spoiler)];
+        assert_eq!(range_summary(&MessageView::from(&m)), [(2, 8, "spoiler")]);
+        // Mentions keep Desktop's rule (a later overlapping one drops); a
+        // spoiler still covers them.
+        m.body = "\u{fffc}\u{fffc} secret".into();
+        m.ranges = vec![
+            mention(0, 1, ACI_A),
+            mention(0, 1, ACI_B),
+            style(0, 4, Style::Spoiler),
+            style(3, 6, Style::Spoiler),
+        ];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(0, 9, "spoiler"), (0, 1, "mention")]
+        );
     }
 
     #[test]
@@ -5119,7 +5541,7 @@ mod tests {
         let mut m = message(vec![]);
         m.revisions = vec![revision(1, "a", vec![])];
         m.edited_at = Some(2);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         let mut trailing = bytes.to_vec();
         trailing.push(0);
         assert!(decode_message(&trailing).is_err());
@@ -5138,14 +5560,14 @@ mod tests {
         // edited_at <=> revisions.
         let mut m = message(vec![]);
         m.edited_at = Some(5);
-        assert!(encode_message(&m).is_err(), "edited_at without revisions");
+        assert!(encode_v7(&m).is_err(), "edited_at without revisions");
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         let mut m = message(vec![]);
         m.revisions = vec![rev.clone()];
-        assert!(encode_message(&m).is_err(), "revisions without edited_at");
+        assert!(encode_v7(&m).is_err(), "revisions without edited_at");
         assert!(decode_message(&v5_bytes(&m, std::slice::from_ref(&rev))).is_err());
         m.edited_at = Some(5);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
 
         // A tombstone is empty.
         let tomb = || {
@@ -5155,7 +5577,7 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut bad: Vec<Message> = vec![];
@@ -5176,14 +5598,14 @@ mod tests {
         t.not_kept = Some(NotKept::Full);
         bad.push(t);
         for t in &bad {
-            assert!(encode_message(t).is_err());
+            assert!(encode_v7(t).is_err());
             let revs = t.revisions.clone();
             assert!(decode_message(&v5_bytes(t, &revs)).is_err());
         }
         // not_delivered is delivery state, not content: a tombstone keeps it.
         let mut t = tomb();
         t.not_delivered = vec![Aci::from_uuid_bytes([7; 16])];
-        assert_eq!(decode_message(&encode_message(&t).unwrap()).unwrap(), t);
+        assert_eq!(decode_message(&encode_v7(&t).unwrap()).unwrap(), t);
     }
 
     #[test]
@@ -5192,33 +5614,33 @@ mod tests {
         let mut m = message(vec![]);
         let base = m.ts + 1_000;
         m.index_ts = (0..max).map(|i| base + i).collect();
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // One over: an error on write and on read.
         m.index_ts.push(base + max);
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         // Duplicates.
         m.index_ts = vec![base, base];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         assert!(decode_message(&v5_bytes(&m, &[])).is_err());
         // The message's own timestamp, a revision's, edited_at.
         m.index_ts = vec![m.ts];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let rev = revision(base, "old", vec![]);
         m.revisions = vec![rev.clone()];
         m.edited_at = Some(base + 1);
         m.index_ts = vec![base];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         m.index_ts = vec![base + 1];
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         m.index_ts = vec![base + 2];
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // A tombstone has none.
         let mut t = message(vec![]);
         t.body.clear();
         t.deleted = true;
         t.index_ts = vec![base];
-        assert!(encode_message(&t).is_err());
+        assert!(encode_v7(&t).is_err());
         assert!(decode_message(&v5_bytes(&t, &[])).is_err());
     }
 
@@ -5230,7 +5652,7 @@ mod tests {
         // As a V5 record, and as a V7 one (its tail: the absent quote, the
         // empty ranges and the empty reactions, 3 bytes more).
         let v5 = v5_bytes(&m, &m.revisions).to_vec();
-        let v6 = encode_message(&m).unwrap().to_vec();
+        let v6 = encode_v7(&m).unwrap().to_vec();
         for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... Some(2) = [1, 2], then the deleted byte and the (empty)
             // `index_ts` list.
@@ -5250,7 +5672,7 @@ mod tests {
         t.body.clear();
         t.deleted = true;
         let v5 = v5_bytes(&t, &[]).to_vec();
-        let v6 = encode_message(&t).unwrap().to_vec();
+        let v6 = encode_v7(&t).unwrap().to_vec();
         for (bytes, tail) in [(v5, 0), (v6, 3)] {
             // ... `edited_at` None = [0], `deleted` = [1], the (empty)
             // `index_ts` list = [0] (then, in V7, the quote, the ranges and
@@ -5275,12 +5697,12 @@ mod tests {
         m.revisions = vec![revision(base, "a", vec![]), revision(base + 1, "b", vec![])];
         m.edited_at = Some(base + 2);
         m.index_ts = (0..max - 3).map(|i| base + 10 + i).collect();
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         // One more key: an error on write and on read, though each list is
         // within its own bound.
         m.index_ts.push(base + 10 + max);
         assert!(m.index_ts.len() <= crate::receive::MAX_EDIT_INDEX);
-        assert!(encode_message(&m).is_err());
+        assert!(encode_v7(&m).is_err());
         let revs = m.revisions.clone();
         assert!(decode_message(&v5_bytes(&m, &revs)).is_err());
     }
@@ -5296,7 +5718,7 @@ mod tests {
                 .collect(),
         )];
         m.edited_at = Some(2);
-        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        assert_eq!(decode_message(&encode_v7(&m).unwrap()).unwrap(), m);
         assert_eq!(m.revisions[0].attachments.len(), 32);
     }
 
@@ -5318,6 +5740,224 @@ mod tests {
         assert!(v.attachments.is_empty());
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains("secret"), "{json}");
+    }
+
+    #[test]
+    fn view_failed_flags_are_booleans_only_where_they_apply() {
+        // Our own edit that gave up: "editFailed" (a boolean, never the timestamp).
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.edited_at = Some(9);
+        m.edit_failed = Some(9);
+        let v = MessageView::from(&m);
+        assert!(v.edit_failed && !v.delete_failed);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["editFailed"], true);
+        assert!(j.get("deleteFailed").is_none() && j.get("edit_failed").is_none());
+        // Not the newest version, not ours, or deleted: no flag.
+        m.edit_failed = Some(8);
+        assert!(!MessageView::from(&m).edit_failed);
+        m.edit_failed = Some(9);
+        m.outgoing = false;
+        assert!(!MessageView::from(&m).edit_failed);
+        m.outgoing = true;
+        m.deleted = true;
+        assert!(!MessageView::from(&m).edit_failed);
+        // Our delete for everyone that gave up: "deleteFailed" on our tombstone only.
+        let mut t = message(vec![]);
+        t.outgoing = true;
+        t.deleted = true;
+        t.delete_failed = Some(1);
+        let v = MessageView::from(&t);
+        assert!(v.delete_failed && !v.edit_failed);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["deleteFailed"], true);
+        assert!(j.get("editFailed").is_none());
+        t.deleted = false;
+        assert!(!MessageView::from(&t).delete_failed);
+        t.deleted = true;
+        t.outgoing = false;
+        assert!(!MessageView::from(&t).delete_failed);
+        // Neither: both keys left out, and missing keys read as false.
+        let j = serde_json::to_value(MessageView::from(&message(vec![]))).unwrap();
+        assert!(j.get("editFailed").is_none() && j.get("deleteFailed").is_none());
+        let back: MessageView = serde_json::from_value(serde_json::json!({
+            "id": "a", "convId": "b", "sender": "c", "ts": 1, "body": "",
+            "outgoing": false, "status": "received", "attachments": []
+        }))
+        .unwrap();
+        assert!(!back.edit_failed && !back.delete_failed);
+        // Debug shows the flags (no ids or content in them).
+        assert!(format!("{v:?}").contains("delete_failed: true"));
+    }
+
+    #[test]
+    fn view_action_flags_follow_the_core_rules_but_the_clock() {
+        // Our own sent message in a direct chat: react, edit and delete (the 24 h
+        // window is the UI's, from `ts`).
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.conv_id = "aaaaaaaa-2222-4333-8444-555555555555".into();
+        m.status = MessageStatus::Sent;
+        let v = MessageView::from(&m);
+        assert!(v.can_react && v.can_edit && v.can_delete);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            (
+                j["canReact"].clone(),
+                j["canEdit"].clone(),
+                j["canDelete"].clone()
+            ),
+            (
+                serde_json::json!(true),
+                serde_json::json!(true),
+                serde_json::json!(true)
+            )
+        );
+        // Incoming: none of the flags (the UI's own rule for reactions).
+        let mut inc = m.clone();
+        inc.outgoing = false;
+        let j = serde_json::to_value(MessageView::from(&inc)).unwrap();
+        assert!(
+            j.get("canReact").is_none()
+                && j.get("canEdit").is_none()
+                && j.get("canDelete").is_none()
+        );
+        // Reached nobody (Failed, recorded or unknown): none.
+        for d in [Some(false), None] {
+            let mut f = m.clone();
+            f.status = MessageStatus::Failed;
+            f.delivered_some = d;
+            let v = MessageView::from(&f);
+            assert!(!v.can_react && !v.can_edit && !v.can_delete, "{d:?}");
+        }
+        // A partly delivered group message takes all three.
+        let mut p = m.clone();
+        p.status = MessageStatus::Failed;
+        p.delivered_some = Some(true);
+        let v = MessageView::from(&p);
+        assert!(v.can_react && v.can_edit && v.can_delete);
+        // No body: no edit; ten edits: no edit; the others stay.
+        let mut e = m.clone();
+        e.body = String::new();
+        let v = MessageView::from(&e);
+        assert!(v.can_react && !v.can_edit && v.can_delete);
+        let mut e = m.clone();
+        e.revisions = (0..MAX_REVISIONS as u64)
+            .map(|i| revision(i + 1, "old", vec![]))
+            .collect();
+        e.edited_at = Some(99);
+        let v = MessageView::from(&e);
+        assert!(!v.can_edit && v.can_delete);
+        e.revisions.pop();
+        assert!(MessageView::from(&e).can_edit, "nine edits: one more");
+        // Note to Self (the conversation is our own ACI): no delete for everyone.
+        let mut n = m.clone();
+        n.conv_id = n.sender.clone();
+        let v = MessageView::from(&n);
+        assert!(v.can_react && v.can_edit && !v.can_delete);
+        // A tombstone: none.
+        let mut t = m.clone();
+        t.deleted = true;
+        t.body = String::new();
+        let v = MessageView::from(&t);
+        assert!(!v.can_react && !v.can_edit && !v.can_delete);
+        // Missing keys read as false; Debug shows the booleans only.
+        let back: MessageView = serde_json::from_value(serde_json::json!({
+            "id": "a", "convId": "b", "sender": "c", "ts": 1, "body": "",
+            "outgoing": true, "status": "sent", "attachments": []
+        }))
+        .unwrap();
+        assert!(!back.can_react && !back.can_edit && !back.can_delete);
+        assert!(format!("{:?}", MessageView::from(&m)).contains("can_delete: true"));
+    }
+
+    #[test]
+    fn edit_any_time_only_with_can_edit_in_note_to_self() {
+        let mut m = message(vec![]);
+        m.outgoing = true;
+        m.status = MessageStatus::Sent;
+        // Note to Self: the conversation is the sender (our ACI).
+        let v = MessageView::from(&m);
+        assert!(v.can_edit && v.edit_any_time);
+        assert_eq!(serde_json::to_value(&v).unwrap()["editAnyTime"], true);
+        m.conv_id = "aaaaaaaa-2222-4333-8444-555555555555".into();
+        let v = MessageView::from(&m);
+        assert!(v.can_edit && !v.edit_any_time);
+        assert!(
+            serde_json::to_value(&v)
+                .unwrap()
+                .get("editAnyTime")
+                .is_none()
+        );
+        let mut n = message(vec![]);
+        n.outgoing = true;
+        n.body = String::new();
+        assert!(
+            !MessageView::from(&n).edit_any_time,
+            "no edit: no window to skip"
+        );
+    }
+
+    #[test]
+    fn edit_ranges_list_offsets_and_kinds_without_ids() {
+        let mut m = message(vec![]);
+        m.body = "hi \u{FFFC} bold".into();
+        let aci = "11111111-2222-4333-8444-555555555555";
+        m.ranges = vec![
+            BodyRange::Style {
+                start: 5,
+                length: 4,
+                style: Style::Bold,
+            },
+            BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: aci.into(),
+            },
+            BodyRange::Style {
+                start: 5,
+                length: 4,
+                style: Style::Spoiler,
+            },
+            BodyRange::Style {
+                start: 8,
+                length: 9,
+                style: Style::Italic,
+            }, // past the end
+        ];
+        let all = edit_ranges(&m, |_| true);
+        assert_eq!(
+            all,
+            vec![
+                EditRangeView {
+                    start: 3,
+                    length: 1,
+                    kind: EditRangeKind::Mention
+                },
+                EditRangeView {
+                    start: 5,
+                    length: 4,
+                    kind: EditRangeKind::Bold
+                },
+                EditRangeView {
+                    start: 5,
+                    length: 4,
+                    kind: EditRangeKind::Spoiler
+                },
+            ]
+        );
+        assert_eq!(
+            edit_ranges(&m, |_| false).len(),
+            2,
+            "a mention of nobody in the group: not listed"
+        );
+        let j = serde_json::to_string(&all).unwrap();
+        assert!(!j.contains(aci), "{j}");
+        assert!(
+            j.contains("\"kind\":\"mention\"") && j.contains("\"kind\":\"spoiler\""),
+            "{j}"
+        );
     }
 
     #[test]
@@ -5717,6 +6357,9 @@ mod tests {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             }
         );
 
@@ -5771,7 +6414,7 @@ mod tests {
     #[test]
     fn v1_roundtrip() {
         let m = message(vec![attachment(1), attachment(2)]);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "postcard discriminant of V7");
         assert_eq!(record_layout(&bytes), Layout::Version(7));
         assert_eq!(
@@ -5921,7 +6564,7 @@ mod tests {
         assert!(decode_conversation(&m1_conv).is_err());
 
         // Corrupted V1 bytes: truncated, trailing garbage, bad field.
-        let good = encode_message(&message(vec![attachment(1)])).unwrap();
+        let good = encode_v7(&message(vec![attachment(1)])).unwrap();
         assert!(decode_message(&good).is_ok());
         for cut in [1, 2, good.len() / 2, good.len() - 1] {
             assert!(decode_message(&good[..cut]).is_err(), "cut at {cut}");
@@ -5961,7 +6604,7 @@ mod tests {
 
     #[test]
     fn unknown_version_tag_is_an_error() {
-        let m = encode_message(&message(vec![])).unwrap();
+        let m = encode_v7(&message(vec![])).unwrap();
         let c = encode_conversation(&Conversation {
             id: "g:00".into(),
             kind: ConversationKind::Group,
@@ -5975,7 +6618,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 7 {
+            if tag > 8 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -6264,7 +6907,7 @@ mod tests {
     #[test]
     fn v7_roundtrip_with_reactions() {
         let m = full_v7_message();
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v7(&m).unwrap();
         assert_eq!(bytes[0], 7, "V7 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -6284,13 +6927,13 @@ mod tests {
         // No reactions: the list is one length byte (0).
         let mut none = m.clone();
         none.reactions.clear();
-        let bytes = encode_message(&none).unwrap();
+        let bytes = encode_v7(&none).unwrap();
         assert_eq!(bytes[0], 7);
         assert_eq!(bytes.len(), v6.len() + 1);
         assert_eq!(decode_message(&bytes).unwrap(), none);
         // V7 is strict: no tail, or bytes after it, is an error.
         let v7 = v7_bytes(&m);
-        assert_eq!(&v7[..], &encode_message(&m).unwrap()[..]);
+        assert_eq!(&v7[..], &encode_v7(&m).unwrap()[..]);
         assert!(decode_message(&v7[..v7.len() - 1]).is_err(), "truncated");
         let mut long = v7.to_vec();
         long.push(0);
@@ -6322,7 +6965,7 @@ mod tests {
         ));
         assert!(decode_message(&v5).unwrap().reactions.is_empty());
         // Rewriting gives V7 with the same content.
-        let rewritten = encode_message(&decode_message(&v5).unwrap()).unwrap();
+        let rewritten = encode_v7(&decode_message(&v5).unwrap()).unwrap();
         assert_eq!(rewritten[0], 7);
         assert_eq!(decode_message(&rewritten).unwrap(), m);
     }
@@ -6333,15 +6976,11 @@ mod tests {
         assert_eq!(MAX_REACTIONS, 1001);
         assert_eq!(MAX_EMOJI_BYTES, 64);
         let refused = |m: &Message, why: &str| {
-            assert!(encode_message(m).is_err(), "write: {why}");
+            assert!(encode_v7(m).is_err(), "write: {why}");
             assert!(decode_message(&v7_bytes(m)).is_err(), "read: {why}");
         };
         let accepted = |m: &Message, why: &str| {
-            assert_eq!(
-                decode_message(&encode_message(m).unwrap()).unwrap(),
-                *m,
-                "{why}"
-            );
+            assert_eq!(decode_message(&encode_v7(m).unwrap()).unwrap(), *m, "{why}");
             assert_eq!(decode_message(&v7_bytes(m)).unwrap(), *m, "{why}");
         };
         let with = |rs: Vec<Reaction>| {
@@ -6419,7 +7058,7 @@ mod tests {
             ];
             m
         };
-        let ok = encode_message(&two()).unwrap().to_vec();
+        let ok = encode_v7(&two()).unwrap().to_vec();
         decode_message(&ok).unwrap();
         // Invalid UTF-8 in a reactor and in an emoji, in the first and the
         // last reaction of the list.
@@ -6439,7 +7078,7 @@ mod tests {
         }
         // A list length far beyond the bound (a varint of 2^32) with nothing
         // after it: an error, not an allocation.
-        let none = encode_message(&message(vec![])).unwrap().to_vec();
+        let none = encode_v7(&message(vec![])).unwrap().to_vec();
         assert_eq!(*none.last().unwrap(), 0, "the empty list");
         let mut huge = none[..none.len() - 1].to_vec();
         huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
@@ -6460,17 +7099,17 @@ mod tests {
             t
         };
         assert_eq!(
-            decode_message(&encode_message(&tomb()).unwrap()).unwrap(),
+            decode_message(&encode_v7(&tomb()).unwrap()).unwrap(),
             tomb()
         );
         let mut t = tomb();
         t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
-        assert!(encode_message(&t).is_err());
+        assert!(encode_v7(&t).is_err());
         assert!(decode_message(&v7_bytes(&t)).is_err());
         // A live message with the same list is fine.
         t.deleted = false;
         t.body = "hi".into();
-        assert!(encode_message(&t).is_ok());
+        assert!(encode_v7(&t).is_ok());
         // The view of a tombstone shows none, whatever the record holds.
         let mut t = tomb();
         t.reactions = vec![reaction(ACI_A, "\u{1F44D}", 1)];
@@ -6739,5 +7378,54 @@ mod tests {
         // What may show: counts, the groups and the timestamp.
         assert!(all[0].contains("12345"));
         assert!(all[4].contains("mine"));
+    }
+
+    // ------------------------------------- V8: revision ranges, failed delete
+
+    #[test]
+    fn v8_keeps_revision_ranges_and_a_failed_delete_and_reads_v7() {
+        let mut m = full_v7_message();
+        m.revisions = vec![Revision {
+            ts: m.ts,
+            body: "first".into(),
+            attachments: vec![],
+            ranges: vec![BodyRange::Style {
+                start: 0,
+                length: 1,
+                style: Style::Bold,
+            }],
+        }];
+        m.edited_at = Some(m.ts + 1);
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 8, "V8 tag");
+        assert_eq!(
+            MessageRecord::decode(&bytes).unwrap(),
+            MessageRecord::V8(m.clone())
+        );
+        // The V7 payload stays the head of V8.
+        let v7 = v7_bytes(&m);
+        assert!(bytes[1..].starts_with(&v7[1..]), "V7 payload unchanged");
+        // V7 still reads: no revision ranges, no failed delete.
+        let old = decode_message(&v7).unwrap();
+        assert!(old.revisions.iter().all(|r| r.ranges.is_empty()));
+        assert_eq!(old.delete_failed, None);
+        // A failed delete only on our own tombstone.
+        let mut t = m.clone();
+        t.delete_failed = Some(5);
+        assert!(encode_message(&t).is_err(), "not a tombstone");
+        // Revision ranges out of bounds, or one list too few, are errors.
+        let mut many = m.clone();
+        many.revisions[0].ranges = (0..=MAX_RANGES as u32)
+            .map(|i| BodyRange::Style {
+                start: i,
+                length: 1,
+                style: Style::Bold,
+            })
+            .collect();
+        assert!(encode_message(&many).is_err());
+        let mut short = bytes.to_vec();
+        // Drop the last three option bytes and the last list: truncated.
+        short.truncate(short.len() - 4);
+        assert!(decode_message(&short).is_err());
     }
 }

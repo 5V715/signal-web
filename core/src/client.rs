@@ -226,10 +226,11 @@ use crate::kept::{
 };
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
-    AttachmentRef, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, NotKept, NotifyRecord,
-    ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
+    AttachmentRef, BodyRange, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_RANGES, Message, MessageStatus, MessageView, NotKept,
+    NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue, ThemeMode, ThemeRecord,
 };
+use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, get_message, list_messages,
@@ -254,6 +255,7 @@ use serde::{Deserialize, Serialize};
 use sha2_011::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
@@ -277,6 +279,13 @@ const QUEUE_EMPTY: &str = r#"{"type":"queueEmpty"}"#;
 pub(crate) const NS: &str = "client";
 pub(crate) const K_ACCOUNT: &str = "account";
 const K_SYNC_PENDING: &str = "sync-pending";
+/// What [`Client::read_here`] marks read.
+#[derive(Clone, Copy)]
+enum ReadTarget<'a> {
+    Message(&'a str),
+    Conversation(&'a str),
+}
+
 /// Read syncs still to send ([`ReadSyncQueue`]).
 const K_READ_SYNC: &str = "read-sync";
 /// First retry of a failed read sync; doubles per failure up to
@@ -600,6 +609,209 @@ pub fn refresh_error_text(e: &CoreError) -> &'static str {
         .unwrap_or("group state: refresh failed")
 }
 
+/// A mention in a text to send: the UTF-16 `start` and `length` of its
+/// placeholder in the text, and the member's opaque handle (from
+/// [`Client::group_members`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MentionIn {
+    pub start: u32,
+    pub length: u32,
+    pub member: String,
+}
+
+impl fmt::Debug for MentionIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MentionIn")
+            .field("start", &self.start)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A range of the edited message kept by an edit (signal-facts 6.4): the
+/// UTF-16 `from` where it starts in the newest version's body, and `start`
+/// where the UI placed it in the new text. The core copies its own stored
+/// range(s) starting at `from` (kind, ACI or style, length); the UI never
+/// names a member or a style.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeepIn {
+    pub start: u32,
+    pub from: u32,
+}
+
+/// Longest keeps JSON [`parse_keeps`] reads (bytes).
+const MAX_KEEPS_JSON: usize = (MAX_RANGES + 1) * 40;
+
+/// The keeps of an edit from the UI: JSON `[{"start", "from"}]`, exactly
+/// these keys, integers 0..2^32, at most [`MAX_RANGES`] + 1 entries (more
+/// are refused by the edit). Anything else is
+/// [`ERR_BAD_RANGE`](actions::ERR_BAD_RANGE).
+pub fn parse_keeps(json: &str) -> Result<Vec<KeepIn>, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct In {
+        start: u32,
+        from: u32,
+    }
+    let bad = || perr(actions::ERR_BAD_RANGE);
+    if json.len() > MAX_KEEPS_JSON {
+        return Err(bad());
+    }
+    let list: Vec<In> = serde_json::from_str(json).map_err(|_| bad())?;
+    if list.len() > MAX_RANGES + 1 {
+        return Err(bad());
+    }
+    Ok(list
+        .into_iter()
+        .map(|k| KeepIn {
+            start: k.start,
+            from: k.from,
+        })
+        .collect())
+}
+
+/// Longest mentions JSON [`parse_mentions`] reads (bytes): room for
+/// [`MAX_RANGES`] + 1 entries with a handle each.
+const MAX_MENTIONS_JSON: usize = (MAX_RANGES + 1) * 96;
+
+/// The mentions of a send from the UI: JSON `[{"start", "length",
+/// "member"}]`, exactly these keys, `start`/`length` integers 0..2^32,
+/// `member` a string of at most 64 bytes, at most [`MAX_RANGES`] + 1
+/// entries (more are refused by the send). Anything else is
+/// [`ERR_BAD_MENTION`] (nothing of the input is echoed).
+pub fn parse_mentions(json: &str) -> Result<Vec<MentionIn>, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct In {
+        start: u32,
+        length: u32,
+        member: String,
+    }
+    let bad = || perr(ERR_BAD_MENTION);
+    if json.len() > MAX_MENTIONS_JSON {
+        return Err(bad());
+    }
+    let list: Vec<In> = serde_json::from_str(json).map_err(|_| bad())?;
+    if list.len() > MAX_RANGES + 1 || list.iter().any(|m| m.member.len() > 64) {
+        return Err(bad());
+    }
+    Ok(list
+        .into_iter()
+        .map(|m| MentionIn {
+            start: m.start,
+            length: m.length,
+            member: m.member,
+        })
+        .collect())
+}
+
+/// The reply target of a send is not a message that can be replied to.
+pub const ERR_BAD_REPLY: &str = "bad reply target";
+/// A mention of a send is malformed, or names no member of the group.
+pub const ERR_BAD_MENTION: &str = "bad mention";
+/// [`Client::group_members`] of a conversation that has no member list.
+pub const ERR_NO_MEMBERS: &str = "no member list";
+
+/// Longest message id a reply may name (ours are `<aci>.<ts>`).
+const MAX_REPLY_ID: usize = 128;
+
+/// The quote of a reply to message `id` of `conv_id` (see
+/// [`Client::compose_in`]).
+async fn reply_target<B: KvBackend + Clone>(
+    session: &Session<B>,
+    conv_id: &str,
+    id: &str,
+    server_now: Option<u64>,
+    wipe_gone: bool,
+) -> Result<Quote, CoreError> {
+    let bad = || perr(ERR_BAD_REPLY);
+    let conv = crate::send::attachment::normalized_conv(conv_id).map_err(|_| bad())?;
+    if id.is_empty() || id.len() > MAX_REPLY_ID {
+        return Err(bad());
+    }
+    let orig = match crate::receive::get_message(&session.store, &conv, id).await {
+        Ok(Some(m)) => m,
+        Ok(None) | Err(CoreError::Decode(_)) => return Err(bad()),
+        Err(e) => return Err(e),
+    };
+    // Desktop's `canReply`: never a message deleted for everyone, and our
+    // own only once it went to somebody (`someRecipientSendStatus(isSent)`,
+    // `canReplyOrReact` L2494-2502: a partly delivered group message too).
+    // Its timer ran out by Signal server time (the sweep's clock): gone,
+    // even before the sweep removes it.
+    let gone = orig.deleted || crate::send::compose::expired(&orig, server_now);
+    if orig.conv_id != conv
+        || (orig.outgoing
+            && orig.status == MessageStatus::Failed
+            && orig.delivered_some != Some(true))
+        || (gone && !wipe_gone)
+    {
+        return Err(bad());
+    }
+    let mut q = crate::receive::reply_quote(&orig).ok_or_else(bad)?;
+    // An attachment reply queued in the UI before its original was deleted
+    // (or expired) goes with the quote wiped, as the send-time check
+    // (`send::compose::fresh`) wipes one (controller ruling, Task 5 fix 1).
+    if gone {
+        crate::receive::wipe_quote(&mut q);
+    }
+    Ok(q)
+}
+
+/// The body ranges of `mentions` in `text`, for a send to `conv_id`
+/// (signal-facts 6.3): none without mentions. Each mention must be
+/// `length` 1 over a U+FFFC of `text` (UTF-16 offsets), on its own
+/// placeholder, at most [`MAX_RANGES`] of them, name by its handle a
+/// current full member of the group `conv_id` (not us) handed out by this
+/// session for that group. Anything else is [`ERR_BAD_MENTION`]: nothing
+/// is sent or stored, and no member is named. Sorted by offset.
+async fn mention_ranges<B: KvBackend + Clone>(
+    session: &Session<B>,
+    conv_id: &str,
+    text: &str,
+    mentions: &[MentionIn],
+) -> Result<Vec<BodyRange>, CoreError> {
+    if mentions.is_empty() {
+        return Ok(vec![]);
+    }
+    let bad = || perr(ERR_BAD_MENTION);
+    if !conv_id.starts_with("g:") || mentions.len() > MAX_RANGES {
+        return Err(bad());
+    }
+    let state = match crate::receive::get_group(&session.store, conv_id).await {
+        Ok(Some(mut g)) => g.state.take().ok_or_else(bad)?,
+        Ok(None) | Err(CoreError::Decode(_)) => return Err(bad()),
+        Err(e) => return Err(e),
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let our = session.account.aci;
+    let handles = session.member_handles.borrow();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(mentions.len());
+    for m in mentions {
+        let at = usize::try_from(m.start)
+            .ok()
+            .filter(|i| *i < units.len())
+            .ok_or_else(bad)?;
+        if m.length != 1 || units[at] != 0xFFFC || !seen.insert(m.start) {
+            return Err(bad());
+        }
+        let aci = handles.resolve(conv_id, &m.member).ok_or_else(bad)?;
+        if aci == our || !state.members.iter().any(|(a, _)| *a == aci) {
+            return Err(bad());
+        }
+        out.push(BodyRange::Mention {
+            start: m.start,
+            length: 1,
+            aci: aci.service_id_string(),
+        });
+    }
+    out.sort_by_key(|r| match r {
+        BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+    });
+    Ok(out)
+}
+
 /// The fixed code of a C3 refusal of [`Client::send_text`] /
 /// [`Client::retry_group_send`] / [`Client::send_attachment`] (decided from
 /// the stored group state, without contacting the server): `not-member`,
@@ -672,19 +884,21 @@ const NOTE_NOT_SAVED: &str = "the failed message could not be saved";
 
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
-const ATTACHMENT_SEND_TEXTS: [&str; 6] = [
+const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
     ERR_UPLOAD_IN_PROGRESS,
     "retry in progress",
     "nothing to retry",
     "bad conversation id",
     "message body too long",
     "empty attachment",
+    ERR_BAD_REPLY,
+    ERR_BAD_MENTION,
 ];
 
 /// Every text [`attachment_send_error_text`] can give (before the note);
 /// `bad dimensions` is the wasm layer's own. The UI's parser accepts
 /// exactly these.
-pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
+pub const ATTACHMENT_SEND_ERRORS: [&str; 18] = [
     "not-member",
     "admins-only",
     "pending",
@@ -697,6 +911,8 @@ pub const ATTACHMENT_SEND_ERRORS: [&str; 16] = [
     "bad conversation id",
     "message body too long",
     "empty attachment",
+    ERR_BAD_REPLY,
+    ERR_BAD_MENTION,
     "network",
     "locked",
     "identity changed",
@@ -1085,6 +1301,13 @@ struct Session<B: KvBackend + Clone> {
     /// with the sender): connects on first use, closed by
     /// [`Inner::teardown`].
     unauth: Rc<UnauthChat>,
+    /// The mention picker's opaque member handles ([`members`]): memory
+    /// only, cleared by [`Inner::teardown`].
+    member_handles: RefCell<members::MemberHandles>,
+    /// Conversations whose queued actions a flush is sending now
+    /// ([`actions`]): one flush per conversation, so they go in order.
+    /// Memory only.
+    actions_busy: RefCell<HashSet<String>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1157,6 +1380,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             read_sync_strikes: Cell::new(None),
             groups,
             unauth,
+            member_handles: RefCell::default(),
+            actions_busy: RefCell::default(),
         })
     }
 }
@@ -1536,6 +1761,10 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     /// The vault session (see [`Client::pair`]); `None` for clients not paired
     /// with a vault, and once [`Client::lock`] or the last handle released it.
     pair: RefCell<Option<VaultSession>>,
+    /// Set when this session ended uncommitted (N1, [`Inner::end_uncommitted`]):
+    /// the vault session's `Closed` is then reported as a failed commit's
+    /// (shared with the `on_state` hook of [`Client::pair`]).
+    ended_uncommitted: Rc<Cell<bool>>,
     /// Decrypted attachments (see [`Client::open_attachment`]).
     open_cache: RefCell<OpenCache>,
     /// Downloads in flight by cache key, shared by concurrent opens.
@@ -1579,8 +1808,17 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     connections: Pulse,
     /// Bumped when read syncs were queued: the read sync worker tries at once.
     read_sync_wake: Pulse,
+    /// Bumped when an action was queued or a flush skipped a conversation
+    /// another flush held: the action worker looks again
+    /// ([`actions`]).
+    action_wake: Pulse,
     /// Read syncs dropped because the queue was full ([`Client::read_syncs_dropped_full`]).
     read_syncs_dropped_full: Cell<u64>,
+    /// Read receipts dropped at the queue's cap ([`Client::receipts_dropped_full`]).
+    receipts_dropped_full: Cell<u64>,
+    /// Damaged action queue records moved aside in this client's lifetime
+    /// ([`Client::actions_quarantined`]).
+    pub(super) actions_quarantined: Cell<u64>,
     /// Read syncs dropped after repeated failures ([`Client::read_syncs_given_up`]).
     read_syncs_given_up: Cell<u64>,
     /// Signal server time from the chat connection (history import expiry
@@ -1624,6 +1862,53 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         }
     }
 
+    /// N1: a change of session `s` was written halfway with no way to take
+    /// it back. No later commit may make part of it durable (every commit,
+    /// so every send's write-ahead commit, is refused, and
+    /// [`Client::session`] refuses), and the session ends as after a
+    /// failed vault commit: the connection loop stops, and its end (or the
+    /// caller's [`Client::lock`], off the loop) tears the session down;
+    /// the vault's `Closed` reads `commit failed`. The next unlock starts
+    /// from the last commit.
+    pub(super) fn end_uncommitted(&self, s: &Session<B>) {
+        s.receiver.end_uncommitted();
+        self.ended_uncommitted.set(true);
+        if let Some(run) = self.running.borrow().as_ref() {
+            run.stop.fire();
+        }
+    }
+
+    /// The end of the connection loop whose stop signal is `stop`, after
+    /// [`Self::end_uncommitted`]: the teardown of [`Client::lock`] from
+    /// inside the loop's own future, unless somebody else already ends
+    /// the session. Exactly one owner tears down and reports `Closed`:
+    /// - Our `Running` is still there: nobody else does. It is taken (so
+    ///   the vault's `deactivate` never waits for this very loop), then
+    ///   the vault session is locked: its `deactivate` tears down and it
+    ///   reports `Closed`. Without a vault session, the teardown is here.
+    /// - It was taken: [`Client::lock`], [`Client::reset_data`] or the
+    ///   vault's own end (`deactivate`) is ending the session and waits
+    ///   for this loop's `done`, then tears down itself. Nothing here may
+    ///   wait for that owner (the vault's `lock` waits for its session
+    ///   future, which waits for this loop): return at once.
+    async fn end_session_from_loop(&self, stop: &Rc<Signal>) {
+        let ours = self
+            .running
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| Rc::ptr_eq(&r.stop, stop));
+        if !ours {
+            return;
+        }
+        drop(self.running.borrow_mut().take());
+        self.stop_linking();
+        let pair = self.pair.borrow_mut().take();
+        match pair {
+            Some(p) => p.lock().await,
+            None => self.teardown(),
+        }
+    }
+
     /// Drop every key-bearing handle (zeroized when the last one goes).
     fn teardown(&self) {
         // Running attachment uploads stop at their next poll (spec C1: a
@@ -1638,6 +1923,7 @@ impl<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> Inner<B, F, C>
         if let Some(s) = &session {
             s.unauth.close();
             s.receiver.clear_held_state();
+            s.member_handles.borrow_mut().clear();
         }
         drop(session);
         *self.store.borrow_mut() = None;
@@ -2112,6 +2398,7 @@ where
             running: RefCell::new(None),
             link_stop: RefCell::new(None),
             pair: RefCell::new(None),
+            ended_uncommitted: Rc::default(),
             open_cache: RefCell::new(OpenCache::new(OPEN_CACHE_BYTES)),
             pending: RefCell::new(HashMap::new()),
             open_stop: RefCell::default(),
@@ -2126,7 +2413,10 @@ where
             history_halt: RefCell::default(),
             connections: Pulse::default(),
             read_sync_wake: Pulse::default(),
+            action_wake: Pulse::default(),
             read_syncs_dropped_full: Cell::new(0),
+            receipts_dropped_full: Cell::new(0),
+            actions_quarantined: Cell::new(0),
             read_syncs_given_up: Cell::new(0),
             server_offset_ms: Rc::default(),
             keep_wake: RefCell::new(None),
@@ -2238,11 +2528,18 @@ where
         self.inner.store.borrow().clone().ok_or_else(locked)
     }
 
+    /// The open session; refused as locked once it ended uncommitted
+    /// (N1: nothing more may be sent with its keys, see
+    /// [`Inner::end_uncommitted`]), also before it is torn down.
     fn session(&self) -> Result<Rc<Session<B>>, CoreError> {
         if self.inner.store.borrow().is_none() {
             return Err(locked());
         }
-        self.inner.session.borrow().clone().ok_or_else(not_linked)
+        let session = self.inner.session.borrow().clone().ok_or_else(not_linked)?;
+        if session.receiver.is_uncommitted() {
+            return Err(locked());
+        }
+        Ok(session)
     }
 
     /// Link this browser as a secondary device; `on_url` receives the
@@ -2406,6 +2703,11 @@ where
             };
             pin_mut!(run, history);
             select(run, history).await;
+            // Stopped by a change written halfway on this loop (N1): the
+            // session ends here, as after a failed vault commit.
+            if session.receiver.is_uncommitted() {
+                inner.end_session_from_loop(&stop).await;
+            }
         }
         .boxed_local())
     }
@@ -2418,11 +2720,25 @@ where
         self.inner.title_failures.get()
     }
 
+    /// Read receipts not queued because [`crate::send::queue::MAX_RECEIPT_ENTRIES`]
+    /// were queued already (their messages stay read). Content-free: a
+    /// count, nothing is logged.
+    pub fn receipts_dropped_full(&self) -> u64 {
+        self.inner.receipts_dropped_full.get()
+    }
+
     /// Read syncs dropped in this client's lifetime because the queue was
     /// full ([`crate::model::MAX_PENDING_READ_SYNCS`]; the oldest go).
     /// Content-free: a count, nothing is logged.
     pub fn read_syncs_dropped_full(&self) -> u64 {
         self.inner.read_syncs_dropped_full.get()
+    }
+
+    /// Damaged action queue records moved to a quarantine key in this
+    /// client's lifetime (their bytes kept there unchanged; an empty queue
+    /// started). Content-free: a count, nothing is logged.
+    pub fn actions_quarantined(&self) -> u64 {
+        self.inner.actions_quarantined.get()
     }
 
     /// Read syncs dropped in this client's lifetime after their message
@@ -2875,22 +3191,139 @@ where
     /// returns `{"message", "syncOk", "persistError", "notDelivered"}`
     /// (`notDelivered`: for a group, how many members did not get it;
     /// `null` for a direct conversation).
-    pub async fn send_text(&self, conv_id: &str, text: &str) -> Result<String, CoreError> {
+    pub async fn send_text(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<String, CoreError> {
         let session = self.session()?;
+        // The reply's quote and the mentions are resolved in the vault
+        // first: a bad target or handle sends and stores nothing.
+        let compose = self
+            .compose_in(&session, conv_id, text, reply_to, mentions, false)
+            .await?;
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
         // not get it are stored, and counted for the UI (no ids).
-        let (out, not_delivered) = if conv_id.starts_with("g:") {
-            let g = session
+        // Boxed: the send paths are a large future, kept off the caller's
+        // stack.
+        let out = Box::pin(
+            session
                 .sender
-                .send_group_text(conv_id, text, now_ms)
-                .await?;
-            let n = g.not_delivered.len();
-            (crate::send::SendOutcome::from(g), Some(n))
-        } else {
-            (session.sender.send_text(conv_id, text, now_ms).await?, None)
-        };
+                .send_text_composed(conv_id, text, &compose, now_ms),
+        )
+        .await?;
+        let not_delivered = conv_id
+            .starts_with("g:")
+            .then_some(out.message.not_delivered.len());
         Ok(self.sent_json(&session, out, not_delivered).await)
+    }
+
+    /// The quote and ranges of a send to `conv_id` ([`Self::compose_in`]).
+    #[cfg(test)]
+    pub(crate) async fn compose_for(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+    ) -> Result<crate::send::compose::Compose, CoreError> {
+        let session = self.session()?;
+        self.compose_in(&session, conv_id, text, reply_to, mentions, false)
+            .await
+    }
+
+    /// The quote of a reply to `reply_to` and the ranges of `mentions` in
+    /// `text`, for a send to `conv_id` (signal-facts 6.2, 6.3). Reads only;
+    /// no lock, no network. [`ERR_BAD_REPLY`]: the target is not a stored
+    /// message of this conversation that may be replied to (missing,
+    /// deleted for everyone, our own `Failed` message, an author that is
+    /// not an ACI). [`ERR_BAD_MENTION`]: see [`Self::mention_ranges`].
+    async fn compose_in(
+        &self,
+        session: &Session<B>,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
+        wipe_gone: bool,
+    ) -> Result<crate::send::compose::Compose, CoreError> {
+        if reply_to.is_some() || !mentions.is_empty() {
+            // A bad conversation id is reported as such, first.
+            crate::send::attachment::normalized_conv(conv_id)?;
+        }
+        let quote = match reply_to {
+            None => None,
+            Some(id) => {
+                let now = self
+                    .inner
+                    .server_offset_ms
+                    .fresh_now_ms(self.inner.clock.now_ms());
+                Some(reply_target(session, conv_id, id, now, wipe_gone).await?)
+            }
+        };
+        let ranges = mention_ranges(session, conv_id, text, mentions).await?;
+        Ok(crate::send::compose::Compose { quote, ranges })
+    }
+
+    /// The members of group `conv_id` a mention can name, as JSON
+    /// `[{"handle", "name"}]`: its full members but us, each with an
+    /// opaque per-session handle ([`members`]; never an id, not derived
+    /// from one) and its display name ([`names::member_name`]: "Unknown
+    /// member" without one), sorted by name (lowercased, stable: equal
+    /// names in the server's order). [`ERR_NO_MEMBERS`] for a
+    /// direct chat or a group without stored state. Reads only.
+    pub async fn group_members(&self, conv_id: &str) -> Result<String, CoreError> {
+        let session = self.session()?;
+        let none = || perr(ERR_NO_MEMBERS);
+        if !conv_id.starts_with("g:") {
+            return Err(none());
+        }
+        let state = match crate::receive::get_group(&session.store, conv_id).await {
+            Ok(Some(mut g)) => g.state.take().ok_or_else(none)?,
+            Ok(None) | Err(CoreError::Decode(_)) => return Err(none()),
+            Err(e) => return Err(e),
+        };
+        let our = session.account.aci;
+        // Desktop also leaves out blocked and unregistered members; the
+        // core keeps no such state yet (signal-facts 6.3, DIFFERS).
+        let mut seen = HashSet::new();
+        let mut named = vec![];
+        for (a, _) in &state.members {
+            if *a == our || !seen.insert(*a) || named.len() >= members::MAX_MEMBER_HANDLES {
+                continue;
+            }
+            // A record that cannot be read counts as absent.
+            let c = crate::receive::get_contact(&session.store, &a.service_id_string())
+                .await
+                .ok()
+                .flatten();
+            named.push((*a, names::member_name(c.as_ref())));
+        }
+        // By name, lowercased; a stable sort, so equal names keep the
+        // server's order (Desktop's `sortConversationTitles` without the
+        // ICU collator, signal-facts 6.3).
+        let mut keyed: Vec<_> = named
+            .into_iter()
+            .map(|(a, n)| (n.to_lowercase(), a, n))
+            .collect();
+        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        let named: Vec<(Aci, String)> = keyed.into_iter().map(|(_, a, n)| (a, n)).collect();
+        let mut handles = session.member_handles.borrow_mut();
+        let new = named
+            .iter()
+            .filter(|(a, _)| handles.resolve_member(conv_id, *a).is_none())
+            .count();
+        handles.reserve(new);
+        let list: Vec<serde_json::Value> = named
+            .into_iter()
+            .map(|(a, name)| {
+                serde_json::json!({ "handle": handles.handle_for(conv_id, a), "name": name })
+            })
+            .collect();
+        Ok(serde_json::Value::Array(list).to_string())
     }
 
     /// Resend the outgoing group message `message_id` of group `conv_id`
@@ -2970,7 +3403,15 @@ where
         started: &mut dyn FnMut(&str),
     ) -> Result<crate::send::SendOutcome, CoreError> {
         self.send_attachment_in(
-            conv_id, att, caption, retry_of, progress, cancel, started, None,
+            conv_id,
+            att,
+            caption,
+            &Default::default(),
+            retry_of,
+            progress,
+            cancel,
+            started,
+            None,
         )
         .await
         .map(|(out, _)| out)
@@ -2987,6 +3428,7 @@ where
         conv_id: &str,
         att: OutgoingAttachment,
         caption: Option<&str>,
+        compose: &crate::send::compose::Compose,
         retry_of: Option<&str>,
         progress: impl Fn(u64),
         cancel: impl Fn() -> bool,
@@ -3019,7 +3461,7 @@ where
         };
         let sent = session
             .sender
-            .send_attachment(conv_id, &att, caption, retry_of, &ctx)
+            .send_attachment(conv_id, &att, caption, compose, retry_of, &ctx)
             .await;
         let sent = match sent {
             Ok(s) => s,
@@ -3065,11 +3507,14 @@ where
     /// delivered but its record had meanwhile been removed by its
     /// disappearing timer); errors as [`Self::send_attachment`]
     /// (for the UI: [`attachment_send_error_text`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_attachment_json(
         &self,
         conv_id: &str,
         att: OutgoingAttachment,
         caption: Option<&str>,
+        reply_to: Option<&str>,
+        mentions: &[MentionIn],
         retry_of: Option<&str>,
         progress: impl Fn(u64, u64),
         started: &mut dyn FnMut(&str),
@@ -3077,6 +3522,23 @@ where
         let key = crate::send::attachment::normalized_conv(conv_id)?;
         let slot = UploadSlot::take(&self.inner.upload_slots, key)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
+        // A retry resends what is stored; a new message resolves its reply
+        // and mentions first (a bad one uploads, stores and sends nothing).
+        let compose = match retry_of {
+            Some(_) => crate::send::compose::Compose::default(),
+            None => {
+                let session = self.session()?;
+                self.compose_in(
+                    &session,
+                    conv_id,
+                    caption.unwrap_or_default(),
+                    reply_to,
+                    mentions,
+                    true,
+                )
+                .await?
+            }
+        };
         let total = u32::try_from(att.bytes.len())
             .map(crate::attachment::encrypted_len)
             .unwrap_or(u64::MAX);
@@ -3088,6 +3550,7 @@ where
                 conv_id,
                 att,
                 caption,
+                &compose,
                 retry_of,
                 |sent| progress(sent, total),
                 move || cancelled.get(),
@@ -3431,23 +3894,12 @@ where
     /// The incoming message `msg_id` was read on this device: mark it read
     /// and start its disappearing timer at Signal server time (not known
     /// yet: at the next sweep). Emits the resulting events to the `connect`
-    /// sink. Sends no read receipt or read sync. `Ok` also when there is no
-    /// such unread incoming message.
+    /// sink. As [`Self::mark_conversation_read`] (Desktop always sends
+    /// both), its read sync to our own devices and, with the read receipt
+    /// setting on, the read receipt it is owed are queued in the same
+    /// commit. `Ok` also when there is no such unread incoming message.
     pub async fn mark_read(&self, msg_id: &str) -> Result<(), CoreError> {
-        let session = self.session()?;
-        let now = self
-            .inner
-            .server_offset_ms
-            .fresh_now_ms(self.inner.clock.now_ms());
-        let events = session.receiver.mark_read_here(msg_id, now).await?;
-        session.receiver.commit().await?;
-        let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = sink {
-            for e in &events {
-                emit(&sink, e);
-            }
-        }
-        Ok(())
+        self.read_here(ReadTarget::Message(msg_id)).await
     }
 
     /// The stored pictures of conversations `ids` (at most
@@ -3538,8 +3990,10 @@ where
     /// time (not known yet: at the next sweep), and the resulting events go
     /// to the `connect` sink. Then our own devices get a read sync
     /// ([`Sender::send_read_sync`]: author and sent timestamp of each), so
-    /// the phone starts the same timers. No read receipt goes to the
-    /// senders. `Ok` also when nothing was unread. The read syncs are
+    /// the phone starts the same timers. With the read receipt setting on,
+    /// the senders' read receipts are queued in the same commit
+    /// ([`Self::read_here`]) and sent by the action worker (vault-backed
+    /// retry queue). `Ok` also when nothing was unread. The read syncs are
     /// queued in the vault (`client/read-sync`, [`ReadSyncQueue`]) in the
     /// same commit as the read marks, and sent by the connection's read
     /// sync worker, which retries failures with backoff and on every
@@ -3547,32 +4001,81 @@ where
     /// Signal's read syncs are idempotent). A failed read sync is not an
     /// error here: the messages stay read.
     pub async fn mark_conversation_read(&self, conv_id: &str) -> Result<(), CoreError> {
+        self.read_here(ReadTarget::Conversation(conv_id)).await
+    }
+
+    /// [`Self::mark_read`] and [`Self::mark_conversation_read`]: the read
+    /// marks, the read syncs and the read receipts
+    /// (signal-facts 6.7: [`crate::receive::Receiver::mark_conversation_read_here`]
+    /// picks them; only with the setting on) land in one commit: no other
+    /// commit can start between them (commit gate, then the read sync
+    /// lock, then the persist lock). The read sync queue and the setting
+    /// are read before any mark is staged, so a failed read leaves nothing
+    /// behind. A failure once marks are staged ends the session as an
+    /// uncommitted write ([`Inner::end_uncommitted`]): no later commit makes
+    /// read marks durable without their receipts and read syncs. The
+    /// unread -> read transition, committed with the receipt's queue entry,
+    /// is the marker that a message got its receipt: an incoming message's
+    /// status never goes back to unread, so it never gets a second one. No
+    /// network call here: the connection's action worker sends the
+    /// receipts.
+    async fn read_here(&self, target: ReadTarget<'_>) -> Result<(), CoreError> {
         let session = self.session()?;
         let local_now = self.inner.clock.now_ms();
         let now = self.inner.server_offset_ms.fresh_now_ms(local_now);
-        let events = {
-            // The read marks and their queued read syncs land in one commit:
-            // no other commit can start between them (commit gate, then the
-            // read sync lock, then the persist lock inside
-            // `mark_conversation_read_here`). The queue is read before any
-            // mark is staged, so a failed read leaves nothing behind for the
-            // next commit.
+        let (events, receipts) = {
             let gate = session.receiver.commit_gate().lock().await;
             let _queue = session.read_sync_lock.lock().await;
             let mut q = load_read_syncs(&session.store).await?;
-            let (events, reads) = session
-                .receiver
-                .mark_conversation_read_here(conv_id, now)
-                .await?;
-            if events.is_empty() {
+            let receipts_on = actions::receipts_queueable(&session).await?;
+            let staged = async {
+                let read = match target {
+                    ReadTarget::Conversation(c) => {
+                        session
+                            .receiver
+                            .mark_conversation_read_here(c, now, receipts_on)
+                            .await?
+                    }
+                    ReadTarget::Message(id) => {
+                        session
+                            .receiver
+                            .mark_read_here(id, now, receipts_on)
+                            .await?
+                    }
+                };
+                if read.events.is_empty() {
+                    return Ok((read, 0, 0));
+                }
+                // Only ACI authors get a read sync (`send_read_sync` skips
+                // others).
+                let dropped = q.push(read.reads.iter().filter_map(|(author, ts)| {
+                    Aci::parse_from_service_id_string(author)?;
+                    Some(ReadSyncEntry {
+                        author: author.clone(),
+                        ts: *ts,
+                    })
+                }));
+                store_read_syncs_unless_wiped(&session, &q).await?;
+                let receipts_dropped =
+                    actions::queue_receipts(&session, &read.conv_id, &read.receipts, local_now)
+                        .await?;
+                Ok::<_, CoreError>((read, dropped, receipts_dropped))
+            }
+            .await;
+            let (read, dropped, receipts_dropped) = match staged {
+                Ok(r) => r,
+                Err(e) => {
+                    // Marks may be staged with no way to take them back.
+                    self.inner.end_uncommitted(&session);
+                    drop(_queue);
+                    drop(gate);
+                    self.lock().await;
+                    return Err(e);
+                }
+            };
+            if read.events.is_empty() {
                 return Ok(());
             }
-            // Only ACI authors get a read sync (`send_read_sync` skips others).
-            let dropped = q.push(reads.into_iter().filter_map(|(author, ts)| {
-                Aci::parse_from_service_id_string(&author)?;
-                Some(ReadSyncEntry { author, ts })
-            }));
-            store_read_syncs_unless_wiped(&session, &q).await?;
             session.receiver.commit_held(&gate).await?;
             self.inner.read_syncs_dropped_full.set(
                 self.inner
@@ -3580,7 +4083,13 @@ where
                     .get()
                     .saturating_add(dropped as u64),
             );
-            events
+            self.inner.receipts_dropped_full.set(
+                self.inner
+                    .receipts_dropped_full
+                    .get()
+                    .saturating_add(receipts_dropped as u64),
+            );
+            (read.events, !read.receipts.is_empty())
         };
         let sink = self.inner.sink.borrow().clone();
         if let Some(sink) = sink {
@@ -3589,6 +4098,9 @@ where
             }
         }
         self.inner.read_sync_wake.bump();
+        if receipts {
+            self.inner.action_wake.bump();
+        }
         Ok(())
     }
 
@@ -4875,8 +5387,12 @@ where
     /// Sweep expired messages ([`expiry`]) by Signal server time, if it is
     /// known and fresh (else nothing happens: `Ok(false)`). Holds the keep
     /// lock (a keep in progress never writes media of a deleted message;
-    /// `wait_keep = false`: skip the sweep if a keep runs) and the persist
-    /// lock, commits, evicts deleted chunks and dropped decrypted
+    /// `wait_keep = false`: skip the sweep if a keep runs), then the ACI
+    /// lock (no message is removed while a send holds it, so a quoted
+    /// original cannot expire during a send's network part;
+    /// `wait_keep = false`: skip the sweep if it is held), then the persist
+    /// lock (order keep -> aci -> persist; the ACI and persist locks are
+    /// released before the commit), commits, evicts deleted chunks and dropped decrypted
     /// attachments of deleted messages from the caches, then emits the
     /// events.
     async fn sweep_once(&self, s: &Session<B>, wait_keep: bool) -> Result<bool, CoreError> {
@@ -4896,6 +5412,18 @@ where
             }
         };
         let swept = {
+            // The ACI lock (order keep -> aci -> persist): no message is
+            // removed while a send holds it, so an original cannot expire
+            // during the network part of a send that quotes it (signal-facts
+            // 6.2). The opportunistic sweep does not wait for it.
+            let _aci = if wait_keep {
+                s.receiver.aci_lock().lock().await
+            } else {
+                match s.receiver.aci_lock().try_lock() {
+                    Some(g) => g,
+                    None => return Ok(false),
+                }
+            };
             let _p = s.receiver.persist_lock().lock().await;
             if s.receiver.is_wiped() {
                 return Err(locked());
@@ -5778,9 +6306,11 @@ where
                     self.sweeper(s, &served),
                     self.read_sync_worker(s, &served),
                 ),
-                futures::future::join(
+                futures::future::join3(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
+                    // Boxed: it holds the send paths, a large future.
+                    Box::pin(self.action_worker(s, &served)),
                 ),
             )
             .await;
@@ -6102,10 +6632,23 @@ where
                 async move { inner.deactivate().await }.boxed_local()
             })
         };
+        // A session that ended uncommitted, and that we locked for it,
+        // closes as a failed commit does (the vault's `lock` says
+        // `locked`); a vault session that ended on its own keeps its
+        // reason.
+        let uncommitted = client.inner.ended_uncommitted.clone();
+        let locked_reason = vault_client::CloseReason::Locked.to_string();
         let cb = SessionCallbacks::new(
             callbacks.on_offer,
             callbacks.on_sas,
-            Rc::new(move |s| on_state(pair_state(s))),
+            Rc::new(move |s| {
+                on_state(match pair_state(s) {
+                    PairState::Closed(r) if uncommitted.get() && r == locked_reason => {
+                        PairState::Closed(vault_client::CloseReason::CommitFailed.to_string())
+                    }
+                    other => other,
+                })
+            }),
         )
         .with_activate(activate)
         .with_deactivate(deactivate);
@@ -6203,6 +6746,16 @@ where
         self.teardown();
     }
 }
+
+mod actions;
+mod members;
+
+pub use actions::{
+    ACTION_ERRORS, ACTION_REFUSALS, DEFAULT_REACTIONS, ERR_BAD_EMOJI, ERR_BAD_RANGE,
+    ERR_BAD_TARGET, ERR_GROUP_ENDED, ERR_NO_REACTION, ERR_NOT_EDITABLE, ERR_NOT_MEMBER,
+    ERR_NOT_OWN, ERR_NOT_SENT, ERR_NOTE_TO_SELF, ERR_NOTHING_TO_RETRY, ERR_PENDING, ERR_QUEUE_FULL,
+    ERR_TOO_MANY_EDITS, ERR_TOO_OLD, action_error_text,
+};
 
 #[cfg(test)]
 mod tests;

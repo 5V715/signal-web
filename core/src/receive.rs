@@ -244,9 +244,53 @@ pub(crate) async fn put_message<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     m: &Message,
 ) -> Result<(), CoreError> {
+    if m.outgoing {
+        note_sent_in(store, &m.conv_id).await?;
+    }
     store
         .put_encoded(&msg_ns(&m.conv_id), &m.id, &encode_message(m)?)
         .await
+}
+
+/// `sentin`: conversation id -> whether we ever stored a message of ours
+/// in it (Desktop `sentMessageCount > 0`, never lowered: an expired or
+/// deleted message of ours still counts), a `V1`-tagged `bool`. Written
+/// `true` with each message of ours ([`put_message`], the history
+/// import); `false` only by [`Receiver::sent_in`] after it listed a chat
+/// that has no flag yet (stored before the flag existed), so each chat is
+/// listed at most once.
+pub(crate) const NS_SENTIN: &str = "sentin";
+
+/// The `sentin` flag of `conv` (`None`: none, or unreadable).
+async fn sent_flag<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+) -> Result<Option<bool>, CoreError> {
+    match store.get_with(NS_SENTIN, conv, decode_sent_flag).await {
+        Ok(v) => Ok(v),
+        Err(CoreError::Decode(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn put_sent_flag<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+    sent: bool,
+) -> Result<(), CoreError> {
+    let bytes = crate::model::encode_tagged("sent flag", crate::model::V1, &sent)?;
+    store.put_encoded(NS_SENTIN, conv, &bytes).await
+}
+
+/// Set `conv`'s `sentin` flag (buffered), unless it is set already.
+pub(crate) async fn note_sent_in<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+) -> Result<(), CoreError> {
+    if sent_flag(store, conv).await? == Some(true) {
+        return Ok(());
+    }
+    put_sent_flag(store, conv, true).await
 }
 
 /// All stored messages of `conv_id` (unordered).
@@ -518,6 +562,10 @@ pub(crate) struct MemberNames {
     /// ([`Self::with_conversation`]): quotes of an original in that
     /// conversation are answered from it, with no read.
     conv: Option<ConvIndex>,
+    /// Full members (canonical service id strings) of each group read for
+    /// an edit's kept mentions ([`crate::model::edit_ranges`]); `None`:
+    /// no stored state.
+    members: HashMap<String, Option<std::collections::HashSet<String>>>,
 }
 
 /// What [`quote_target`] needs to know of every stored message of one
@@ -540,7 +588,33 @@ impl MemberNames {
             cache: HashMap::new(),
             groups: HashMap::new(),
             conv: None,
+            members: HashMap::new(),
         }
+    }
+
+    /// The full members of group `conv_id` as stored (none for a direct
+    /// chat, a group without state or a failed read), once per build.
+    async fn full_members<B: KvBackend + Clone>(
+        &mut self,
+        store: &EncryptedStore<B>,
+        conv_id: &str,
+    ) -> Option<&std::collections::HashSet<String>> {
+        if !conv_id.starts_with("g:") {
+            return None;
+        }
+        if !self.members.contains_key(conv_id) {
+            let set = match get_group(store, conv_id).await {
+                Ok(Some(g)) => g.state.as_ref().map(|s| {
+                    s.members
+                        .iter()
+                        .map(|(a, _)| a.service_id_string())
+                        .collect()
+                }),
+                _ => None,
+            };
+            self.members.insert(conv_id.to_owned(), set);
+        }
+        self.members.get(conv_id).and_then(Option::as_ref)
     }
 
     /// Answer the quotes of an original in conversation `conv_id` from
@@ -666,6 +740,27 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
             None => None,
         };
         v.reactions = reactions_view(store, &m.reactions, names).await;
+        if v.can_edit {
+            let has_mention = m
+                .ranges
+                .iter()
+                .any(|r| matches!(r, crate::model::BodyRange::Mention { .. }));
+            let members = if has_mention {
+                // Boxed: kept off the stack of the (large) receive futures.
+                Box::pin(names.full_members(store, &m.conv_id))
+                    .await
+                    .cloned()
+            } else {
+                None
+            };
+            let list = crate::model::edit_ranges(m, |aci| {
+                members.as_ref().is_some_and(|s| {
+                    Aci::parse_from_service_id_string(aci)
+                        .is_some_and(|a| s.contains(&a.service_id_string()))
+                })
+            });
+            v.edit_ranges = (!list.is_empty()).then(|| Box::new(list));
+        }
     }
     v
 }
@@ -1204,6 +1299,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// ratchet advance and the `unprocessed` plaintext record of one envelope.
     commit_gate: Mutex<()>,
     wiped: Cell<bool>,
+    /// A write of this session failed halfway ([`Self::end_uncommitted`]):
+    /// every later commit is refused, so its buffered writes never become
+    /// durable; the client ends the session.
+    uncommitted: Cell<bool>,
     /// Server time of the last `dedupe` prune.
     last_prune_ms: Cell<Option<u64>>,
     /// An attachment was queued for auto-keep since the last
@@ -1223,12 +1322,44 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Early reactions waiting for their target; in memory only, cleared
     /// on lock and wipe (`reaction` module docs).
     held_reactions: RefCell<Vec<reaction::HeldReaction>>,
+    /// Early read syncs waiting for their message ([`HeldRead`]); in
+    /// memory only, cleared on lock and wipe.
+    held_reads: RefCell<Vec<HeldRead>>,
     /// Kept chunks and messages wiped by deletes since the last
     /// [`Self::take_deleted_media`], for the client's caches.
     deleted_media: RefCell<delete::DeletedMedia>,
     /// Plaintext bytes per kept chunk, as the client's (set before each
     /// envelope); sizes the chunks a delete wipes.
     kept_chunk: Cell<usize>,
+    /// The stored account's read receipt setting (provisioning): what
+    /// [`Self::read_receipts`] answers until a configuration sync stored
+    /// its own (`client/read-receipts`).
+    read_receipts: Cell<bool>,
+}
+
+/// Key of the read receipt setting set by the configuration sync, in the
+/// client namespace: its own record (a tagged `bool`), so no
+/// read-modify-write of the account record (the history job rewrites that
+/// without the persist lock) can lose it.
+pub(crate) const K_READ_RECEIPTS: &str = "read-receipts";
+
+/// A `sentin` flag: a `V1`-tagged `bool`, strictly (errors name it).
+fn decode_sent_flag(bytes: &[u8]) -> Result<bool, CoreError> {
+    decode_flag("sent flag", bytes)
+}
+
+/// A `V1`-tagged `bool` (the read receipt setting), strictly.
+fn decode_setting(bytes: &[u8]) -> Result<bool, CoreError> {
+    decode_flag("read receipts", bytes)
+}
+
+/// A `V1`-tagged `bool` record named `what` in its errors, strictly.
+fn decode_flag(what: &str, bytes: &[u8]) -> Result<bool, CoreError> {
+    match crate::model::record_layout(bytes) {
+        crate::model::Layout::Version(crate::model::V1) => crate::model::exact(what, &bytes[1..]),
+        crate::model::Layout::Version(tag) => Err(crate::model::unknown_version(what, tag)),
+        crate::model::Layout::M1 => Err(crate::model::record_err(what, "not a versioned record")),
+    }
 }
 
 pub(crate) fn wiped_err() -> CoreError {
@@ -1286,14 +1417,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
             persist_lock: Mutex::new(()),
             commit_gate: Mutex::new(()),
             wiped: Cell::new(false),
+            uncommitted: Cell::new(false),
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
             held_reactions: RefCell::new(vec![]),
+            held_reads: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
+            read_receipts: Cell::new(false),
         })
     }
 
@@ -1304,7 +1438,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         pni_stores: Option<ProtocolStores<B>>,
     ) -> Result<Self, CoreError> {
         let pni = account.pni.zip(pni_stores);
-        Self::new(store, account.aci, account.device_id, aci_stores, pni)
+        let r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        // The stored account's setting (provisioning, then each
+        // configuration sync).
+        r.read_receipts.set(account.read_receipts);
+        Ok(r)
     }
 
     /// Test-only: replace the sealed-sender trust roots.
@@ -1396,13 +1534,35 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Callers may hold the identity locks, never the persist lock.
     pub(crate) async fn commit(&self) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
+        self.refuse_if_uncommitted()?;
         self.store.flush().await
+    }
+
+    /// A buffered change failed halfway and cannot be taken back: refuse
+    /// every later commit of this session (its buffered writes are dropped
+    /// with the session, as after a failed vault commit). The caller ends
+    /// the session.
+    pub(crate) fn end_uncommitted(&self) {
+        self.uncommitted.set(true);
+    }
+
+    /// Whether [`Self::end_uncommitted`] ended this session.
+    pub(crate) fn is_uncommitted(&self) -> bool {
+        self.uncommitted.get()
+    }
+
+    fn refuse_if_uncommitted(&self) -> Result<(), CoreError> {
+        if self.uncommitted.get() {
+            return Err(CoreError::Storage("locked".into()));
+        }
+        Ok(())
     }
 
     /// [`Self::commit`] for a caller that already holds the commit gate
     /// (`_gate`: its guard; the history importer's batch, whose writes and
     /// commit form one unit). Never under the persist lock.
     pub(crate) async fn commit_held(&self, _gate: &MutexGuard<'_, ()>) -> Result<(), CoreError> {
+        self.refuse_if_uncommitted()?;
         self.store.flush().await
     }
 
@@ -1411,6 +1571,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// made durable from the vault client's cache).
     pub(crate) async fn commit_then(&self, after: impl FnOnce()) -> Result<(), CoreError> {
         let _gate = self.commit_gate.lock().await;
+        self.refuse_if_uncommitted()?;
         self.store.flush().await?;
         after();
         Ok(())
@@ -1534,6 +1695,40 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(Some(conv))
     }
 
+    /// The read receipt setting (Desktop `read-receipt-setting`,
+    /// signal-facts 6.7), read from the vault each time: the last
+    /// configuration sync's (`client/read-receipts`), else the stored
+    /// account's (provisioning). Checked when receipts are queued and again
+    /// right before each is sent. An unreadable record counts as off.
+    pub(crate) async fn read_receipts(&self) -> Result<bool, CoreError> {
+        match self
+            .store
+            .get_with(crate::client::NS, K_READ_RECEIPTS, decode_setting)
+            .await
+        {
+            Ok(Some(on)) => Ok(on),
+            Ok(None) => Ok(self.read_receipts.get()),
+            Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The stored account's setting, as [`Self::from_account`] sets it
+    /// (tests without an account record).
+    #[cfg(test)]
+    pub(crate) fn set_read_receipts(&self, on: bool) {
+        self.read_receipts.set(on);
+    }
+
+    /// Store `on` as the read receipt setting (`client/read-receipts`,
+    /// buffered: the caller commits). Caller holds the persist lock.
+    pub(crate) async fn store_read_receipts(&self, on: bool) -> Result<(), CoreError> {
+        let bytes = crate::model::encode_tagged("read receipts", crate::model::V1, &on)?;
+        self.store
+            .put_encoded(crate::client::NS, K_READ_RECEIPTS, &bytes)
+            .await
+    }
+
     /// Whether the store was wiped (unlinked); senders must stop writing.
     pub(crate) fn is_wiped(&self) -> bool {
         self.wiped.get()
@@ -1551,6 +1746,161 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let target = Target::direct(message.conv_id.clone(), None);
         // Our own message carries the conversation's timer: no version.
         self.store_message(&target, message, 0).await
+    }
+
+    /// Apply our own action from this device (a reaction, an edit or a
+    /// delete for everyone, signal-facts 6.4-6.6) exactly as the same
+    /// action from our other device: `sent` is the transcript it sends
+    /// ([`crate::send::Sender::own_transcript`]), handled as a received
+    /// `SyncMessage.Sent` from us at Signal server time `server_ms`. Caller
+    /// holds the ACI lock (and the commit gate); this takes the persist
+    /// lock. Buffered; the events of what changed (none: it did not apply).
+    pub(crate) async fn apply_own_sent(
+        &self,
+        sent: sp::sync_message::Sent,
+        server_ms: u64,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let ts = sent.timestamp.unwrap_or(0);
+        let d = Decrypted {
+            sender: self.our_aci_str(),
+            device: self.device,
+            plaintext: Zeroizing::new(vec![]),
+            was_encrypted: true,
+            received_ms: server_ms,
+            has_server_ts: true,
+            replay: false,
+        };
+        self.on_sent(&d, ts, sent).await
+    }
+
+    /// Our delete for everyone of our tombstone `id` of `conv_id` gave up
+    /// (`failed`: the timestamp it named) or goes again (`None`): its
+    /// `delete_failed`, apart from the send state. Takes the persist lock;
+    /// buffered. Its `MessageUpdated` event; none when it is no tombstone
+    /// of ours or nothing changed.
+    pub(crate) async fn set_own_delete_failed(
+        &self,
+        conv_id: &str,
+        id: &str,
+        failed: Option<u64>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+            .filter(|m| m.outgoing && m.sender == me && m.deleted)
+        else {
+            return Ok(vec![]);
+        };
+        if msg.delete_failed == failed {
+            return Ok(vec![]);
+        }
+        msg.delete_failed = failed;
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
+    /// Our edit `edit_ts` of message `id` of `conv_id` gave up (`failed`)
+    /// or went (or goes again): its `edit_failed`, apart from the send
+    /// state. Only while that edit is the newest version (`edited_at`): an
+    /// older edit that gave up while a newer one is applied changes
+    /// nothing (the newer one carries the current version). Takes the
+    /// persist lock; buffered. Its `MessageUpdated` event; none when it is
+    /// no live, edited message of ours or nothing changed.
+    pub(crate) async fn set_own_edit_failed(
+        &self,
+        conv_id: &str,
+        id: &str,
+        edit_ts: u64,
+        failed: bool,
+    ) -> Result<Vec<Event>, CoreError> {
+        let failed = failed.then_some(edit_ts);
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+            .filter(|m| m.outgoing && m.sender == me && !m.deleted && m.edited_at == Some(edit_ts))
+        else {
+            return Ok(vec![]);
+        };
+        if msg.edit_failed == failed {
+            return Ok(vec![]);
+        }
+        msg.edit_failed = failed;
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
+    }
+
+    /// A queued reaction of ours (sent timestamp `ts`; a removal when
+    /// `removal`) gave up having reached nobody, or was a removal: Desktop's
+    /// `markOutgoingReactionFailed` drops it, so the reaction shown is our
+    /// last one before it, `prev` (emoji and sent timestamp; `None`: none).
+    /// Only while message `id` of `conv_id` still shows what that entry set
+    /// (a later reaction of ours stays). Takes the persist lock; buffered.
+    /// Its `MessageUpdated` event, if it changed.
+    pub(crate) async fn revert_own_reaction(
+        &self,
+        conv_id: &str,
+        id: &str,
+        ts: u64,
+        removal: bool,
+        prev: Option<(&str, u64)>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let me = self.our_aci_str();
+        let Some(mut msg) = absent_if_undecodable(get_message(&self.store, conv_id, id).await)?
+        else {
+            return Ok(vec![]);
+        };
+        if msg.deleted {
+            return Ok(vec![]);
+        }
+        let ours = msg.reactions.iter().position(|r| r.reactor == me);
+        let shows_it = match ours {
+            Some(i) => !removal && msg.reactions[i].sent_ts == ts,
+            None => removal,
+        };
+        if !shows_it {
+            return Ok(vec![]);
+        }
+        let restored = prev.map(|(emoji, sent_ts)| crate::model::Reaction {
+            reactor: me.clone(),
+            emoji: emoji.to_owned(),
+            sent_ts,
+        });
+        match (ours, restored) {
+            (Some(i), Some(r)) => {
+                msg.reactions[i].emoji.zeroize();
+                msg.reactions[i] = r;
+            }
+            (Some(i), None) => {
+                let mut r = msg.reactions.remove(i);
+                r.emoji.zeroize();
+            }
+            (None, Some(r)) if msg.reactions.len() < crate::model::MAX_REACTIONS => {
+                msg.reactions.push(r);
+            }
+            (None, _) => return Ok(vec![]),
+        }
+        put_message(&self.store, &msg).await?;
+        Ok(vec![Event::MessageUpdated {
+            message: message_view(&self.store, Some(&me), &msg).await?,
+        }])
     }
 
     /// [`Self::persist_outgoing`] for a message to group conversation
@@ -1575,7 +1925,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// After a group retry: the stored outgoing message `id` of `conv_id`
     /// gets `not_delivered`; a `Failed` one becomes `Sent` when
     /// `delivered_some` (other statuses stay: receipts may have moved it
-    /// on). Buffered; commit to make it durable. The updated message and
+    /// on); with `wipe_quote` its quote is wiped (the retry sent it so). Buffered; commit to make it durable. The updated message and
     /// its `MessageUpdated` event.
     pub(crate) async fn update_outgoing_group(
         &self,
@@ -1583,6 +1933,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         id: &str,
         not_delivered: Vec<Aci>,
         delivered_some: bool,
+        wipe_quote: bool,
     ) -> Result<(Message, Vec<Event>), CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
@@ -1593,10 +1944,31 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .filter(|m| m.outgoing)
             .ok_or_else(|| CoreError::Storage("message not found".into()))?;
         msg.not_delivered = not_delivered;
-        if delivered_some && msg.status == MessageStatus::Failed {
-            msg.status = MessageStatus::Sent;
+        if delivered_some {
+            msg.delivered_some = Some(true);
+            if msg.status == MessageStatus::Failed {
+                msg.status = MessageStatus::Sent;
+            }
+        }
+        // The retry went with the quote wiped: stored as it went out, the
+        // copy out of its index. The message first: a write that fails
+        // after it leaves an index entry naming a wiped quote (harmless),
+        // never an unindexed copy that a later delete could not find.
+        let indexed = (wipe_quote
+            && msg
+                .quote
+                .as_ref()
+                .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed))
+        .then(|| msg.clone());
+        if indexed.is_some()
+            && let Some(q) = msg.quote.as_mut()
+        {
+            quote::wipe_quote(q);
         }
         put_message(&self.store, &msg).await?;
+        if let Some(old) = indexed {
+            drop_quote_index(&self.store, &old).await?;
+        }
         let event = Event::MessageUpdated {
             message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
         };
@@ -1607,10 +1979,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// `message.conv_id` with `message` (a resend of an attachment message
     /// that reuses its id and timestamp): its media index entries are
     /// written again with it. A disappearing timer that already started
-    /// on the stored message is kept (its sweep entry stays valid).
+    /// on the stored message is kept (its sweep entry stays valid), and so
+    /// are its quote and ranges (settled and indexed when it was stored).
     /// Buffered; commit to make it durable. A missing message, or one that
     /// is not an outgoing `Failed` one of ours with that timestamp, is an
-    /// error (nothing written). The stored message and its
+    /// error (nothing written); so is a tombstone (deleted for everyone:
+    /// never brought back, and a resend never carries a delete's flag).
+    /// The stored message and its
     /// `MessageUpdated` event (with the `kept` flags).
     pub(crate) async fn replace_outgoing(
         &self,
@@ -1622,8 +1997,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let old = get_message(&self.store, &message.conv_id, &message.id)
             .await?
+            // Never a tombstone: a resend must not bring deleted content
+            // back (the send paths refuse one under the ACI lock first,
+            // `resend_still_wanted`; this holds for every caller).
             .filter(|m| {
                 m.outgoing
+                    && !m.deleted
                     && m.status == MessageStatus::Failed
                     && m.sender == message.sender
                     && m.ts == message.ts
@@ -1633,10 +2012,41 @@ impl<B: KvBackend + Clone> Receiver<B> {
             message.expires_in_ms = old.expires_in_ms;
             message.expires_at = old.expires_at;
         }
-        drop(old);
+        // The stored quote and ranges stay: they are settled and indexed
+        // (a quote wiped meanwhile must not come back), unless the resend
+        // went with the quote wiped (its original deleted, expired or
+        // unreadable by then): then that is stored, as it went out, and
+        // the copy leaves its index.
+        message.ranges = old.ranges.clone();
+        // What hangs off the stored record stays unless this send sets it
+        // (a resend never meets an edited or reacted record today; if that
+        // ever changes, nothing of it is dropped).
+        if message.revisions.is_empty() && !old.revisions.is_empty() {
+            message.revisions = old.revisions.clone();
+            message.edited_at = old.edited_at;
+            message.index_ts = old.index_ts.clone();
+        }
+        if message.reactions.is_empty() {
+            message.reactions = old.reactions.clone();
+        }
+        if message.edit_failed.is_none() && message.edited_at == old.edited_at {
+            message.edit_failed = old.edit_failed;
+        }
+        if message.delivered_some.is_none() {
+            message.delivered_some = old.delivered_some;
+        }
+        let wiped = wipes_quote(&old, &message);
+        if !wiped {
+            message.quote = old.quote.clone();
+        }
         expiry::track(&self.store, &message).await?;
         media::put_for_message(&self.store, &message).await?;
         put_message(&self.store, &message).await?;
+        // After the message (see `update_outgoing_group`).
+        if wiped {
+            drop_quote_index(&self.store, &old).await?;
+        }
+        drop(old);
         let event = Event::MessageUpdated {
             message: message_view(&self.store, Some(&self.our_aci_str()), &message).await?,
         };
@@ -2202,6 +2612,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ranges: quote::body_ranges(&dm),
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
         let mut events = self
@@ -2285,6 +2698,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Some(sp::sync_message::Content::Sent(sent)) => {
                 events.extend(self.on_sent(d, client_ts, sent).await?);
             }
+            // Our phone's settings (Desktop `onConfiguration`,
+            // `background.preload.ts` L2470-2482): only the read receipt
+            // setting is kept, and it is always replaced, an absent field
+            // counting as off (`Boolean(readReceipts)`).
+            // (In this envelope's commit; the persist lock is held.)
+            Some(sp::sync_message::Content::Configuration(c)) => {
+                self.store_read_receipts(c.read_receipts.unwrap_or(false))
+                    .await?;
+            }
             Some(sp::sync_message::Content::Contacts(c)) => {
                 if let Some(blob) = c.blob {
                     self.store
@@ -2298,7 +2720,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             let author = parse_service_id(r.sender_aci_binary.as_deref(), r.sender_aci.as_deref());
             if let (Some(ServiceId::Aci(a)), Some(ts)) = (author, r.timestamp) {
                 let read_at = Some(d.received_ms).filter(|t| *t > 0);
-                events.extend(self.mark_read(&a.service_id_string(), ts, read_at).await?);
+                events.extend(
+                    self.mark_read(&a.service_id_string(), ts, read_at, d.received_ms)
+                        .await?,
+                );
             }
         }
         Ok(events)
@@ -2382,6 +2807,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             ranges: quote::body_ranges(dm),
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -2445,6 +2873,21 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(vec![]);
         }
+        // Read on our phone before it got here: stored read, its timer
+        // started at that read, owed no receipt. The held read is dropped
+        // only once the message is written (below): a failed write keeps it
+        // for the redelivery.
+        let held = if message.outgoing {
+            None
+        } else {
+            self.held_read(&message.sender, message.ts, message.received_ts)
+        };
+        if let Some(read_at) = held {
+            message.status = MessageStatus::Read;
+            if let Some(at) = read_at {
+                expiry::start_timer(&mut message, at);
+            }
+        }
         // The quote is matched with its original now (and dropped by the
         // private-reply rules), in this write.
         let index_quote = self.settle_quote(&mut message).await?;
@@ -2460,7 +2903,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         // the last write alone counts the message as unread twice.)
         self.store.put(NS_MSGIDX, &message.id, &target.id).await?;
         conv.last_ts = conv.last_ts.max(message.ts);
-        if !message.outgoing {
+        if !message.outgoing && message.status == MessageStatus::Received {
             conv.unread = conv.unread.saturating_add(1);
         }
         put_conversation(&self.store, &conv).await?;
@@ -2482,6 +2925,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             quote::Settle::Unindexed => {}
         }
         put_message(&self.store, &message).await?;
+        if held.is_some() {
+            self.drop_held_read(&message.sender, message.ts);
+        }
         Ok(vec![
             // A message stored only now has nothing kept: keeping needs
             // the stored message, so `kept` is false for all attachments.
@@ -2611,7 +3057,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             let Some((conv, mut msg)) = self.load(&format!("{me}.{ts}")).await? else {
                 continue;
             };
+            // A tombstone has no send state left to show (and a failed
+            // delete lives apart, in `delete_failed`).
             if !msg.outgoing
+                || msg.deleted
                 || (conv.kind == ConversationKind::Direct && conv.id != from)
                 || !msg.status.is_upgrade(status)
             {
@@ -2627,58 +3076,138 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Read sync from our phone: incoming message `<author>.<ts>` was read
-    /// at server time `read_at` (the sync's receipt time).
+    /// at server time `read_at` (the sync's receipt time). No receipt: the
+    /// phone sends its own. One whose message is not stored yet is held
+    /// ([`HeldRead`]) and applied when it arrives (Desktop
+    /// `messageModifiers/ReadSyncs.preload.ts` L50, L168).
     async fn mark_read(
         &self,
         author: &str,
         ts: u64,
         read_at: Option<u64>,
+        received_ms: u64,
     ) -> Result<Vec<Event>, CoreError> {
-        self.read_one(&format!("{author}.{ts}"), read_at).await
+        let id = format!("{author}.{ts}");
+        if self.load(&id).await?.is_none() {
+            self.hold_read(HeldRead {
+                author: author.to_owned(),
+                ts,
+                read_at,
+                received_ms,
+            });
+            return Ok(vec![]);
+        }
+        Ok(self.read_one(&id, read_at).await?.0)
+    }
+
+    fn hold_read(&self, h: HeldRead) {
+        if self.wiped.get() {
+            return;
+        }
+        let mut held = self.held_reads.borrow_mut();
+        held.retain(|o| h.received_ms.saturating_sub(o.received_ms) <= HELD_READ_MS);
+        if held.iter().any(|o| o.author == h.author && o.ts == h.ts) {
+            return;
+        }
+        if held.len() >= MAX_HELD_READS {
+            held.remove(0);
+        }
+        held.push(h);
+    }
+
+    /// The held read sync of `<author>.<ts>` (still held), after dropping
+    /// the ones older than 48 h at `now_ms`: the read time it carries.
+    fn held_read(&self, author: &str, ts: u64, now_ms: u64) -> Option<Option<u64>> {
+        let mut held = self.held_reads.borrow_mut();
+        if held.is_empty() {
+            return None;
+        }
+        held.retain(|o| now_ms.saturating_sub(o.received_ms) <= HELD_READ_MS);
+        held.iter()
+            .find(|o| o.author == author && o.ts == ts)
+            .map(|o| o.read_at)
+    }
+
+    /// Forget the held read sync of `<author>.<ts>` (its message is
+    /// stored).
+    fn drop_held_read(&self, author: &str, ts: u64) {
+        self.held_reads
+            .borrow_mut()
+            .retain(|o| o.author != author || o.ts != ts);
+    }
+
+    /// Held early read syncs (tests).
+    #[cfg(test)]
+    pub(crate) fn held_read_count(&self) -> usize {
+        self.held_reads.borrow().len()
+    }
+
+    /// Forget the held early read syncs ([`Self::clear_held_state`]).
+    pub(super) fn clear_held_reads(&self) {
+        self.held_reads.borrow_mut().clear();
     }
 
     /// The incoming message `msg_id` was read on this device at Signal
     /// server time `now_server_ms` (`None`: not known yet; its timer then
-    /// starts at the next sweep). Buffered; commit to make it durable. No
-    /// read receipt or read sync is sent.
+    /// starts at the next sweep). Buffered; commit to make it durable. With
+    /// `receipts`, the read receipt it is owed ([`ReadHere::receipts`],
+    /// [`Self::receipt_targets`]). No read sync is sent.
     pub(crate) async fn mark_read_here(
         &self,
         msg_id: &str,
         now_server_ms: Option<u64>,
-    ) -> Result<Vec<Event>, CoreError> {
+        receipts: bool,
+    ) -> Result<ReadHere, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
-        self.read_one(msg_id, now_server_ms).await
+        let (events, read) = self.read_one(msg_id, now_server_ms).await?;
+        let mut out = ReadHere {
+            events,
+            ..Default::default()
+        };
+        if let Some((conv, sender, ts)) = read {
+            out.conv_id = conv.clone();
+            out.reads.push((sender, ts));
+            if receipts && let Some(c) = get_conversation(&self.store, &conv).await? {
+                let sent_any = self.sent_in(&conv).await?;
+                out.receipts = self.receipt_targets(&c, sent_any, &out.reads).await?;
+            }
+        }
+        Ok(out)
     }
 
     /// Every unread incoming message of conversation `conv_id` was read on
     /// this device at Signal server time `now_server_ms` (`None`: their
     /// timers start at the next sweep). Buffered; one commit makes it
-    /// durable. Returns the events and the (author, sent timestamp) of each
-    /// message marked, oldest first, for the read sync to our own devices.
-    /// Nothing is read or written when the conversation has no unread
-    /// message.
+    /// durable. Returns the events, the (author, sent timestamp) of each
+    /// message marked, oldest first, for the read sync to our own devices,
+    /// and with `receipts` the read receipts they are owed
+    /// ([`Self::receipt_targets`]). Nothing is read or written when the
+    /// conversation has no unread message.
     pub(crate) async fn mark_conversation_read_here(
         &self,
         conv_id: &str,
         now_server_ms: Option<u64>,
-    ) -> Result<(Vec<Event>, Vec<(String, u64)>), CoreError> {
+        receipts: bool,
+    ) -> Result<ReadHere, CoreError> {
         let _p = self.persist_lock.lock().await;
         if self.wiped.get() {
             return Err(wiped_err());
         }
+        let mut out = ReadHere::default();
         let Some(mut conv) = get_conversation(&self.store, conv_id).await? else {
-            return Ok((vec![], vec![]));
+            return Ok(out);
         };
         if conv.unread == 0 {
-            return Ok((vec![], vec![]));
+            return Ok(out);
         }
+        out.conv_id = conv_id.to_owned();
         let mut msgs = list_messages(&self.store, conv_id).await?;
         msgs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-        let mut events = vec![];
-        let mut reads = vec![];
+        // Desktop `hasSentMessages` (signal-facts 6.7, "accepted").
+        let sent_any = msgs.iter().any(|m| m.outgoing);
         for mut msg in msgs {
             if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
                 continue;
@@ -2689,27 +3218,136 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             expiry::track(&self.store, &msg).await?;
             put_message(&self.store, &msg).await?;
-            reads.push((msg.sender.clone(), msg.ts));
-            events.push(Event::MessageUpdated {
+            out.reads.push((msg.sender.clone(), msg.ts));
+            out.events.push(Event::MessageUpdated {
                 message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
             });
         }
         conv.unread = 0;
         put_conversation(&self.store, &conv).await?;
-        events.push(Event::ConversationUpdated {
+        if receipts {
+            out.receipts = self.receipt_targets(&conv, sent_any, &out.reads).await?;
+        }
+        out.events.push(Event::ConversationUpdated {
             conversation: titled(&self.store, conv).await?,
         });
-        Ok((events, reads))
+        Ok(out)
+    }
+
+    /// Of `reads` (messages of `conv` this device just turned from unread
+    /// to read, oldest first), those owed a read receipt, as Desktop's
+    /// `markConversationRead` and `sendReceipts` choose them (signal-facts
+    /// 6.7): never in Note to Self, never ours, only from an ACI (for a
+    /// direct chat: its peer), only in an accepted conversation, and for a
+    /// group's message only when the sender's own 1:1 chat is accepted
+    /// too (`shouldSendToDirectConversation`). signal-web keeps no message
+    /// request state, so "accepted" is the part of Desktop's
+    /// `isConversationAccepted` it can know (stricter, DIFFERS): a
+    /// conversation we sent a message in (`hasSentMessages`), a system
+    /// contact's 1:1 chat (`isInSystemContacts`), and for a sender's 1:1
+    /// chat also an empty one (`isEmptyPrivateConvo`). Profile sharing, an
+    /// accepted message request and "added by a trusted contact" are not
+    /// known here, so such chats get no receipt. No block list exists
+    /// (DIFFERS: Desktop skips blocked senders). Reads only; caller holds
+    /// the persist lock.
+    async fn receipt_targets(
+        &self,
+        conv: &Conversation,
+        sent_any: bool,
+        reads: &[(String, u64)],
+    ) -> Result<Vec<(Aci, u64)>, CoreError> {
+        let me = self.our_aci_str();
+        if conv.id == me {
+            return Ok(vec![]);
+        }
+        let group = conv.kind == ConversationKind::Group;
+        if !(sent_any || (!group && self.system_contact(&conv.id).await?)) {
+            return Ok(vec![]);
+        }
+        let mut senders: std::collections::HashMap<&str, bool> = Default::default();
+        let mut out = vec![];
+        for (sender, ts) in reads {
+            let Some(aci) = Aci::parse_from_service_id_string(sender) else {
+                continue;
+            };
+            if *sender == me || (!group && *sender != conv.id) {
+                continue;
+            }
+            let allowed = if !group {
+                true
+            } else if let Some(v) = senders.get(sender.as_str()) {
+                *v
+            } else {
+                let v = self.direct_accepted(sender).await?;
+                senders.insert(sender, v);
+                v
+            };
+            if allowed {
+                out.push((aci, *ts));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether our 1:1 chat with `sid` counts as accepted
+    /// ([`Self::receipt_targets`]): a system contact, no chat, or one we
+    /// sent a message in. A chat record whose messages are all gone counts
+    /// as not empty (stricter than Desktop's `messageCount === 0`: no
+    /// listing). An unreadable record counts as not accepted.
+    async fn direct_accepted(&self, sid: &str) -> Result<bool, CoreError> {
+        if self.system_contact(sid).await? {
+            return Ok(true);
+        }
+        match get_conversation(&self.store, sid).await {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => self.sent_in(sid).await,
+            Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether we sent a message in `conv` ([`NS_SENTIN`]); a chat without
+    /// the flag is listed once and the answer stored (buffered, in the
+    /// caller's commit). Caller holds the persist lock.
+    async fn sent_in(&self, conv: &str) -> Result<bool, CoreError> {
+        if let Some(v) = sent_flag(&self.store, conv).await? {
+            return Ok(v);
+        }
+        let sent = match list_messages(&self.store, conv).await {
+            Ok(msgs) => msgs.iter().any(|m| m.outgoing),
+            // Not stored: asked again next time.
+            Err(CoreError::Decode(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        put_sent_flag(&self.store, conv, sent).await?;
+        Ok(sent)
+    }
+
+    /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
+    /// name. An unreadable record counts as no.
+    async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
+        let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
+        match get_contact(&self.store, sid).await {
+            Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
+            Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at
-    /// `read_at` (server time). Caller holds the persist lock.
-    async fn read_one(&self, id: &str, read_at: Option<u64>) -> Result<Vec<Event>, CoreError> {
+    /// `read_at` (server time). Caller holds the persist lock. With the
+    /// events, the message's conversation, author and sent timestamp when
+    /// it was marked (it was unread).
+    async fn read_one(
+        &self,
+        id: &str,
+        read_at: Option<u64>,
+    ) -> Result<(Vec<Event>, Option<(String, String, u64)>), CoreError> {
         let Some((mut conv, mut msg)) = self.load(id).await? else {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         };
         if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
-            return Ok(vec![]);
+            return Ok((vec![], None));
         }
         msg.status = MessageStatus::Read;
         if let Some(at) = read_at {
@@ -2719,14 +3357,59 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &msg).await?;
         put_message(&self.store, &msg).await?;
         put_conversation(&self.store, &conv).await?;
-        Ok(vec![
-            Event::MessageUpdated {
-                message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
-            },
-            Event::ConversationUpdated {
-                conversation: titled(&self.store, conv).await?,
-            },
-        ])
+        let read = (msg.conv_id.clone(), msg.sender.clone(), msg.ts);
+        Ok((
+            vec![
+                Event::MessageUpdated {
+                    message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
+                },
+                Event::ConversationUpdated {
+                    conversation: titled(&self.store, conv).await?,
+                },
+            ],
+            Some(read),
+        ))
+    }
+}
+
+/// Held early read syncs (oldest dropped first), as the other held
+/// modifiers.
+pub(crate) const MAX_HELD_READS: usize = 128;
+/// Age limit of a held read sync (48 h of server receipt time), as the
+/// other held modifiers.
+const HELD_READ_MS: u64 = 2 * 86_400_000;
+
+/// A read sync from our phone whose message is not stored yet: its author
+/// and sent timestamp, the read time (server) and when the sync came.
+pub(crate) struct HeldRead {
+    author: String,
+    ts: u64,
+    read_at: Option<u64>,
+    received_ms: u64,
+}
+
+/// What a read on this device marked
+/// ([`Receiver::mark_conversation_read_here`], [`Receiver::mark_read_here`]).
+/// `Debug` shows counts only.
+#[derive(Default)]
+pub(crate) struct ReadHere {
+    pub(crate) events: Vec<Event>,
+    /// The conversation read (empty when nothing was).
+    pub(crate) conv_id: String,
+    /// Author and sent timestamp of each message marked, oldest first.
+    pub(crate) reads: Vec<(String, u64)>,
+    /// Sender and sent timestamp of each message owed a read receipt,
+    /// oldest first.
+    pub(crate) receipts: Vec<(Aci, u64)>,
+}
+
+impl std::fmt::Debug for ReadHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadHere")
+            .field("events", &self.events.len())
+            .field("reads", &self.reads.len())
+            .field("receipts", &self.receipts.len())
+            .finish()
     }
 }
 
@@ -2922,22 +3605,34 @@ async fn decrypt_prekey<B: KvBackend + Clone>(
     .map(|r| (r.plaintext, true))
 }
 
+/// Whether resending `new` in place of the stored `old` wipes `old`'s
+/// quote (it went out wiped, `send::compose::fresh`).
+fn wipes_quote(old: &Message, new: &Message) -> bool {
+    old.quote
+        .as_ref()
+        .is_some_and(|q| q.kind != crate::model::QuoteKind::Removed)
+        && new
+            .quote
+            .as_ref()
+            .is_some_and(|q| q.kind == crate::model::QuoteKind::Removed)
+}
+
 mod delete;
 mod edit;
 mod quote;
 mod reaction;
 #[cfg(test)]
-pub(crate) use delete::{DeletedMedia, tombstone_targets};
+pub(crate) use delete::{DeletedMedia, tombstone_targets, wipe_to_tombstone};
 pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
     MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
 };
 pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{
-    NS_QUOTEDBY, NS_QUOTEIDX, QuotedBy, Settle, clear_quotes_of, drop_quote_index, import_quote,
-    import_ranges, index_key_of, put_quote_index, quote_key, quoted_by_key_of, quoted_by_keys,
-    read_index as read_quote_index, read_quoted_by, settle_imported_quote, wipe_quote,
-    write_quoted_by,
+    NS_QUOTEDBY, NS_QUOTEIDX, Original, QuotedBy, Settle, clear_quotes_of, copy_from,
+    drop_quote_index, import_quote, import_ranges, index_key_of, lookup_original, put_quote_index,
+    quote_key, quoted_by_key_of, quoted_by_keys, read_index as read_quote_index, read_quoted_by,
+    reply_quote, settle_imported_quote, wipe_quote, write_quoted_by,
 };
 pub(crate) use reaction::{import_reactions, wipe_reactions};
 

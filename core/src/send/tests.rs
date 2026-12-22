@@ -109,7 +109,12 @@ pub(crate) struct Remote {
 
 impl Remote {
     pub(crate) async fn new(ids: &[u32]) -> Self {
-        let identity = IdentityKeyPair::generate(&mut SystemRng);
+        Self::with_identity(ids, IdentityKeyPair::generate(&mut SystemRng)).await
+    }
+
+    /// Devices `ids` of an account with `identity` (our own account's
+    /// other devices).
+    pub(crate) async fn with_identity(ids: &[u32], identity: IdentityKeyPair) -> Self {
         let mut devs = vec![];
         for &i in ids {
             devs.push(dev("", i, 1000 + i, identity).await);
@@ -119,6 +124,48 @@ impl Remote {
 
     fn dev(&self, id: u32) -> &Dev {
         self.devs.iter().find(|d| d.id == id).unwrap()
+    }
+
+    /// Open the message for `device` in a `PUT /v1/messages` JSON `body` sent
+    /// by `from` (an authenticated 1:1 send: PreKey or Signal message) to
+    /// account `to`, as the recipient does; the unpadded `Content`.
+    pub(crate) async fn open_put(
+        &self,
+        from: &ProtocolAddress,
+        to: &str,
+        device: u32,
+        body: &Value,
+    ) -> sp::Content {
+        let msgs = body["messages"].as_array().unwrap();
+        let m = msgs
+            .iter()
+            .find(|m| m["destinationDeviceId"] == device)
+            .unwrap();
+        let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+        let ct = match m["type"].as_i64().unwrap() {
+            3 => CiphertextMessage::PreKeySignalMessage(
+                PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
+            ),
+            1 => CiphertextMessage::SignalMessage(SignalMessage::try_from(&bytes[..]).unwrap()),
+            t => panic!("unexpected type {t}"),
+        };
+        let me = ProtocolAddress::new(to.to_owned(), DeviceId::try_from(device).unwrap());
+        let mut s = self.dev(device).stores.clone();
+        let plain = message_decrypt(
+            &ct,
+            from,
+            &me,
+            &mut s.clone(),
+            &mut s.clone(),
+            &mut s.clone(),
+            &s.clone(),
+            &mut s,
+            &mut SystemRng,
+        )
+        .await
+        .unwrap();
+        let i = plain.iter().rposition(|b| *b != 0).unwrap();
+        sp::Content::decode(&plain[..i]).unwrap()
     }
 
     pub(crate) fn keys_json(&self, only: Option<u32>) -> Value {
@@ -173,6 +220,11 @@ struct Server {
     cert: RefCell<Option<Vec<u8>>>,
     /// Certificate requests seen.
     cert_gets: Cell<usize>,
+    /// When set: the receiver whose ACI lock a certificate request must
+    /// not find held ([`Self::cert_under_aci`] records it).
+    cert_probe: RefCell<Option<Rc<Receiver<MemoryBackend>>>>,
+    /// A certificate request came while the probe's ACI lock was held.
+    cert_under_aci: Cell<bool>,
     /// Access keys the server knows, by service id (sealed sends).
     access: RefCell<HashMap<String, [u8; 16]>>,
     /// Unauthenticated socket: requests seen (verb, path, headers).
@@ -233,6 +285,11 @@ impl Requester for FakeChat {
         if verb == "GET" && path.starts_with("/v1/certificate/delivery") {
             assert_eq!(path, "/v1/certificate/delivery?includeE164=false");
             s.cert_gets.set(s.cert_gets.get() + 1);
+            if let Some(rx) = s.cert_probe.borrow().as_ref()
+                && rx.aci_lock().try_lock().is_none()
+            {
+                s.cert_under_aci.set(true);
+            }
             return match &*s.cert.borrow() {
                 Some(c) => ok(
                     200,
@@ -2015,5 +2072,421 @@ fn padded_plaintext_is_one_presized_wiped_buffer() {
     }
 }
 
+// ---- Replies and mentions on the wire (signal-facts 6.2, 6.3) ----
+
+fn data_of(c: &sp::Content) -> sp::DataMessage {
+    match &c.content {
+        Some(sp::content::Content::DataMessage(d)) => d.clone(),
+        other => panic!("not a data message: {other:?}"),
+    }
+}
+
+fn uuid_bytes(sid: &str) -> Vec<u8> {
+    let a = libsignal_core::Aci::parse_from_service_id_string(sid).unwrap();
+    uuid::Uuid::from(a).as_bytes().to_vec()
+}
+
+/// A quote of `author`'s message `ts` with a spoiler and a mention of
+/// `mentioned`, and an image summary.
+pub(super) fn sample_quote(author: &str, mentioned: &str, ts: u64) -> crate::model::Quote {
+    use crate::model::{BodyRange, Quote, QuoteKind, QuotedAttachment, Style};
+    Quote {
+        target_ts: ts,
+        author: author.to_owned(),
+        text: "see \u{FFFC}".into(),
+        ranges: vec![
+            BodyRange::Style {
+                start: 0,
+                length: 3,
+                style: Style::Spoiler,
+            },
+            BodyRange::Mention {
+                start: 4,
+                length: 1,
+                aci: mentioned.to_owned(),
+            },
+        ],
+        attachments: vec![QuotedAttachment {
+            content_type: "image/png".into(),
+            file_name: Some("a.png".into()),
+        }],
+        kind: QuoteKind::Normal,
+        group_id: None,
+        referenced_not_found: false,
+    }
+}
+
+/// `dm` carries `sample_quote(author, mentioned, ts)` and one body mention
+/// of `mentioned` at 3, as Desktop sends them.
+pub(super) fn assert_wire_compose(dm: &sp::DataMessage, author: &str, mentioned: &str, ts: u64) {
+    use sp::body_range::{AssociatedValue as V, Style as S};
+    assert_eq!(
+        dm.body_ranges,
+        vec![sp::BodyRange {
+            start: Some(3),
+            length: Some(1),
+            associated_value: Some(V::MentionAciBinary(uuid_bytes(mentioned))),
+        }]
+    );
+    assert_eq!(dm.required_protocol_version, Some(6));
+    let q = dm.quote.as_ref().expect("quote");
+    assert_eq!(q.id, Some(ts));
+    assert_eq!(
+        q.author_aci_binary.as_deref(),
+        Some(&uuid_bytes(author)[..])
+    );
+    assert_eq!(q.author_aci, None);
+    assert_eq!(q.text.as_deref(), Some("see \u{FFFC}"));
+    assert_eq!(q.group_id, None);
+    assert_eq!(q.r#type, Some(0));
+    assert_eq!(q.attachments.len(), 1);
+    assert_eq!(q.attachments[0].content_type.as_deref(), Some("image/png"));
+    assert_eq!(q.attachments[0].file_name.as_deref(), Some("a.png"));
+    assert!(q.attachments[0].thumbnail.is_none(), "no thumbnail is sent");
+    assert_eq!(
+        q.body_ranges,
+        vec![
+            sp::BodyRange {
+                start: Some(0),
+                length: Some(3),
+                associated_value: Some(V::Style(S::Spoiler as i32)),
+            },
+            sp::BodyRange {
+                start: Some(4),
+                length: Some(1),
+                associated_value: Some(V::MentionAciBinary(uuid_bytes(mentioned))),
+            },
+        ]
+    );
+}
+
+/// Store the original that [`sample_quote`] quotes (its content, in
+/// `conv`): a reply's quote is read again from it as the send goes out.
+pub(super) async fn put_sample_original(
+    store: &EncryptedStore<MemoryBackend>,
+    conv: &str,
+    author: &str,
+    mentioned: &str,
+    ts: u64,
+) {
+    let q = sample_quote(author, mentioned, ts);
+    let mut m = original(conv, author, ts);
+    m.body = q.text.clone();
+    m.ranges = q.ranges.clone();
+    m.attachments[0].content_type = "image/png".into();
+    m.attachments[0].file_name = Some("a.png".into());
+    put_original(store, &m).await;
+}
+
+#[test]
+fn sync_transcript_carries_quote_and_ranges() {
+    use crate::model::BodyRange;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let carol = random_aci().service_id_string();
+        put_sample_original(&us.store, &bob, &bob, &carol, T0 - 50).await;
+        let compose = Compose {
+            quote: Some(sample_quote(&bob, &carol, T0 - 50)),
+            ranges: vec![BodyRange::Mention {
+                start: 3,
+                length: 1,
+                aci: carol.clone(),
+            }],
+        };
+        let out = us
+            .sender
+            .send_text_composed(&bob, "hi \u{FFFC}", &compose, T0)
+            .await
+            .unwrap();
+        assert!(out.sync_ok);
+        let puts = us.server.accepted();
+        assert_eq!(puts.len(), 2);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        let dm = data_of(&c);
+        assert_eq!(dm.body.as_deref(), Some("hi \u{FFFC}"));
+        assert_wire_compose(&dm, &bob, &carol, T0 - 50);
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
+        let dm = sent_of(&c).message.unwrap();
+        assert_wire_compose(&dm, &bob, &carol, T0 - 50);
+
+        // Stored as a received reply would be: copied from the original.
+        let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.ranges, compose.ranges);
+        assert_eq!(stored.quote, compose.quote);
+
+        // A plain send carries neither (and no protocol version).
+        drop(remotes);
+        us.sender.send_text(&bob, "plain", T0 + 1).await.unwrap();
+        let puts = us.server.accepted();
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[2]).await;
+        let dm = data_of(&c);
+        assert!(dm.quote.is_none() && dm.body_ranges.is_empty());
+        // Desktop always sets it: 0 without ranges
+        // (`SendMessage.preload.ts` L390, L734).
+        assert_eq!(dm.required_protocol_version, Some(0));
+    });
+}
+
+#[test]
+fn removed_quote_is_sent_without_its_content() {
+    use crate::model::QuoteKind;
+    let author = random_aci().service_id_string();
+    let mut q = sample_quote(&author, &author, T0);
+    crate::receive::wipe_quote(&mut q);
+    assert_eq!(q.kind, QuoteKind::Removed);
+    let w = crate::send::compose::wire_quote(&q);
+    assert_eq!(w.id, Some(T0));
+    assert_eq!(
+        w.author_aci_binary.as_deref(),
+        Some(&uuid_bytes(&author)[..])
+    );
+    assert!(w.text.is_none() && w.attachments.is_empty() && w.body_ranges.is_empty());
+    assert_eq!(w.r#type, Some(0));
+}
+
+/// An original of `sender` in `conv` at `ts` with a body, a mention, a
+/// spoiler and a photo: what a reply copies.
+pub(super) fn original(conv: &str, sender: &str, ts: u64) -> crate::model::Message {
+    use crate::model::{AttachmentRef, BodyRange, Integrity, Message, Style};
+    Message {
+        id: format!("{sender}.{ts}"),
+        conv_id: conv.to_owned(),
+        sender: sender.to_owned(),
+        ts,
+        body: "secret \u{FFFC}".into(),
+        outgoing: false,
+        status: MessageStatus::Received,
+        received_ts: ts,
+        attachments: vec![AttachmentRef {
+            cdn_number: 2,
+            cdn_id: None,
+            cdn_key: Some("k".into()),
+            key: [7; 64],
+            integrity: Integrity::EncryptedDigest(vec![1; 32]),
+            size: 10,
+            content_type: "image/png".into(),
+            file_name: Some("s.png".into()),
+            width: 1,
+            height: 1,
+            blur_hash: None,
+            caption: None,
+            upload_ts: 1,
+            flags: 0,
+        }],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: None,
+        ranges: vec![
+            BodyRange::Style {
+                start: 0,
+                length: 6,
+                style: Style::Spoiler,
+            },
+            BodyRange::Mention {
+                start: 7,
+                length: 1,
+                aci: sender.to_owned(),
+            },
+        ],
+        reactions: vec![],
+        deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
+    }
+}
+
+/// Store `m` as the receive path would (index and record).
+pub(super) async fn put_original(store: &EncryptedStore<MemoryBackend>, m: &crate::model::Message) {
+    store
+        .put(crate::receive::NS_MSGIDX, &m.id, &m.conv_id)
+        .await
+        .unwrap();
+    crate::receive::put_message(store, m).await.unwrap();
+    store.flush().await.unwrap();
+}
+
+/// Delete the stored `m` for everyone, as a received delete does (the
+/// replies that copied it lose their copy).
+pub(super) async fn wipe_original(store: &EncryptedStore<MemoryBackend>, conv: &str, id: &str) {
+    let mut m = crate::receive::get_message(store, conv, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut evict, mut cleared) = (vec![], vec![]);
+    crate::receive::wipe_to_tombstone(store, &mut m, 256 * 1024, &mut evict, &mut cleared)
+        .await
+        .unwrap();
+    store.flush().await.unwrap();
+}
+
+/// `dm` quotes `author`'s `ts` with none of the original's content.
+pub(super) fn assert_quote_wiped(dm: &sp::DataMessage, author: &str, ts: u64) {
+    let q = dm.quote.as_ref().expect("quote");
+    assert_eq!(q.id, Some(ts));
+    assert_eq!(
+        q.author_aci_binary.as_deref(),
+        Some(&uuid_bytes(author)[..])
+    );
+    assert_eq!(q.text, None, "no deleted text");
+    assert!(q.attachments.is_empty(), "no deleted attachment summary");
+    assert!(q.body_ranges.is_empty(), "no deleted ranges");
+}
+
+#[test]
+fn a_reply_whose_original_was_deleted_meanwhile_sends_no_content() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    block_on(async {
+        let us = us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        let orig = original(&bob, &bob, T0 - 100);
+        put_original(&us.store, &orig).await;
+        // Composed while the original was there, deleted before the send
+        // takes the ACI lock (the client's lock-free gap).
+        let compose = Compose {
+            quote: crate::receive::reply_quote(&orig),
+            ranges: vec![],
+        };
+        assert_eq!(compose.quote.as_ref().unwrap().text, "secret \u{FFFC}");
+        wipe_original(&us.store, &bob, &orig.id).await;
+        let out = us
+            .sender
+            .send_text_composed(&bob, "too late", &compose, T0)
+            .await
+            .unwrap();
+        let puts = us.server.accepted();
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&bob], 1, &puts[0]).await;
+        assert_quote_wiped(&data_of(&c), &bob, T0 - 100);
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &puts[1]).await;
+        assert_quote_wiped(&sent_of(&c).message.unwrap(), &bob, T0 - 100);
+        let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+    });
+}
+
+#[test]
+fn an_expired_or_corrupt_original_is_not_quoted_and_the_send_goes_on() {
+    use crate::model::QuoteKind;
+    use crate::send::compose::Compose;
+    block_on(async {
+        // Server time T0 (the sweep's clock).
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        us.server.add(&bob, Remote::new(&[1]).await);
+        // Its timer ran out at T0 - 1, not swept yet.
+        let mut expired = original(&bob, &bob, T0 - 100);
+        expired.expires_in_ms = Some(60_000);
+        expired.expires_at = Some(T0 - 1);
+        put_original(&us.store, &expired).await;
+        // Its record no longer decodes.
+        let rotten = original(&bob, &bob, T0 - 90);
+        put_original(&us.store, &rotten).await;
+        for (i, orig) in [&expired, &rotten].into_iter().enumerate() {
+            let compose = Compose {
+                quote: crate::receive::reply_quote(orig),
+                ranges: vec![],
+            };
+            if i == 1 {
+                us.store
+                    .put_encoded(&crate::receive::msg_ns(&bob), &rotten.id, b"rot")
+                    .await
+                    .unwrap();
+                us.store.flush().await.unwrap();
+            }
+            let out = us
+                .sender
+                .send_text_composed(&bob, "re", &compose, T0 + i as u64)
+                .await
+                .unwrap();
+            let to_bob: Vec<Put> = us
+                .server
+                .accepted()
+                .into_iter()
+                .filter(|p| p.sid == bob)
+                .collect();
+            let remotes = us.server.remotes.borrow();
+            let (_, c) = open(&us, &remotes[&bob], 1, &to_bob[i]).await;
+            assert_quote_wiped(&data_of(&c), &bob, orig.ts);
+            let stored = crate::receive::get_message(&us.store, &bob, &out.message.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.quote.unwrap().kind, QuoteKind::Removed);
+        }
+    });
+}
+
+/// Make the stored `id` of `conv` expired by `at` (its timer ran out, not
+/// swept), or, with `None`, a record that no longer decodes.
+pub(super) async fn spoil_original(
+    store: &EncryptedStore<MemoryBackend>,
+    conv: &str,
+    id: &str,
+    at: Option<u64>,
+) {
+    match at {
+        Some(at) => {
+            let mut m = crate::receive::get_message(store, conv, id)
+                .await
+                .unwrap()
+                .unwrap();
+            m.expires_in_ms = Some(60_000);
+            m.expires_at = Some(at);
+            crate::receive::put_message(store, &m).await.unwrap();
+        }
+        None => store
+            .put_encoded(&crate::receive::msg_ns(conv), id, b"rot")
+            .await
+            .unwrap(),
+    }
+    store.flush().await.unwrap();
+}
+
+#[test]
+fn the_sealed_sender_certificate_is_fetched_before_the_aci_lock() {
+    block_on(async {
+        let us = sealed_us().await;
+        with_phone(&us).await;
+        let bob = bob_name();
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        *us.server.cert_probe.borrow_mut() = Some(us.sender.receiver.clone());
+        us.sender.send_text(&bob, "one", T0).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1, "sealed");
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert!(
+            !us.server.cert_under_aci.get(),
+            "no fetch under the ACI lock"
+        );
+        // The stored certificate serves the next send, as before.
+        us.sender.send_text(&bob, "two", T0 + 1).await.unwrap();
+        assert_eq!(us.server.unauth_puts.borrow().len(), 2, "sealed");
+        assert_eq!(us.server.cert_gets.get(), 1);
+        assert!(!us.server.cert_under_aci.get());
+    });
+}
+
+mod action_tests;
 mod attachment_tests;
 mod group_tests;

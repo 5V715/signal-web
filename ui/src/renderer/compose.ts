@@ -14,8 +14,9 @@
 // Every copy it drops, and every queued buffer on clearAll, is zero-filled.
 
 import {
-  MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
-  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type RendererAction,
+  LIMITS, MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
+  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type EditKeep, type EditRangeView, type MemberView, type MentionOut,
+  type RendererAction,
 } from "../protocol.js";
 import { classify, cleanPhoto, type Codec, type Kind, type Quality } from "./clean.js";
 import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, sendErrorText } from "./texts.js";
@@ -35,6 +36,10 @@ export interface Outgoing {
   caption: string | null;
   label: string;
   size: number;
+  /** A reply: the quoted message of the open chat (never with a retry). */
+  replyTo?: string;
+  /** Mentions of `caption` (only with one; never with a retry). */
+  mentions?: MentionOut[];
 }
 
 /** What the open chat shows for the running send of a conversation. */
@@ -207,7 +212,8 @@ export class SendQueue {
     const k = this.kept.get(key(convId, messageId));
     if (!k) return false;
     this.kept.delete(key(convId, messageId));
-    this.queue.push({ ...k.item, retryOf: messageId });
+    const { replyTo: _r, mentions: _m, ...out } = k.item.out;
+    this.queue.push({ ...k.item, out, retryOf: messageId });
     this.stalled = false;
     this.pump();
     return true;
@@ -321,6 +327,9 @@ export class SendQueue {
         posted = this.post({
           t: "sendAttachment", convId: item.convId, bytes, fileName: o.fileName, width: o.w, height: o.h,
           caption: o.caption, retryOf: item.retryOf,
+          // A retry resends the stored quote and mentions: none go with it.
+          ...(item.retryOf === null && o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
+          ...(item.retryOf === null && o.mentions !== undefined && o.caption !== null ? { mentions: o.mentions } : {}),
         }, [bytes]);
       } catch {
         posted = false;
@@ -717,5 +726,222 @@ export class Drafts {
     d.bytes = null;
     wipe(e.original);
     e.original = null;
+  }
+}
+
+// ---- mentions in the composer (facts 6.3) -----------------------------------------------
+
+/** The placeholder a mention is sent as (Desktop's quill: one U+FFFC per mention). */
+export const MENTION_PLACEHOLDER = "\uFFFC";
+
+/** Desktop's trigger before the caret (`quill/mentions/completion.dom.tsx` L37). */
+const MENTION_TRIGGER = /(?:^|\W)@([-+\p{L}\p{M}\p{N}]*)$/u;
+
+/** The mention being typed at the end of `before` (the text before the caret): where its "@" is and what follows it. */
+export function mentionQuery(before: string): { at: number; query: string } | null {
+  const m = MENTION_TRIGGER.exec(before);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  return { at: before.length - query.length - 1, query };
+}
+
+/** Lower case without diacritics (Desktop's `removeDiacritics`; Fuse is case-insensitive). */
+function fold(s: string): string {
+  return s.normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase();
+}
+
+/** The word-like segments of `s` (Desktop's member search splits names so, `memberRepository.std.ts` L59-67). */
+function words(s: string): string[] {
+  const Seg = (Intl as { Segmenter?: typeof Intl.Segmenter }).Segmenter;
+  if (Seg) return Array.from(new Seg(undefined, { granularity: "word" }).segment(s), (x) => x).filter((x) => x.isWordLike).map((x) => x.segment);
+  return s.split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w !== "");
+}
+
+/**
+ * The members a mention query offers, in the list's order: all for an empty query, else those
+ * with a word of the name starting with the query, case and diacritics ignored (Desktop's Fuse
+ * search with threshold 0 and location 0 on the name's words).
+ */
+export function matchMembers(members: readonly MemberView[], query: string): MemberView[] {
+  if (query === "") return [...members];
+  const q = fold(query);
+  return members.filter((m) => words(fold(m.name)).some((w) => w.startsWith(q)));
+}
+
+/** A mention in the composer: a picked member's (`handle`) or an edited message's own (`from`). */
+interface DraftMention { start: number; end: number; text: string; handle?: string; from?: number }
+
+/** An edited message's style ranges starting at `from`, as the composer span they cover now. */
+interface DraftStyle { start: number; end: number; text: string; from: number }
+
+/** A mention of the edited body as the composer shows it ("@Name", or its U+FFFC without a name). */
+export interface EditMention {
+  /** Where its text starts in the composer value. */
+  at: number;
+  text: string;
+  /** Its start and length in the body. */
+  from: number;
+  length: number;
+  /** The core lists it to keep (editRanges); else it is plain text from now on (as Desktop's draft). */
+  keep: boolean;
+}
+
+/** What `Mentions.build` gives for the composer's text. */
+export interface BuiltText {
+  text: string;
+  mentions: MentionOut[];
+  /** An edit's kept ranges (empty outside an edit). */
+  keep: EditKeep[];
+  /** An edit would lose one of the message's spoilers (its text changed): it must not be sent. */
+  lostSpoiler: boolean;
+  /** An edit that changes nothing (Desktop's dirty check: trimEnd, the same ranges, no new mention). */
+  unchanged: boolean;
+  /** More keeps than an edit may send (only from a view past the core's bound): refused, never cut. */
+  tooMany: boolean;
+}
+
+/**
+ * The mentions of the composer's text (memory only): each picked member's "@Name" and where it
+ * is. `sync` follows every change of the text: one inside a mention turns it into plain text,
+ * one before it moves it (the caret, when known, says where a change was). In an edit (`edit`)
+ * it also follows the message's own ranges (mentions and styles, by their start in the body) so
+ * that `build` can ask the core to keep them. `build` gives the text to send (each mention one
+ * U+FFFC), its new mentions and kept ranges with their UTF-16 offsets. Never more than
+ * LIMITS.mentions new mentions.
+ */
+export class Mentions {
+  private list: DraftMention[] = [];
+  private styles: DraftStyle[] = [];
+  private value = "";
+  /** The edited message's body and its ranges (null outside an edit). */
+  private orig: { body: string; ranges: readonly EditRangeView[] } | null = null;
+
+  /** The mentions picked from the member list (an edit's own are not counted). */
+  get count(): number {
+    return this.list.filter((m) => m.handle !== undefined).length;
+  }
+
+  /** Forget everything; the composer now holds `value` (with no mentions). */
+  reset(value = ""): void {
+    this.list = [];
+    this.styles = [];
+    this.orig = null;
+    this.value = value;
+  }
+
+  /**
+   * Start an edit: the composer holds `value`, made from `body` with `mentions` shown as their
+   * text; `ranges` are the core's editRanges of the body. Each kept mention and each group of
+   * style ranges with one start is followed from now on.
+   */
+  edit(value: string, body: string, ranges: readonly EditRangeView[], mentions: readonly EditMention[]): void {
+    this.reset(value);
+    this.orig = { body, ranges };
+    const grow = mentions.map((m) => ({ from: m.from, length: m.length, by: m.text.length - m.length }));
+    const at = (b: number): number => b + grow.filter((g) => g.from + g.length <= b).reduce((n, g) => n + g.by, 0);
+    for (const m of mentions) {
+      if (m.keep) this.list.push({ start: m.at, end: m.at + m.text.length, text: m.text, from: m.from });
+    }
+    const froms = [...new Set(ranges.filter((r) => r.kind !== "mention").map((r) => r.start))];
+    for (const from of froms) {
+      const len = Math.max(...ranges.filter((r) => r.kind !== "mention" && r.start === from).map((r) => r.length));
+      const start = at(from);
+      const end = at(from + len);
+      this.styles.push({ start, end, text: value.slice(start, end), from });
+    }
+    this.list.sort((a, b) => a.start - b.start);
+  }
+
+  /**
+   * The text changed to `next` (one edit). With `caret` (where the caret is after it) an insertion
+   * or deletion is placed there; else between the common prefix and suffix.
+   */
+  sync(next: string, caret?: number): void {
+    const old = this.value;
+    if (next === old) return;
+    const delta = next.length - old.length;
+    let p = -1;
+    let oldEnd = -1;
+    if (caret !== undefined && caret >= 0 && caret <= next.length) {
+      if (delta > 0 && caret - delta >= 0 && next.slice(0, caret - delta) + next.slice(caret) === old) {
+        p = caret - delta;
+        oldEnd = p;
+      } else if (delta < 0 && next.slice(0, caret) === old.slice(0, caret) && old.slice(caret - delta) === next.slice(caret)) {
+        p = caret;
+        oldEnd = caret - delta;
+      }
+    }
+    if (p < 0) {
+      p = 0;
+      const max = Math.min(old.length, next.length);
+      while (p < max && old[p] === next[p]) p++;
+      let q = 0;
+      while (q < max - p && old[old.length - 1 - q] === next[next.length - 1 - q]) q++;
+      oldEnd = old.length - q;
+    }
+    const move = <T extends { start: number; end: number }>(xs: T[]): T[] => xs.flatMap((m) => {
+      if (m.end <= p) return [m];
+      if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
+      return []; // the change touched it: plain text from now on
+    });
+    this.list = move(this.list);
+    this.styles = move(this.styles);
+    this.value = next;
+  }
+
+  /**
+   * Put member `m` in place of `value`'s [at, end) (the "@query" typed), followed by a space.
+   * The new value and where the caret goes; unchanged when LIMITS.mentions are taken.
+   */
+  insert(value: string, at: number, end: number, m: MemberView): { value: string; caret: number } {
+    this.sync(value);
+    if (this.count >= LIMITS.mentions) return { value, caret: end };
+    const text = "@" + m.name;
+    const next = value.slice(0, at) + text + " " + value.slice(end);
+    this.sync(next);
+    this.list.push({ start: at, end: at + text.length, text, handle: m.handle });
+    this.list.sort((a, b) => a.start - b.start);
+    return { value: next, caret: at + text.length + 1 };
+  }
+
+  /** The text to send for `value`, its new mentions and (in an edit) the ranges it keeps. */
+  build(value: string): BuiltText {
+    this.sync(value);
+    let text = "";
+    let pos = 0;
+    const mentions: MentionOut[] = [];
+    const keptAt = new Map<number, number>();
+    const shrink: { end: number; by: number }[] = [];
+    for (const m of this.list) {
+      if (value.slice(m.start, m.end) !== m.text || m.start < pos) continue;
+      text += value.slice(pos, m.start);
+      if (m.handle !== undefined) mentions.push({ start: text.length, length: 1, member: m.handle });
+      else if (m.from !== undefined) keptAt.set(m.from, text.length);
+      text += MENTION_PLACEHOLDER;
+      shrink.push({ end: m.end, by: m.text.length - 1 });
+      pos = m.end;
+    }
+    text += value.slice(pos);
+    const o = this.orig;
+    if (!o) return { text, mentions, keep: [], lostSpoiler: false, unchanged: false, tooMany: false };
+    const toOut = (i: number): number => i - shrink.filter((x) => x.end <= i).reduce((n, x) => n + x.by, 0);
+    const keep: EditKeep[] = [];
+    const froms = [...new Set([...keptAt.keys(), ...this.styles.map((g) => g.from)])].sort((a, b) => a - b);
+    for (const from of froms) {
+      const g = this.styles.find((x) => x.from === from);
+      if (g && value.slice(g.start, g.end) !== g.text) continue;
+      const start = keptAt.get(from) ?? (g ? toOut(g.start) : -1);
+      if (start < 0 || keep.some((k) => k.start === start)) continue;
+      const same = o.ranges.filter((r) => r.start === from)
+        .every((r) => text.slice(start, start + r.length) === o.body.slice(from, from + r.length) &&
+          (r.kind !== "mention" || keptAt.get(from) === start));
+      if (same) keep.push({ start, from });
+    }
+    const kept = new Set(keep.map((k) => k.from));
+    const lostSpoiler = o.ranges.some((r) => r.kind === "spoiler" && !kept.has(r.start));
+    const all = new Set(o.ranges.map((r) => r.start));
+    const unchanged = text.trimEnd() === o.body.trimEnd() && mentions.length === 0 && kept.size === all.size &&
+      keep.every((k) => k.start === k.from);
+    return { text, mentions, keep, lostSpoiler, unchanged, tooMany: keep.length > LIMITS.editStarts };
   }
 }

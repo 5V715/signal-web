@@ -217,6 +217,7 @@ pub(crate) async fn wipe_to_tombstone<B: KvBackend + Clone>(
     msg.edited_at = None;
     msg.index_ts.clear();
     msg.not_kept = None;
+    msg.edit_failed = None;
     msg.deleted = true;
     put_message(store, msg).await
 }

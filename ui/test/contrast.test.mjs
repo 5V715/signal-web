@@ -372,3 +372,93 @@ test("reaction chips look the same beside both bubbles and paint nothing else", 
   // The button is only the 44 px target: its fill is transparent, the pill carries the pair.
   assert.match(cssRule(".reaction"), /background:\s*none/);
 });
+
+// Send actions (PR 4, Task 5): the per-message actions button sits on the page (--bg) beside
+// the bubble; the menu, the reaction picker and the delete confirmation are dialogs on
+// --surface; the reply and edit bars and the member list sit in the composer on --bg.
+// [selector, property, colour variable, on background variable, minimum ratio]
+const ACTION_PAIRS = [
+  [".msg-actions", "background", "bg", null, null],
+  [".msg-actions", "color", "text-2", "bg", 4.5],
+  [".msg-actions:focus-visible", "outline", "accent", "bg", 3],
+  [".action-menu", "background", "overlay", null, null],
+  [".action-box", "background", "surface", null, null],
+  [".action-box", "border", "border", null, null],
+  [".action-item", "background", "surface", null, null],
+  [".action-item", "color", "text", "surface", 4.5],
+  [".action-item:focus-visible", "outline", "accent", "surface", 3],
+  [".react-picker", "background", "overlay", null, null],
+  [".react-box", "background", "surface", null, null],
+  [".react-box", "border", "border", null, null],
+  [".react-emoji", "background", "surface", null, null],
+  [".react-emoji", "color", "text", "surface", 4.5],
+  [".react-emoji", "border", "border-strong", "surface", 3],
+  [".react-emoji[aria-pressed=\"true\"]", "background", "primary-soft", null, null],
+  [".react-emoji[aria-pressed=\"true\"]", "border-color", "accent", "surface", 3],
+  [".react-emoji[aria-pressed=\"true\"]", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".react-emoji:focus-visible", "outline", "accent", "surface", 3],
+  [".delete-confirm", "background", "overlay", null, null],
+  [".delete-box", "background", "surface", null, null],
+  [".delete-box", "color", "text", "surface", 4.5],
+  [".delete-box", "border", "border", null, null],
+  [".delete-text", "color", "text-2", "surface", 4.5],
+  [".delete-everyone", "background", "danger-solid", null, null],
+  [".delete-everyone", "color", "on-primary", "danger-solid", 4.5],
+  [".delete-everyone:focus-visible", "outline", "accent", "surface", 3],
+  [".reply-bar", "background", "surface", null, null],
+  [".reply-bar", "border", "border-strong", "bg", 3],
+  [".reply-bar .quote", "background", "subtle", null, null],
+  [".reply-bar .quote", "color", "text", "subtle", 4.5],
+  [".reply-close", "background", "surface", null, null],
+  [".reply-close", "color", "text", "surface", 4.5],
+  [".reply-close", "border", "border-strong", "surface", 3],
+  [".reply-close:focus-visible", "outline", "accent", "surface", 3],
+  [".edit-bar", "background", "surface", null, null],
+  [".edit-bar", "border", "border-strong", "bg", 3],
+  [".edit-title", "color", "text", "surface", 4.5],
+  [".edit-discard", "background", "surface", null, null],
+  [".edit-discard", "color", "text", "surface", 4.5],
+  [".edit-discard", "border", "border-strong", "surface", 3],
+  [".edit-discard:focus-visible", "outline", "accent", "surface", 3],
+  [".mention-list", "background", "surface", null, null],
+  [".mention-list", "border", "border-strong", "bg", 3],
+  [".mention-option", "color", "text", "surface", 4.5],
+  [".mention-option[aria-selected=\"true\"]", "background", "primary-soft", null, null],
+  [".mention-option[aria-selected=\"true\"]", "color", "primary-soft-text", "primary-soft", 4.5],
+  [".mention-option[aria-selected=\"true\"]", "outline", "accent", "surface", 3],
+  [".meta-failed", "color", "on-primary", "primary", 4.5],
+  [".meta-failed", "color", "on-primary", "danger-solid", 4.5],
+  [".meta-failed:focus-visible", "outline", "on-primary", "primary", 3],
+];
+
+for (const [name, sel] of PALETTES) {
+  test(`${name} message actions, bars, picker and confirmation use the measured pairs`, () => {
+    const p = palette(sel);
+    for (const [rule, prop, fg, bg, min] of ACTION_PAIRS) {
+      const body = cssRule(rule);
+      const decl = new RegExp(`(?:^|[;{\\s])${prop}:\\s*(?:[^;]*\\s)?var\\(--${fg}\\)`).exec(body);
+      assert.ok(decl, `${rule} { ${prop}: … var(--${fg}) }`);
+      if (bg) {
+        const r = contrast(p.get(fg), p.get(bg));
+        assert.ok(r >= min, `${name} ${rule} ${fg} on ${bg}: ${r.toFixed(2)}:1`);
+      }
+    }
+  });
+}
+
+test("the new controls are 44 px targets and fade no measured pair", () => {
+  for (const sel of [".msg-actions", ".action-item", ".react-emoji", ".reply-close", ".edit-discard", ".delete-everyone", ".mention-option", ".meta-failed"]) {
+    const body = cssRule(sel);
+    const h = /(?:^|[;{\s])(?:min-)?height:\s*(\d+)px/.exec(body);
+    assert.ok(h && Number(h[1]) >= 44, `${sel} height ${h?.[1]}`);
+    if (![".action-item", ".mention-option", ".delete-everyone", ".meta-failed"].includes(sel)) {
+      const w = /(?:^|[;{\s])(?:min-)?width:\s*(\d+)px/.exec(body);
+      assert.ok(w && Number(w[1]) >= 44, `${sel} width ${w?.[1]}`);
+    }
+  }
+  for (const m of RCSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/\.(msg-actions|action-|react-|delete-|reply-|edit-|mention-|meta-failed|confirm-)/.test(m[1])) {
+      assert.ok(!/opacity|filter|rgba|transparent/.test(m[2]), `rule "${m[1].trim()}" fades a measured pair`);
+    }
+  }
+});

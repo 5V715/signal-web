@@ -353,6 +353,9 @@ fn text_message_creates_conversation_and_message() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
         let conv = Conversation {
@@ -488,6 +491,9 @@ fn sync_sent_is_stored_outgoing() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         let conv = us.conversation(&bob).await.unwrap();
@@ -1149,10 +1155,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 7, "V7 tag");
-        let crate::model::MessageRecord::V7(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 8, "V8 tag");
+        let crate::model::MessageRecord::V8(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V7");
+            panic!("rewritten as V8");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1221,6 +1227,9 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 ranges: vec![],
                 reactions: vec![],
                 deleted: false,
+                delete_failed: None,
+                delivered_some: None,
+                edit_failed: None,
             };
             put_message(&us.store, &m).await.unwrap();
             us.store.put("msgidx", &m.id, &b.aci()).await.unwrap();
@@ -1378,6 +1387,9 @@ fn attachment_only_message_is_stored() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&a.aci()).await, vec![expected]);
@@ -1618,6 +1630,9 @@ fn sent_sync_keeps_attachments() {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
         assert_eq!(us.messages(&bob).await, vec![expected]);
@@ -2591,7 +2606,11 @@ fn incoming_timer_starts_on_read() {
 
         // Read here at server time T0 + 500.
         let id = format!("{}.{T0}", a.aci());
-        let ev = rx.mark_read_here(&id, Some(T0 + 500)).await.unwrap();
+        let ev = rx
+            .mark_read_here(&id, Some(T0 + 500), false)
+            .await
+            .unwrap()
+            .events;
         assert_eq!(updated(&ev)[0].status, MessageStatus::Read);
         assert_eq!(conv_updates(&ev)[0].unread, 0);
         let m = us.messages(&a.aci()).await.remove(0);
@@ -2602,9 +2621,10 @@ fn incoming_timer_starts_on_read() {
         );
         // Reading again changes nothing.
         assert!(
-            rx.mark_read_here(&id, Some(T0 + 9_000))
+            rx.mark_read_here(&id, Some(T0 + 9_000), false)
                 .await
                 .unwrap()
+                .events
                 .is_empty()
         );
         assert_eq!(us.messages(&a.aci()).await[0].expires_at, Some(T0 + 60_500));
@@ -2617,7 +2637,7 @@ fn incoming_timer_starts_on_read() {
         .await
         .unwrap();
         let id2 = format!("{}.{}", a.aci(), T0 + 1);
-        rx.mark_read_here(&id2, None).await.unwrap();
+        rx.mark_read_here(&id2, None, false).await.unwrap();
         let m = get_message(&us.store, &a.aci(), &id2)
             .await
             .unwrap()
@@ -4051,6 +4071,9 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     }
 }
 
@@ -4903,6 +4926,7 @@ fn quote_view_target_case(listed: bool) {
             ts: 80,
             body: "old".into(),
             attachments: vec![],
+            ranges: vec![],
         }];
         edited.edited_at = Some(85);
         store_with_index(&store, &edited).await;
@@ -5155,6 +5179,7 @@ fn edit_replaces_body_and_keeps_id_and_ts() {
                 ts: T0,
                 body: "hello".into(),
                 attachments: vec![],
+                ranges: vec![],
             }]
         );
         assert_eq!(us.messages(&a.aci()).await.len(), 1);
@@ -6001,7 +6026,9 @@ fn delete_wipes_kept_media_and_keep_queue_and_keeps_expiry() {
         rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
         let m = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert_eq!(m.attachments.len(), 2);
-        rx.mark_read(&a.aci(), T0, Some(T0 + 100)).await.unwrap();
+        rx.mark_read(&a.aci(), T0, Some(T0 + 100), T0 + 100)
+            .await
+            .unwrap();
         let before = stored(&us, &a.aci(), &a.aci(), T0).await;
         assert_eq!(before.expires_at, Some(T0 + 100 + 60_000));
         let keys = expiry_keys(&us).await;
@@ -8335,6 +8362,7 @@ fn deleting_an_original_wipes_the_copied_quotes_of_its_replies() {
             ts: T0,
             body: "SECRET before".into(),
             attachments: vec![],
+            ranges: vec![],
         }];
         orig.edited_at = Some(e1);
         store_with_index(&us.store, &orig).await;
@@ -9962,5 +9990,485 @@ fn nothing_is_held_after_a_wipe() {
         let dm = reaction_proto(&a.aci(), T0, Some(THUMB), false, T0 + 5);
         let _ = rx.react_for_test(&a.aci(), false, &a.aci(), dm).await;
         assert_eq!(rx.held_reaction_count(), 0);
+    });
+}
+
+/// Our message to Bob from the phone at `T0`, stored by a sent transcript.
+async fn sent_to_bob(us: &Us, rx: &Receiver<MemoryBackend>, ph: &Peer, b: &Peer) {
+    let c = sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: Some(b.aci()),
+            timestamp: Some(T0),
+            message: Some(sp::DataMessage {
+                body: Some("hi bob".into()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    rx.handle(&send(ph, us, &c, T0).await, T0).await.unwrap();
+}
+
+#[test]
+fn a_receipt_never_touches_a_failed_delete() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        // Our delete of it gave up: a tombstone whose delete failed.
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.deleted = true;
+        m.body.clear();
+        m.delete_failed = Some(T0);
+        put_message(&us.store, &m).await.unwrap();
+        use sp::receipt_message::Type as R;
+        let ev = rx
+            .handle(&send(&b, &us, &receipt(R::Read, &[T0]), T0 + 2).await, T0)
+            .await
+            .unwrap();
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(after.delete_failed, Some(T0), "still a failed delete");
+        assert_eq!(
+            after.status,
+            MessageStatus::Sent,
+            "a tombstone's send state stays"
+        );
+    });
+}
+
+#[test]
+fn a_phone_delete_of_our_failed_message_is_not_a_failed_delete() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.status = MessageStatus::Failed;
+        put_message(&us.store, &m).await.unwrap();
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(b.aci()),
+                timestamp: Some(T0 + 5),
+                message: Some(sp::DataMessage {
+                    delete: Some(sp::data_message::Delete {
+                        target_sent_timestamp: Some(T0),
+                    }),
+                    timestamp: Some(T0 + 5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 5).await, T0 + 5)
+            .await
+            .unwrap();
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert!(after.deleted);
+        assert_eq!(after.delete_failed, None);
+    });
+}
+
+#[test]
+fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
+    use crate::model::{BodyRange, Style};
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        let spoiler = |start| sp::BodyRange {
+            start: Some(start),
+            length: Some(2),
+            associated_value: Some(sp::body_range::AssociatedValue::Style(
+                sp::body_range::Style::Spoiler as i32,
+            )),
+        };
+        let sent = |ts: u64, dm: sp::DataMessage, edit: Option<u64>| {
+            sync(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                    destination_service_id: Some(b.aci()),
+                    timestamp: Some(ts),
+                    message: edit.is_none().then(|| dm.clone()),
+                    edit_message: edit.map(|t| sp::EditMessage {
+                        target_sent_timestamp: Some(t),
+                        data_message: Some(dm.clone()),
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+        };
+        let dm = |ts: u64, body: &str, at: u32| sp::DataMessage {
+            body: Some(body.into()),
+            body_ranges: vec![spoiler(at)],
+            timestamp: Some(ts),
+            ..Default::default()
+        };
+        rx.handle(
+            &send(&ph, &us, &sent(T0, dm(T0, "one two", 0), None), T0).await,
+            T0,
+        )
+        .await
+        .unwrap();
+        rx.handle(
+            &send(
+                &ph,
+                &us,
+                &sent(T0 + 1, dm(T0 + 1, "three four", 6), Some(T0)),
+                T0 + 1,
+            )
+            .await,
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+        let m = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(m.body, "three four");
+        assert_eq!(
+            m.revisions[0].ranges,
+            vec![BodyRange::Style {
+                start: 0,
+                length: 2,
+                style: Style::Spoiler
+            }],
+            "the original's ranges stay with it"
+        );
+        // And they survive the record (V8).
+        let bytes = crate::model::encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 8, "V8 tag");
+        assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
+    });
+}
+
+#[test]
+fn an_edit_synced_from_our_phone_clears_a_failed_edit() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let ph = phone(&us).await;
+        establish(&ph, &us, 0).await;
+        let b = alice().await;
+        establish(&b, &us, 1).await;
+        sent_to_bob(&us, &rx, &ph, &b).await;
+        // Our edit from this device (T0 + 1) gave up.
+        let mut m = us.messages(&b.aci()).await.remove(0);
+        m.revisions = vec![crate::model::Revision {
+            ts: T0,
+            body: "hi bob".into(),
+            attachments: vec![],
+            ranges: vec![],
+        }];
+        m.body = "hi bob!".into();
+        m.edited_at = Some(T0 + 1);
+        m.edit_failed = Some(T0 + 1);
+        put_message(&us.store, &m).await.unwrap();
+        // Indexed as the edit code indexes it.
+        us.store
+            .put(
+                crate::receive::edit::NS_EDITIDX,
+                &format!("{}.{}", m.sender, T0 + 1),
+                &m.id,
+            )
+            .await
+            .unwrap();
+        // The phone edits it again: the newest version went out from there.
+        let dm = sp::DataMessage {
+            body: Some("hi Bob".into()),
+            timestamp: Some(T0 + 2),
+            ..Default::default()
+        };
+        let c = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+                destination_service_id: Some(b.aci()),
+                timestamp: Some(T0 + 2),
+                edit_message: Some(sp::EditMessage {
+                    target_sent_timestamp: Some(T0 + 1),
+                    data_message: Some(dm),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &c, T0 + 2).await, T0 + 2)
+            .await
+            .unwrap();
+        let after = us.messages(&b.aci()).await.remove(0);
+        assert_eq!(after.body, "hi Bob");
+        assert_eq!(after.edit_failed, None);
+    });
+}
+
+/// A read sync from our phone that comes before its message (Desktop
+/// `messageModifiers/ReadSyncs.preload.ts` L50, L168): held in memory
+/// (at most 128, 48 h, cleared on lock), applied when the message is
+/// stored: it arrives read (not counted unread, its timer started at the
+/// read time) and so is owed no read receipt.
+#[test]
+fn early_read_sync_marks_the_message_read_when_it_arrives() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let read_sync = |ts: u64| {
+            sync(sp::SyncMessage {
+                read: vec![sp::sync_message::Read {
+                    sender_aci: Some(a.aci()),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        rx.handle(&send(&ph, &us, &read_sync(T0), T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        rx.handle(
+            &send(&a, &us, &timed_text("early", T0, 60), T0).await,
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_read_count(), 0, "applied");
+        let m = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(m.status, MessageStatus::Read);
+        // Its timer started at the read: the sync's server receipt time.
+        assert_eq!(m.expires_at, Some(T0 + 1 + 5 + 60_000));
+        // And indexed for the sweep under that time, in the same write.
+        assert_eq!(
+            expiry_keys(&us).await,
+            vec![format!("{:020}.{}", T0 + 1 + 5 + 60_000, m.id)]
+        );
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(conv.unread, 0);
+        // Already read: nothing to mark, no receipt.
+        let r = rx
+            .mark_conversation_read_here(&a.aci(), Some(T0 + 3), true)
+            .await
+            .unwrap();
+        assert!(r.receipts.is_empty() && r.events.is_empty());
+
+        // Bounded: 128 held, the oldest dropped first; a duplicate once.
+        for i in 0..130u64 {
+            rx.handle(
+                &send(&ph, &us, &read_sync(T0 + 100 + i), T0 + 10 + i).await,
+                T0 + 10 + i,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rx.held_read_count(), 128);
+        // Older than 48 h: dropped.
+        rx.handle(
+            &send(&ph, &us, &read_sync(T0 + 999), T0 + 49 * 3_600_000).await,
+            T0 + 49 * 3_600_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        rx.clear_held_state();
+        assert_eq!(rx.held_read_count(), 0);
+    });
+}
+
+// ------------------------------------------------------- final fix wave
+
+/// Our outgoing message `ts` in `conv`, replying to `author`'s message at
+/// `T0 - 5` with a copied quote, stored and indexed in `quotedby`.
+async fn our_reply<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &str,
+    conv: &str,
+    author: &str,
+    ts: u64,
+    status: MessageStatus,
+) -> Message {
+    let m = Message {
+        id: format!("{me}.{ts}"),
+        conv_id: conv.to_owned(),
+        sender: me.to_owned(),
+        ts,
+        body: "reply".into(),
+        outgoing: true,
+        status,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: Some(quote_of(author, T0 - 5, "the secret")),
+        ranges: vec![],
+        reactions: vec![],
+        deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
+    };
+    put_message(store, &m).await.unwrap();
+    quote::note_quoted_by(store, &m).await.unwrap();
+    m
+}
+
+async fn quoted_by_in<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    author: &str,
+    ts: u64,
+) -> Vec<String> {
+    quote::read_quoted_by(store, &format!("{author}.{ts}"))
+        .await
+        .unwrap()
+        .ids
+}
+
+#[test]
+fn a_failed_quote_wipe_write_keeps_the_quote_index() {
+    // M2: the message (its quote wiped) is written before its index entry
+    // goes; a failed message write leaves the entry, so a later delete of
+    // the original still finds the copy and wipes it.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let me = us.aci_str();
+        let author = random_aci().service_id_string();
+        let gid = format!("g:{}", "ab".repeat(32));
+        let m = our_reply(&store, &me, &gid, &author, T0, MessageStatus::Failed).await;
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 5).await,
+            vec![m.id.clone()]
+        );
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&gid), &m.id));
+        let r = rx
+            .update_outgoing_group(&gid, &m.id, vec![], true, true)
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 5).await,
+            vec![m.id.clone()],
+            "index entry kept"
+        );
+
+        // A resend that wipes the quote: the same order.
+        let bob = random_aci().service_id_string();
+        let old = our_reply(&store, &me, &bob, &author, T0 + 1, MessageStatus::Failed).await;
+        let mut new = old.clone();
+        new.status = MessageStatus::Sent;
+        quote::wipe_quote(new.quote.as_mut().unwrap());
+        new.quote.as_mut().unwrap().kind = crate::model::QuoteKind::Removed;
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&bob), &old.id));
+        let r = rx.replace_outgoing(new).await;
+        assert!(r.is_err(), "{r:?}");
+        assert!(
+            quoted_by_in(&store, &author, T0 - 5)
+                .await
+                .contains(&old.id),
+            "index entry kept"
+        );
+    });
+}
+
+#[test]
+fn a_held_read_stays_held_when_its_message_write_fails() {
+    // M6: the held read sync is taken only once the message is stored.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let read = sync(sp::SyncMessage {
+            read: vec![sp::sync_message::Read {
+                sender_aci: Some(a.aci()),
+                timestamp: Some(T0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &read, T0 + 1).await, T0 + 1)
+            .await
+            .unwrap();
+        assert_eq!(rx.held_read_count(), 1);
+        let id = format!("{}.{T0}", a.aci());
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&a.aci()), &id));
+        let r = rx
+            .handle(&send(&a, &us, &text("early", T0), T0).await, T0 + 2)
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(rx.held_read_count(), 1, "still held for the redelivery");
+    });
+}
+
+#[test]
+fn a_damaged_sent_flag_is_labelled_as_such() {
+    // Triage: the `sentin` record's decode error names that record, not
+    // the read receipt setting.
+    let e = decode_sent_flag(&[9, 1]).unwrap_err();
+    assert!(e.to_string().contains("sent flag"), "{e}");
+    assert!(!e.to_string().contains("read receipts"), "{e}");
+    let e = decode_setting(&[9, 1]).unwrap_err();
+    assert!(e.to_string().contains("read receipts"), "{e}");
+}
+
+#[test]
+fn a_failed_edit_write_keeps_the_quote_index() {
+    // Residual (as M2): an edit without a quote drops the stored quote; its
+    // index entry goes only after the message is written, so a failed write
+    // leaves the copy indexed for a later delete of its original.
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        rx.handle(
+            &send(&a, &us, &text("first", T0 - 10), T0 - 10).await,
+            T0 - 10,
+        )
+        .await
+        .unwrap();
+        let author = random_aci().service_id_string();
+        let mut m = get_message(&store, &a.aci(), &format!("{}.{}", a.aci(), T0 - 10))
+            .await
+            .unwrap()
+            .unwrap();
+        m.quote = Some(quote_of(&author, T0 - 50, "the secret"));
+        put_message(&store, &m).await.unwrap();
+        quote::note_quoted_by(&store, &m).await.unwrap();
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 50).await,
+            vec![m.id.clone()]
+        );
+        *fk.fail_put.borrow_mut() = Some(store.physical_key_for_test(&msg_ns(&a.aci()), &m.id));
+        let r = rx
+            .handle(
+                &send(&a, &us, &edit_of(T0 - 10, "second", T0), T0).await,
+                T0,
+            )
+            .await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            quoted_by_in(&store, &author, T0 - 50).await,
+            vec![m.id.clone()],
+            "index entry kept"
+        );
     });
 }

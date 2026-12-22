@@ -7,9 +7,10 @@
 //! except `openAttachment`, `keepAttachment`, `unkeepAttachment`,
 //! `setAutoKeep` and `refreshGroup`, whose `Error` message is only a fixed
 //! code or string, `sendText` / `retryGroupSend`, whose C3 refusals are
-//! fixed codes, and `sendAttachment` and `removeFailedMessage`, whose
-//! every rejection is a fixed string ([`attachment_send_error_text`],
-//! [`remove_failed_error_text`]).
+//! fixed codes, and `sendAttachment`, `removeFailedMessage`,
+//! `sendReaction`, `sendEdit`, `sendDelete` and `retryAction`, whose every
+//! rejection is a fixed string ([`attachment_send_error_text`],
+//! [`remove_failed_error_text`], [`action_error_text`]).
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -19,8 +20,9 @@ pub use transport::{WebClock, WsFactory, WsTransport};
 use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
-    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState,
-    attachment_send_error_text, refresh_error_text, remove_failed_error_text, send_error_code,
+    AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
+    attachment_send_error_text, parse_keeps, parse_mentions, refresh_error_text,
+    remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::ThemeMode;
@@ -284,11 +286,133 @@ impl JsClient {
     /// for a direct conversation; no member ids). A group send refused by
     /// C3 rejects with an `Error` whose message is exactly `not-member`,
     /// `admins-only`, `pending` or `ended`; other failures keep their text.
+    ///
+    /// `replyTo`: `null`/absent, or the id of a message of this
+    /// conversation (from its view) to quote; `mentions`: `null`/absent,
+    /// or JSON `[{"start","length","member"}]` (UTF-16 offsets of a U+FFFC
+    /// placeholder, `length` 1, `member` a handle from `groupMembers`).
+    /// A bad target rejects with `bad reply target`, a malformed, forged or
+    /// stale mention with `bad mention`; nothing is stored or sent then.
     #[wasm_bindgen(js_name = sendText)]
-    pub fn send_text(&self, conv_id: String, text: String) -> Promise {
+    pub fn send_text(
+        &self,
+        conv_id: String,
+        text: String,
+        reply_to: Option<String>,
+        mentions: Option<String>,
+    ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
-            let json = core.send_text(&conv_id, &text).await.map_err(send_err)?;
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(js_err)?,
+            };
+            let json = core
+                .send_text(&conv_id, &text, reply_to.as_deref(), &mentions)
+                .await
+                .map_err(send_err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// React to message `msgId` (from a view) with `emoji` (one of
+    /// Desktop's), or with `remove` take our reaction `emoji` back.
+    /// Applied locally at once ("messageUpdated"), then sent; resolves with
+    /// `{"status":"sent"|"queued"}` (queued: the vault's retry queue sends
+    /// it, for up to 24 h). Rejects with an `Error` whose message is
+    /// exactly one of `ACTION_ERRORS` (`bad target`, `bad emoji`, `no
+    /// reaction`, `send queue full`, `locked`, `send failed`, ...); nothing
+    /// is stored or sent then.
+    #[wasm_bindgen(js_name = sendReaction)]
+    pub fn send_reaction(&self, msg_id: String, emoji: String, remove: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .send_reaction(&msg_id, &emoji, remove)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Edit our message `msgId` to `text`; `mentions` as `sendText`;
+    /// `keeps` (JSON `[{"start", "from"}]` or null) carries ranges of the
+    /// newest version into the new text (the core copies its own stored
+    /// range at `from`: kind, ACI or style, length). Applied locally at
+    /// once, then sent; resolves like `sendReaction`. Rejects with exactly
+    /// one of `ACTION_ERRORS` (`not own message`, `too old`, `too many
+    /// edits`, `not editable`, `bad mention`, `bad range`, ...).
+    #[wasm_bindgen(js_name = sendEdit)]
+    pub fn send_edit(
+        &self,
+        msg_id: String,
+        text: String,
+        mentions: Option<String>,
+        keeps: Option<String>,
+    ) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let err = |e: CoreError| JsValue::from(js_sys::Error::new(action_error_text(&e)));
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(err)?,
+            };
+            let keeps = match keeps.as_deref() {
+                None => vec![],
+                Some(j) => parse_keeps(j).map_err(err)?,
+            };
+            let json = core
+                .send_edit_keeping(&msg_id, &text, &mentions, &keeps)
+                .await
+                .map_err(err)?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Delete our message `msgId` for everyone (wiped locally at once and
+    /// committed, then sent; `retryAction` retries one that failed).
+    /// Resolves like `sendReaction`; rejects with exactly one of
+    /// `ACTION_ERRORS` (`not own message`, `too old`, `note to self`, `not
+    /// sent`, `bad target`, ...).
+    #[wasm_bindgen(js_name = sendDelete)]
+    pub fn send_delete(&self, msg_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .send_delete(&msg_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// Send a failed action on `msgId` again ("Retry Send" of an edit that
+    /// gave up: the same edit; "Retry Delete for Everyone": a new delete
+    /// within 24 h). Resolves like `sendReaction`; rejects with exactly
+    /// one of `ACTION_ERRORS` (`nothing to retry` for anything without a
+    /// failed edit or delete).
+    #[wasm_bindgen(js_name = retryAction)]
+    pub fn retry_action(&self, msg_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core
+                .retry_action(&msg_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(action_error_text(&e))))?;
+            Ok(JsValue::from_str(&json))
+        })
+    }
+
+    /// The members of group `convId` a mention can name: JSON
+    /// `[{"handle","name"}]` (our full fellow members, sorted by name;
+    /// `handle` is opaque, 32 hex characters, valid for this session and
+    /// this group only; never an id). Rejects with `no member list` for a
+    /// direct chat or a group without stored state.
+    #[wasm_bindgen(js_name = groupMembers)]
+    pub fn group_members(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let json = core.group_members(&conv_id).await.map_err(js_err)?;
             Ok(JsValue::from_str(&json))
         })
     }
@@ -317,7 +441,10 @@ impl JsClient {
     /// the caller's buffer is zero-filled before this returns, whatever
     /// the outcome. `fileName`: `null` or the name (dropped for images and
     /// videos, cleaned otherwise); `width`/`height`: integers 0..=65535
-    /// (0: unknown). `retryOf`: the id of a `Failed` direct message to send
+    /// (0: unknown). `replyTo` / `mentions`: as `sendText` (ignored with
+    /// `retryOf`: a retry resends the stored quote and mentions; a bad one
+    /// rejects with `bad reply target` / `bad mention` before anything is
+    /// stored or uploaded). `retryOf`: the id of a `Failed` direct message to send
     /// again (a group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
     /// blob's size that left the relay socket's send buffer (`total` only
@@ -351,6 +478,8 @@ impl JsClient {
         retry_of: Option<String>,
         on_progress: Function,
         on_started: Function,
+        reply_to: Option<String>,
+        mentions: Option<String>,
     ) -> Promise {
         // Copied and wiped now, before the promise exists.
         let len = bytes.length();
@@ -394,11 +523,17 @@ impl JsClient {
                 // A throwing UI callback must not break the send.
                 let _ = on_started.call1(&JsValue::NULL, &JsValue::from_str(id));
             };
+            let mentions = match mentions.as_deref() {
+                None => vec![],
+                Some(j) => parse_mentions(j).map_err(|e| fail(&attachment_send_error_text(&e)))?,
+            };
             let json = core
                 .send_attachment_json(
                     &conv_id,
                     att,
                     caption.as_deref(),
+                    reply_to.as_deref(),
+                    &mentions,
                     retry_of.as_deref(),
                     progress,
                     &mut started,
@@ -699,7 +834,9 @@ impl JsClient {
 
     /// The user saw conversation `convId`: mark its unread incoming messages
     /// read (one vault commit, events to `connect`'s `onEvent`) and send a
-    /// read sync to our own devices; no read receipts to the senders.
+    /// read sync to our own devices; with the read receipt setting on, the
+    /// senders' read receipts are queued in the same commit (sent by the
+    /// vault-backed retry queue).
     /// Resolves also when nothing was unread; rejects when locked or not
     /// linked.
     #[wasm_bindgen(js_name = markConversationRead)]

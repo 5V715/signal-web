@@ -61,6 +61,9 @@ fn message(ts: u64, status: MessageStatus, expires: Option<(u64, Option<u64>)>) 
         ranges: vec![],
         reactions: vec![],
         deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        edit_failed: None,
     }
 }
 

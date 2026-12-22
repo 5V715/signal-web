@@ -425,6 +425,15 @@ impl SendFailure {
     }
 }
 
+/// Resets [`Sender::not_urgent`] when dropped.
+pub(crate) struct NotUrgent<'a>(&'a Cell<bool>);
+
+impl Drop for NotUrgent<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
@@ -443,6 +452,10 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     /// [`Self::send_read_sync_reporting`] under the ACI lock, which every
     /// send holds, so it belongs to that send.
     last_http_status: Cell<Option<u16>>,
+    /// The 1:1 `PUT`s of the send in progress (ACI lock held) go with
+    /// `urgent: false` (Desktop's receipts, `SendMessage.preload.ts`
+    /// L2729); set only by [`Sender::not_urgent`].
+    not_urgent: Cell<bool>,
     /// The session's unauthenticated chat (sealed sends); `None`: every
     /// send is identified.
     unauth: Option<Rc<dyn Requester>>,
@@ -524,6 +537,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             last_ts: Cell::new(0),
             server_time: Rc::default(),
             last_http_status: Cell::new(None),
+            not_urgent: Cell::new(false),
             unauth: None,
             stale_access: RefCell::default(),
             cert_failed_at: Cell::new(None),
@@ -572,29 +586,44 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         text: &str,
         now_ms: u64,
     ) -> Result<SendOutcome, CoreError> {
-        if text.is_empty() {
-            return Err(perr("empty message"));
-        }
+        self.send_text_composed(conv_id, text, &compose::Compose::default(), now_ms)
+            .await
+    }
+
+    /// [`Self::send_text`] with a reply's quote and the body's ranges
+    /// ([`compose::Compose`]): on the `DataMessage` (so in the sync
+    /// transcript too) and on the stored message, which is stored as a
+    /// received one (its quote settled against the original).
+    pub(crate) async fn send_text_composed(
+        &self,
+        conv_id: &str,
+        text: &str,
+        compose: &compose::Compose,
+        now_ms: u64,
+    ) -> Result<SendOutcome, CoreError> {
         if conv_id.starts_with("g:") {
             return self
-                .send_group_text(conv_id, text, now_ms)
+                .send_group_composed(conv_id, text, compose, now_ms)
                 .await
                 .map(SendOutcome::from);
         }
-        self.send_direct(conv_id, text, vec![], now_ms, None)
+        check_text(text)?;
+        self.send_direct(conv_id, text, vec![], compose, now_ms, None)
             .await
             .map_err(|f| f.error)
     }
 
     /// [`Self::send_text`] to a direct conversation, of `body` (may be
     /// empty) with `attachments` (pointers to uploaded blobs, sent as
-    /// stored). `retry`: the stored `Failed` message this send replaces,
-    /// with its id and timestamp (an attachment message sent again).
+    /// stored) and `compose` (quote and ranges). `retry`: the stored
+    /// `Failed` message this send replaces, with its id and timestamp (an
+    /// attachment message sent again).
     pub(crate) async fn send_direct(
         &self,
         conv_id: &str,
         body: &str,
         attachments: Vec<AttachmentRef>,
+        compose: &compose::Compose,
         now_ms: u64,
         retry: Option<&Message>,
     ) -> Result<SendOutcome, SendFailure> {
@@ -609,7 +638,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // takes ours as unversioned and may roll a newer one back. The
         // sync transcript carries the same `data`.
         let (timer, version) = self.receiver.expire_timer(&dest_str).await?;
-        let data = sp::DataMessage {
+        let mut data = sp::DataMessage {
             body: Some(body.to_owned()).filter(|b| !b.is_empty()),
             attachments: attachment::pointers(&attachments),
             profile_key: Some(self.profile_key.to_vec()),
@@ -638,12 +667,40 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             ranges: vec![],
             reactions: vec![],
             deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            edit_failed: None,
         };
 
+        // The sealed-sender inputs before the ACI lock: the certificate
+        // fetch is a network call (a stored one serves without a request).
+        let note_to_self = dest_str == self.our_name();
+        let sealed = match self.unauth.as_deref() {
+            Some(_) if !note_to_self => self.sealed_inputs(&dest_str, now_ms).await,
+            _ => None,
+        };
         let _guard = self.receiver.aci_lock().lock().await;
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
+        // A resend of a record deleted for everyone (or gone) since is
+        // never sent.
+        if let Some(r) = retry {
+            resend_still_wanted(self.receiver.store(), &dest_str, r).await?;
+        }
+        // The quote as it may go now (a delete handled meanwhile under
+        // this lock wiped it), read before anything is built or sent.
+        let compose = compose::fresh(
+            self.receiver.store(),
+            &dest_str,
+            compose,
+            retry,
+            self.server_time.fresh_now_ms(now_ms),
+        )
+        .await?;
+        compose.apply(&mut data);
+        message.quote = compose.quote;
+        message.ranges = compose.ranges;
 
         // Strictly increasing sent timestamp (also the message id); a
         // resend keeps the replaced message's.
@@ -659,16 +716,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Outgoing: received when sent.
         message.received_ts = ts;
         message.id = format!("{}.{ts}", self.our_name());
-        let mut data = data;
         data.timestamp = Some(ts);
         // Key material (our profile key, attachment keys) is wiped on drop.
         let content = group::WipedContent::data(data);
 
-        let note_to_self = dest_str == self.our_name();
         let delivered = if note_to_self {
             Ok(false)
         } else {
-            self.deliver(&dest, &dest_str, &content.0, ts, now_ms).await
+            self.deliver(&dest, &dest_str, &content.0, ts, now_ms, sealed)
+                .await
         };
         // Outgoing timers start at send time (Signal server time; the send
         // just refreshed it). Unknown: the next sweep starts it.
@@ -677,11 +733,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         let replace = retry.is_some();
         let sealed = match delivered {
-            Ok(sealed) => sealed,
+            Ok(sealed) => {
+                message.delivered_some = Some(true);
+                sealed
+            }
             // Nothing was sent: leave no trace, the UI shows the change.
             Err(e) if is_identity_changed(&e) => return Err(e.into()),
             Err(e) => {
                 message.status = MessageStatus::Failed;
+                message.delivered_some = Some(false);
                 // Keep the original error if recording the failure fails too.
                 let stored = self.persist_direct(message, replace).await;
                 return Err(SendFailure::recorded(e, stored.map(|(_, ev)| ev)));
@@ -746,6 +806,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             let events = self.receiver.persist_outgoing(message.clone()).await?;
             Ok((message, events))
         }
+    }
+
+    /// The 1:1 `PUT`s until the guard drops go with `urgent: false`.
+    /// Call with the ACI lock held (every send holds it, so the flag
+    /// belongs to this send only).
+    pub(crate) fn not_urgent(&self) -> NotUrgent<'_> {
+        self.not_urgent.set(true);
+        NotUrgent(&self.not_urgent)
     }
 
     /// Ask our other devices (the primary) for a sync of `kind` (Desktop
@@ -918,10 +986,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// Deliver a 1:1 `content` to `dest` (`dest_str`): sealed when the
-    /// module's conditions hold, else identified. `Ok(true)`: it went
-    /// sealed. On a 401 of the sealed send the contact's access key is
-    /// marked stale and the identified send runs once; any other sealed
-    /// failure is returned as is (no identified resend).
+    /// module's conditions hold (`sealed`: [`Self::sealed_inputs`], read by
+    /// the caller before it took the ACI lock; an access key marked stale
+    /// since is not used), else identified. `Ok(true)`: it went sealed. On a
+    /// 401 of the sealed send the contact's access key is marked stale and
+    /// the identified send runs once; any other sealed failure is returned
+    /// as is (no identified resend).
     async fn deliver(
         &self,
         dest: &ServiceId,
@@ -929,9 +999,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         content: &sp::Content,
         ts: u64,
         now_ms: u64,
+        sealed: Option<(UnauthAccess, SenderCertificate)>,
     ) -> Result<bool, CoreError> {
         if let Some(unauth) = self.unauth.as_deref()
-            && let Some((access, cert)) = self.sealed_inputs(dest_str, now_ms).await
+            && let Some((access, cert)) = sealed
+            && !self.stale_access.borrow().contains(dest_str)
         {
             let plaintext = padded_plaintext(content)?;
             // `ts` (the sent timestamp) is the envelope timestamp, as the
@@ -953,7 +1025,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     }
 
     /// The access key and our sender certificate for a sealed send to
-    /// `dest_str`, or `None` (identified send): its access key is stale in
+    /// `dest_str`, or `None` (identified send); called before the ACI lock
+    /// (the certificate fetch is a network call): its access key is stale in
     /// this session, server time is not fresh, no profile key is known (or
     /// the contact record cannot be read), or the certificate is
     /// unavailable (its error is dropped: identified is today's path).
@@ -1360,7 +1433,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             })).collect::<Vec<_>>(),
             "timestamp": ts,
             "online": false,
-            "urgent": true,
+            "urgent": !self.not_urgent.get(),
         });
         let mut headers = vec!["content-type:application/json".to_owned()];
         if let Some(access) = access {
@@ -1399,12 +1472,47 @@ fn sync_padding() -> Vec<u8> {
     padding
 }
 
+/// The checks of a text send (direct or group): not empty, at most
+/// [`MAX_BODY_BYTES`].
+pub(crate) fn check_text(text: &str) -> Result<(), CoreError> {
+    if text.is_empty() {
+        return Err(perr("empty message"));
+    }
+    if text.len() > MAX_BODY_BYTES {
+        return Err(perr("message body too long"));
+    }
+    Ok(())
+}
+
+/// The check of a resend of the stored message `r` of `conv` under the
+/// ACI lock, right before anything is built: a record deleted for everyone
+/// since (a delete of our own `Failed` message handled while the upload or
+/// refresh ran), or one that no longer decodes, is never sent: `nothing to
+/// retry`, nothing is sent or stored. A record that is gone (its
+/// disappearing timer ran out during the upload) is still sent, without a
+/// record, as before. Reads only.
+pub(crate) async fn resend_still_wanted<B: KvBackend + Clone>(
+    store: &crate::store::EncryptedStore<B>,
+    conv: &str,
+    r: &Message,
+) -> Result<(), CoreError> {
+    match crate::receive::get_message(store, conv, &r.id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(m)) if !m.deleted && m.ts == r.ts => Ok(()),
+        Ok(Some(_)) | Err(CoreError::Decode(_)) => Err(perr("nothing to retry")),
+        Err(e) => Err(e),
+    }
+}
+
 fn is_identity_changed(e: &CoreError) -> bool {
     matches!(e, CoreError::Protocol(m) if m == "identity changed")
 }
 
+pub(crate) mod action;
 pub(crate) mod attachment;
+pub(crate) mod compose;
 pub(crate) mod group;
+pub(crate) mod queue;
 pub use attachment::OutgoingAttachment;
 pub use group::GroupSendOutcome;
 

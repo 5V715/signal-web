@@ -1,0 +1,9 @@
+# The wasm build's stack: 8 MiB instead of rust-lld's 1 MiB default (the send
+# paths' futures are large; native debug tests need ~2 MiB). Read by every
+# cargo call under this checkout (wasm-pack runs cargo in core/), and only for
+# the wasm32 target. Cargo ignores this when RUSTFLAGS or
+# CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS is set: neither the CI nor
+# scripts/bundle.sh sets them, and both refuse to build wasm when one is
+# set (README, "Build locally").
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]
