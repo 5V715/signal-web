@@ -129,17 +129,19 @@ test("pair_flow_events_in_order", async () => {
   assert.ok(!JSON.stringify(out).includes("vault-pair"), "offer text stays in the worker");
 });
 
-test("unlinked_clears_screen_before_lock_completes", async () => {
+test("unlinked_reports_the_pair_screen_only_after_the_lock", async () => {
+  // Fix round 3: the pair screen means the keys are gone, so it waits for the core's lock
+  // (a lock that hangs is the shell's: it terminates the worker after its grace).
   const { core, out } = await boot();
-  core.client.lock = () => { core.calls.push(["lock"]); return new Promise(() => {}); }; // never resolves
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
   core.emit({ type: "unlinked" });
   await tick();
-  assert.deepEqual(out.slice(-3), [
-    { t: "unlinked" },
-    { t: "state", state: "pair" },
-    { t: "pairState", state: "closed", reason: "locked" },
-  ]);
-  assert.ok(core.calls.some((c) => c[0] === "lock"), "lock still requested");
+  assert.deepEqual(out.at(-1), { t: "unlinked" });
+  assert.ok(core.calls.some((c) => c[0] === "lock"), "lock requested");
+  release();
+  await tick();
+  assert.deepEqual(out.slice(-2), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
 });
 
 test("denied_pairing_is_reported", async () => {
@@ -2167,4 +2169,48 @@ test("a_malformed_answer_still_ends_the_loading", async () => {
   const n = out.length;
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.equal(out.length, n);
+});
+
+test("locked_is_reported_only_after_the_core_locked", async () => {
+  const { core, out, h } = await boot();
+  let release;
+  core.client.lock = () => { core.calls.push(["lock"]); return new Promise((r) => { release = r; }); };
+  const n = out.length;
+  const p = h({ t: "lock" });
+  await tick();
+  assert.deepEqual(out.slice(n), [], "nothing reported while the keys may still be in memory");
+  release();
+  await p;
+  assert.deepEqual(out.slice(n), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "locked" }]);
+});
+
+test("a_lock_that_throws_reports_lockFailed_not_locked", async () => {
+  const { core, out, h } = await boot();
+  core.client.lock = async () => { throw new WebAssembly.RuntimeError("unreachable"); };
+  const n = out.length;
+  await h({ t: "lock" });
+  assert.deepEqual(out.slice(n), [{ t: "lockFailed" }]);
+});
+
+test("wasm_traps_in_core_calls_are_reported_ordinary_rejections_are_not", async () => {
+  const core = fakeCore();
+  const out = [];
+  const traps = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e), (e) => traps.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  core.client.sendText = async () => { throw new Error("network"); };
+  await h({ t: "sendText", convId: "aci:1", text: "a" });
+  assert.equal(traps.length, 0, "an ordinary core rejection is not a trap");
+  assert.ok(out.some((e) => e.t === "error" && e.where === "send"), "and is handled as before");
+  const trap = new WebAssembly.RuntimeError("unreachable");
+  core.client.sendText = async () => { throw trap; };
+  await h({ t: "sendText", convId: "aci:1", text: "b" });
+  core.client.markConversationRead = () => { throw trap; }; // a synchronous trap too
+  // Uncaught by the command: rejects (worker.ts reports it again, deduplicated there too).
+  await h({ t: "markRead", convId: "aci:1" }).catch(() => {});
+  assert.deepEqual(traps, [trap], "reported once per trap");
+  const t2 = new WebAssembly.RuntimeError("memory access out of bounds");
+  core.client.markConversationRead = () => { throw t2; };
+  await h({ t: "markRead", convId: "aci:1" }).catch(() => {});
+  assert.deepEqual(traps, [trap, t2]);
 });

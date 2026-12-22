@@ -692,6 +692,12 @@ type Forwarded = Extract<ViewUpdate, {
 export type WorkerEvent =
   | { t: "state"; state: CoreState }
   | { t: "unlinked" }
+  /**
+   * The core's lock() failed (a wasm trap): its keys may still be in the worker's memory, so
+   * no locked state is reported. The shell terminates the worker and shows the locked view
+   * itself. For the shell only; never forwarded to the renderer.
+   */
+  | { t: "lockFailed" }
   /** The theme choice of the open vault session (after unlock and after each change): light or dark. */
   | { t: "themeSetting"; setting: ThemeMode }
   /** The notifications setting of the open vault session (after unlock and after each setNotify): on or off, off by default. */
@@ -763,10 +769,10 @@ export type ShellCommand =
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
 
-/** Size limits in UTF-16 code units / items. */
 /** The fixed text of a core that could not be loaded (worker.ts, shell-app.ts); never the exception's. */
 export const CORE_LOAD_FAILED_TEXT = "could not load the core";
 
+/** Size limits in UTF-16 code units / items. */
 export const LIMITS = Object.freeze({
   id: 256,
   title: 4096,
@@ -2163,6 +2169,7 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return state ? { t, state } : null;
   }
   if (t === "unlinked") return { t };
+  if (t === "lockFailed") return exactKeys(o, []) ? { t } : null;
   if (t === "themeSetting") {
     const setting = oneOf(o, "setting", THEME_MODES);
     return setting ? { t, setting } : null;

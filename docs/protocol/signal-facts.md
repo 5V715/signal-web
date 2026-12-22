@@ -3004,7 +3004,11 @@ signal-web, as built:
   startup "Loading..." (a late state recovers). A worker error after the first screen shows
   `icu:Toast--error` "An error has occurred" (6.9) on any screen; nothing is locked by it.
 - The bar is named by its text (`aria-labelledby`) and sits in one live region only; while
-  the list loads, the connection pill is silenced so the list line alone announces.
+  the list loads, the connection pill is silenced so the list line alone announces (a pill
+  change missed meanwhile is said once afterwards).
+- signal-web rule (fix round 3, not Desktop): the locked screen is shown only once the core's
+  lock succeeded; a lock that fails, hangs past 2 s or follows a core failure terminates the
+  worker instead (the vault ends a session on disconnect: vault protocol, state table "Active").
 - A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
   loading screen is not copied (no spinner art, no "Optimizing application...").
 

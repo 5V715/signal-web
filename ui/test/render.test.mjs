@@ -5398,3 +5398,41 @@ test("core_load_error_gives_way_to_a_late_screen", () => {
   h.apply({ t: "screen", screen: "pair" });
   assert.equal(document.querySelector(".note.err"), null);
 });
+
+test("the_core_failure_alert_is_a_full_width_bar_above_the_panes", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "coreFailed" });
+  const note = document.querySelector(".core-failed");
+  assert.ok(note, "shown");
+  // Booleans only: an assertion message with DOM nodes would print the whole document.
+  assert.ok(note.parentNode === document.body, "outside the .app flex row");
+  assert.ok(note.nextSibling === document.querySelector(".app"), "right above the panes");
+  h.apply({ t: "screen", screen: "pair" });
+  assert.ok(document.querySelector(".core-failed") === null, "a new screen starts clean");
+});
+
+test("the_pill_says_what_it_missed_once_when_it_is_heard_again", () => {
+  const { document } = installDom();
+  const ticks = [];
+  const win = { parent: {}, addEventListener() {}, setTimeout: (f) => { ticks.push(f); return ticks.length; }, clearTimeout() {} };
+  const h = M.startRenderer(win, document);
+  h.apply({ t: "screen", screen: "chats" });
+  const pill = () => document.querySelector(".pill");
+  h.apply({ t: "connection", state: "online" }); // changed while silenced
+  const online = pill().textContent;
+  h.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(pill().hasAttribute("aria-live"), false);
+  assert.equal(pill().textContent, "", "emptied first ...");
+  for (const f of ticks.splice(0)) f();
+  assert.equal(pill().textContent, online, "... and filled on the next tick: announced once");
+  // Unchanged while silenced: nothing is said again.
+  const q = installDom();
+  const t2 = [];
+  const h2 = M.startRenderer({ parent: {}, addEventListener() {}, setTimeout: (f) => { t2.push(f); return 1; }, clearTimeout() {} }, q.document);
+  h2.apply({ t: "screen", screen: "chats" });
+  const before = q.document.querySelector(".pill").textContent;
+  h2.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(q.document.querySelector(".pill").textContent, before);
+  assert.equal(t2.length, 0);
+});

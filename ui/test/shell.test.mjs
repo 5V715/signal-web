@@ -2944,3 +2944,102 @@ test("a_core_that_never_starts_times_out_and_recovers_if_it_comes", async () => 
   assert.equal(ok.renderers[0].got.filter((u) => u.t === "error").length, 0);
 });
 
+
+// ---- a lock that the worker cannot complete (Task 2 fix round 3) ----------------------
+const lockedShown = (r) => r && screens(r).at(-1) === "pair" &&
+  r.got.some((u) => u.t === "pairState" && u.state === "closed" && u.reason === "locked");
+
+async function unlocked(env) {
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  return { h, w, r: env.renderers.at(-1) };
+}
+
+test("a_lock_the_worker_never_answers_terminates_it_and_shows_locked", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  assert.equal(w.terminated, false, "the worker gets its grace");
+  await sleep(20);
+  assert.equal(w.terminated, true, "silent: terminated (its vault session ends with it)");
+  assert.equal(h.screen, "pair");
+  assert.ok(r.got.some((u) => u.t === "wipe"), "the renderer that showed the chats is wiped");
+  await sleep(0);
+  assert.ok(r.destroyed);
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  assert.ok(lockedShown(fresh), "the locked pair view");
+  // A late event of the terminated worker is never heard.
+  w.emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "pair");
+  // The next unlock starts a fresh worker (it pairs by itself).
+  fresh.act({ t: "retryPair" });
+  assert.equal(env.workers.length, 2);
+  assert.ok(!w.sent.some((c) => c.t === "pair"), "nothing goes to the old worker");
+  env.workers[1].emit({ t: "state", state: "pair" });
+  env.workers[1].emit({ t: "state", state: "chats" });
+  assert.equal(h.screen, "chats");
+});
+
+test("a_lock_that_is_answered_in_time_keeps_the_worker", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 20;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "pairState", state: "closed", reason: "locked" });
+  await sleep(40);
+  assert.equal(w.terminated, false);
+  assert.equal(env.workers.length, 1);
+  assert.equal(h.screen, "pair");
+});
+
+test("a_lock_the_core_could_not_complete_terminates_the_worker", async () => {
+  // The worker reports lockFailed (core lock() threw: the keys may still be in its memory):
+  // terminated at once, the locked view shown, never forwarded to the renderer.
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "lockFailed" });
+  assert.equal(w.terminated, true);
+  assert.equal(h.screen, "pair");
+  assert.ok(!r.got.some((u) => u.t === "lockFailed"));
+  assert.ok(lockedShown(env.renderers.at(-1)));
+});
+
+test("lock_after_core_failure_terminates_at_once", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 10_000;
+  const { h, w, r } = await unlocked(env);
+  w.fail();
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  r.act({ t: "lock" });
+  assert.equal(w.terminated, true, "no grace for a core that failed");
+  assert.equal(h.screen, "pair");
+  assert.ok(lockedShown(env.renderers.at(-1)));
+  // The fresh worker starts with a clean record: its lock gets the grace again.
+  env.renderers.at(-1).act({ t: "retryPair" });
+  const w2 = env.workers[1];
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  env.renderers.at(-1).act({ t: "lock" });
+  assert.equal(w2.terminated, false);
+});
+
+test("an_unlink_whose_lock_hangs_is_terminated_after_the_grace", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { h, w } = await unlocked(env);
+  w.emit({ t: "unlinked" });
+  await sleep(20);
+  assert.equal(w.terminated, true);
+  assert.equal(h.screen, "pair");
+  const fresh = env.renderers.at(-1);
+  assert.ok(lockedShown(fresh));
+  assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "unlinked"), "the unlink is still explained");
+});

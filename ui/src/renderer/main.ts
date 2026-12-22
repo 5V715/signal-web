@@ -294,6 +294,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const startup = loadingIndicator(doc, LOAD_TEXT.loading, "startup");
   /** The shown "coreFailed" alert of this screen, or null. */
   let coreNote: HTMLElement | null = null;
+  /** The pill's text changed while it was silenced (aria-live off during the list's load). */
+  let pillMissed = false;
+  let pillTick: number | null = null;
   root.appendChild(startup);
   doc.body.appendChild(root);
   // Always visible when the bundle is not an owner release, or another build was refused.
@@ -1377,6 +1380,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const text = { connecting: "Connecting via relay…",
       online: "Connected via relay · relay sees ciphertext only",
       offline: "Offline · reconnecting" }[st.connection];
+    if (ui.pill.textContent !== text && ui.pill.getAttribute("aria-live") === "off") pillMissed = true;
     ui.pill.textContent = text;
     ui.pill.className = "pill " + st.connection;
   }
@@ -1391,9 +1395,25 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!box) return;
     box.hidden = st.listLoaded;
     // An explicit "off" overrides the pill's role=status while this line announces.
-    if (ui.pill) {
-      if (st.listLoaded) ui.pill.removeAttribute("aria-live");
-      else ui.pill.setAttribute("aria-live", "off");
+    const pill = ui.pill;
+    if (pill) {
+      if (!st.listLoaded) pill.setAttribute("aria-live", "off");
+      else if (pill.getAttribute("aria-live") === "off") {
+        pill.removeAttribute("aria-live");
+        // Heard again: what changed meanwhile is said once (emptied, then filled on the next
+        // tick, as the toast does, so it counts as a change).
+        if (pillMissed) {
+          pillMissed = false;
+          const said = pill.textContent ?? "";
+          if (win.setTimeout) {
+            pill.textContent = "";
+            pillTick = win.setTimeout(() => {
+              pillTick = null;
+              if (ui.pill === pill && pill.textContent === "") pill.textContent = said;
+            }, 0);
+          }
+        }
+      }
     }
     // Emptied once hidden: no stale text is left in the page.
     setLoadingText(box, st.listLoaded ? "" : st.connection === "connecting" ? LOAD_TEXT.connecting : LOAD_TEXT.loading);
@@ -2742,7 +2762,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     picturesLocked = false;
     rowEls.clear();
     st.screen = screen;
+    coreNote?.remove();
     coreNote = null;
+    pillMissed = false;
+    if (pillTick !== null) win.clearTimeout?.(pillTick);
+    pillTick = null;
     ui = {};
     msgSection = null;
     let view: HTMLElement;
@@ -2770,7 +2794,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (st.screen === null || coreNote) return;
         coreNote = el("div", "note err core-failed", ACTION_TOAST.error, doc);
         coreNote.setAttribute("role", "alert");
-        root.prepend(coreNote);
+        // A full-width bar above the panes (outside the .app flex row), below the build banner.
+        doc.body.insertBefore(coreNote, root);
         return;
       case "wipe":
         // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.

@@ -55,6 +55,8 @@ export interface ShellEnv {
   notify?: NotifyEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
+  /** Test seam: LOCK_GRACE_MS for a user lock. */
+  lockGraceMs?: number;
 }
 
 export interface ShellHandle {
@@ -364,6 +366,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     stopped = true;
+    clearLockTimer();
     retire();
     // Nothing of the session stays in the stopped shell (ids, pending pictures, timers).
     forgetSession();
@@ -832,7 +835,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "retryPair":
         if (screen === "pair" && pairClosed) {
           pairClosed = false;
-          toWorker({ t: "pair" });
+          // After a terminated worker: a fresh one (it starts pairing by itself).
+          if (worker === null) spawnCore();
+          else toWorker({ t: "pair" });
         }
         return;
       case "confirmSas":
@@ -942,7 +947,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // The reply targets and mention handles go at once, before the worker reports the lock.
         replyIds.clear();
         handles.clear();
-        if (screen === "chats" || screen === "link") toWorker({ t: "lock" });
+        if (screen === "chats" || screen === "link") requestLock();
         return;
       case "openLink":
         if (screen === "chats") confirmLink(a.url);
@@ -1172,7 +1177,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function onWorker(e: WorkerEvent): void {
     switch (e.t) {
       case "state":
+        coreReady = true;
+        if (e.state === "pair") clearLockTimer();
         showState(e.state);
+        return;
+      case "lockFailed":
+        // The core could not lock: its keys may remain in the worker.
+        forceLock();
         return;
       case "themeSetting":
         // Only an unlocked session has a stored setting.
@@ -1191,10 +1202,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         shownContent = true; // force a fresh renderer for the next screen
         pendingNotice = "unlinked";
         forgetSession();
+        armLockTimer(); // the worker locks next
         return;
       case "reset": {
         const notice: Notice = e.ok ? "reset" : "resetFailed";
         forgetSession();
+        armLockTimer(); // the worker locks next (unless the session closed already)
         // The vault session may already have closed (pair screen shown): tell it now.
         if (screen === "pair") renderer?.post({ t: "notice", notice });
         else {
@@ -1374,7 +1387,103 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    */
   function onWorkerFail(): void {
     if (stopped) return;
+    coreBroken = true;
+    // A lock is waiting for this worker: it will not come now.
+    if (lockTimer !== null) {
+      forceLock();
+      return;
+    }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
+  // ---- the core worker's life ------------------------------------------------------
+  /** The current worker raised an error (or never loaded): a lock terminates it at once. */
+  let coreBroken = false;
+  /** The current worker has reported a state. */
+  let coreReady = false;
+  /** The current worker's number: a terminated one's late events and errors are dropped. */
+  let workerGen = 0;
+  /** A user lock waits for the worker's locked state until this fires (forceLock). */
+  let lockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Never keeps a test process alive (browsers return a number). */
+  const unref = (t: ReturnType<typeof setTimeout>): void => { (t as { unref?: () => void }).unref?.(); };
+
+  /**
+   * Start a core worker: at boot, and on the next unlock after one was terminated. Only the
+   * current worker is heard (a terminated one's late events are dropped). If it cannot be
+   * created, or reports no state within CORE_START_TIMEOUT_MS, the renderer is told the
+   * core did not load (a state that still comes recovers).
+   */
+  function spawnCore(): void {
+    coreBroken = false;
+    coreReady = false;
+    const gen = ++workerGen;
+    try {
+      worker = env.spawnWorker(
+        (data) => { if (gen === workerGen) onWorkerData(data); },
+        () => { if (gen === workerGen) onWorkerFail(); },
+      );
+    } catch {
+      // Not even created (blocked script, CSP, Trusted Types): say so instead of "Loading...".
+      worker = null;
+      onWorkerFail();
+      return;
+    }
+    const started = setTimeout(() => {
+      if (stopped || gen !== workerGen || coreReady) return;
+      coreBroken = true;
+      renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+    }, env.coreStartTimeoutMs ?? CORE_START_TIMEOUT_MS);
+    unref(started);
+  }
+
+  /**
+   * The user's lock. The worker reports the pair screen once its core has locked (the keys
+   * are gone); a worker that does not within LOCK_GRACE_MS, one that already failed, or one
+   * that reports lockFailed is terminated instead (forceLock).
+   */
+  function requestLock(): void {
+    if (!worker) return;
+    if (coreBroken) {
+      forceLock();
+      return;
+    }
+    worker.post({ t: "lock" });
+    armLockTimer();
+  }
+
+  /** The worker is locking (a user lock, unlink, reset): it must report the pair screen in time. */
+  function armLockTimer(): void {
+    if (lockTimer !== null || !worker || (screen !== "chats" && screen !== "link")) return;
+    lockTimer = setTimeout(forceLock, env.lockGraceMs ?? LOCK_GRACE_MS);
+    unref(lockTimer);
+  }
+
+  function clearLockTimer(): void {
+    if (lockTimer !== null) clearTimeout(lockTimer);
+    lockTimer = null;
+  }
+
+  /**
+   * Terminate the worker (its memory, keys included, goes with it, and its vault session ends
+   * with its connection) and show the locked pair view as if it had reported it: the
+   * renderer that showed content is wiped and replaced. The next unlock starts a fresh worker.
+   */
+  function forceLock(): void {
+    clearLockTimer();
+    if (stopped) return;
+    const w = worker;
+    worker = null;
+    workerGen++;
+    try {
+      w?.terminate();
+    } catch {
+      // Gone already.
+    }
+    showState("pair");
+    pairClosed = true;
+    renderer?.post({ t: "pairState", state: "closed", reason: "locked" });
   }
 
   function onWorkerData(data: unknown): void {
@@ -1422,17 +1531,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   if (stopped) return handle;
   doc.body.replaceChildren();
   mount();
-  try {
-    worker = env.spawnWorker(onWorkerData, onWorkerFail);
-  } catch {
-    // Not even created (blocked script, CSP, Trusted Types): say so instead of "Loading...".
-    onWorkerFail();
-    return handle;
-  }
-  const started = setTimeout(() => {
-    if (!stopped && screen === null) renderer?.post(WORKER_LOAD_FAILED);
-  }, env.coreStartTimeoutMs ?? CORE_START_TIMEOUT_MS);
-  // Never keeps a test process alive (browsers return a number).
-  (started as { unref?: () => void }).unref?.();
+  spawnCore();
   return handle;
 }

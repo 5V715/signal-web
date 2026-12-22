@@ -324,9 +324,50 @@ export function qrRows(size: number, modules: Uint8Array): boolean[][] {
  * Start the worker state machine. Returns the handler for raw incoming
  * messages (validated with parseShellCommand; invalid ones are dropped).
  */
+/** A wasm trap (unreachable, out of bounds, stack overflow...): the instance is poisoned. */
+export function isTrap(e: unknown): boolean {
+  return typeof WebAssembly !== "undefined" && e instanceof WebAssembly.RuntimeError;
+}
+
+/**
+ * `c` with every method call watched for wasm traps (thrown, or a rejected promise): each is
+ * passed to `onTrap` and then thrown on unchanged, so every caller handles it as before. The
+ * worker's own catches turn core errors into fixed UI errors; a trap must also reach the
+ * shell (worker.ts rethrows it as an uncaught error: the shell's "coreFailed").
+ */
+export function guardTraps<T extends object>(c: T, onTrap: (e: unknown) => void): T {
+  const seen = (e: unknown): never => {
+    if (isTrap(e)) onTrap(e);
+    throw e;
+  };
+  return new Proxy(c, {
+    get(target, key) {
+      const v: unknown = Reflect.get(target, key, target);
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]): unknown => {
+        let r: unknown;
+        try {
+          r = (v as (...a: unknown[]) => unknown).apply(target, args);
+        } catch (e) {
+          return seen(e);
+        }
+        if (r instanceof Promise) return r.catch(seen);
+        return r;
+      };
+    },
+  });
+}
+
 export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: string,
-  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void):
+  postRaw: (e: WorkerEvent, transfer?: Transferable[]) => void, onTrap: (e: unknown) => void = () => {}):
   (data: unknown) => Promise<void> {
+  // Each trap once, whichever catch sees it first (see guardTraps).
+  const reported = new WeakSet<object>();
+  const trapped = (e: unknown): void => {
+    if (!isTrap(e) || reported.has(e as object)) return;
+    reported.add(e as object);
+    onTrap(e);
+  };
   // Validate our own output too: the shell would drop it anyway.
   const post = (e: WorkerEvent): void => {
     // Conversation updates still pending go first: nothing overtakes them.
@@ -416,12 +457,32 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (pairing === c) pairing = null;
     bumpGeneration();
     linkingGen = null;
-    // Clear the screen first: the lock can take seconds (goodbye, loop teardown).
-    postClosed(reason);
     rejectPair?.(new Error(reason)); // settle a pending pair handler
     rejectPair = null;
-    await c.lock().catch(() => {}); // dropping the handle below stops the loop anyway
-    c.free?.();
+    await lockThenReport(c, reason);
+  }
+
+  /**
+   * Lock `c` (the vault's goodbye, the loop's end, the keys forgotten), then report the pair
+   * screen. Only once lock() succeeded: if it failed (a wasm trap) the keys may still be in
+   * this worker's memory, so "lockFailed" asks the shell to terminate the worker instead of
+   * showing a locked screen over them. The shell also terminates a lock that takes longer
+   * than its grace (the session then ends with the connection).
+   */
+  async function lockThenReport(c: CoreClient, reason: CloseReason): Promise<void> {
+    let ok = true;
+    try {
+      await c.lock();
+    } catch {
+      ok = false;
+    }
+    try {
+      c.free?.();
+    } catch {
+      // A poisoned instance: the shell's terminate frees it.
+    }
+    if (ok) postClosed(reason);
+    else post({ t: "lockFailed" });
   }
 
   /** Protocol error while pairing: close the session (the handle may not exist yet). */
@@ -865,7 +926,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         active.catch(() => {}); // settled before anyone awaits it (lock during start): not unhandled
         let c: CoreClient | undefined;
         try {
-          c = await core.pair(
+          c = guardTraps(await core.pair(
             relayUrl,
             pageOrigin,
             DEVICE_NAME,
@@ -902,7 +963,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
                 }
               }
             },
-          );
+          ), trapped);
         } catch {
           if (gen === generation) postClosed("failed");
           return;
@@ -913,9 +974,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (lockRequested) {
           lockRequested = false;
           bumpGeneration();
-          await c.lock().catch(() => {});
-          c.free?.();
-          postClosed(abortReason);
+          await lockThenReport(c, abortReason);
           return;
         }
         client = c;

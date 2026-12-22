@@ -1765,3 +1765,9 @@ test("core_failed_comes_from_the_shell_only", () => {
   assert.equal(parseViewUpdate({ t: "coreFailed", message: "x" }), null);
   assert.equal(parseWorkerEvent({ t: "coreFailed" }), null, "a worker cannot raise it");
 });
+
+test("lock_failed_is_worker_to_shell_only", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "lockFailed" }), { t: "lockFailed" });
+  assert.equal(parseWorkerEvent({ t: "lockFailed", why: "x" }), null);
+  assert.equal(parseViewUpdate({ t: "lockFailed" }), null, "never reaches the renderer");
+});
