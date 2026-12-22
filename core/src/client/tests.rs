@@ -8861,9 +8861,12 @@ fn paused_send<'a>(
     (fut, id)
 }
 
+/// A pending record deleted by hand mid-upload (no disappearing timer is
+/// set, so nothing expired) is still sent, without a record. (A record the
+/// expiry sweep removed is never sent:
+/// `a_pending_record_swept_for_its_expiry_shows_nothing`.)
 #[test]
-fn a_pending_record_gone_during_the_upload_is_sent_without_a_record() {
-    // Its disappearing timer ran out (the sweep removed it) mid-upload.
+fn a_pending_record_deleted_by_hand_during_the_upload_is_sent_without_a_record() {
     let (mut pool, e) = env();
     let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
     let me = phone.aci.service_id_string();
@@ -8898,6 +8901,99 @@ fn a_pending_record_gone_during_the_upload_is_sent_without_a_record() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Residual: a send whose pending record's disappearing timer ran out
+/// during the upload, and that the sweep removed, is not sent; and its
+/// held pending view (the caption, "Not sent") never reaches the screen:
+/// nothing could ever clear it. 1:1 (Note to Self) and group.
+#[test]
+fn a_pending_record_swept_for_its_expiry_shows_nothing() {
+    for group in [false, true] {
+        let (mut pool, e) = env();
+        let (client, phone, _tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+        let me = phone.aci.service_id_string();
+        server_time(&client, &e, e.clock.now_ms());
+        let store = client.store().unwrap();
+        let conv = if group {
+            let gid = super::tests::compose::put_group_with(
+                &mut pool,
+                &client,
+                [0x5a; 32],
+                phone.aci,
+                &[random_aci()],
+                &[Some("M")],
+            );
+            pool.run_until(async {
+                let mut g = crate::receive::get_group(&store, &gid)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                g.state.as_mut().unwrap().timer_secs = Some(1);
+                crate::receive::put_group(&store, &g).await.unwrap();
+                store.flush().await.unwrap();
+            });
+            gid
+        } else {
+            pool.run_until(async {
+                put_conversation_for(&store, &me).await;
+                store.flush().await.unwrap();
+            });
+            me.clone()
+        };
+        let before = events.borrow().len();
+        let progressed = Cell::new(false);
+        let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = _>>> =
+            Box::pin(client.send_attachment_json(
+                &conv,
+                outgoing(png_file(600, 47)),
+                Some("the caption"),
+                None,
+                &[],
+                None,
+                |_, _| progressed.set(true),
+                Box::leak(Box::new(|_: &str| {})),
+            ));
+        run_until_flag(&mut pool, &mut fut, &progressed);
+        let msgs: Value = serde_json::from_str(
+            &pool
+                .run_until(client.messages(&conv, u64::MAX, 10))
+                .unwrap(),
+        )
+        .unwrap();
+        let id = msgs[0]["id"].as_str().unwrap().to_owned();
+        let pending = pool
+            .run_until(crate::receive::get_message(&store, &conv, &id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            pending.expires_at.is_some(),
+            "group {group}: its timer runs"
+        );
+        // Its timer runs out; the sweep removes it.
+        e.clock.advance(5_000);
+        pool.run_until(async {
+            store
+                .delete(&crate::receive::msg_ns(&conv), &id)
+                .await
+                .unwrap();
+            store.delete(crate::receive::NS_MSGIDX, &id).await.unwrap();
+            store.flush().await.unwrap();
+        });
+        let r = pool.run_until(fut);
+        assert!(r.is_err(), "group {group}: {r:?}");
+        assert!(
+            e.world
+                .requests_to("PUT", &format!("/v1/messages/{me}"))
+                .is_empty(),
+            "group {group}: nothing sent"
+        );
+        let ev: Vec<Value> = events.borrow()[before..].to_vec();
+        assert!(
+            !ev.iter().any(|e| e["message"]["id"] == id.as_str()),
+            "group {group}: {ev:?}"
+        );
+    }
 }
 
 #[test]

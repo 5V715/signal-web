@@ -683,8 +683,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
-        // A resend of a record deleted for everyone since is never sent
-        // (one gone since goes without a record, `resend_still_wanted`).
+        // A resend of a record deleted for everyone or expired since is
+        // never sent (one gone otherwise goes without a record,
+        // `resend_still_wanted`).
         if let Some(r) = retry {
             let server_now = self.server_time.fresh_now_ms(now_ms);
             resend_still_wanted(self.receiver.store(), &dest_str, r, true, server_now).await?;
@@ -1490,10 +1491,11 @@ pub(crate) fn check_text(text: &str) -> Result<(), CoreError> {
 /// since (a delete of our own `Failed` message handled while the upload or
 /// refresh ran), or one that no longer decodes, is never sent: `nothing to
 /// retry`, nothing is sent or stored. A record that is gone: with
-/// `gone_sends`, the pending record of a send whose upload ran (its
-/// disappearing timer ran out meanwhile) is still sent, without a record,
-/// as before; without it (a resend before anything is stored or uploaded,
-/// `store_failed`), there is nothing left to resend: `nothing to retry`.
+/// `gone_sends`, the pending record of a send whose upload ran, removed
+/// meanwhile while its timer had not run out, is still sent, without a
+/// record, as before; without it (a resend before anything is stored or
+/// uploaded, `store_failed`), there is nothing left to resend: `nothing
+/// to retry`.
 /// A record whose disappearing timer ran out by `server_now` (Signal
 /// server time; still stored, or swept: the caller's copy `r` had
 /// expired) is never resent either: `nothing to retry`.

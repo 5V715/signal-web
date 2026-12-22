@@ -3621,8 +3621,9 @@ where
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
         if !stored {
-            // Delivered, but its record vanished (its disappearing timer
-            // ran out during the upload): no message for the UI to show.
+            // Delivered, but its record vanished meanwhile (removed, not
+            // expired: an expired one is never sent): no message for the
+            // UI to show.
             return Ok(serde_json::json!({
                 "message": null,
                 "syncOk": out.sync_ok,
