@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, REMOVE_REFUSED_TEXT, RESET_CONFIRM, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -38,7 +38,11 @@ export interface ShellEnv {
   acquireLock(onLost: () => void): Promise<boolean>;
   /** Verified release info; rejects if the app is not served by the verifying SW. */
   checkIntegrity(onAlert: () => void, onRefused: (why: BuildRefusal) => void): Promise<{ version: number; channel: Channel; signer: string; refused?: BuildRefusal }>;
-  spawnWorker(onEvent: (data: unknown) => void): WorkerPort;
+  /**
+   * May throw (then the shell shows the core-load error). `onFail`: the worker's error or
+   * messageerror event (its script failed, an uncaught exception, an unreadable message).
+   */
+  spawnWorker(onEvent: (data: unknown) => void, onFail: () => void): WorkerPort;
   mountRenderer(onAction: (data: unknown) => void): RendererPort;
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
   openWindow(url: string): void;
@@ -49,6 +53,8 @@ export interface ShellEnv {
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
   /** The Notification API (default: none, so notifications stay off and show "blocked"). */
   notify?: NotifyEnv;
+  /** Test seam: CORE_START_TIMEOUT_MS. */
+  coreStartTimeoutMs?: number;
 }
 
 export interface ShellHandle {
@@ -56,13 +62,16 @@ export interface ShellHandle {
 }
 
 /**
- * What shell.ts reports for a worker whose script or core failed to load (its `error` or
- * `messageerror` event): a fixed core error, without the browser's details. The renderer
- * shows it in place of the startup "Loading...".
+ * What the renderer is told when the core did not load: the worker could not be created, it
+ * failed before its first state (its error or messageerror event), or no state came within
+ * CORE_START_TIMEOUT_MS. A fixed core error, without the browser's details; the renderer
+ * shows it in place of the startup "Loading..." (and a state that still comes recovers).
  */
-export const WORKER_LOAD_FAILED: WorkerEvent = Object.freeze({
-  t: "error", where: "core", code: "failed", message: "could not load the core",
+export const WORKER_LOAD_FAILED: Extract<ViewUpdate, { t: "error" }> = Object.freeze({
+  t: "error", where: "core", code: "failed", message: CORE_LOAD_FAILED_TEXT,
 });
+/** A core that has reported no state by then is shown as not loaded (it may still come). */
+export const CORE_START_TIMEOUT_MS = 60_000;
 
 /** How long to wait for the worker to confirm a lock before terminating it. */
 export const LOCK_GRACE_MS = 2000;
@@ -1358,6 +1367,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (e.bytes) wipeSend(e.bytes);
   }
 
+  /**
+   * The worker's error or messageerror event, or it could not be created. Before a screen the
+   * core did not load; after one, the renderer shows a fixed failure ("coreFailed") on any
+   * screen. Nothing is locked, wiped or terminated here: the session's own events decide.
+   */
+  function onWorkerFail(): void {
+    if (stopped) return;
+    renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
   function onWorkerData(data: unknown): void {
     const e = parseWorkerEvent(data);
     if (!e) return;
@@ -1403,6 +1422,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   if (stopped) return handle;
   doc.body.replaceChildren();
   mount();
-  worker = env.spawnWorker(onWorkerData);
+  try {
+    worker = env.spawnWorker(onWorkerData, onWorkerFail);
+  } catch {
+    // Not even created (blocked script, CSP, Trusted Types): say so instead of "Loading...".
+    onWorkerFail();
+    return handle;
+  }
+  const started = setTimeout(() => {
+    if (!stopped && screen === null) renderer?.post(WORKER_LOAD_FAILED);
+  }, env.coreStartTimeoutMs ?? CORE_START_TIMEOUT_MS);
+  // Never keeps a test process alive (browsers return a number).
+  (started as { unref?: () => void }).unref?.();
   return handle;
 }

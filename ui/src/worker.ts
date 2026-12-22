@@ -3,7 +3,7 @@
 // session, relay WebSocket) is loaded. Spawned by the shell; talks only to it.
 
 import init, { Client, qrMatrix } from "./core/signal_web_core.js";
-import { LIMITS, type WorkerEvent } from "./protocol.js";
+import { CORE_LOAD_FAILED_TEXT, type WorkerEvent } from "./protocol.js";
 import { startWorker } from "./worker-logic.js";
 
 interface WorkerScope {
@@ -23,9 +23,9 @@ const handler = init().then(() => startWorker({
   qrMatrix,
 }, relayUrl, pageOrigin, (e, transfer) => scope.postMessage(e, transfer ?? [])));
 
-handler.catch((e: unknown) => {
-  const message = ("could not load the core: " + (e instanceof Error ? e.message : String(e))).slice(0, LIMITS.message);
-  scope.postMessage({ t: "error", where: "core", code: "failed", message });
+// The fixed text only: the exception's own message (paths, engine details) never reaches the UI.
+handler.catch(() => {
+  scope.postMessage({ t: "error", where: "core", code: "failed", message: CORE_LOAD_FAILED_TEXT });
 });
 
 scope.onmessage = (e: MessageEvent) => {

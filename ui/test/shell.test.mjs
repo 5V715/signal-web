@@ -23,8 +23,8 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
     workers: [], renderers: [], opened: [], lostCb: null, alertCb: null,
     acquireLock: async (onLost) => { env.lostCb = onLost; return lock; },
     checkIntegrity: async (onAlert, onRefused) => { env.alertCb = onAlert; env.refusedCb = onRefused; return integrity(); },
-    spawnWorker(onEvent) {
-      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
+    spawnWorker(onEvent, onFail) {
+      const w = { sent: [], transfers: [], terminated: false, emit: (e) => onEvent(e), fail: () => onFail(), post: (c, transfer) => { w.sent.push(c); w.transfers.push(transfer); }, terminate: () => { w.terminated = true; } };
       env.workers.push(w);
       return w;
     },
@@ -2882,18 +2882,65 @@ test("shell_shows_loading_until_the_renderer_takes_over", async () => {
 });
 
 test("worker_script_failure_reaches_the_renderer_as_a_core_error", async () => {
-  // A worker whose script or core fails to load posts no state: shell.ts maps its error and
-  // messageerror events to this fixed core error, which the renderer shows in place of
-  // "Loading...". No browser detail (file name, line) is passed on.
+  // shell.ts calls the second spawnWorker callback on the worker's error and messageerror
+  // events. Before a screen it is the fixed core-load error (shown in place of "Loading...");
+  // after one, a fixed "coreFailed" for the renderer, on any screen. Nothing is locked or
+  // wiped, and no browser detail (file name, line, message) is passed on.
   assert.deepEqual(S.WORKER_LOAD_FAILED, { t: "error", where: "core", code: "failed", message: "could not load the core" });
   const env = fakeEnv();
   await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  w.emit(S.WORKER_LOAD_FAILED);
+  w.fail();
   assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
+  w.emit({ t: "state", state: "pair" });
+  w.fail();
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  w.emit({ t: "state", state: "chats" });
+  w.fail();
+  assert.deepEqual(r.got.at(-1), { t: "coreFailed" });
+  assert.ok(!w.sent.some((c) => c.t === "lock"), "nothing locked");
+  assert.ok(!r.got.some((u) => u.t === "wipe") && !r.destroyed, "nothing wiped");
+  assert.equal(w.terminated, false);
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../src/shell.ts", import.meta.url), "utf8");
-  assert.match(src, /w\.onerror = \(\) => onEvent\(WORKER_LOAD_FAILED\);/);
-  assert.match(src, /w\.onmessageerror = \(\) => onEvent\(WORKER_LOAD_FAILED\);/);
+  assert.match(src, /w\.onerror = \(\) => onFail\(\);/);
+  assert.match(src, /w\.onmessageerror = \(\) => onFail\(\);/);
+  // The worker posts the fixed text only, never the exception's message.
+  const wsrc = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
+  assert.match(wsrc, /message: CORE_LOAD_FAILED_TEXT/);
+  assert.doesNotMatch(wsrc, /e\.message|String\(e\)/);
 });
+
+test("a_worker_that_cannot_be_created_shows_the_core_load_error", async () => {
+  const env = fakeEnv();
+  env.spawnWorker = () => { throw new Error("SecurityError: blocked by policy at /worker.js"); };
+  const h = await S.startShell(env);
+  const [r] = env.renderers;
+  assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
+  assert.equal(h.screen, null);
+  // Renderer actions without a worker go nowhere (no throw).
+  r.act({ t: "retryPair" });
+});
+
+test("a_core_that_never_starts_times_out_and_recovers_if_it_comes", async () => {
+  const env = fakeEnv();
+  env.coreStartTimeoutMs = 5;
+  assert.equal(S.CORE_START_TIMEOUT_MS, 60_000);
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  await sleep(20);
+  assert.deepEqual(r.got.filter((u) => u.t === "error"), [S.WORKER_LOAD_FAILED], "once");
+  // The core arrives after all: the screen comes as usual.
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(screens(r), ["pair"]);
+  // A core that starts in time gets no error.
+  const ok = fakeEnv();
+  ok.coreStartTimeoutMs = 20;
+  await S.startShell(ok);
+  ok.workers[0].emit({ t: "state", state: "pair" });
+  await sleep(40);
+  assert.equal(ok.renderers[0].got.filter((u) => u.t === "error").length, 0);
+});
+

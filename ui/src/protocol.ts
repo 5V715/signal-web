@@ -646,6 +646,12 @@ export type ViewUpdate =
    * drafts and photo originals) before the shell removes it in a later task.
    */
   | { t: "wipe" }
+  /**
+   * Shell-issued, never worker data: the worker raised an error after the first screen (an
+   * uncaught exception, e.g. a wasm trap, or an unreadable message). Shown as Desktop's
+   * general error on any screen; nothing is locked or wiped by it.
+   */
+  | { t: "coreFailed" }
   /** A picture asked for by the renderer's latest "pictures" request (see PictureUpdate). */
   | PictureUpdate
   /**
@@ -758,6 +764,9 @@ export type ShellCommand =
 export const RESET_CONFIRM = "RESET";
 
 /** Size limits in UTF-16 code units / items. */
+/** The fixed text of a core that could not be loaded (worker.ts, shell-app.ts); never the exception's. */
+export const CORE_LOAD_FAILED_TEXT = "could not load the core";
+
 export const LIMITS = Object.freeze({
   id: 256,
   title: 4096,
@@ -2210,7 +2219,7 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const mode = oneOf(o, "mode", THEME_MODES);
     return mode ? { t, mode } : null;
   }
-  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported") return exactKeys(o, []) ? { t } : null;
+  if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported" || t === "coreFailed") return exactKeys(o, []) ? { t } : null;
   if (t === "notifySetting") {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");

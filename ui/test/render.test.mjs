@@ -5167,7 +5167,9 @@ const msg = (over = {}) => ({ ...msgWith([], "m0", CONV.id), body: "hi", ...over
 function liveRegions(e) {
   let n = 0;
   for (let x = e; x && x.getAttribute; x = x.parentNode) {
-    if (["status", "alert"].includes(x.getAttribute("role")) || x.hasAttribute("aria-live")) n++;
+    const al = x.getAttribute("aria-live");
+    if (al === "off") continue; // an explicit off overrides the role's implicit politeness
+    if (["status", "alert"].includes(x.getAttribute("role")) || al !== null) n++;
   }
   return n;
 }
@@ -5175,8 +5177,7 @@ function liveRegions(e) {
 /**
  * The one loading indicator below `node`: its text. The bar is indeterminate (no
  * aria-valuenow) and named by the visible text through aria-labelledby (said once, not twice),
- * and sits in exactly `live` polite live regions: 1 for the startup and a chat (the messages
- * section is the live region there), 0 for the list line (the connection pill announces).
+ * and sits in exactly `live` polite live regions (1: its own, or the messages section's).
  */
 function indicator(node, live = 1) {
   const b = bars(node);
@@ -5214,16 +5215,16 @@ test("compile_step_shows_indeterminate_loading", () => {
 test("connecting_shown_until_online", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "chats" });
-  assert.equal(indicator(listOf(document).parentNode.querySelector(".list-status"), 0), CONNECTING);
+  assert.equal(indicator(listOf(document).parentNode.querySelector(".list-status")), CONNECTING);
   assert.ok(!text(document).includes("No chats yet."), "no empty list before it loaded");
   // A live update while connecting shows its row; the indicator stays.
   h.apply({ t: "conversations", items: [CONV] });
   assert.ok(listOf(document).textContent.includes("Lena"));
-  assert.equal(indicator(document.querySelector(".list-status"), 0), CONNECTING);
+  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
   // Never online: it keeps saying "Connecting...", never "Loading...".
   assert.ok(!text(document).includes(LOADING));
   h.apply({ t: "connection", state: "online" });
-  assert.equal(indicator(document.querySelector(".list-status"), 0), LOADING);
+  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
   h.apply({ t: "conversations", items: [CONV, CONV2], complete: true });
   assert.equal(bars(document.body).length, 0);
   assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
@@ -5234,14 +5235,14 @@ test("connecting_shown_until_online", () => {
   const o = renderer();
   o.h.apply({ t: "screen", screen: "chats" });
   o.h.apply({ t: "connection", state: "offline" });
-  assert.equal(indicator(o.document.querySelector(".list-status"), 0), LOADING);
+  assert.equal(indicator(o.document.querySelector(".list-status")), LOADING);
 });
 
 test("chat_list_shows_loading_until_first_list", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "chats" });
   h.apply({ t: "connection", state: "online" });
-  assert.equal(indicator(document.querySelector(".list-status"), 0), LOADING);
+  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
   assert.ok(!listOf(document).textContent.includes("No chats yet."));
   h.apply({ t: "conversations", items: [], complete: true });
   assert.equal(bars(document.body).length, 0);
@@ -5252,7 +5253,7 @@ test("chat_list_shows_loading_until_first_list", () => {
   f.h.apply({ t: "screen", screen: "chats" });
   f.h.apply({ t: "connection", state: "offline" });
   f.h.apply({ t: "error", where: "core", code: "failed", message: "could not connect" });
-  assert.equal(indicator(f.document.querySelector(".list-status"), 0), LOADING);
+  assert.equal(indicator(f.document.querySelector(".list-status")), LOADING);
 });
 
 test("messages_show_loading_until_first_page", () => {
@@ -5307,7 +5308,7 @@ test("indicators_clear_on_lock", () => {
   assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
   // The next unlock starts over: connecting, no list or chat of the earlier session.
   h.apply({ t: "screen", screen: "chats" });
-  assert.equal(indicator(document.querySelector(".list-status"), 0), CONNECTING);
+  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
   assert.ok(!listOf(document).textContent.includes("Lena"));
   assert.equal(document.querySelector("main.pane").textContent, "Select a chat to start messaging.");
   // On wipe (the shell retires this renderer) nothing is left loading either.
@@ -5343,4 +5344,57 @@ test("core_load_failure_ends_startup_loading", () => {
   const y = renderer();
   y.h.apply({ t: "error", where: "send", code: "failed", message: "x" });
   assert.equal(bars(y.document.body).length, 1);
+});
+
+test("the_list_line_is_the_one_live_region_while_the_list_loads", () => {
+  // "Connecting..." -> "Loading..." is announced by the list line alone: the connection pill
+  // is silenced (aria-live off) until the list has loaded, then announces reconnects again.
+  const { h, document } = renderer();
+  h.apply({ t: "screen", screen: "chats" });
+  const line = document.querySelector(".list-status");
+  const pill = document.querySelector(".pill");
+  assert.equal(line.getAttribute("role"), "status");
+  assert.equal(pill.getAttribute("aria-live"), "off");
+  h.apply({ t: "connection", state: "online" });
+  assert.equal(indicator(line), LOADING);
+  assert.equal(liveRegions(line), 1);
+  assert.equal(liveRegions(pill), 0, "the pill's change is not announced as well");
+  h.apply({ t: "conversations", items: [], complete: true });
+  assert.equal(pill.hasAttribute("aria-live"), false, "the pill announces again");
+  assert.equal(pill.getAttribute("role"), "status");
+  // The next unlock silences it again.
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "screen", screen: "chats" });
+  assert.equal(document.querySelector(".pill").getAttribute("aria-live"), "off");
+});
+
+test("a_core_failure_after_start_is_shown_on_any_screen", () => {
+  // The shell's coreFailed (a worker error mid-session): Desktop's general error, as an alert,
+  // with or without an open chat; nothing else changes.
+  for (const open of [false, true]) {
+    const { h, document, click } = rendererWithPort();
+    h.apply({ t: "screen", screen: "chats" });
+    h.apply({ t: "conversations", items: [CONV], complete: true });
+    if (open) click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+    h.apply({ t: "coreFailed" });
+    const alerts = elements(document.body).filter((e) => e.getAttribute("role") === "alert" && e.textContent === "An error has occurred");
+    assert.equal(alerts.length, 1, `open: ${open}`);
+    assert.ok(listOf(document).textContent.includes("Lena"), "the list stays");
+    h.apply({ t: "coreFailed" });
+    assert.equal(elements(document.body).filter((e) => e.textContent === "An error has occurred" && e.getAttribute("role") === "alert").length, 1, "said once");
+  }
+  const p = renderer();
+  p.h.apply({ t: "screen", screen: "pair" });
+  p.h.apply({ t: "coreFailed" });
+  assert.ok(text(p.document).includes("An error has occurred"));
+  // A new screen starts clean.
+  p.h.apply({ t: "screen", screen: "pair" });
+  assert.ok(!text(p.document).includes("An error has occurred"));
+});
+
+test("core_load_error_gives_way_to_a_late_screen", () => {
+  const { h, document } = renderer();
+  h.apply({ t: "error", where: "core", code: "failed", message: "could not load the core" });
+  h.apply({ t: "screen", screen: "pair" });
+  assert.equal(document.querySelector(".note.err"), null);
 });

@@ -292,6 +292,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const root = el("div", "app", "", doc);
   // Until the shell reports the first screen (the worker is loading the core).
   const startup = loadingIndicator(doc, LOAD_TEXT.loading, "startup");
+  /** The shown "coreFailed" alert of this screen, or null. */
+  let coreNote: HTMLElement | null = null;
   root.appendChild(startup);
   doc.body.appendChild(root);
   // Always visible when the bundle is not an owner release, or another build was refused.
@@ -894,8 +896,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     media.setAttribute("role", "status");
     media.hidden = true;
     // "Connecting..." / "Loading..." until the stored list has loaded (refreshListStatus).
-    // Not a live region: the connection pill above announces the same moment.
-    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status", false);
+    // The one live region while the list loads: the connection pill is silenced until then
+    // (refreshListStatus), so "Connecting..." -> "Loading..." is said once.
+    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
@@ -1387,6 +1390,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const box = ui.listStatus;
     if (!box) return;
     box.hidden = st.listLoaded;
+    // An explicit "off" overrides the pill's role=status while this line announces.
+    if (ui.pill) {
+      if (st.listLoaded) ui.pill.removeAttribute("aria-live");
+      else ui.pill.setAttribute("aria-live", "off");
+    }
     // Emptied once hidden: no stale text is left in the page.
     setLoadingText(box, st.listLoaded ? "" : st.connection === "connecting" ? LOAD_TEXT.connecting : LOAD_TEXT.loading);
   }
@@ -2734,6 +2742,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     picturesLocked = false;
     rowEls.clear();
     st.screen = screen;
+    coreNote = null;
     ui = {};
     msgSection = null;
     let view: HTMLElement;
@@ -2755,6 +2764,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function apply(u: ViewUpdate): void {
     switch (u.t) {
+      case "coreFailed":
+        // The worker raised an error mid-session (shell-issued): Desktop's general error, once,
+        // above the screen, whether or not a chat is open. The screen's own state stays.
+        if (st.screen === null || coreNote) return;
+        coreNote = el("div", "note err core-failed", ACTION_TOAST.error, doc);
+        coreNote.setAttribute("role", "alert");
+        root.prepend(coreNote);
+        return;
       case "wipe":
         // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
         startup.remove();

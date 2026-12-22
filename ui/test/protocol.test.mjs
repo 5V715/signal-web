@@ -1759,3 +1759,9 @@ test("loading_marker_parses_strictly_at_both_hops", () => {
     assert.equal(parse({ ...messages([msg]), append: false, first: true }), null);
   }
 });
+
+test("core_failed_comes_from_the_shell_only", () => {
+  assert.deepEqual(parseViewUpdate({ t: "coreFailed" }), { t: "coreFailed" });
+  assert.equal(parseViewUpdate({ t: "coreFailed", message: "x" }), null);
+  assert.equal(parseWorkerEvent({ t: "coreFailed" }), null, "a worker cannot raise it");
+});

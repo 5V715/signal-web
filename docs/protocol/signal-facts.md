@@ -2999,9 +2999,12 @@ signal-web, as built:
   only after it. A reconnect later shows nothing new in the list (the pill says it).
 - **A chat**: "Loading..." in the messages until its first page (marked `first`, posted even
   when empty or failed); a live message arriving before it does not end it.
-- **A core that cannot load** (wasm `init()` rejects, the worker script fails): its error
-  replaces the startup "Loading...".
-- The bar is named by its text (`aria-labelledby`) and sits in one live region only.
+- **A core that cannot load** (wasm `init()` rejects, the worker cannot be created or its
+  script fails, or no state within 60 s): the fixed "could not load the core" replaces the
+  startup "Loading..." (a late state recovers). A worker error after the first screen shows
+  `icu:Toast--error` "An error has occurred" (6.9) on any screen; nothing is locked by it.
+- The bar is named by its text (`aria-labelledby`) and sits in one live region only; while
+  the list loads, the connection pill is silenced so the list line alone announces.
 - A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
   loading screen is not copied (no spinner art, no "Optimizing application...").
 
