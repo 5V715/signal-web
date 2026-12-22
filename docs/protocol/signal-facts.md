@@ -2848,6 +2848,11 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:deleteFailed` | 3139-3142 | `Delete failed` | the same once no retry is possible |
 | `icu:retryDeleteForEveryone--title` | 3147-3150 | `Retry failed delete?` | its alertdialog's title (screen readers only) |
 | `icu:retryDeleteForEveryone--body` | 3151-3154 | `Message failed to delete. Check your connection and try again.` | its text |
+| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | message menu entry, first (`MessageContextMenu.dom.tsx` L77-82): saves every attachment of the message (6.15) |
+| `icu:downloadAttachment` | 1333-1336 | `Download Attachment` | Desktop's hover download button (`TimelineMessage.dom.tsx` L617-627); not used: signal-web has no hover action row, the menu entry and each tile's Save stand in (6.15) |
+| `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
+| `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
+| `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
 | `icu:retryDeleteForEveryone--tryAgain` | 3155-3158 | `Try again` | its action (retries) |
 | `icu:DiscardDraftDialog__title` | 7554-7557 | `Discard draft?` | editing over a draft |
 | `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
@@ -3418,6 +3423,71 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   (L55-67).
 - **signal-web:** the same; the emoji picker takes the reaction picker's place in its overlay and
   Escape brings the six back. A pick also counts as a use.
+
+### 6.15 Saving attachments to disk (startup speed, Task 7)
+
+Owner 2026-12-22 17:01: "All media and files send/received should be exportable - download to
+disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings in 6.9.
+
+**Desktop's entry points.**
+- **CONFIRMED** The message menu's `icu:MessageContextMenu__download` "Download" is its first
+  entry (`MessageContextMenu.dom.tsx` L77-82), shown with `shouldShowAdditional` (a narrow
+  window or an overflowing body, `TimelineMessage.dom.tsx` L247-248); otherwise the same action
+  is the hover button named `icu:downloadAttachment` (L617-627). Both call
+  `openGenericAttachment` (L203-241): one attachment goes to `saveAttachment` (a save dialog),
+  several to `saveAttachments` (`state/ducks/conversations.preload.ts` L4189-4268): one folder
+  dialog (`icu:SaveMultiDialog__title`, button `icu:save`, L4168-4180), then each file saved
+  into it in order with a unique name (`util/attachments.preload.ts` L131-185).
+- **CONFIRMED** The lightbox's save button (`Lightbox.dom.tsx` L754-761, `icu:save`) and
+  `$mod+S` (L298-315) save the shown item (`handleSave`, L243-259); neither exists for
+  view-once media.
+- **CONFIRMED** What Desktop never saves: `canDownload` (`state/selectors/message.preload.ts`
+  L2823-2848) is false for an incoming message of an unaccepted message request, a sticker,
+  view-once (`isTapToView`) and a message whose attachments are not all on disk (still
+  downloading, or not downloaded); `saveAttachmentFromMessage` refuses view-once again
+  (`conversations.preload.ts` L4300-4303). A message deleted for everyone has no attachments
+  left and an expired one is gone, so neither offers it. `saveAttachment` and
+  `saveAttachments` refuse any file whose name `isFileDangerous`
+  (`util/isFileDangerous.std.ts`: .exe, .bat, .js, .scr, ... with trailing dots or spaces) with
+  the toast `icu:dangerousFileType` (L4130-4146, L4198-4213), nothing saved.
+
+**signal-web.**
+- Every tile has Save (`saveAttachment`); the menu has Download first, whatever the chat may
+  send (one attachment: `saveAttachment`; several: `saveMessage`); the viewer has Save and
+  Ctrl/Cmd+S. The renderer only asks: the shell checks the message is shown, refuses dangerous
+  names (Desktop's regular expression, on the sender's name and on the sanitized one) with
+  `icu:dangerousFileType`, fetches the bytes from the worker (`openAttachment`, purpose `save`)
+  and asks in its own dialog, outside the renderer's iframe, with Save enabled after
+  `LINK_OPEN_DELAY_MS`. The bytes and blob URLs never reach the renderer; names are sanitized
+  (`saveFileName`).
+- `saveMessage`: at most `MAX_ATTACHMENTS_PER_MESSAGE` (32, the views' limit) and
+  `MAX_SAVE_ALL_BYTES` (256 MiB, the declared sizes; the core checks each size on decrypt). Over
+  it, nothing is fetched and the shell says so. The files are fetched one at a time; the first
+  failure stops it, wipes what came and shows the error on that tile. Then one dialog, "Save
+  attachments", "Save N attachments (size)?", and on its click each file is saved from the
+  shell page. A lock, a failure or Cancel wipes every buffer.
+- Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
+  downloaded and decrypted (`Client::open_attachment`; core test
+  `sent_attachment_can_be_saved`). A sync transcript from our phone stores the same pointer.
+- **DIFFERS:** no folder choice (a browser saves to its downloads folder, and renames on a
+  clash); "Save N attachments (size)?" and its note are signal-web's own text (Desktop's OS
+  dialog has none). A browser may ask whether the site may download several files, or block
+  the second and later ones (Chrome's automatic-downloads setting; INFERRED, not testable
+  here): the URLs of a "save all" stay valid for `SAVE_ALL_REVOKE_MS` (60 s) so a late "Allow"
+  still works, and a lock revokes them at once.
+- **DIFFERS:** a file still in the send queue or uploading shows as the sending bubble, with
+  no Save; one "Not sent" before its upload finished has no stored file (the core's placeholder
+  has no locator, and the renderer's retry copy never goes to the shell, which saves only what
+  the core decrypted), so its Save says "No longer available" (not the history import's "Not
+  available in transferred history"). Desktop saves both from disk. The user picked that file
+  from their own disk.
+- **DIFFERS:** "No longer available" also for a sent attachment not kept once the CDN no
+  longer holds our upload ("gone"); Desktop keeps its own copy on disk. Keep (or the kept media
+  cap) is the way to hold it.
+- **DIFFERS:** no message-request state is modelled, so incoming messages of an unaccepted
+  request are saveable here.
+- **Same as Desktop:** view-once media (the core stores no pointers), stickers (not stored),
+  quote thumbnails (not stored, section 4), tombstones and expired messages have nothing to save.
 
 ---
 

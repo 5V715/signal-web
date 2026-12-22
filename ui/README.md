@@ -16,10 +16,10 @@ npm test                  # node --test against build/
 
 ## Message set for attachments (`src/protocol.ts`)
 
-- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. The shell turns a save into `openAttachment` with purpose `save` for the worker (`ShellCommand` has no `saveAttachment`). Each names a message and an index; the renderer never sees keys, digests or CDN locations.
+- Renderer to shell: `openAttachment`, `keepAttachment`, `unkeepAttachment`, `setAutoKeep` (per conversation), `saveAttachment`. `saveMessage` (the menu's Download) saves every attachment of a message after one shell confirm (count and total, at most 256 MiB by the declared sizes); the shell fetches them one at a time through the same save path and saves each file from its own click. The shell turns a save into `openAttachment` with purpose `save` for the worker (`ShellCommand` has no `saveAttachment`). Each names a message and an index; the renderer never sees keys, digests or CDN locations.
 - Shell to worker: the same, with `openAttachment` carrying a purpose, `view` or `save`.
 - Updates to the renderer: `attachment` (decrypted bytes, transferred, never copied, only for the open conversation), `attachmentError` (`gone`, `network`, `damaged`, `tooLarge`, `notFound`, `capReached`) and `keepCapReached` (auto-keep stopped at the vault's 1 GiB cap). `Conversation` has an `autoKeep` flag.
-- The renderer shows images (JPEG, PNG, GIF, WebP; 100 MiB is the limit for every attachment) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else can only be saved, and images can be saved too: for a save the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name.
+- The renderer shows images (JPEG, PNG, GIF, WebP; 100 MiB is the limit for every attachment) from a blob URL and revokes it when the image closes, the conversation changes or the vault locks. Anything else can only be saved, and images can be saved too: for a save the shell, not the renderer, asks for confirmation in a dialog and sanitizes the file name. Desktop's dangerous file types (`isFileDangerous`: .exe, .bat, .js, ...) are never saved; the shell says "Attachment type not allowed for security reasons". The full-screen viewer has Save and Ctrl/Cmd+S.
 
 ## Sending attachments
 
