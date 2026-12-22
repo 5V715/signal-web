@@ -30,3 +30,19 @@ test("release_profile_has_lto_and_one_codegen_unit", () => {
   assert.ok(p["opt-level"] === undefined || p["opt-level"] === "3", `opt-level ${p["opt-level"]}`);
   assert.equal(p.debug, undefined, "no debug info in release");
 });
+
+const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), "utf8");
+
+test("dockerfile_takes_lto_from_the_profile_and_still_strips", () => {
+  const d = read("Dockerfile");
+  assert.doesNotMatch(d, /CARGO_PROFILE_RELEASE_(LTO|CODEGEN_UNITS)/, "one source of truth: Cargo.toml");
+  assert.match(d, /CARGO_PROFILE_RELEASE_STRIP=true/);
+});
+
+test("ci_fails_without_the_encoded_wasm_size_line", () => {
+  const ci = read(".github/workflows/ci.yml");
+  assert.ok(
+    ci.includes("grep -qE '^wasm-size-encoded: raw [0-9]+ gz [0-9]+ br [0-9]+$' <<< \"$encoded\""),
+    "ci.yml checks the captured precompress output",
+  );
+});

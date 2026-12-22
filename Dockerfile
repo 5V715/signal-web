@@ -46,9 +46,8 @@ RUN apt-get update \
  && /opt/zig/bin/pip install --no-cache-dir --require-hashes --only-binary :all: -r /tmp/release-requirements.txt
 ENV PATH="/opt/zig/bin:${PATH}" \
     CARGO_TERM_COLOR=never \
-    CARGO_PROFILE_RELEASE_STRIP=true \
-    CARGO_PROFILE_RELEASE_LTO=true \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    CARGO_PROFILE_RELEASE_STRIP=true
+# LTO and one codegen unit come from [profile.release] in Cargo.toml.
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY relay relay
