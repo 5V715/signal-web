@@ -491,6 +491,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // The old session's notification texts are dropped; one hanging never holds up the next.
     notifyQueue = [];
     notifyRunning = false;
+    // The old session's text sends (even one that never answers) hold up nothing now.
+    textSends.clear();
     return ++generation;
   };
   /**
@@ -736,6 +738,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
             return;
           }
         }
+        // Deleted for everyone: a notification still waiting for it is dropped.
+        if (m.deleted === true) dropQueuedNotify(m.convId, m.id);
         if (e.type === "messageUpdated") post({ t: "messages", convId: m.convId, items: [m], append: true, update: true });
         else post({ t: "messages", convId: m.convId, items: [m], append: true });
         // A newly stored incoming message (the core emits messageAdded only from store_message:
@@ -773,6 +777,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const hold = typeof e.convId === "string" ? textHolds.get(e.convId) : undefined;
         if (hold !== undefined && hold.gen === generation && typeof e.messageId === "string" &&
           (hold.held.delete(e.messageId) || hold.passed.has(e.messageId))) hold.removed.add(e.messageId);
+        // A notification still waiting for it (a fixed text behind a build) is dropped.
+        if (typeof e.convId === "string" && typeof e.messageId === "string") dropQueuedNotify(e.convId, e.messageId);
         post({ t: "messageRemoved", convId: e.convId, messageId: e.messageId } as WorkerEvent);
         return;
       }
@@ -1098,6 +1104,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     notifyQueue.push({ convId, msgId, reaction });
     if (notifyQueue.length > NOTIFY_QUEUE_MAX) notifyQueue.shift();
     if (!notifyRunning) void runNotifyQueue(generation);
+  }
+
+  /** A message was removed or deleted: its notification, if still queued, never goes out. */
+  function dropQueuedNotify(convId: string, msgId: string): void {
+    notifyQueue = notifyQueue.filter((q) => !(q.convId === convId && q.msgId === msgId));
   }
 
   /** Whether a notification's text is asked of the core now (on, a setting with more than the count). */
@@ -1810,6 +1821,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "resetData": {
         const c = client;
         if (!c) return;
+        const gen = generation;
         let ok = true;
         try {
           await c.resetData(cmd.confirm);
@@ -1818,6 +1830,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         }
         // The core locked the session (its vault session may already have
         // reported "closed"): the outcome, then back to the pair screen.
+        // The session ended meanwhile (a lock): the outcome still goes to the shell, which
+        // asked for it, marked late so it ends nothing of a newer session.
+        if (gen !== generation) {
+          post({ t: "reset", ok, late: true });
+          return;
+        }
         post({ t: "reset", ok });
         if (client === c) await dropClient(c, "locked");
         return;

@@ -784,8 +784,12 @@ export type WorkerEvent =
    * forwarded to the renderer.
    */
   | { t: "incoming"; convId: string; msgId?: string; title?: string; body?: string }
-  /** A reset ended the session: `ok` false if the wipe failed (locked anyway). */
-  | { t: "reset"; ok: boolean }
+  /**
+   * A reset ended the session: `ok` false if the wipe failed (locked anyway). `late`: the
+   * session had already ended (a lock) when the reset answered: the outcome only, for the
+   * shell that asked for it; it ends nothing.
+   */
+  | { t: "reset"; ok: boolean; late?: true }
   /**
    * Opened bytes, what they were opened for and the open's `seq` (the shell's request it
    * answers); neither is forwarded to the renderer.
@@ -2430,9 +2434,11 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     return title !== null && body !== null ? { t, convId, msgId, title, body } : null;
   }
   if (t === "reset") {
-    if (!exactKeys(o, ["ok"])) return null;
+    if (!exactKeys(o, ["ok"], ["late"])) return null;
     const ok = bool(o, "ok");
-    return ok === null ? null : { t, ok };
+    if (ok === null) return null;
+    if (!Reflect.ownKeys(o).includes("late")) return { t, ok };
+    return own(o, "late") === true ? { t, ok, late: true } : null;
   }
   if (t === "attachment") {
     if (!exactKeys(o, ["msgId", "index", "contentType", "bytes", "purpose", "seq"])) return null;

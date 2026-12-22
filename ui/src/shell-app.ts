@@ -179,10 +179,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let refused: BuildRefusal | null = null; // an update was refused (and why)
   let signer = ""; // fingerprint of the installed build's signer
   let pairClosed = false; // the vault session ended: a retry is allowed
-  // A resetData went to the current worker and neither its "reset" answer nor a locked state
-  // the worker confirmed has come: a terminate meanwhile leaves the vault-side reset unknown
-  // (maybe partial), so it says resetFailed.
+  // A resetData went to the current worker and its "reset" answer has not come. Lock and the
+  // reset's wipe are not serialised, so its end may leave the vault partly wiped: a terminate
+  // meanwhile says resetFailed at once; a session that ends (or starts) without the answer
+  // waits LOCK_GRACE_MS for it (`resetWait`), then says resetFailed. Said once.
   let resetInFlight = false;
+  let resetWait: ReturnType<typeof setTimeout> | null = null;
   // A code is on the pair screen and the session is still open: the "Codes
   // match" / "Cancel" decision may be forwarded (the compare screen).
   let comparing = false;
@@ -1514,7 +1516,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     comparing = false;
     if (state === "chats" || state === "link") {
       shownContent = true;
-      resetInFlight = false; // a new session: an earlier reset is no longer this one's
+      awaitResetAnswer(); // a new session: an earlier reset still unanswered is awaited a while
     }
     if (state !== "chats") {
       closeDialog();
@@ -1555,9 +1557,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "state":
         coreReady = true;
         if (e.state === "pair") clearLockTimer();
-        // The worker confirmed the locked state itself: a reset it never answered is no longer
-        // in flight (only a terminate with the reset unanswered says resetFailed).
-        if (e.state === "pair") resetInFlight = false;
+        // The worker confirmed the locked state with the reset unanswered: its outcome is
+        // awaited a while, else the user is told it may have failed.
+        if (e.state === "pair") awaitResetAnswer();
         showState(e.state);
         return;
       case "lockFailed":
@@ -1603,8 +1605,18 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         clearForLock(); // the worker locks next
         return;
       case "reset": {
-        resetInFlight = false;
         const notice: Notice = e.ok ? "reset" : "resetFailed";
+        if (e.late === true) {
+          // The outcome of a reset whose session already ended: only if it is still awaited,
+          // and it ends nothing (the session now may be a new one).
+          if (!resetInFlight) return;
+          endResetWait();
+          resetInFlight = false;
+          tellNotice(notice);
+          return;
+        }
+        endResetWait();
+        resetInFlight = false;
         forgetSession();
         // The vault session may already have closed (pair screen shown): tell it now.
         if (screen === "pair") renderer?.post({ t: "notice", notice });
@@ -1765,11 +1777,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           confirmSave(e.bytes, name);
           return;
         }
-        if (pendingViews.get(key) !== seq) return; // not asked for (or not this request)
+        // Not asked for (or not this request): wiped.
+        if (pendingViews.get(key) !== seq) { wipe(e.bytes); return; }
         pendingViews.delete(key);
         // Display: only for a message of the conversation the renderer shows (it
-        // cannot make a URL for a closed view); anything else is dropped.
-        if (shownAttachment(e.msgId, e.index) === undefined) return;
+        // cannot make a URL for a closed view); anything else is wiped and dropped.
+        if (shownAttachment(e.msgId, e.index) === undefined) { wipe(e.bytes); return; }
         renderer?.post(u, [u.bytes]);
         return;
       }
@@ -1983,10 +1996,32 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       // Gone already.
     }
     if (resetInFlight) {
+      endResetWait();
       resetInFlight = false;
-      if (screen === "pair") renderer?.post({ t: "notice", notice: "resetFailed" });
-      else pendingNotice = "resetFailed";
+      tellNotice("resetFailed");
     }
+  }
+
+  /** `notice` on the pair screen now, else on the next one. */
+  function tellNotice(notice: Notice): void {
+    if (screen === "pair") renderer?.post({ t: "notice", notice });
+    else pendingNotice = notice;
+  }
+
+  /** A reset still unanswered: wait LOCK_GRACE_MS for its answer, then say resetFailed (once). */
+  function awaitResetAnswer(): void {
+    if (!resetInFlight || resetWait !== null) return;
+    resetWait = setTimeout(() => {
+      resetWait = null;
+      if (!resetInFlight || stopped) return;
+      resetInFlight = false;
+      tellNotice("resetFailed");
+    }, env.lockGraceMs ?? LOCK_GRACE_MS);
+  }
+
+  function endResetWait(): void {
+    if (resetWait !== null) clearTimeout(resetWait);
+    resetWait = null;
   }
 
   function onWorkerData(data: unknown): void {

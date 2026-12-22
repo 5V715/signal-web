@@ -1999,3 +1999,10 @@ test("worker_attachment_errors_carry_an_optional_strict_purpose", () => {
   }
   assert.equal(parseViewUpdate({ t: "keepDone", msgId: "a.1", index: 0 }), null);
 });
+
+test("a_late_reset_answer_is_strict", () => {
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: true }), { t: "reset", ok: true });
+  assert.deepEqual(parseWorkerEvent({ t: "reset", ok: false, late: true }), { t: "reset", ok: false, late: true });
+  for (const late of [false, 1, "true", null]) assert.equal(parseWorkerEvent({ t: "reset", ok: true, late }), null, String(late));
+  assert.equal(parseWorkerEvent({ t: "reset", ok: true, late: true, x: 1 }), null);
+});

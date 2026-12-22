@@ -2997,3 +2997,54 @@ test("an_open_echoes_its_request_number_and_one_without_is_refused", async () =>
   for (const seq of [undefined, -1, 1.5, "2"]) await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view", ...(seq === undefined ? {} : { seq }) });
   assert.equal(core.calls.length, calls, "refused before the core");
 });
+
+// ---- Re-review minors 3-5 ----------------------------------------------------------------
+test("an_old_sessions_running_send_does_not_delay_the_new_session", async () => {
+  const { core, out, h } = await boot();
+  core.client.sendText = () => new Promise(() => {}); // the old session's send never answers
+  void h({ t: "sendText", convId: "aci:1", text: "old", token: TKN });
+  await settle();
+  await h({ t: "lock" });
+  const paired = h({ t: "pair" });
+  await settle();
+  core.client.sendText = async (c, t) => { core.calls.push(["sendText", c, t]); return JSON.stringify({ message: msg({ id: "me.n", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }); };
+  await h({ t: "sendText", convId: "aci:1", text: "new", token: "d".repeat(32) });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "sendText").map((c) => c[2]), ["new"]);
+  assert.equal(out.at(-1).t, "textSendDone");
+  await paired;
+});
+
+test("a_reset_answered_after_its_session_ended_is_marked_late", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.resetData = () => new Promise((res) => { finish = res; });
+  const p = h({ t: "resetData", confirm: "RESET" });
+  await settle();
+  await h({ t: "lock" });
+  const n = out.length;
+  finish();
+  await p;
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "reset"), [{ t: "reset", ok: true, late: true }],
+    "the outcome, but not as the current session's");
+});
+
+test("a_fixed_notification_queued_for_a_removed_message_is_dropped", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.30" }) });
+  await settle(2);
+  await h({ t: "setNotifyContent", content: "count" });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.31", convId: "aci:2" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.32", convId: "aci:3" }) });
+  core.emit({ type: "messageRemoved", convId: "aci:2", messageId: "a.31" });
+  core.emit({ type: "messageUpdated", message: msg({ id: "a.32", convId: "aci:3", body: "", deleted: true }) });
+  finish(JSON.stringify({ title: "Bob", body: "slow" }));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.30"]);
+});

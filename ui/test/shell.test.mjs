@@ -4022,21 +4022,79 @@ test("keeps_in_flight_are_bounded_until_the_worker_answers", async () => {
 });
 
 // ---- Final review T2 ---------------------------------------------------------------------
-test("a_lock_confirmed_during_an_unanswered_reset_leaves_no_late_reset_failed", async () => {
-  const env = fakeEnv();
-  env.lockGraceMs = 5;
-  const { w, r } = await unlocked(env);
-  r.act({ t: "resetData" });
+/** A reset sent from the dialog of an unlocked shell. */
+async function resetSent(env) {
+  const u = await unlocked(env);
+  u.r.act({ t: "resetData" });
   const d = resetDialog(env);
   typeInto(env, d.querySelector("input"), "RESET");
   click(env, d.querySelector("button.danger"));
+  return u;
+}
+const noticesOf = (env) => env.renderers.flatMap((x) => x.got.filter((u) => u.t === "notice"));
+
+test("a_lock_confirmed_during_an_unanswered_reset_says_reset_failed_after_the_grace", async () => {
+  // Re-review T2: lock and the reset's wipe are not serialised, so a lock the worker confirms
+  // while the reset is unanswered may leave the vault partly wiped: the user is told.
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await resetSent(env);
   r.act({ t: "lock" });
-  // The worker confirms the lock normally (no terminate).
   w.emit({ t: "state", state: "pair" });
-  await sleep(20);
+  assert.deepEqual(noticesOf(env), [], "not before the grace");
+  await sleep(30);
   assert.equal(w.terminated, false);
-  // Later the worker fails on the pair screen and is terminated: no resetFailed then.
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }], "once the grace ran out");
+  // Once: a later failure of the worker says nothing more.
   w.fail();
-  const notices = env.renderers.flatMap((x) => x.got.filter((u) => u.t === "notice"));
-  assert.deepEqual(notices, [], "not this reset's outcome any more");
+  await sleep(10);
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }]);
+});
+
+test("a_late_reset_answer_within_the_grace_gives_its_own_notice_and_no_reset_failed", async () => {
+  for (const ok of [true, false]) {
+    const env = fakeEnv();
+    env.lockGraceMs = 30;
+    const { w, r } = await resetSent(env);
+    r.act({ t: "lock" });
+    w.emit({ t: "state", state: "pair" });
+    // The worker answers after its session ended (marked late): only the outcome is shown.
+    w.emit({ t: "reset", ok, late: true });
+    await sleep(60);
+    assert.deepEqual(noticesOf(env), [{ t: "notice", notice: ok ? "reset" : "resetFailed" }], String(ok));
+    // A late answer nobody waits for is dropped.
+    w.emit({ t: "reset", ok: true, late: true });
+    assert.equal(noticesOf(env).length, 1);
+  }
+});
+
+test("a_new_session_during_an_unanswered_reset_still_says_reset_failed", async () => {
+  const env = fakeEnv();
+  env.lockGraceMs = 5;
+  const { w, r } = await resetSent(env);
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" }); // unlocked again before the grace ran out
+  await sleep(30);
+  // Told on the next pair screen.
+  env.renderers.at(-1).act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  await sleep(10);
+  assert.deepEqual(noticesOf(env), [{ t: "notice", notice: "resetFailed" }]);
+});
+
+// ---- Re-review minor 2 -------------------------------------------------------------------
+test("view_bytes_not_shown_are_wiped", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  const seq = w.seqs.get("m1/0")[0];
+  const wrong = bytesEvent("view", { seq: seq + 1 });
+  w.emit(wrong);
+  assert.ok(new Uint8Array(wrong.bytes).every((x) => x === 0), "another request's bytes");
+  // The chat closed meanwhile: the answer is not shown, and wiped.
+  r.act({ t: "openConversation", id: "d" });
+  const late = bytesEvent("view", { seq });
+  w.emit(late);
+  assert.equal(r.got.filter((u) => u.t === "attachment").length, 0);
+  assert.ok(new Uint8Array(late.bytes).every((x) => x === 0), "not shown any more");
 });
