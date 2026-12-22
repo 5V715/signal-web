@@ -534,7 +534,7 @@ where
             let (kind, ranges) = self
                 .rules(&session, &target, state.as_ref(), &me, &req, now)
                 .await?;
-            self.inner.quarantine_actions(&session).await?;
+            Box::pin(self.inner.quarantine_actions(&session)).await?;
             if !load_actions(&session.store).await?.has_room() {
                 return Err(perr(ERR_QUEUE_FULL));
             }
@@ -692,7 +692,7 @@ where
                 _ => return Err(nothing()),
             };
             group_check(&session, &target.conv_id).await?;
-            self.inner.quarantine_actions(&session).await?;
+            Box::pin(self.inner.quarantine_actions(&session)).await?;
             let q = load_actions(&session.store).await?;
             if ts.is_some_and(|t| q.get(t).is_some()) {
                 return Err(nothing());
@@ -1075,13 +1075,8 @@ where
         force: bool,
     ) -> Result<Option<u64>, CoreError> {
         let q = match load_actions(&s.store).await {
-            Err(CoreError::Decode(_)) => {
-                let gate = s.receiver.commit_gate().lock().await;
-                self.quarantine_actions(s).await?;
-                s.receiver.commit_held(&gate).await?;
-                drop(gate);
-                load_actions(&s.store).await?
-            }
+            // Boxed: rare, kept off the stack of the connection's task.
+            Err(CoreError::Decode(_)) => Box::pin(self.quarantine_and_reload(s)).await?,
             r => r?,
         };
         let mut convs: Vec<String> = vec![];
@@ -1096,7 +1091,8 @@ where
                 continue;
             }
             let busy = Busy { s, conv };
-            self.flush_conversation(s, &busy.conv, force).await?;
+            // Boxed: kept off the stack of the connection's task.
+            Box::pin(self.flush_conversation(s, &busy.conv, force)).await?;
         }
         let q = load_actions(&s.store).await?;
         Ok(q.entries
@@ -1252,6 +1248,16 @@ where
         self.actions_quarantined
             .set(self.actions_quarantined.get().saturating_add(1));
         Ok(())
+    }
+
+    /// [`Self::quarantine_actions`] under the commit gate, committed; the
+    /// queue read again.
+    async fn quarantine_and_reload(&self, s: &Session<B>) -> Result<ActionQueue, CoreError> {
+        let gate = s.receiver.commit_gate().lock().await;
+        self.quarantine_actions(s).await?;
+        s.receiver.commit_held(&gate).await?;
+        drop(gate);
+        load_actions(&s.store).await
     }
 
     /// The N1 rule for a change of several buffered writes: on an error
