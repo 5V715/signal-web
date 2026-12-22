@@ -34,6 +34,7 @@
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
 //! | [`NotifyContentRecord`] (`settings/notify-content`) | `V1` (one [`NotifyContent`] byte: 0 no name or content, 1 name only, 2 name, content, and actions) | none |
+//! | [`EmojiRecord`] (`settings/emoji`) | `V1` (`Option<`[`SkinTone`]`>`: the default skin tone, 0..=5, or none chosen; then the recent emoji: parents of the table, most recent first, each once, at most [`MAX_EMOJI_RECENTS`]) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
@@ -3352,6 +3353,107 @@ impl NotifyContentRecord {
     pub fn content(self) -> NotifyContent {
         let Self::V1 { content } = self;
         content
+    }
+}
+
+/// Most recent emoji [`EmojiRecord`] keeps: Desktop's reducer keeps 32
+/// (`state/ducks/emojis.dom.ts` L76-81) and loads 32
+/// (`services/recentEmojisLoader.dom.ts` L10).
+pub const MAX_EMOJI_RECENTS: usize = 32;
+
+/// A skin tone (Desktop's `Emoji.SkinTone`, `packages/emoji/src/Emoji.std.ts`
+/// L44-51), stored by its index in `SKIN_TONE_ORDER` (L176-183): None, then
+/// U+1F3FB..U+1F3FF. Holds no secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkinTone {
+    None,
+    Type1,
+    Type2,
+    Type3,
+    Type4,
+    Type5,
+}
+
+impl SkinTone {
+    /// The index in Desktop's `SKIN_TONE_ORDER` (0 None .. 5 Type5): what the UI sees.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    /// 0..=5; anything else is `None`.
+    pub fn from_index(i: u8) -> Option<Self> {
+        Some(match i {
+            0 => Self::None,
+            1 => Self::Type1,
+            2 => Self::Type2,
+            3 => Self::Type3,
+            4 => Self::Type4,
+            5 => Self::Type5,
+            _ => return None,
+        })
+    }
+}
+
+/// The stored emoji settings (`settings/emoji`, signal-facts 6.14):
+/// Desktop's default skin tone (`emojiSkinToneDefault`, `None` until one is
+/// chosen) and its recent emoji (`recentEmojis`: parents of the table, most
+/// recent first, each once, at most [`MAX_EMOJI_RECENTS`]). `V1` is postcard
+/// discriminant 1, then `Option<SkinTone>` (0, or 1 and the tone index),
+/// then the list (its length, then each string's length and UTF-8 bytes). A
+/// missing record means no tone and no recents. There is no M1 layout: any
+/// other first byte, a bad tone, a string that is not a parent of
+/// [`crate::emoji`]'s table, a repeat, too many and trailing bytes are
+/// errors, on write and on read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmojiRecord {
+    V1 {
+        skin_tone: Option<SkinTone>,
+        recents: Vec<String>,
+    },
+}
+
+impl EmojiRecord {
+    fn check(&self) -> Result<(), CoreError> {
+        let Self::V1 { recents, .. } = self;
+        if recents.len() > MAX_EMOJI_RECENTS {
+            return Err(record_err("emoji", "too many recents"));
+        }
+        for (i, e) in recents.iter().enumerate() {
+            if crate::emoji::parent(e) != Some(e.as_str()) {
+                return Err(record_err("emoji", "not a parent emoji"));
+            }
+            if recents[..i].contains(e) {
+                return Err(record_err("emoji", "repeated"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        self.check()?;
+        let Self::V1 { skin_tone, recents } = self;
+        encode_tagged("emoji", V1, &(skin_tone, recents))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let r = match record_layout(bytes) {
+            Layout::Version(V1) => exact::<(Option<SkinTone>, Vec<String>)>("emoji", &bytes[1..])
+                .map(|(skin_tone, recents)| Self::V1 { skin_tone, recents })?,
+            Layout::Version(tag) => return Err(unknown_version("emoji", tag)),
+            Layout::M1 => return Err(record_err("emoji", "not a versioned record")),
+        };
+        r.check()?;
+        Ok(r)
+    }
+
+    pub fn skin_tone(&self) -> Option<SkinTone> {
+        let Self::V1 { skin_tone, .. } = self;
+        *skin_tone
+    }
+
+    pub fn recents(&self) -> &[String] {
+        let Self::V1 { recents, .. } = self;
+        recents
     }
 }
 

@@ -41,6 +41,7 @@ const SERVER_NOW: u64 = 1_800_000_123_456;
 
 mod actions;
 mod compose;
+mod emoji;
 mod notify;
 mod pictures;
 mod receipts;

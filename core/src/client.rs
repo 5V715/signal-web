@@ -226,10 +226,10 @@ use crate::kept::{
 };
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
-    AttachmentRef, BodyRange, Event, HistoryDetail, HistoryPhase, HistoryProgress, HistoryStatus,
-    MAX_ATTACHMENTS_PER_MESSAGE, MAX_RANGES, Message, MessageStatus, MessageView, NotKept,
-    NotifyContent, NotifyContentRecord, NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue,
-    ThemeMode, ThemeRecord,
+    AttachmentRef, BodyRange, EmojiRecord, Event, HistoryDetail, HistoryPhase, HistoryProgress,
+    HistoryStatus, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_RECENTS, MAX_RANGES, Message,
+    MessageStatus, MessageView, NotKept, NotifyContent, NotifyContentRecord, NotifyRecord, Quote,
+    ReadSyncEntry, ReadSyncQueue, SkinTone, ThemeMode, ThemeRecord,
 };
 use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
@@ -306,6 +306,36 @@ const K_THEME: &str = "theme";
 const K_NOTIFY: &str = "notify";
 /// [`NotifyContentRecord`] (beside [`K_NOTIFY`]).
 const K_NOTIFY_CONTENT: &str = "notify-content";
+/// [`EmojiRecord`] (beside [`K_NOTIFY`]).
+const K_EMOJI: &str = "emoji";
+
+/// The emoji settings of the vault session ([`Client::get_emoji_prefs`],
+/// signal-facts 6.14): the default skin tone (`None` until one is chosen)
+/// and the recent emoji, most recent first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmojiPrefs {
+    pub skin_tone: Option<SkinTone>,
+    pub recents: Vec<String>,
+}
+
+impl EmojiPrefs {
+    /// The UI's view (`ui/src/protocol.ts` `EmojiPrefs` without `t`):
+    /// `{"skinTone": null | 0..=5, "recents": [...]}`.
+    pub fn to_json(&self) -> String {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct View<'a> {
+            skin_tone: Option<u8>,
+            recents: &'a [String],
+        }
+        let v = View {
+            skin_tone: self.skin_tone.map(SkinTone::index),
+            recents: &self.recents,
+        };
+        // A struct of an Option<u8> and strings always serialises.
+        serde_json::to_string(&v).unwrap_or_default()
+    }
+}
 
 /// What the user types to confirm [`Client::reset_data`].
 pub const RESET_CONFIRM: &str = "RESET";
@@ -3305,6 +3335,66 @@ where
             .put_encoded(NS_SETTINGS, K_NOTIFY_CONTENT, &bytes)
             .await?;
         self.inner.commit_then(&store, || {}).await
+    }
+
+    /// The emoji settings (`settings/emoji`, [`EmojiRecord`]): no tone and
+    /// no recents when none was set. Fails when locked or when the stored
+    /// record cannot be decoded (it is not read as settings).
+    pub async fn get_emoji_prefs(&self) -> Result<EmojiPrefs, CoreError> {
+        let store = self.store()?;
+        let rec = store
+            .get_with(NS_SETTINGS, K_EMOJI, EmojiRecord::decode)
+            .await?;
+        Ok(rec.map_or_else(EmojiPrefs::default, |r| EmojiPrefs {
+            skin_tone: r.skin_tone(),
+            recents: r.recents().to_vec(),
+        }))
+    }
+
+    /// Desktop's `onUseEmoji` (`state/ducks/emojis.dom.ts` L38-83): the
+    /// parent of `emoji` (an emoji of the table, [`crate::emoji::parent`])
+    /// goes first in the recents, once, the oldest beyond
+    /// [`MAX_EMOJI_RECENTS`] dropped; stored and committed. The new settings.
+    /// Fails for anything else, or when locked.
+    pub async fn use_emoji(&self, emoji: &str) -> Result<EmojiPrefs, CoreError> {
+        let parent = crate::emoji::parent(emoji).ok_or_else(|| perr(ERR_BAD_EMOJI))?;
+        self.update_emoji_prefs(|p| {
+            p.recents.retain(|e| e != parent);
+            p.recents.insert(0, parent.to_owned());
+            p.recents.truncate(MAX_EMOJI_RECENTS);
+        })
+        .await
+    }
+
+    /// Store the default skin tone (Desktop's `setEmojiSkinToneDefault`,
+    /// `state/ducks/items.preload.ts` L95-99) beside the recents and commit
+    /// it. The new settings. Fails when locked.
+    pub async fn set_emoji_skin_tone(&self, tone: SkinTone) -> Result<EmojiPrefs, CoreError> {
+        self.update_emoji_prefs(|p| p.skin_tone = Some(tone)).await
+    }
+
+    /// Read, change and write `settings/emoji`. A record that does not
+    /// decode is never read as settings: the write starts from none (a
+    /// storage failure still fails).
+    async fn update_emoji_prefs(
+        &self,
+        change: impl FnOnce(&mut EmojiPrefs),
+    ) -> Result<EmojiPrefs, CoreError> {
+        let mut p = match self.get_emoji_prefs().await {
+            Ok(p) => p,
+            Err(CoreError::Decode(_)) => EmojiPrefs::default(),
+            Err(e) => return Err(e),
+        };
+        change(&mut p);
+        let store = self.store()?;
+        let bytes = EmojiRecord::V1 {
+            skin_tone: p.skin_tone,
+            recents: p.recents.clone(),
+        }
+        .encode()?;
+        store.put_encoded(NS_SETTINGS, K_EMOJI, &bytes).await?;
+        self.inner.commit_then(&store, || {}).await?;
+        Ok(p)
     }
 
     /// The text of the notification for message `msg_id` of `conv_id`

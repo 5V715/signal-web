@@ -25,7 +25,7 @@ use crate::client::{
     remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
-use crate::model::{NotifyContent, ThemeMode};
+use crate::model::{NotifyContent, SkinTone, ThemeMode};
 use crate::send::OutgoingAttachment;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
@@ -877,6 +877,45 @@ impl JsClient {
                 .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown notification content")))?;
             core.set_notify_content(c).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The emoji settings (facts 6.14) as JSON `{"skinTone": null | 0..5,
+    /// "recents": [parent, ...]}` (no tone and no recents when none was
+    /// set). Rejects when locked or when the stored record is unreadable.
+    #[wasm_bindgen(js_name = getEmojiPrefs)]
+    pub fn get_emoji_prefs(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let p = core.get_emoji_prefs().await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// An emoji was picked or completed: its parent goes first in the
+    /// stored recents. Answers the new settings as `getEmojiPrefs` does.
+    /// Rejects for a string that is not an emoji of the table, or when
+    /// locked.
+    #[wasm_bindgen(js_name = useEmoji)]
+    pub fn use_emoji(&self, emoji: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let p = core.use_emoji(&emoji).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
+        })
+    }
+
+    /// Store the default skin tone `tone` (0 None .. 5, Desktop's
+    /// `SKIN_TONE_ORDER`). Answers the new settings as `getEmojiPrefs`
+    /// does. Rejects for any other number, or when locked.
+    #[wasm_bindgen(js_name = setEmojiSkinTone)]
+    pub fn set_emoji_skin_tone(&self, tone: u8) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let t = SkinTone::from_index(tone)
+                .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown skin tone")))?;
+            let p = core.set_emoji_skin_tone(t).await.map_err(js_err)?;
+            Ok(JsValue::from_str(&p.to_json()))
         })
     }
 
