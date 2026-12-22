@@ -2025,7 +2025,7 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   arrives stays until restart. The envelope stays in Desktop's persisted receiver cache until then
   (`removeFromMessageReceiverCache`, L64, L78-81), as for edits and deletes (3.5).
 - **CONFIRMED.** On the target's arrival `findReactionsForMessage` (L83-101: same match rules, 5.3,
-  removed from the map) feeds them to `handleReaction` (`util/modifyTargetMessage.preload.ts` L305-326),
+  removed from the map) feeds them to `handleReaction` (`util/modifyTargetMessage.preload.ts` L305-327),
   in map (arrival) order, with `shouldPersist: false` (saved with the message).
 - **CONFIRMED.** A reaction that matches no stored message (a non-member sender, the wrong author, a
   message not yet there) is handled the same: it stays in the map (L256-263).
@@ -2248,7 +2248,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Own sync reaction | reactor us, no membership check, timestamp rules | CONFIRMED |
 | Early reactions | memory only, 128, oldest first, cleared on lock; only when the target is absent | DIFFERS (Desktop: unbounded, persisted envelope) |
 | Replay order | arrival | CONFIRMED |
-| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted, unexpired message, also when a held one is replayed; never the import; after the commit; taken back within the batch by a later removal or delete; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, never taken back) |
+| Notifications | added reaction from someone else (live, not ours, not a sync) to our outgoing, non-deleted, unexpired message, also when a held one is replayed; never the import; after the commit; taken back within the batch by a later removal or delete; content-free `reactionNotify` → the existing `incoming` (one switch, no mute: none stored) | CONFIRMED / signal-web: as Desktop, content-free; DIFFERS (no own setting, no mute, not taken back after emission) |
 | Chip groups | by parent emoji (skin tones merged, `emoji::parent`); unknown emoji skipped; count desc, then first's `sent_ts` desc | CONFIRMED |
 | Chip emoji | mine first, else newest | CONFIRMED |
 | Chip count | shown above 1 | CONFIRMED |
