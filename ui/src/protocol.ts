@@ -788,6 +788,11 @@ export type WorkerEvent =
   | { t: "reset"; ok: boolean }
   /** Opened bytes and what they were opened for (the purpose is not forwarded to the renderer). */
   | (AttachmentBytes & { purpose: AttachmentPurpose })
+  /**
+   * An open's failure, with what it was opened for (a keep's or unkeep's failure is the
+   * Forwarded "attachmentError" without a purpose). The purpose is not forwarded.
+   */
+  | { t: "attachmentError"; msgId: string; index: number; code: AttachmentCode; purpose: AttachmentPurpose }
   /** The attachment send events (attachmentSendStarted and the rest) come in Forwarded. */
   | Forwarded;
 
@@ -2424,6 +2429,13 @@ export function parseWorkerEvent(x: unknown): WorkerEvent | null {
     const a = parseAttachmentBytes(o);
     const purpose = oneOf(o, "purpose", PURPOSES);
     return a && purpose ? { ...a, purpose } : null;
+  }
+  if (t === "attachmentError" && Object.prototype.hasOwnProperty.call(o, "purpose")) {
+    if (!exactKeys(o, ["msgId", "index", "code", "purpose"])) return null;
+    const ref = attRef(o);
+    const code = oneOf(o, "code", ATTACHMENT_CODES);
+    const purpose = oneOf(o, "purpose", PURPOSES);
+    return ref && code && purpose ? { t, msgId: ref.msgId, index: ref.index, code, purpose } : null;
   }
   return parseForwarded(o, t);
 }

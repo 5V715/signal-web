@@ -1973,3 +1973,15 @@ test("emoji_prefs_messages_are_strict", async () => {
     ]) assert.equal(parse(bad), null, JSON.stringify(bad));
   }
 });
+
+test("worker_attachment_errors_carry_an_optional_strict_purpose", () => {
+  const base = { t: "attachmentError", msgId: "a.1", index: 0, code: "gone" };
+  assert.deepEqual(parseWorkerEvent(base), base, "a keep's error: no purpose");
+  for (const purpose of ["view", "save"]) assert.deepEqual(parseWorkerEvent({ ...base, purpose }), { ...base, purpose });
+  for (const bad of [{ ...base, purpose: "print" }, { ...base, purpose: null }, { ...base, purpose: "save", x: 1 },
+    { ...base, purpose: ["save"] }]) {
+    assert.equal(parseWorkerEvent(bad), null, JSON.stringify(bad));
+  }
+  // The renderer never sees a purpose.
+  assert.deepEqual(parseViewUpdate({ ...base, purpose: "save" }), base);
+});

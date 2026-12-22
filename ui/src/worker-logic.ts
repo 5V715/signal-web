@@ -1103,7 +1103,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       if (gen !== generation) return;
       code = attachmentCode(e);
     }
-    post({ t: "attachmentError", msgId, index, code });
+    post({ t: "attachmentError", msgId, index, code, purpose });
   }
 
   /** The text sends' queue: each waits for the one before it (settled either way). */
@@ -1512,7 +1512,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "openAttachment": {
         const c = client;
         // No session: answer anyway, so the shell's in-flight slot is released.
-        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network" });
+        if (!c) post({ t: "attachmentError", msgId: cmd.msgId, index: cmd.index, code: "network", purpose: cmd.purpose });
         else await openAttachment(c, generation, cmd.msgId, cmd.index, cmd.purpose);
         return;
       }

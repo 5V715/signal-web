@@ -478,22 +478,22 @@ test("attachment_errors_are_mapped_to_codes", async () => {
   for (const code of ["gone", "network", "damaged", "tooLarge", "notFound"]) {
     core.client.openAttachment = async () => { throw new Error(code); };
     await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code, purpose: "view" });
   }
   // Core text that is not a code never crosses: a generic, retryable code.
   core.client.openAttachment = async () => { throw new Error("<b>panicked at src/x.rs</b>"); };
   await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "network", purpose: "view" });
   // Malformed results from the core.
   for (const r of [null, { bytes: [1, 2], contentType: "image/png" }, { bytes: new Uint8Array(1) },
     { bytes: new Uint8Array(1), contentType: 5 }]) {
     core.client.openAttachment = async () => r;
     await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged" }, JSON.stringify(r));
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "damaged", purpose: "view" }, JSON.stringify(r));
   }
   core.client.openAttachment = async () => ({ bytes: new Uint8Array(MAX_ATTACHMENT_BYTES + 1), contentType: "image/png" });
   await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
-  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "tooLarge", purpose: "view" });
   // An overlong content type is not a reason to fail: it is replaced.
   core.client.openAttachment = async () => ({ bytes: new Uint8Array(1), contentType: "x".repeat(300) });
   await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose: "view" });
@@ -535,7 +535,8 @@ test("attachment_results_after_lock_are_dropped", async () => {
   // No session: the request is answered, so the shell frees its slot.
   for (const t of ["openAttachment", "keepAttachment", "unkeepAttachment"]) {
     await h({ t, msgId: "a.1", index: 0, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network" }, t);
+    const tag = t === "openAttachment" ? { purpose: "view" } : {};
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network", ...tag }, t);
   }
   assert.equal(out.length, n + 3);
 });
@@ -834,7 +835,7 @@ test("unavailable_and_cancelled_attachment_codes_cross", async () => {
   for (const code of ["unavailable", "cancelled"]) {
     core.client.openAttachment = async () => { throw new Error(code); };
     await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "view" });
-    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code, purpose: "view" });
     core.client.keepAttachment = async () => { throw new Error(code); };
     await h({ t: "keepAttachment", msgId: "a.1", index: 0 });
     assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code });
@@ -2847,4 +2848,20 @@ test("an_emoji_write_that_never_answers_does_not_hold_up_the_next_session", asyn
   assert.deepEqual(out.slice(n).filter((e) => e.t === "emojiPrefs"), [{ t: "emojiPrefs", skinTone: null, recents: ["\u{1F525}"] }],
     "the new session writes at once, not behind the old one's");
   await paired;
+});
+
+test("open_errors_name_their_purpose_keep_errors_do_not", async () => {
+  const { core, out, h } = await boot();
+  for (const purpose of ["view", "save"]) {
+    core.client.openAttachment = async () => { throw new Error("gone"); };
+    await h({ t: "openAttachment", msgId: "a.1", index: 1, purpose });
+    assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "gone", purpose });
+  }
+  core.client.keepAttachment = async () => { throw new Error("gone"); };
+  await h({ t: "keepAttachment", msgId: "a.1", index: 1 });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 1, code: "gone" });
+  // No session: the open's answer is tagged too.
+  await h({ t: "lock" });
+  await h({ t: "openAttachment", msgId: "a.1", index: 0, purpose: "save" });
+  assert.deepEqual(out.at(-1), { t: "attachmentError", msgId: "a.1", index: 0, code: "network", purpose: "save" });
 });

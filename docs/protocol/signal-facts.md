@@ -2848,20 +2848,12 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:deleteFailed` | 3139-3142 | `Delete failed` | the same once no retry is possible |
 | `icu:retryDeleteForEveryone--title` | 3147-3150 | `Retry failed delete?` | its alertdialog's title (screen readers only) |
 | `icu:retryDeleteForEveryone--body` | 3151-3154 | `Message failed to delete. Check your connection and try again.` | its text |
-| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | message menu entry, first (`MessageContextMenu.dom.tsx` L77-82): saves every attachment of the message (6.15) |
-| `icu:downloadAttachment` | 1333-1336 | `Download Attachment` | Desktop's hover download button (`TimelineMessage.dom.tsx` L617-627); not used: signal-web has no hover action row, the menu entry and each tile's Save stand in (6.15) |
-| `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
-| `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
-| `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
-| `icu:loading` | 442-445 | `Loading...` | the shell's dialog while a "save all" fetches its files (6.15; also 6.11) |
-| (none) | - | `These attachments are too large to save together ({size}, at most {max}). Save them one at a time.` | signal-web's own: the shell's notice when a "save all" is over `MAX_SAVE_ALL_BYTES` (6.15, DIFFERS) |
-| (none) | - | `Save {n} attachments ({size})?` and `They were sent in a message. Only open files you expect. Your browser may ask whether this site may download several files.` | signal-web's own: the "save all" confirm (6.15, DIFFERS) |
 | `icu:retryDeleteForEveryone--tryAgain` | 3155-3158 | `Try again` | its action (retries) |
 | `icu:DiscardDraftDialog__title` | 7554-7557 | `Discard draft?` | editing over a draft |
 | `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
 | `icu:discard` | 1451-1453 | `Discard` | its action (INFERRED: the dialog component is not in the checkout) |
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
-| `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11) |
+| `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11); Task 7: the shell's dialog while a "save all" fetches its files (6.15) |
 | `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
 | `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12; its use for this state INFERRED) |
 | `icu:Preferences__Notifications__Show__Label` | 8987-8990 | `Show` | startup-speed Task 4: the label of the notification content select (6.13) |
@@ -2899,6 +2891,13 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel` | 4121-4124 | `Choose your default skintone` | Task 5: the default tone list's title |
 | `icu:FunSkinTones__List` | 4301-4304 | `Skin tone` | Task 5: the tone list (a listbox) |
 | `icu:FunSkinTones__ListItem--None` / `--Light` / `--MediumLight` / `--Medium` / `--MediumDark` / `--Dark` | 4305-4328 | `None`, `Light skin tone`, `Medium-light skin tone`, `Medium skin tone`, `Medium-dark skin tone`, `Dark skin tone` | Task 5: its options |
+| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | Task 7: message menu entry, first (`MessageContextMenu.dom.tsx` L77-82): saves every attachment of the message (6.15) |
+| `icu:downloadAttachment` | 1333-1336 | `Download Attachment` | Desktop's hover download button (`TimelineMessage.dom.tsx` L617-627); not used: signal-web has no hover action row, the menu entry and each tile's Save stand in (6.15) |
+| `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
+| `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
+| `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
+| (none) | - | `These attachments are too large to save together ({size}, at most {max}). Save them one at a time.` | signal-web's own: the shell's notice when a "save all" is over `MAX_SAVE_ALL_BYTES` (6.15, DIFFERS) |
+| (none) | - | `Save {n} attachments ({size})?` and `They were sent in a message. Only open files you expect. Your browser may ask whether this site may download several files.` | signal-web's own: the "save all" confirm (6.15, DIFFERS) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3482,7 +3481,8 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   the error on that tile. Then one dialog, "Save attachments", "Save N attachments (size)?",
   and its one click saves every file from the shell page. A lock, a failure, Cancel or opening
   another conversation wipes every buffer (single saves in flight are dropped on a chat switch
-  too). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
+  too; a dropped save keeps its slot of `MAX_ATTACHMENTS_IN_FLIGHT` until the worker answers it,
+  which tags an open's failure with its purpose so a keep's failure frees none). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
   renderer cannot keep one up.
 - Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
   downloaded and decrypted (`Client::open_attachment`; core test

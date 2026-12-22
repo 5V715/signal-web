@@ -231,7 +231,27 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const pendingSaves = new Map<string, string | null>();
   // Displays asked for and not yet answered: key(msgId, index).
   const pendingViews = new Set<string>();
-  const inFlight = (): number => pendingSaves.size + pendingViews.size;
+  // Saves dropped (a chat switch, a cancelled "save all") whose open the worker still runs:
+  // key -> how many. Each keeps its slot until the worker answers it (bytes, or an error
+  // tagged "save"); a lock forgets them (the worker answers nothing of an old session).
+  const droppedSaves = new Map<string, number>();
+  let droppedCount = 0;
+  const inFlight = (): number => pendingSaves.size + pendingViews.size + droppedCount;
+  /** Stop waiting for the save of `key` (if asked): its slot stays taken until the answer. */
+  const dropSave = (key: string): void => {
+    if (!pendingSaves.delete(key)) return;
+    droppedSaves.set(key, (droppedSaves.get(key) ?? 0) + 1);
+    droppedCount++;
+  };
+  /** The worker answered a save of `key` that was dropped: true if one was waiting. */
+  const answerDropped = (key: string): boolean => {
+    const n = droppedSaves.get(key);
+    if (n === undefined) return false;
+    if (n > 1) droppedSaves.set(key, n - 1);
+    else droppedSaves.delete(key);
+    droppedCount--;
+    return true;
+  };
   // Media picker requests forwarded and not answered yet: at most one of each kind in
   // flight (a renderer cannot queue up work in the core).
   let backlogPending = false;
@@ -332,6 +352,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     membersTimer = null;
     pendingSaves.clear();
     dropSaveAll();
+    droppedSaves.clear();
+    droppedCount = 0;
     for (const u of saveUrls) objectUrls.revoke(u);
     saveUrls.clear();
     pendingViews.clear();
@@ -1029,7 +1051,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       for (const g of job.got) wipe(g.bytes);
       // The file still being fetched is no longer asked for: its bytes are wiped on arrival.
       const item = job.items[job.got.length];
-      if (item) pendingSaves.delete(attKey(job.msgId, item.index));
+      if (item) dropSave(attKey(job.msgId, item.index));
     }
     if (loadingDialog !== null && dialog === loadingDialog) closeDialog();
     loadingDialog = null;
@@ -1172,7 +1194,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         shownFailed.clear();
         // Saves of the old chat are dropped (their late bytes are wiped), with their dialog.
         dropSaveAll();
-        pendingSaves.clear();
+        for (const k of [...pendingSaves.keys()]) dropSave(k);
         if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
         return;
@@ -1688,7 +1710,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         const { purpose, ...u } = e;
         const key = attKey(e.msgId, e.index);
         if (purpose === "save") {
-          if (!pendingSaves.has(key)) { wipe(e.bytes); return; }
+          if (!pendingSaves.has(key)) { answerDropped(key); wipe(e.bytes); return; }
           const name = pendingSaves.get(key) ?? null;
           pendingSaves.delete(key);
           const job = saveAll;
@@ -1718,11 +1740,20 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       }
       case "attachmentError": {
         const key = attKey(e.msgId, e.index);
-        // A "save all" stops at its first failure; what it fetched is wiped.
-        if (pendingSaves.has(key) && saveAll?.msgId === e.msgId) dropSaveAll();
-        pendingSaves.delete(key);
-        pendingViews.delete(key);
-        if (shownAttachment(e.msgId, e.index) !== undefined) renderer?.post(e);
+        // Only an open's error (tagged with its purpose) answers an open; a keep's error for
+        // the same attachment frees no slot.
+        if ("purpose" in e) {
+          if (e.purpose === "view") pendingViews.delete(key);
+          else if (pendingSaves.has(key)) {
+            // Answered: not a dropped one. A "save all" stops at its first failure; what it
+            // fetched is wiped.
+            pendingSaves.delete(key);
+            if (saveAll?.msgId === e.msgId) dropSaveAll();
+          } else answerDropped(key);
+        }
+        if (shownAttachment(e.msgId, e.index) !== undefined) {
+          renderer?.post({ t: "attachmentError", msgId: e.msgId, index: e.index, code: e.code });
+        }
         return;
       }
       case "mediaBacklog":
