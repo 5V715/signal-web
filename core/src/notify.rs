@@ -18,7 +18,7 @@
 
 use crate::model::{AttachmentRef, NotifyContent, RangeKind, RangeView};
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Longest title, in UTF-16 units (a cut at a character boundary; Desktop
 /// does not cut).
@@ -80,9 +80,21 @@ const PDI: char = '\u{2069}';
 
 /// Desktop's `balanceUnicodeDirControlChars` (`util/unicodeBidi.std.ts`
 /// L136-196): a closing control without its opener is dropped, and every
-/// opener left open is closed at the end (PDFs, then PDIs).
-fn balance_bidi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
+/// opener left open is closed at the end (PDFs, then PDIs). Wiped on drop
+/// (review T4); sized up front, so no grown copy is left behind.
+fn balance_bidi(input: &str) -> Zeroizing<String> {
+    let (mut formatting, mut isolates) = (0usize, 0usize);
+    for c in input.chars() {
+        match c {
+            LRE | RLE | LRO | RLO => formatting += 1,
+            PDF if formatting > 0 => formatting -= 1,
+            LRI | RLI | FSI => isolates += 1,
+            PDI if isolates > 0 => isolates -= 1,
+            _ => {}
+        }
+    }
+    let closers = formatting * PDF.len_utf8() + isolates * PDI.len_utf8();
+    let mut out = Zeroizing::new(String::with_capacity(input.len() + closers));
     let (mut formatting, mut isolates) = (0usize, 0usize);
     for c in input.chars() {
         match c {
@@ -111,39 +123,52 @@ fn balance_bidi(input: &str) -> String {
     out
 }
 
+/// `parts` joined into one string of exactly their length, wiped on drop
+/// (no `format!`: its growth leaves copies behind).
+fn join(parts: &[&str]) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(parts.iter().map(|p| p.len()).sum()));
+    for p in parts {
+        out.push_str(p);
+    }
+    out
+}
+
 /// Desktop's `bidiIsolate` (`util/unicodeBidi.std.ts` L202-224), which its
 /// i18n applies to every string substitution (`util/setupI18nMain.std.ts`
 /// L86-92): FSI, the balanced text, PDI. A name or title with direction
 /// controls cannot reorder the rest of the notification.
-pub fn bidi_isolate(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    out.push(FSI);
-    out.push_str(&balance_bidi(text));
-    out.push(PDI);
-    out
+pub fn bidi_isolate(text: &str) -> Zeroizing<String> {
+    let balanced = balance_bidi(text);
+    let (mut fsi, mut pdi) = ([0u8; 4], [0u8; 4]);
+    join(&[
+        FSI.encode_utf8(&mut fsi),
+        &balanced,
+        PDI.encode_utf8(&mut pdi),
+    ])
 }
 
 /// `icu:notificationSenderInGroup` (L3100-3103): `{sender} in {group}`,
 /// each isolated.
-pub fn sender_in_group(sender: &str, group: &str) -> String {
-    format!("{} in {}", bidi_isolate(sender), bidi_isolate(group))
+pub fn sender_in_group(sender: &str, group: &str) -> Zeroizing<String> {
+    join(&[&bidi_isolate(sender), " in ", &bidi_isolate(group)])
 }
 
 /// `icu:notificationReactionMessage` (L3104-3106):
 /// `{sender} reacted {emoji} to: {message}`, each isolated.
-pub fn reaction_message(sender: &str, emoji: &str, message: &str) -> String {
-    format!(
-        "{} reacted {} to: {}",
-        bidi_isolate(sender),
-        bidi_isolate(emoji),
-        bidi_isolate(message)
-    )
+pub fn reaction_message(sender: &str, emoji: &str, message: &str) -> Zeroizing<String> {
+    join(&[
+        &bidi_isolate(sender),
+        " reacted ",
+        &bidi_isolate(emoji),
+        " to: ",
+        &bidi_isolate(message),
+    ])
 }
 
 /// `icu:message--getNotificationText--text-with-emoji` (L3697-3700):
 /// `{emoji} {text}`, each isolated.
-fn with_emoji(emoji: &str, text: &str) -> String {
-    format!("{} {}", bidi_isolate(emoji), bidi_isolate(text))
+fn with_emoji(emoji: &str, text: &str) -> Zeroizing<String> {
+    join(&[&bidi_isolate(emoji), " ", &bidi_isolate(text)])
 }
 
 /// A notification's title and body. `Debug` redacts both; both are wiped
@@ -210,15 +235,13 @@ fn fit(s: String, max: usize) -> String {
     let mut s = s;
     loop {
         let mut short = cut(s.clone(), limit);
-        let balanced = balance_bidi(&short);
+        let mut balanced = balance_bidi(&short);
         short.zeroize();
         let units = balanced.encode_utf16().count();
         if units <= max || limit == 0 {
             s.zeroize();
-            return balanced;
+            return std::mem::take(&mut *balanced);
         }
-        let mut b = balanced;
-        b.zeroize();
         limit = limit.saturating_sub(units - max);
     }
 }
@@ -250,7 +273,10 @@ pub(crate) fn build(n: &Notice<'_>) -> Option<NotificationText> {
     let sender = n.sender.unwrap_or(UNKNOWN_CONTACT);
     let title = match n.group {
         None => sender.to_owned(),
-        Some(group) => sender_in_group(sender, group.unwrap_or(UNKNOWN_GROUP)),
+        Some(group) => std::mem::take(&mut *sender_in_group(
+            sender,
+            group.unwrap_or(UNKNOWN_GROUP),
+        )),
     };
     let body = match n.content {
         NotifyContent::NoNameOrMessage => return None,
@@ -259,7 +285,7 @@ pub(crate) fn build(n: &Notice<'_>) -> Option<NotificationText> {
         NotifyContent::NameAndMessage => match n.reaction {
             // Desktop passes the title (`senderTitle`, so "X in G" in a
             // group) as `{sender}` (L681-686).
-            Some(emoji) => reaction_message(&title, emoji, n.text),
+            Some(emoji) => std::mem::take(&mut *reaction_message(&title, emoji, n.text)),
             None => n.text.to_owned(),
         },
     };
@@ -308,11 +334,11 @@ pub(crate) fn message_text(s: &Source<'_>) -> String {
         return MESSAGE_REQUEST.to_owned();
     }
     if s.view_once {
-        return with_emoji(PAPERCLIP, MEDIA_MESSAGE);
+        return std::mem::take(&mut *with_emoji(PAPERCLIP, MEDIA_MESSAGE));
     }
     let has_body = !s.body.trim().is_empty();
     let text = || {
-        let applied = apply_ranges(s.body, s.ranges);
+        let applied = Zeroizing::new(apply_ranges(s.body, s.ranges));
         applied.trim().to_owned()
     };
     let first = s
@@ -323,8 +349,8 @@ pub(crate) fn message_text(s: &Source<'_>) -> String {
         return if has_body { text() } else { String::new() };
     };
     let (emoji, label) = attachment_label(a);
-    let shown = if has_body { text() } else { label.to_owned() };
-    with_emoji(emoji, &shown)
+    let shown = Zeroizing::new(if has_body { text() } else { label.to_owned() });
+    std::mem::take(&mut *with_emoji(emoji, &shown))
 }
 
 /// Desktop's attachment rules for a notification (L388-428).
@@ -532,26 +558,26 @@ mod tests {
     #[test]
     fn bidi_as_desktop() {
         // `unicodeBidi.std.ts` L136-224, the cases of Desktop's own tests.
-        assert_eq!(bidi_isolate("Hello"), "\u{2068}Hello\u{2069}");
-        assert_eq!(bidi_isolate(""), "\u{2068}\u{2069}");
-        assert_eq!(balance_bidi("a\u{202E}b"), "a\u{202E}b\u{202C}");
-        assert_eq!(balance_bidi("a\u{202C}\u{2069}b"), "ab");
+        assert_eq!(bidi_isolate("Hello").as_str(), "\u{2068}Hello\u{2069}");
+        assert_eq!(bidi_isolate("").as_str(), "\u{2068}\u{2069}");
+        assert_eq!(balance_bidi("a\u{202E}b").as_str(), "a\u{202E}b\u{202C}");
+        assert_eq!(balance_bidi("a\u{202C}\u{2069}b").as_str(), "ab");
         assert_eq!(
-            balance_bidi("\u{2067}\u{202B}x"),
+            balance_bidi("\u{2067}\u{202B}x").as_str(),
             "\u{2067}\u{202B}x\u{202C}\u{2069}"
         );
         assert_eq!(
-            balance_bidi("\u{2066}x\u{2069}\u{2069}"),
+            balance_bidi("\u{2066}x\u{2069}\u{2069}").as_str(),
             "\u{2066}x\u{2069}"
         );
     }
 
     #[test]
     fn a_cut_keeps_the_isolates_balanced() {
-        let long = reaction_message("Bob", "👍", &"x".repeat(MAX_BODY_UNITS));
-        let got = fit(long, MAX_BODY_UNITS);
+        let mut long = reaction_message("Bob", "👍", &"x".repeat(MAX_BODY_UNITS));
+        let got = fit(std::mem::take(&mut *long), MAX_BODY_UNITS);
         assert!(got.encode_utf16().count() <= MAX_BODY_UNITS);
-        assert_eq!(got, balance_bidi(&got), "balanced");
+        assert_eq!(got, *balance_bidi(&got), "balanced");
         assert!(got.ends_with('\u{2069}'), "the open isolate is closed");
         // Uncut text is left as it is (Desktop does not balance a body).
         assert_eq!(fit("a\u{202E}b".into(), 10), "a\u{202E}b");
@@ -559,7 +585,21 @@ mod tests {
         let opens = "\u{2068}".repeat(MAX_TITLE_UNITS + 5);
         let got = fit(opens, MAX_TITLE_UNITS);
         assert!(got.encode_utf16().count() <= MAX_TITLE_UNITS);
-        assert_eq!(got, balance_bidi(&got));
+        assert_eq!(got, *balance_bidi(&got));
+    }
+
+    #[test]
+    fn built_strings_are_sized_up_front() {
+        // Review T4: no grown copy of a name or text is left freed but
+        // unwiped (each is one allocation of its final size).
+        let b = balance_bidi("\u{2068}\u{2067}\u{202E}x\u{2069}");
+        assert_eq!(b.capacity(), b.len());
+        let r = reaction_message("\u{2068}Bob", "👍", "\u{202E}hi");
+        assert_eq!(r.capacity(), r.len());
+        let g = sender_in_group("Bob", "Team");
+        assert_eq!(g.capacity(), g.len());
+        let e = with_emoji("📷", "Photo");
+        assert_eq!(e.capacity(), e.len());
     }
 
     #[test]
