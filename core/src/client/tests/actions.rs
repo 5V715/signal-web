@@ -1126,6 +1126,91 @@ fn a_shipped_v3_queue_is_kept_not_quarantined() {
     c.pool.run_until(c.client.lock());
 }
 
+/// Minor 6: a quarantine slot lives until max(at, newest + 24 h), capped
+/// at at + 24 h: never past a day after its quarantine, never before its
+/// quarantine (low, corrupt timestamps), and as long as its entries live
+/// when that is within the day.
+#[test]
+fn a_quarantine_slot_lives_by_its_entries_within_a_day() {
+    use crate::client::actions::quarantine_ends;
+    let at = 400 * DAY;
+    let hour = 3_600_000;
+    let record = |created: u64| {
+        let e = ActionEntry {
+            conv: "g:ab".into(),
+            ts: 1,
+            kind: ActionKind::Delete {
+                target: "x.1".into(),
+                target_ts: 1,
+            },
+            created_ms: created,
+            attempts: 1,
+            due_ms: 0,
+            pending: None,
+            reached: false,
+            sync_owed: false,
+            delivered: vec![],
+            synced: false,
+        };
+        let mut b = ActionQueue { entries: vec![e] }.encode().unwrap().to_vec();
+        b.push(0);
+        b
+    };
+    assert_eq!(quarantine_ends(&record(at - hour), at), at + 23 * hour);
+    assert_eq!(
+        quarantine_ends(&record(at + 5 * hour), at),
+        at + DAY,
+        "capped"
+    );
+    assert_eq!(
+        quarantine_ends(&record(0), at),
+        at,
+        "never before the quarantine"
+    );
+    assert_eq!(quarantine_ends(&record(at - 2 * DAY), at), at);
+    assert_eq!(
+        quarantine_ends(&[1, 0xff, 0xff], at),
+        at + DAY,
+        "tells nothing"
+    );
+}
+
+/// Minor 2: a newer build's queue record leaves nothing to flush, but the
+/// worker still drops quarantined bytes when they are due (and wakes for
+/// it); the newer record stays as it is.
+#[test]
+fn quarantined_bytes_go_also_next_to_a_newer_queue_record() {
+    let mut c = offline();
+    let at = c.e.clock.now_ms();
+    put_record(&mut c, "action-queue.quarantine.0", &[1, 0xff, 0xff]);
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store
+            .put(crate::client::NS, "action-queue.quarantine.0.at", &at)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let newer = [crate::model::V4 + 1, 0x09];
+    put_record(&mut c, "action-queue", &newer);
+    c.connect();
+    c.e.clock.advance(DAY - 1);
+    c.pool.run_until_stalled();
+    assert!(plain_record(&mut c, "action-queue.quarantine.0").is_some());
+    c.e.clock.advance(1);
+    c.pool.run_until_stalled();
+    assert!(
+        plain_record(&mut c, "action-queue.quarantine.0").is_none(),
+        "dropped when due"
+    );
+    assert!(plain_record(&mut c, "action-queue.quarantine.0.at").is_none());
+    assert_eq!(
+        plain_record(&mut c, "action-queue").as_deref(),
+        Some(&newer[..])
+    );
+    c.pool.run_until(c.client.lock());
+}
+
 /// Task 2 (item 3, Review Focus 5): with all 8 quarantine slots taken, a
 /// damaged record fails closed: actions are refused (`send failed`), the
 /// record and every slot keep their bytes, and no slot or key is added.

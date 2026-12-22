@@ -226,15 +226,17 @@ fn quarantine_at_key(i: usize) -> String {
 }
 
 /// When the bytes in a quarantine slot filled at `at` go (local clock, as
-/// the entries' own 24 h, [`MAX_ACTION_AGE_MS`]): once the newest entry
-/// the record still tells of is a day old; a record that tells nothing,
-/// a day after the quarantine. An entry dated after the quarantine (a
-/// clock that went back) counts as quarantined then, so no slot is kept
-/// for more than a day after its quarantine.
-fn quarantine_ends(raw: &[u8], at: u64) -> u64 {
-    ActionQueue::newest_created(raw)
-        .map_or(at, |c| c.min(at))
-        .saturating_add(MAX_ACTION_AGE_MS)
+/// the entries' own 24 h, [`MAX_ACTION_AGE_MS`]): when the newest entry the
+/// record still tells of is a day old, but never before the quarantine
+/// (low, corrupt timestamps cannot shorten it) and never later than a day
+/// after it (a clock that went back): max(at, newest + 24 h), capped at
+/// at + 24 h. A record that tells nothing goes a day after the quarantine.
+pub(super) fn quarantine_ends(raw: &[u8], at: u64) -> u64 {
+    let cap = at.saturating_add(MAX_ACTION_AGE_MS);
+    match ActionQueue::newest_created(raw) {
+        Some(newest) => at.max(newest.saturating_add(MAX_ACTION_AGE_MS)).min(cap),
+        None => cap,
+    }
 }
 
 /// The queued actions. An unreadable record is an error
@@ -1129,8 +1131,14 @@ where
             // Boxed: rare, kept off the stack of the connection's task.
             Err(CoreError::Decode(_)) => match Box::pin(self.quarantine_and_reload(s)).await {
                 // A newer build's queue: nothing this build may send or
-                // change; nothing is due (a new action is refused).
-                Err(CoreError::Decode(m)) if m == NEWER_QUEUE => return Ok(None),
+                // change (a new action is refused); quarantined bytes
+                // still go when due.
+                Err(CoreError::Decode(m)) if m == NEWER_QUEUE => {
+                    return match only {
+                        None => Box::pin(self.sweep_quarantine(s)).await,
+                        Some(_) => Ok(None),
+                    };
+                }
                 r => r?,
             },
             r => r?,
