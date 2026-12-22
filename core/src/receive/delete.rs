@@ -536,7 +536,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 }
                 // Held reactions last, after the deletes and edits (a
                 // tombstone ignores them): they follow the message's
-                // current state, as when a live message arrives.
+                // current state, as when a live message arrives. Only the
+                // updates are kept: the history import never notifies
+                // (facts 5.11), so a `ReactionNotify` is dropped here.
                 for e in self.settle_held_reactions_of(&m).await? {
                     if let Event::MessageUpdated { message } = e {
                         if message.id == m.id {

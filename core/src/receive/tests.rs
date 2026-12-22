@@ -9378,8 +9378,14 @@ fn reaction_to_our_outgoing_message() {
         assert_eq!(updated(&ev).len(), 1, "{ev:?}");
         let m = stored(&us, &a.aci(), &us.aci_str(), T0).await;
         assert_eq!(pairs(&m), vec![(a.aci(), THUMB.into(), t)]);
-        // No notification: only the update.
-        assert!(ev.iter().all(|e| matches!(e, Event::MessageUpdated { .. })));
+        // The update, then the content-free notification (facts 5.11).
+        assert!(
+            matches!(
+                ev.as_slice(),
+                [Event::MessageUpdated { .. }, Event::ReactionNotify { conv_id }] if *conv_id == a.aci()
+            ),
+            "{ev:?}"
+        );
         // A failed outgoing message ignores reactions.
         let mut m = m;
         m.reactions.clear();
@@ -10470,5 +10476,187 @@ fn a_failed_edit_write_keeps_the_quote_index() {
             vec![m.id.clone()],
             "index entry kept"
         );
+    });
+}
+
+// ---- Reaction notifications (facts 5.11) ----
+
+/// The conversations of the `ReactionNotify` events in `ev`.
+fn notifies(ev: &[Event]) -> Vec<String> {
+    ev.iter()
+        .filter_map(|e| match e {
+            Event::ReactionNotify { conv_id } => Some(conv_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Our message "mine" at `ts` in group `key` (revision 1), from the phone.
+async fn ours_in_group(rx: &Receiver<MemoryBackend>, us: &Us, ph: &Peer, key: [u8; 32], ts: u64) {
+    let mut c = sync_text("", "mine", ts, None);
+    if let Some(sp::sync_message::Content::Sent(s)) = sync_content_mut(&mut c) {
+        s.destination_service_id = None;
+        s.message.as_mut().unwrap().group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(key.to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+    }
+    deliver(rx, us, ph, &c, ts).await;
+}
+
+/// Desktop (`Reactions.preload.ts` L533-542, `maybeNotify.preload.ts`
+/// L243-255): an added reaction from someone else to our outgoing message
+/// notifies, a replacing one too; in a direct chat and in a group. The
+/// event names only the conversation and comes after the update.
+#[test]
+fn added_reaction_to_our_message_notifies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&us.aci_str(), T0, THUMB, t), t).await;
+        assert_eq!(notifies(&ev), vec![a.aci()], "{ev:?}");
+        assert!(
+            matches!(
+                ev.as_slice(),
+                [Event::MessageUpdated { .. }, Event::ReactionNotify { .. }]
+            ),
+            "{ev:?}"
+        );
+        // A replacing add notifies again.
+        let ev = deliver(&rx, &us, &a, &react(&us.aci_str(), T0, HEART, t + 1), t + 1).await;
+        assert_eq!(notifies(&ev), vec![a.aci()], "{ev:?}");
+        // In a group.
+        let key = [0x51u8; 32];
+        let gid = group_conversation_id(&key);
+        set_members(&us, key, &[a.aci(), us.aci_str()]).await;
+        let g = T0 + 1_000;
+        ours_in_group(&rx, &us, &ph, key, g).await;
+        let ev = deliver(
+            &rx,
+            &us,
+            &a,
+            &in_group(react(&us.aci_str(), g, THUMB, g + 1), key, 1),
+            g + 1,
+        )
+        .await;
+        assert_eq!(notifies(&ev), vec![gid], "{ev:?}");
+    });
+}
+
+/// Review Focus 1: a removal, our own reaction (a sync transcript, or a
+/// live one from our ACI), a reaction to someone else's message and one to
+/// our deleted message never notify. The first add is the control.
+#[test]
+fn removal_own_sync_or_others_message_never_notifies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        alice_says(&rx, &us, &a, "hers", T0 + 1).await;
+        let t = T0 + 100;
+        let ev = deliver(&rx, &us, &a, &react(&me, T0, THUMB, t), t).await;
+        assert_eq!(notifies(&ev).len(), 1, "control: {ev:?}");
+        // Her removal.
+        let ev = deliver(&rx, &us, &a, &unreact(&me, T0, THUMB, t + 1), t + 1).await;
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+        // Our phone's reaction to our message, and its removal.
+        for (remove, at) in [(false, t + 2), (true, t + 3)] {
+            let c = sync_react(&a.aci(), &me, T0, THUMB, remove, at);
+            let ev = deliver(&rx, &us, &ph, &c, at).await;
+            assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+            assert!(notifies(&ev).is_empty(), "{ev:?}");
+        }
+        // Her reaction to her own message.
+        let ev = deliver(&rx, &us, &a, &react(&a.aci(), T0 + 1, THUMB, t + 4), t + 4).await;
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+        // A live reaction from our own ACI in a group we are a member of.
+        let key = [0x52u8; 32];
+        let gid = group_conversation_id(&key);
+        set_members(&us, key, &[a.aci(), me.clone()]).await;
+        let g = T0 + 1_000;
+        ours_in_group(&rx, &us, &ph, key, g).await;
+        let dm = reaction_proto(&me, g, Some(THUMB), false, g + 1);
+        let ev = rx.react_for_test(&gid, true, &me, dm).await.unwrap();
+        assert_eq!(updated(&ev).len(), 1, "{ev:?}");
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+        // Our deleted message.
+        let mut m = stored(&us, &a.aci(), &me, T0).await;
+        m.deleted = true;
+        m.body.clear();
+        m.reactions.clear();
+        put_message(&us.store, &m).await.unwrap();
+        let ev = deliver(&rx, &us, &a, &react(&me, T0, LAUGH, t + 5), t + 5).await;
+        assert!(ev.is_empty(), "{ev:?}");
+    });
+}
+
+/// Desktop replays an early reaction through the same `handleReaction`
+/// (`modifyTargetMessage.preload.ts` L306-327, `shouldPersist: false`),
+/// which notifies at L533-542: a held reaction (memory only, this session)
+/// to our message notifies when the target is stored. A held removal does
+/// not.
+#[test]
+fn held_reaction_replay_notifies_as_desktop() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        let t = T0 + 100;
+        assert!(
+            deliver(&rx, &us, &a, &react(&me, T0, THUMB, t), t)
+                .await
+                .is_empty()
+        );
+        assert_eq!(rx.held_reaction_count(), 1);
+        let ev = deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        assert_eq!(rx.held_reaction_count(), 0);
+        assert_eq!(notifies(&ev), vec![a.aci()], "{ev:?}");
+        // The notification follows the update.
+        let n = ev
+            .iter()
+            .position(|e| matches!(e, Event::ReactionNotify { .. }))
+            .unwrap();
+        assert!(
+            ev[..n]
+                .iter()
+                .any(|e| matches!(e, Event::MessageUpdated { .. })),
+            "{ev:?}"
+        );
+        // A held removal of it.
+        let t2 = T0 + 2_000;
+        deliver(&rx, &us, &a, &react(&me, t2, THUMB, t2 + 1), t2 + 1).await;
+        deliver(&rx, &us, &a, &unreact(&me, t2, THUMB, t2 + 2), t2 + 2).await;
+        assert_eq!(rx.held_reaction_count(), 2);
+        let ev = deliver(&rx, &us, &ph, &sync_text(&a.aci(), "later", t2, None), t2).await;
+        assert_eq!(rx.held_reaction_count(), 0);
+        assert!(stored(&us, &a.aci(), &me, t2).await.reactions.is_empty());
+        // Desktop notifies for the add, then the removal takes that
+        // reactor's notification away (`Reactions.preload.ts` L482-490):
+        // nothing is left to show.
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+        // Two held adds of hers: one notification.
+        let t3 = T0 + 3_000;
+        deliver(&rx, &us, &a, &react(&me, t3, THUMB, t3 + 1), t3 + 1).await;
+        deliver(&rx, &us, &a, &react(&me, t3, HEART, t3 + 2), t3 + 2).await;
+        let ev = deliver(&rx, &us, &ph, &sync_text(&a.aci(), "third", t3, None), t3).await;
+        assert_eq!(notifies(&ev), vec![a.aci()], "{ev:?}");
     });
 }

@@ -3778,6 +3778,14 @@ pub enum Event {
     PictureUpdated {
         conv_id: String,
     },
+    /// Someone else added a reaction to our outgoing message in `conv_id`
+    /// (facts 5.11: live, or held and replayed in this session; never a
+    /// removal, our own, a sync transcript or the history import), after
+    /// the commit that stored it. Content-free: the UI shows the same fixed
+    /// notification as for a new message.
+    ReactionNotify {
+        conv_id: String,
+    },
 }
 
 /// Phase of the history transfer ([`Event::HistoryProgress`]).
@@ -4074,6 +4082,16 @@ mod tests {
                 conv_id: "g:00".into()
             }),
             json!({"type": "senderNamesChanged", "convId": "g:00"})
+        );
+    }
+
+    #[test]
+    fn reaction_notify_event_json_is_content_free() {
+        assert_eq!(
+            j(&Event::ReactionNotify {
+                conv_id: "g:00".into()
+            }),
+            json!({"type": "reactionNotify", "convId": "g:00"})
         );
     }
 

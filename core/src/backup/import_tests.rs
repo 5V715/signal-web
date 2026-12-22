@@ -691,7 +691,9 @@ pub(crate) fn incoming(date_received: u64, read: bool) -> proto::chat_item::Dire
     })
 }
 
-fn outgoing(status: proto::send_status::DeliveryStatus) -> proto::chat_item::DirectionalDetails {
+pub(crate) fn outgoing(
+    status: proto::send_status::DeliveryStatus,
+) -> proto::chat_item::DirectionalDetails {
     proto::chat_item::DirectionalDetails::Outgoing(proto::chat_item::OutgoingMessageDetails {
         send_status: vec![proto::SendStatus {
             recipient_id: R_BOB,

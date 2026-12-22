@@ -10120,3 +10120,97 @@ fn sweep_emits_the_replies_whose_copied_quote_it_wiped() {
     assert!(!all.contains("SECRET"), "{all}");
     pool.run_until(client.lock());
 }
+
+/// Facts 5.11: the history import never notifies, also for a reaction of
+/// someone else to our message in the archive (it emits no `messageAdded`
+/// either). The control: a live reaction of the same contact to the same
+/// imported message does, as `{"type":"reactionNotify","convId"}` only.
+#[test]
+fn imported_reaction_never_notifies() {
+    use crate::backup::import::tests as fx;
+    use crate::backup::proto as bp;
+    let (mut pool, e) = env();
+    let w = e.world.clone();
+    let (client, phone, _) = pool.run_until(link_with(&e, true, Some(BACKUP_KEY)));
+    let bob = fx::sid(fx::BOB);
+    let ours = T0 - 20_000;
+    let mut sm = fx::text("ours");
+    sm.reactions = vec![fx::breaction("\u{1F44D}", fx::R_BOB, ours + 10, 1)];
+    let mut frames = fx::header();
+    frames.push(fx::item_frame(fx::chat_item(
+        fx::C_BOB,
+        fx::R_SELF,
+        ours,
+        fx::outgoing(bp::send_status::DeliveryStatus::Delivered(
+            bp::send_status::Delivered::default(),
+        )),
+        bp::chat_item::Item::StandardMessage(sm),
+    )));
+    w.transfer.borrow_mut().push_back(locator());
+    w.cdn.borrow_mut().insert(
+        format!("/attachments/{ARCHIVE_KEY}"),
+        (200, archive_with(&phone, &frames)),
+    );
+    let (push_tx, push_rx) = mpsc::unbounded();
+    *w.pushes.borrow_mut() = Some(push_rx);
+    let (sink, events) = events_sink();
+    let _done = spawn_run(&pool, client.connect(sink).unwrap());
+    pool.run_until_stalled();
+    let ev = events.borrow().clone();
+    assert!(
+        ev.iter()
+            .any(|v| v["type"] == "historyProgress" && v["phase"] == "done"),
+        "{ev:?}"
+    );
+    assert!(ev.iter().all(|v| v["type"] != "reactionNotify"), "{ev:?}");
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&bob, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs[0]["outgoing"], true, "{msgs}");
+    assert!(msgs[0]["reactions"].is_object(), "imported: {msgs}");
+
+    // Control: Bob's live reaction to it.
+    let b = pool.run_until(Alice::with(
+        Aci::from_uuid_bytes(fx::BOB),
+        IdentityKeyPair::generate(&mut SystemRng),
+    ));
+    let ts = T0 + 10;
+    let content = sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            timestamp: Some(ts),
+            reaction: Some(sp::data_message::Reaction {
+                emoji: Some("\u{2764}\u{FE0F}".into()),
+                remove: Some(false),
+                target_author_aci: Some(phone.aci.service_id_string()),
+                target_sent_timestamp: Some(ours),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let env_bytes = pool.run_until(b.content_to(&w, &phone, &content, ts));
+    let before = events.borrow().len();
+    push_tx
+        .unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(env_bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", ts + 5)],
+            id: Some(77),
+        })
+        .unwrap();
+    pool.run_until_stalled();
+    assert!(w.acks.borrow().contains(&(77, 200)));
+    let ev = events.borrow()[before..].to_vec();
+    let n: Vec<&Value> = ev
+        .iter()
+        .filter(|v| v["type"] == "reactionNotify")
+        .collect();
+    assert_eq!(
+        n,
+        vec![&json!({"type": "reactionNotify", "convId": bob})],
+        "{ev:?}"
+    );
+    pool.run_until(client.lock());
+}

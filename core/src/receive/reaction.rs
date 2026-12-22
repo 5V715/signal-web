@@ -42,8 +42,17 @@
 //! reaction (the sync rules, no membership check); a live one follows
 //! the rules for others, whoever the sender is.
 //!
-//! Reactions create no message and no notification (facts 5.11 DIFFERS,
-//! not in this PR); the only event is [`Event::MessageUpdated`].
+//! Reactions create no message. The events are [`Event::MessageUpdated`]
+//! and, as Desktop's notification rule (facts 5.11), a content-free
+//! [`Event::ReactionNotify`] after it when an **added** reaction from
+//! **someone else** (live, not our ACI) lands on **our outgoing**,
+//! non-deleted message: never for a removal, our own or a sync
+//! transcript's. A held reaction notifies when it is replayed, as Desktop's
+//! early reactions do (`modifyTargetMessage.preload.ts` L306-327); within
+//! one replay, a later removal by the same reactor takes it back, as
+//! Desktop's `notificationService.removeBy` does. The history import never
+//! notifies (`Receiver::settle_imported` keeps only the updates). Every
+//! caller emits the events after the commit that stored the reaction.
 
 use super::*;
 use crate::backup::proto as bp;
@@ -298,7 +307,41 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Ok(vec![])
             }
             Outcome::Dropped => Ok(vec![]),
-            Outcome::Applied(m) => Ok(vec![self.updated_event(&m).await?]),
+            Outcome::Applied(m) => {
+                let mut events = vec![self.updated_event(&m).await?];
+                if self.notifies(&m, &h) {
+                    events.push(Event::ReactionNotify {
+                        conv_id: m.conv_id.clone(),
+                    });
+                }
+                Ok(events)
+            }
+        }
+    }
+
+    /// Whether `h`, just applied to `msg`, counts for a notification
+    /// (facts 5.11; Desktop `Reactions.preload.ts` L533-542,
+    /// `maybeNotify.preload.ts` L243-255): an add from someone else (not a
+    /// sync transcript, not our ACI) to our outgoing message that is not
+    /// deleted.
+    fn notifies(&self, msg: &Message, h: &HeldReaction) -> bool {
+        !h.remove && !h.from_sync && msg.outgoing && !msg.deleted && h.reactor != self.our_aci_str()
+    }
+
+    /// Track, over one replay, the reactors whose applied reaction still
+    /// counts for a notification: an add counts, a later removal by the
+    /// same reactor takes it back (Desktop removes that reactor's
+    /// notification, `Reactions.preload.ts` L482-490).
+    fn track_notify(&self, pending: &mut Vec<(String, String)>, msg: &Message, h: &HeldReaction) {
+        if self.notifies(msg, h) {
+            if !pending
+                .iter()
+                .any(|(id, r)| *id == msg.id && *r == h.reactor)
+            {
+                pending.push((msg.id.clone(), h.reactor.clone()));
+            }
+        } else if h.remove {
+            pending.retain(|(id, r)| !(*id == msg.id && *r == h.reactor));
         }
     }
 
@@ -486,9 +529,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             h.author == fresh.sender && h.conv_id == fresh.conv_id && stamps.contains(&h.target_ts)
         });
         let mut last = None;
+        let mut pending = vec![];
         for h in mine {
             match self.try_reaction(&h).await? {
-                Outcome::Applied(m) => last = Some(m),
+                Outcome::Applied(m) => {
+                    self.track_notify(&mut pending, &m, &h);
+                    last = Some(m);
+                }
                 Outcome::NeedsGroup => {
                     // The target is stored, so the group's record exists
                     // (no key material needed): note it for a refresh, as
@@ -504,10 +551,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Outcome::Missing | Outcome::Dropped => {}
             }
         }
-        match last {
-            Some(m) => Ok(vec![self.updated_event(&m).await?]),
-            None => Ok(vec![]),
+        let Some(m) = last else {
+            return Ok(vec![]);
+        };
+        let mut events = vec![self.updated_event(&m).await?];
+        // At most one: a notification names only the conversation.
+        if !pending.is_empty() {
+            events.push(Event::ReactionNotify {
+                conv_id: m.conv_id.clone(),
+            });
         }
+        Ok(events)
     }
 
     /// Drop (and wipe) the held reactions that name any timestamp of `m`,
@@ -525,8 +579,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// The group `conv_id`'s state was just stored (the caller holds the
     /// persist lock; the client commits): replay the reactions that waited
     /// for it. A reactor who is still no member is dropped. One
-    /// [`Event::MessageUpdated`] per changed message, to be emitted after
-    /// the commit.
+    /// [`Event::MessageUpdated`] per changed message, then at most one
+    /// [`Event::ReactionNotify`], to be emitted after the commit.
     pub(crate) async fn settle_held_reactions_of_group(
         &self,
         conv_id: &str,
@@ -536,17 +590,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let mine = self.take_held_reactions(|h| h.awaiting_group && h.conv_id == conv_id);
         let mut events = vec![];
+        let mut pending = vec![];
         for mut h in mine {
             // One refresh settles it, whatever the revision.
             h.settled = true;
             match self.try_reaction(&h).await? {
-                Outcome::Applied(m) => events.push(self.updated_event(&m).await?),
+                Outcome::Applied(m) => {
+                    self.track_notify(&mut pending, &m, &h);
+                    events.push(self.updated_event(&m).await?);
+                }
                 Outcome::Missing => self.hold_reaction(HeldReaction {
                     awaiting_group: false,
                     ..h
                 }),
                 Outcome::NeedsGroup | Outcome::Dropped => {}
             }
+        }
+        if !pending.is_empty() {
+            events.push(Event::ReactionNotify {
+                conv_id: conv_id.to_owned(),
+            });
         }
         Ok(events)
     }

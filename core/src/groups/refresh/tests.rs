@@ -1277,3 +1277,54 @@ fn held_reactions_apply_after_the_refresh_and_non_members_are_dropped() {
         assert_eq!(updated, 1);
     });
 }
+
+/// A reaction to our message held for the group's state notifies once the
+/// refresh applied it (Desktop holds nothing for the state: its live
+/// arrival would have notified, `Reactions.preload.ts` L533-542), after
+/// the commit and after the update; a stranger's, dropped, does not.
+#[test]
+fn held_reaction_to_our_message_notifies_after_the_refresh() {
+    block_on(async {
+        let f = fixture(None).await;
+        let rx = f.env.receiver.borrow().clone().unwrap();
+        let member = Aci::from_uuid_bytes([0x02; 16]).service_id_string();
+        let stranger = Aci::from_uuid_bytes([0x09; 16]).service_id_string();
+        let me = Aci::from_uuid_bytes([0x01; 16]).service_id_string();
+        let ts = 1_800_000_000_000u64;
+        let mut m = sample_message(&f.gid, &me, ts);
+        m.outgoing = true;
+        m.status = crate::model::MessageStatus::Sent;
+        crate::receive::put_message(&f.store, &m).await.unwrap();
+        f.store
+            .put(crate::receive::NS_MSGIDX, &m.id, &f.gid)
+            .await
+            .unwrap();
+        for (who, at) in [(&stranger, ts + 1), (&member, ts + 2)] {
+            let ev = rx
+                .react_for_test(&f.gid, true, who, reaction_dm(&me, ts, at))
+                .await
+                .unwrap();
+            assert!(ev.is_empty());
+        }
+        f.at(FETCHED + 10);
+        f.answer(Ok(fetched(3, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        let ev = f.env.events.borrow().clone();
+        let notify: Vec<usize> = ev
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, Event::ReactionNotify { conv_id } if *conv_id == f.gid))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(notify.len(), 1, "{ev:?}");
+        assert!(
+            ev[..notify[0]]
+                .iter()
+                .any(|e| matches!(e, Event::MessageUpdated { .. })),
+            "{ev:?}"
+        );
+    });
+}
