@@ -122,16 +122,34 @@ fn the_emoji_record_is_strict() {
         [&tone(6)[..], &[0]].concat(),                 // no such tone
         vec![1, 2, 0],                                 // not an Option
         [&[1u8, 0, 2][..], &thumbs, &thumbs].concat(), // twice
-        // A variant, not its parent.
-        vec![1, 0, 1, 8, 0xF0, 0x9F, 0x91, 0x8D, 0xF0, 0x9F, 0x8F, 0xBD],
-        vec![1, 0, 1, 3, b'l', b'o', b'l'], // not an emoji
-        vec![1, 0, 1, 2, 0xC3, 0x28],       // not UTF-8
+        vec![1, 0, 1, 0],                              // empty
+        [&[1u8, 0, 1, 65][..], &[b'x'; 65]].concat(),  // too long
+        vec![1, 0, 1, 2, 0xC3, 0x28],                  // not UTF-8
     ];
     for b in &bad {
         pool.run_until(store.put_encoded(NS_SETTINGS, K_EMOJI, b))
             .unwrap();
         assert!(pool.run_until(client.get_emoji_prefs()).is_err(), "{b:?}");
     }
+    // A string that is no parent of the table (a variant, text, one a later table dropped) is
+    // left out on read, so the record stays readable.
+    let variant = [4u8 + 4, 0xF0, 0x9F, 0x91, 0x8D, 0xF0, 0x9F, 0x8F, 0xBD];
+    let rec = [
+        &[1u8, 1, 2, 3][..],
+        &variant,
+        &[3, b'l', b'o', b'l'],
+        &thumbs,
+    ]
+    .concat();
+    pool.run_until(store.put_encoded(NS_SETTINGS, K_EMOJI, &rec))
+        .unwrap();
+    let p = pool.run_until(client.get_emoji_prefs()).unwrap();
+    assert_eq!(
+        (p.skin_tone, p.recents),
+        (Some(SkinTone::Type2), vec!["\u{1F44D}".to_owned()])
+    );
+    pool.run_until(store.put_encoded(NS_SETTINGS, K_EMOJI, &bad[0]))
+        .unwrap();
     // A damaged record is never read as settings: the next write starts afresh.
     let p = pool.run_until(client.use_emoji("\u{1F525}")).unwrap();
     assert_eq!(
@@ -153,6 +171,11 @@ fn the_emoji_record_is_strict() {
             .collect(),
     };
     assert!(r.encode().is_err());
+    let r = EmojiRecord::V1 {
+        skin_tone: None,
+        recents: vec!["\u{1F44D}\u{1F3FD}".to_owned()],
+    };
+    assert!(r.encode().is_err(), "a variant is never written");
     for t in [
         None,
         Some(SkinTone::None),

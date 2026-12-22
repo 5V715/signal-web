@@ -34,7 +34,7 @@
 //! | [`ThemeRecord`] (`settings/theme`) | `V1` | none |
 //! | [`NotifyRecord`] (`settings/notify`) | `V1` (one bool: notifications on) | none |
 //! | [`NotifyContentRecord`] (`settings/notify-content`) | `V1` (one [`NotifyContent`] byte: 0 no name or content, 1 name only, 2 name, content, and actions) | none |
-//! | [`EmojiRecord`] (`settings/emoji`) | `V1` (`Option<`[`SkinTone`]`>`: the default skin tone, 0..=5, or none chosen; then the recent emoji: parents of the table, most recent first, each once, at most [`MAX_EMOJI_RECENTS`]) | none |
+//! | [`EmojiRecord`] (`settings/emoji`) | `V1` (`Option<`[`SkinTone`]`>`: the default skin tone, 0..=5, or none chosen; then the recent emoji: parents of the table, most recent first, each once, each 1..=[`MAX_EMOJI_BYTES`] bytes, at most [`MAX_EMOJI_RECENTS`]; one no longer in the table is left out on read) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
@@ -3401,9 +3401,10 @@ impl SkinTone {
 /// discriminant 1, then `Option<SkinTone>` (0, or 1 and the tone index),
 /// then the list (its length, then each string's length and UTF-8 bytes). A
 /// missing record means no tone and no recents. There is no M1 layout: any
-/// other first byte, a bad tone, a string that is not a parent of
-/// [`crate::emoji`]'s table, a repeat, too many and trailing bytes are
-/// errors, on write and on read.
+/// other first byte, a bad tone, a string that is empty, longer than
+/// [`MAX_EMOJI_BYTES`] or not UTF-8, a repeat, too many and trailing bytes
+/// are errors; a string that is not a parent of [`crate::emoji`]'s table is
+/// an error on write and left out on read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmojiRecord {
     V1 {
@@ -3413,14 +3414,15 @@ pub enum EmojiRecord {
 }
 
 impl EmojiRecord {
-    fn check(&self) -> Result<(), CoreError> {
+    /// The bounds: at most [`MAX_EMOJI_RECENTS`], each 1..=[`MAX_EMOJI_BYTES`] bytes, each once.
+    fn check_bounds(&self) -> Result<(), CoreError> {
         let Self::V1 { recents, .. } = self;
         if recents.len() > MAX_EMOJI_RECENTS {
             return Err(record_err("emoji", "too many recents"));
         }
         for (i, e) in recents.iter().enumerate() {
-            if crate::emoji::parent(e) != Some(e.as_str()) {
-                return Err(record_err("emoji", "not a parent emoji"));
+            if e.is_empty() || e.len() > MAX_EMOJI_BYTES {
+                return Err(record_err("emoji", "recent out of bounds"));
             }
             if recents[..i].contains(e) {
                 return Err(record_err("emoji", "repeated"));
@@ -3429,20 +3431,32 @@ impl EmojiRecord {
         Ok(())
     }
 
+    /// Written: within the bounds, and every recent a parent of the table.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        self.check()?;
+        self.check_bounds()?;
         let Self::V1 { skin_tone, recents } = self;
+        if recents
+            .iter()
+            .any(|e| crate::emoji::parent(e) != Some(e.as_str()))
+        {
+            return Err(record_err("emoji", "not a parent emoji"));
+        }
         encode_tagged("emoji", V1, &(skin_tone, recents))
     }
 
+    /// Read strictly within the bounds; a recent that is no parent of the
+    /// table (now) is left out, so a record stays readable when the table
+    /// changes (as reactions, signal-facts 5.2).
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let r = match record_layout(bytes) {
+        let mut r = match record_layout(bytes) {
             Layout::Version(V1) => exact::<(Option<SkinTone>, Vec<String>)>("emoji", &bytes[1..])
                 .map(|(skin_tone, recents)| Self::V1 { skin_tone, recents })?,
             Layout::Version(tag) => return Err(unknown_version("emoji", tag)),
             Layout::M1 => return Err(record_err("emoji", "not a versioned record")),
         };
-        r.check()?;
+        r.check_bounds()?;
+        let Self::V1 { recents, .. } = &mut r;
+        recents.retain(|e| crate::emoji::parent(e) == Some(e.as_str()));
         Ok(r)
     }
 
