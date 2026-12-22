@@ -2891,13 +2891,10 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel` | 4121-4124 | `Choose your default skintone` | Task 5: the default tone list's title |
 | `icu:FunSkinTones__List` | 4301-4304 | `Skin tone` | Task 5: the tone list (a listbox) |
 | `icu:FunSkinTones__ListItem--None` / `--Light` / `--MediumLight` / `--Medium` / `--MediumDark` / `--Dark` | 4305-4328 | `None`, `Light skin tone`, `Medium-light skin tone`, `Medium skin tone`, `Medium-dark skin tone`, `Dark skin tone` | Task 5: its options |
-| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | Task 7: message menu entry, first (`MessageContextMenu.dom.tsx` L77-82): saves every attachment of the message (6.15) |
+| `icu:MessageContextMenu__download` | 1633-1636 | `Download` | Task 7: message menu entry, first (`MessageContextMenu.dom.tsx` L77-82), for a message with exactly one attachment: saves it (6.15; Desktop also saves several, DIFFERS) |
 | `icu:downloadAttachment` | 1333-1336 | `Download Attachment` | Desktop's hover download button (`TimelineMessage.dom.tsx` L617-627); not used: signal-web has no hover action row, the menu entry and each tile's Save stand in (6.15) |
 | `icu:save` | 2145-2148 | `Save` | the viewer's save button (`Lightbox.dom.tsx` L754-761), each tile's Save and the shell's save buttons |
-| `icu:SaveMultiDialog__title` | 12162-12165 | `Save attachments` | title of the shell's dialog that saves several (Desktop: its folder dialog, `conversations.preload.ts` L4168-4180) |
 | `icu:dangerousFileType` | 1023-1026 | `Attachment type not allowed for security reasons` | the shell's notice for a file type Desktop never saves (`isFileDangerous`, 6.15) |
-| (none) | - | `These attachments are too large to save together ({size}, at most {max}). Save them one at a time.` | signal-web's own: the shell's notice when a "save all" is over `MAX_SAVE_ALL_BYTES` (6.15, DIFFERS) |
-| (none) | - | `Save {n} attachments ({size})?` and `They were sent in a message. Only open files you expect. Your browser may ask whether this site may download several files.` | signal-web's own: the "save all" confirm (6.15, DIFFERS) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3482,38 +3479,34 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
   the toast `icu:dangerousFileType` (L4130-4146, L4198-4213), nothing saved.
 
 **signal-web.**
-- Every tile has Save (`saveAttachment`); the menu has Download first, whatever the chat may
-  send (one attachment: `saveAttachment`; several: `saveMessage`); the viewer has Save and
-  Ctrl/Cmd+S. The renderer only asks: the shell checks the message is shown, refuses dangerous
+- Every tile has Save (`saveAttachment`); for a message with exactly one attachment the menu
+  has Download first, whatever the chat may send; the viewer has Save and Ctrl/Cmd+S. Each
+  saves one attachment. The renderer only asks: the shell checks the message is shown, refuses dangerous
   names (Desktop's regular expression, on the sender's name and on the sanitized one) with
   `icu:dangerousFileType`, fetches the bytes from the worker (`openAttachment`, purpose `save`)
   and asks in its own dialog, outside the renderer's iframe, with Save enabled after
   `LINK_OPEN_DELAY_MS`. The bytes and blob URLs never reach the renderer; names are sanitized
   (`saveFileName`).
-- `saveMessage`: at most `MAX_ATTACHMENTS_PER_MESSAGE` (32, the views' limit) and
-  `MAX_SAVE_ALL_BYTES` (256 MiB, the declared sizes; the core checks each size on decrypt). Over
-  it, nothing is fetched and the shell says so. While the files are fetched, one at a time, the
-  shell shows `icu:loading` "Loading..." in a dialog (the renderer is inert, so no click is
-  dropped unseen) whose Cancel stops it; the first failure stops it, wipes what came and shows
-  the error on that tile. Then one dialog, "Save attachments", "Save N attachments (size)?",
-  and its one click saves every file from the shell page. A lock, a failure, Cancel or opening
-  another conversation wipes every buffer (single saves in flight are dropped on a chat switch
-  too; a dropped save keeps its slot of `MAX_ATTACHMENTS_IN_FLIGHT` until the worker answers it,
-  which tags an open's failure with its purpose so a keep's failure frees none, and echoes the
-  shell's request number `seq` in every open's answer, so the answer of a dropped request never
-  counts for a later request of the same key; keeps and unkeeps are counted the same way, at
-  most `MAX_ATTACHMENTS_IN_FLIGHT`, until the worker's `keepDone`). After a notice closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a
-  renderer cannot keep one up.
+- **DIFFERS:** Desktop's multi-attachment save (every attachment of a message, into one
+  folder) does not exist: the menu of a message with several attachments has no Download, and
+  each is saved from its tile or the viewer (owner ruling 2026-12-22: per-attachment saving
+  only).
+- One save at a time. A lock, a failure or opening another conversation wipes its bytes or
+  drops it; a dropped save keeps its slot of `MAX_ATTACHMENTS_IN_FLIGHT` until the worker
+  answers it, which tags an open's failure with its purpose so a keep's failure frees none, and
+  echoes the shell's request number `seq` in every open's answer, so the answer of a dropped
+  request never counts for a later request of the same key; keeps and unkeeps are counted the
+  same way, at most `MAX_ATTACHMENTS_IN_FLIGHT`, until the worker's `keepDone`. After a notice
+  closes, none opens again for `SAVE_NOTICE_COOLDOWN_MS` (1.5 s), so a renderer cannot keep
+  one up.
 - Our own sent attachments open like received ones: the kept copy, else our own CDN pointer,
   downloaded and decrypted (`Client::open_attachment`; core test
   `sent_attachment_can_be_saved`). A sync transcript from our phone stores the same pointer.
-- **DIFFERS:** no folder choice (a browser saves to its downloads folder, and renames on a
-  clash); "Save N attachments (size)?" and its note, and the too-large notice ("These
-  attachments are too large to save together (size, at most 256 MiB). Save them one at a
-  time."), are signal-web's own text (Desktop's OS dialog has none, and Desktop has no cap). A browser may ask whether the site may download several files, or block
-  the second and later ones (Chrome's automatic-downloads setting; INFERRED, not testable
-  here): the URLs of a "save all" stay valid for `SAVE_ALL_REVOKE_MS` (60 s) so a late "Allow"
-  still works, and a lock revokes them at once.
+- **DIFFERS:** no folder or file choice (a browser saves to its downloads folder, and renames
+  on a clash). A browser may ask whether the site may download several files, or block later
+  ones (Chrome's automatic-downloads setting; INFERRED, not testable here): a save's blob URL
+  stays valid for `SAVE_REVOKE_MS` (60 s) so a late "Allow" still works, and a lock revokes it
+  at once.
 - **DIFFERS:** a file still in the send queue or uploading shows as the sending bubble, with
   no Save; one "Not sent" before its upload finished has no stored file (the core's placeholder
   has no locator, and the renderer's retry copy never goes to the shell, which saves only what

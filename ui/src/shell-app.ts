@@ -115,16 +115,12 @@ export const PICTURES_INTERVAL_MS = 250;
 
 /** Attachment opens (views plus saves) the shell lets be in flight at once. */
 export const MAX_ATTACHMENTS_IN_FLIGHT = 4;
-/** How long a save's blob URL lives after the click (Firefox and Safari need a moment). */
-export const SAVE_REVOKE_MS = 1000;
 /**
- * How long the URLs of a "save all" stay alive (a lock revokes them at once): a browser may
- * hold the second and later downloads behind its "download multiple files?" question, and a
- * URL revoked meanwhile would fail that download.
+ * How long a save's blob URL lives after the click (a lock revokes it at once): a browser may
+ * hold a later download behind its "download multiple files?" question, and a URL revoked
+ * meanwhile would fail that download.
  */
-export const SAVE_ALL_REVOKE_MS = 60_000;
-/** The most bytes (declared sizes, which the core checks on decrypt) a "save all" holds at once. */
-export const MAX_SAVE_ALL_BYTES = 256 * 1024 * 1024;
+export const SAVE_REVOKE_MS = 60_000;
 /** After a save notice closes, no notice opens again for this long (a renderer cannot keep one up). */
 export const SAVE_NOTICE_COOLDOWN_MS = 1500;
 
@@ -237,7 +233,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const pendingSaves = new Map<string, { name: string | null; seq: number }>();
   // Displays asked for and not yet answered: key(msgId, index) -> request.
   const pendingViews = new Map<string, number>();
-  // Saves dropped (a chat switch, a cancelled "save all") whose open the worker still runs, by
+  // Saves dropped (a chat switch) whose open the worker still runs, by
   // request. Each keeps its slot until the worker answers it (bytes, or an error tagged
   // "save"); a lock forgets them (the worker answers nothing of an old session).
   const droppedSaves = new Set<number>();
@@ -274,17 +270,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // (filtered) waits in `picturesPending` until it closes.
   let picturesTimer: ReturnType<typeof setTimeout> | null = null;
   let picturesPending: { ids: string[]; open: boolean } | null = null;
-  // Bytes waiting in the save dialog for the user's click (dropped with the dialog): one
-  // file, or every file of a "save all".
-  let saveOffer: ArrayBuffer[] | null = null;
-  // A "save all" whose files are being fetched, one at a time, in index order; the files that
-  // arrived so far (sanitized names). Wiped on a failure, a lock or the end of the session.
-  let saveAll: { msgId: string; items: { index: number; name: string | null }[]; got: { name: string; bytes: ArrayBuffer }[] } | null = null;
-  // Blob URLs of a "save all" not revoked yet (a lock revokes them at once).
+  // Bytes waiting in the save dialog for the user's click (dropped with the dialog).
+  let saveOffer: ArrayBuffer | null = null;
+  // Blob URLs of saves not revoked yet (a lock revokes them at once).
   const saveUrls = new Set<string>();
-  // The open "save all" Loading... dialog, and the open save notice (both are `dialog` then);
-  // when a notice was last closed (none again within SAVE_NOTICE_COOLDOWN_MS).
-  let loadingDialog: HTMLElement | null = null;
+  // The open save notice (it is `dialog` then), and when a notice was last closed (none again
+  // within SAVE_NOTICE_COOLDOWN_MS).
   let noticeDialog: HTMLElement | null = null;
   let noticeClosedAt = -Infinity;
   const attKey = (msgId: string, index: number): string => JSON.stringify([msgId, index]);
@@ -358,7 +349,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (membersTimer !== null) clearTimeout(membersTimer);
     membersTimer = null;
     pendingSaves.clear();
-    dropSaveAll();
     droppedSaves.clear();
     pendingKeeps.clear();
     keepCount = 0;
@@ -473,14 +463,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // A notice closed: none again for SAVE_NOTICE_COOLDOWN_MS (a renderer cannot keep one up).
     if (closed !== null && closed === noticeDialog) noticeClosedAt = Date.now();
     noticeDialog = null;
-    // The "save all" Loading... dialog closed (its Cancel, Escape, a lock): that save stops.
-    if (closed !== null && closed === loadingDialog) {
-      loadingDialog = null;
-      dropSaveAll();
-    }
     // Cancel, Escape, a lock or a stop: the bytes are wiped and dropped (Save
     // takes them first).
-    if (saveOffer) for (const b of saveOffer) wipe(b);
+    if (saveOffer) wipe(saveOffer);
     saveOffer = null;
   }
 
@@ -512,60 +497,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     const cancel = doc.createElement("button");
     cancel.setAttribute("type", "button");
     cancel.className = "cancel";
-    cancel.textContent = "Cancel";
-    const save = doc.createElement("button");
-    save.setAttribute("type", "button");
-    save.className = "save";
-    save.textContent = "Save";
-    save.disabled = true;
-    setTimeout(() => { save.disabled = false; }, LINK_OPEN_DELAY_MS);
-    cancel.addEventListener("click", closeDialog);
-    save.addEventListener("click", () => {
-      if (save.disabled || dialog !== overlay) return;
-      const b = saveOffer?.[0];
-      saveOffer = null; // taken: closeDialog must not wipe them before the save
-      closeDialog();
-      if (b) saveBytes(b, name);
-    });
-    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
-    row.append(cancel, save);
-    box.append(h, what, note, row);
-    overlay.appendChild(box);
-    openDialog(overlay);
-    saveOffer = [bytes];
-    cancel.focus?.();
-  }
-
-  /**
-   * Ask once before a "save all": the count and the total, Save only after the same delay as
-   * a single save, and on its click every file is saved from this page (saveBytes), so the
-   * first download has the click's user activation. A browser may still ask whether this
-   * site may download several files, or block the later ones: that is its decision.
-   */
-  function confirmSaveAll(files: { name: string; bytes: ArrayBuffer }[]): void {
-    if (dialog) { for (const f of files) wipe(f.bytes); return; }
-    const total = files.reduce((n, f) => n + f.bytes.byteLength, 0);
-    const overlay = doc.createElement("div");
-    overlay.className = "overlay";
-    const box = doc.createElement("div");
-    box.className = "dialog";
-    box.setAttribute("role", "dialog");
-    box.setAttribute("aria-modal", "true");
-    box.setAttribute("aria-labelledby", "save-all-title");
-    const h = doc.createElement("h2");
-    h.id = "save-all-title";
-    h.textContent = SAVE_TEXT.saveAll;
-    const what = doc.createElement("p");
-    what.className = "file";
-    what.textContent = `Save ${files.length} attachments (${formatSize(total)})?`;
-    const note = doc.createElement("p");
-    note.textContent = "They were sent in a message. Only open files you expect. " +
-      "Your browser may ask whether this site may download several files.";
-    const row = doc.createElement("div");
-    row.className = "actions";
-    const cancel = doc.createElement("button");
-    cancel.setAttribute("type", "button");
-    cancel.className = "cancel";
     cancel.textContent = SAVE_TEXT.cancel;
     const save = doc.createElement("button");
     save.setAttribute("type", "button");
@@ -579,14 +510,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       const b = saveOffer;
       saveOffer = null; // taken: closeDialog must not wipe them before the save
       closeDialog();
-      if (b) files.forEach((f, i) => { if (b[i]) saveBytes(b[i]!, f.name, SAVE_ALL_REVOKE_MS); });
+      if (b) saveBytes(b, name);
     });
     overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
     row.append(cancel, save);
     box.append(h, what, note, row);
     overlay.appendChild(box);
     openDialog(overlay);
-    saveOffer = files.map((f) => f.bytes);
+    saveOffer = bytes;
     cancel.focus?.();
   }
 
@@ -1006,102 +937,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const dangerous = (raw: string | null): boolean => isFileDangerous(raw ?? "") || isFileDangerous(saveFileName(raw));
 
   /** No save may start: one is in flight, its bytes wait in a dialog, or another dialog is open. */
-  const saveBusy = (): boolean => pendingSaves.size > 0 || saveOffer !== null || saveAll !== null || dialog !== null;
+  const saveBusy = (): boolean => pendingSaves.size > 0 || saveOffer !== null || dialog !== null;
 
-  /**
-   * The menu's Download of a shown message: one attachment saves as Save does; several are
-   * fetched one at a time (each as a single save is) within MAX_SAVE_ALL_BYTES, then the
-   * shell asks once (confirmSaveAll). Any dangerous file type: a notice, nothing fetched.
-   */
-  function startSaveAll(msgId: string): void {
-    const atts = screen === "chats" ? shownMsgs.get(msgId) : undefined;
-    if (!atts || atts.size === 0 || saveBusy()) return;
-    const items = [...atts.entries()].sort((x, y) => x[0] - y[0]);
-    if (items.some(([, a]) => dangerous(a.name))) {
-      saveNotice(SAVE_TEXT.dangerous);
-      return;
-    }
-    if (items.length === 1) {
-      const [index] = items[0]!;
-      startSave(msgId, index);
-      return;
-    }
-    const total = items.reduce((n, [, a]) => n + a.size, 0);
-    if (total > MAX_SAVE_ALL_BYTES) {
-      saveNotice(`These attachments are too large to save together (${formatSize(total)}, at most ` +
-        `${formatSize(MAX_SAVE_ALL_BYTES)}). Save them one at a time.`);
-      return;
-    }
-    saveAll = { msgId, items: items.map(([index, a]) => ({ index, name: a.name })), got: [] };
-    showSaveLoading();
-    nextSaveAll();
-  }
-
-  /** Ask the worker for the next file of the running "save all" (one slot at a time). */
-  function nextSaveAll(): void {
-    const job = saveAll;
-    if (!job) return;
-    const item = job.items[job.got.length];
-    if (!item) return;
-    if (!takeSlot(job.msgId, item.index)) {
-      dropSaveAll();
-      return;
-    }
-    pendingSaves.set(attKey(job.msgId, item.index), { name: item.name, seq: askOpen(job.msgId, item.index, "save") });
-  }
-
-  /** The running "save all" ends: every buffer it holds is wiped. */
-  function dropSaveAll(): void {
-    const job = saveAll;
-    saveAll = null;
-    if (job) {
-      for (const g of job.got) wipe(g.bytes);
-      // The file still being fetched is no longer asked for: its bytes are wiped on arrival.
-      const item = job.items[job.got.length];
-      if (item) dropSave(attKey(job.msgId, item.index));
-    }
-    if (loadingDialog !== null && dialog === loadingDialog) closeDialog();
-    loadingDialog = null;
-  }
-
-  /**
-   * Desktop's icu:loading in a shell dialog while a "save all" fetches its files (up to
-   * MAX_SAVE_ALL_BYTES): the renderer is inert meanwhile, so no click is silently dropped.
-   * Cancel (or Escape) stops the save.
-   */
-  function showSaveLoading(): void {
-    if (dialog) return;
-    const overlay = doc.createElement("div");
-    overlay.className = "overlay";
-    const box = doc.createElement("div");
-    box.className = "dialog";
-    box.setAttribute("role", "dialog");
-    box.setAttribute("aria-modal", "true");
-    box.setAttribute("aria-labelledby", "save-loading-text");
-    const ind = loadingIndicator(doc, LOADING_TEXT, "", false);
-    const label = ind.querySelector(".loading-text");
-    // The dialog's name; the bar keeps its own aria-labelledby to the same text.
-    if (label) {
-      ind.querySelector("[role=progressbar]")?.setAttribute("aria-labelledby", "save-loading-text");
-      label.id = "save-loading-text";
-    }
-    const row = doc.createElement("div");
-    row.className = "actions";
-    const cancel = doc.createElement("button");
-    cancel.setAttribute("type", "button");
-    cancel.className = "cancel";
-    cancel.textContent = SAVE_TEXT.cancel;
-    cancel.addEventListener("click", closeDialog);
-    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
-    row.appendChild(cancel);
-    box.append(ind, row);
-    overlay.appendChild(box);
-    openDialog(overlay);
-    loadingDialog = overlay;
-    cancel.focus?.();
-  }
-
-  /** A single save of a shown attachment (Save, or a message with one attachment). */
+  /** Save one shown attachment (a tile's or the viewer's Save, or the menu's Download). */
   function startSave(msgId: string, index: number): void {
     const name = shownAttachment(msgId, index);
     if (name === undefined || saveBusy()) return;
@@ -1117,7 +955,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * Save `bytes` as a file named `name` (already sanitized) from this (top) page, in
    * the save dialog's click handler; the bytes and the URL never reach the renderer.
    */
-  function saveBytes(bytes: ArrayBuffer, name: string, revokeMs = SAVE_REVOKE_MS): void {
+  function saveBytes(bytes: ArrayBuffer, name: string): void {
     const blob = new Blob([bytes], { type: "application/octet-stream" });
     wipe(bytes); // the Blob holds its own copy
     const url = objectUrls.create(blob);
@@ -1129,7 +967,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       a.setAttribute("rel", "noopener");
       a.click(); // detached: never part of the page
     } finally {
-      setTimeout(() => { if (saveUrls.delete(url)) objectUrls.revoke(url); }, revokeMs);
+      setTimeout(() => { if (saveUrls.delete(url)) objectUrls.revoke(url); }, SAVE_REVOKE_MS);
     }
   }
 
@@ -1199,7 +1037,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
         shownFailed.clear();
         // Saves of the old chat are dropped (their late bytes are wiped), with their dialog.
-        dropSaveAll();
         for (const k of [...pendingSaves.keys()]) dropSave(k);
         if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
@@ -1315,9 +1152,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "saveAttachment":
         // One save at a time: none while one is in flight or its dialog is open.
         startSave(a.msgId, a.index);
-        return;
-      case "saveMessage":
-        startSaveAll(a.msgId);
         return;
       case "setAutoKeep":
         if (screen === "chats" && known.has(a.convId)) toWorker({ t: "setAutoKeep", convId: a.convId, on: a.on });
@@ -1759,21 +1593,6 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           if (p === undefined || p.seq !== seq) { droppedSaves.delete(seq); wipe(e.bytes); return; }
           const name = p.name;
           pendingSaves.delete(key);
-          const job = saveAll;
-          if (job && job.msgId === e.msgId && job.items[job.got.length]?.index === e.index) {
-            job.got.push({ name: saveFileName(name), bytes: e.bytes });
-            if (job.got.length < job.items.length) {
-              nextSaveAll();
-              return;
-            }
-            saveAll = null;
-            if (loadingDialog !== null && dialog === loadingDialog) {
-              loadingDialog = null; // done: closing it must not drop the files
-              closeDialog();
-            }
-            confirmSaveAll(job.got);
-            return;
-          }
           confirmSave(e.bytes, name);
           return;
         }
@@ -1794,10 +1613,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           if (e.purpose === "view") {
             if (pendingViews.get(key) === e.seq) pendingViews.delete(key);
           } else if (pendingSaves.get(key)?.seq === e.seq) {
-            // Answered: this key's current request. A "save all" stops at its first failure;
-            // what it fetched is wiped.
+            // Answered: this key's current request.
             pendingSaves.delete(key);
-            if (saveAll?.msgId === e.msgId) dropSaveAll();
           } else droppedSaves.delete(e.seq); // a dropped request's answer (the new one runs on)
         }
         if (shownAttachment(e.msgId, e.index) !== undefined) {

@@ -2446,16 +2446,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const acts = composer || state === "admins-only";
     if (m.convId !== st.current) return [];
     const out: ActionEntry[] = [];
-    // Download first (MessageContextMenu.dom.tsx L77-82), whatever the chat may send: every
-    // attachment of the message (canDownload; a tombstone, view-once and a sticker have none
-    // here). One attachment saves as its Save does; several go to the shell together.
-    if (m.deleted !== true && m.attachments.length > 0) {
+    // Download first (MessageContextMenu.dom.tsx L77-82), whatever the chat may send, for a
+    // message with exactly one attachment (a tombstone, view-once and a sticker have none
+    // here): it saves as its Save does. Several save one at a time, from their tiles.
+    if (m.deleted !== true && m.attachments.length === 1) {
       const id = m.id;
-      const only = m.attachments.length === 1 ? m.attachments[0]!.index : null;
+      const index = m.attachments[0]!.index;
       out.push({ label: SAVE_ACTION_TEXT.download, act: () => {
         closeAction("user");
         if (!st.msgs.has(id)) return;
-        send(only !== null ? { t: "saveAttachment", msgId: id, index: only } : { t: "saveMessage", msgId: id });
+        send({ t: "saveAttachment", msgId: id, index });
       } });
     }
     if (!acts) return out;

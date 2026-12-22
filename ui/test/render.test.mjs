@@ -6409,7 +6409,7 @@ test("every_attachment_kind_offers_save", () => {
     assert.equal(r.document.querySelector(".att-error").textContent,
       over.status === "failed" ? "No longer available" : "Not available in transferred history", JSON.stringify(over));
   }
-  // An album: each item has its own Save; Download saves the message's attachments together.
+  // An album: each item has its own Save.
   const album = msgWith([0, 1, 2].map((index) => att({ index })));
   const r = actionChat([album]);
   const saves = elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Save");
@@ -6418,9 +6418,27 @@ test("every_attachment_kind_offers_save", () => {
     click(r.document, b);
     assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: i });
   });
+});
+
+test("several_attachments_have_no_download_entry", () => {
+  for (const outgoing of [false, true]) {
+    for (const [contentType, fileName] of KINDS) {
+      const atts = [0, 1].map((index) => att({ index, contentType, fileName }));
+      const r = actionChat([{ ...msgWith(atts), outgoing, status: outgoing ? "sent" : "received" }]);
+      click(r.document, r.document.querySelector(".msg-actions"));
+      const labels = menuItems(r.document).map((i) => i.textContent);
+      assert.ok(labels.length > 0, "the menu itself stays");
+      assert.ok(!labels.some((l) => /download|save/i.test(l)), `${contentType}: ${labels}`);
+    }
+  }
+});
+
+test("one_attachment_download_saves_exactly_that_one", () => {
+  const r = actionChat([msgWith([att({ index: 5 })])]);
   click(r.document, r.document.querySelector(".msg-actions"));
+  const before = r.sent.length;
   click(r.document, menuItems(r.document)[0]);
-  assert.deepEqual(r.sent.at(-1), { t: "saveMessage", msgId: "m1" });
+  assert.deepEqual(r.sent.slice(before), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
 });
 
 test("viewer_has_save", () => {
