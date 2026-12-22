@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The text a notification shows (signal-facts 5.14), by Desktop's rules,
+//! The text a notification shows (signal-facts 6.13), by Desktop's rules,
 //! from stored data only. The UI (shell) shows it; the renderer never sees
 //! it.
 //!
@@ -160,7 +160,9 @@ pub(crate) fn build(n: &Notice<'_>) -> Option<NotificationText> {
         NotifyContent::NameOnly => NEW_MESSAGE.to_owned(),
         NotifyContent::NameAndMessage if n.expiring => NEW_MESSAGE.to_owned(),
         NotifyContent::NameAndMessage => match n.reaction {
-            Some(emoji) => reaction_message(sender, emoji, n.text),
+            // Desktop passes the title (`senderTitle`, so "X in G" in a
+            // group) as `{sender}` (L681-686).
+            Some(emoji) => reaction_message(&title, emoji, n.text),
             None => n.text.to_owned(),
         },
     };

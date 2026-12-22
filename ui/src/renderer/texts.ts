@@ -100,7 +100,7 @@ export const NOTIFY_TEXT = Object.freeze({
 });
 
 /**
- * What notifications show (facts 5.14): Desktop's select under Preferences > Notifications,
+ * What notifications show (facts 6.13): Desktop's select under Preferences > Notifications,
  * right under "Enable notifications" (`Preferences.dom.tsx` L1534-1561), its label and three
  * options in Desktop's order (`_locales/en/messages.json`). `warning` is no Desktop string
  * (INFERRED, for the owner's sign-off): Desktop has none.

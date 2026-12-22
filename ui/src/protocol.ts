@@ -27,7 +27,7 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
 export type ThemeMode = "light" | "dark";
 
 /**
- * What a notification shows (facts 5.14): Desktop's stored `NotificationSetting` values
+ * What a notification shows (facts 6.13): Desktop's stored `NotificationSetting` values
  * (`services/notifications.dom.ts` L125-130): "count" No name or content (the default),
  * "name" Name only, "message" Name, content, and actions.
  */
@@ -750,7 +750,7 @@ export type WorkerEvent =
    * "messages"), or someone else added a reaction to our message there (core reactionNotify,
    * after its "messages" update). `msgId`: that message (ours for a reaction), so a delete
    * takes its notification back. `title`/`body`: the core's notification text by the stored
-   * setting (facts 5.14), absent for the fixed text. For the shell's notifier only; never
+   * setting (facts 6.13), absent for the fixed text. For the shell's notifier only; never
    * forwarded to the renderer.
    */
   | { t: "incoming"; convId: string; msgId?: string; title?: string; body?: string }

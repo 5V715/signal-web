@@ -3398,7 +3398,7 @@ test("a_stored_record_in_an_answer_becomes_a_shown_message_and_a_direct_failed_t
   assert.deepEqual(w.sent, []);
 });
 
-// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
 const FIXED = { title: "Signal", body: "New message" };
 const withText = (convId, msgId, title, body) => ({ t: "incoming", convId, msgId, title, body });

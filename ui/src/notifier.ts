@@ -2,7 +2,7 @@
 // Notifications for new incoming messages (shell only; the renderer never touches the
 // Notification API). By default every notification is the same fixed text: no name, text,
 // id or count reaches the operating system. With the notification content setting (facts
-// 5.14) the shell hands over a title and body the core built from the vault; nothing else
+// 6.13) the shell hands over a title and body the core built from the vault; nothing else
 // (no id, icon, image, data or actions) ever goes to the OS. The chat and message to act on
 // are kept here, in memory only, and dropped with any pending text by clear(). The browser
 // API is injected (NotifyEnv) so this is testable; browserNotifyEnv is the real one.

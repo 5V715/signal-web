@@ -306,7 +306,7 @@ test("a_failure_handler_that_disables_leaves_no_window", () => {
   assert.equal(env.live().length, 0);
 });
 
-// ---- Task 4: what a notification shows (facts 5.14) ---------------------------------------
+// ---- Task 4: what a notification shows (facts 6.13) ---------------------------------------
 
 test("default_is_no_name_or_content", () => {
   // No text given (the default setting): the fixed text, as before.

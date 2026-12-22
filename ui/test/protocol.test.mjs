@@ -1842,7 +1842,7 @@ test("a_failed_answer_may_say_its_record_was_shown_already", () => {
   }
 });
 
-// ---- Task 4: the notification content setting (facts 5.14) --------------------------------
+// ---- Task 4: the notification content setting (facts 6.13) --------------------------------
 
 test("notify_content_messages_are_strict_enums_at_every_hop", () => {
   assert.deepEqual([...NOTIFY_CONTENTS], ["count", "name", "message"], "Desktop's stored values");

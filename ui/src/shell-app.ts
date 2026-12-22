@@ -262,7 +262,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }, () => openConv);
   // The stored setting reported for this session (null: none yet); told to the renderer on chats.
   let notifyOn: boolean | null = null;
-  // What notifications show in this session (facts 5.14; "count" until the worker reports it).
+  // What notifications show in this session (facts 6.13; "count" until the worker reports it).
   // The shell enforces it on every text the worker hands over: nothing the setting does not
   // allow reaches the OS.
   let notifyContent: NotifyContent = "count";

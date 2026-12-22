@@ -5710,7 +5710,7 @@ test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry
   assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: GROUP.id, messageId: "me.8" }]);
 });
 
-// ---- Task 4: what notifications show (facts 5.14) ------------------------------------------
+// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
 const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
 const WARN = "Your device may keep notification text after you lock.";

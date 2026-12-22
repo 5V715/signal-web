@@ -3309,7 +3309,7 @@ where
 
     /// The text of the notification for message `msg_id` of `conv_id`, by
     /// the stored setting and Desktop's rules ([`crate::notify`], facts
-    /// 5.14), from the vault only. `reaction`: for the newest reaction from
+    /// 6.13), from the vault only. `reaction`: for the newest reaction from
     /// someone else to that message (ours); else for the incoming message
     /// itself. `None`: the setting is "No name or content" (or unreadable),
     /// or there is nothing to notify for (missing, deleted, not incoming;

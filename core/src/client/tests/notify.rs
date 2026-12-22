@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The notification content setting and the text a notification shows
-//! (signal-facts 5.14): Desktop's three choices, the text built from the
+//! (signal-facts 6.13): Desktop's three choices, the text built from the
 //! vault by Desktop's rules (`services/notifications.dom.ts`,
 //! `messages/maybeNotify.preload.ts`, `util/getNotificationTextForMessage`
 //! and `util/getNotificationDataForMessage`), and never a spoiler's or a
@@ -523,7 +523,9 @@ fn reaction_notifications_follow_the_setting() {
         (t.title.as_str(), t.body.as_str()),
         ("Bob", "Bob reacted 👍 to: lunch ■■■■?")
     );
-    // In a group: "{sender} in {group}" as the title, the name alone in the body.
+    // In a group: "{sender} in {group}" as the title, and the same title as
+    // the reaction's `{sender}` (Desktop passes `senderTitle`,
+    // `services/notifications.dom.ts` L681-686).
     let gid = put_group_with(
         &mut pool,
         &client,
@@ -540,7 +542,7 @@ fn reaction_notifications_follow_the_setting() {
     let t = text(&mut pool, &client, &gm, true).unwrap();
     assert_eq!(
         (t.title.as_str(), t.body.as_str()),
-        ("Bob in Team", "Bob reacted 😂 to: 📷 Photo")
+        ("Bob in Team", "Bob in Team reacted 😂 to: 📷 Photo")
     );
     // A disappearing target: "New message".
     let mut exp = msg(&bob_id, &me, T0 - 900, "soon gone", true);
