@@ -3164,8 +3164,17 @@ signal-web, as built:
   keeps no media type); a disappearing message's text (always `New message`, DIFFERS: Desktop
   only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
   timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
-  Note to Self, we sent in the chat, or a direct chat with a system contact; stricter,
-  DIFFERS); quotes; anything of our own messages.
+  Note to Self, we sent in the chat, or a direct chat with a system contact,
+  `receive::conversation_accepted`); quotes; anything of our own messages.
+- **Acceptance, DIFFERS (stricter).** Desktop's `isConversationAccepted`
+  (`util/isConversationAccepted.dom.ts` L21-121) also accepts a stored message-request
+  "accept", profile sharing, a pending join request, messages from before message requests,
+  an empty direct chat or profile-shared empty group, and a group whose `addedBy` is a trusted
+  contact. signal-web stores none of these (no message-request response, profile-sharing flag
+  or `addedBy`), so it cannot tell such chats from requests; it errs toward not showing text.
+  In particular **a group we never posted in shows `Message Request`** as its body, even when
+  a friend added us. Kept on purpose: showing a stranger's text on the lock screen is the
+  worse error; owner sign-off.
 - **Not applicable:** stickers (signal-web stores no sticker-only message), gift badges,
   payments, polls, calls, group updates, story replies, end-session and incoming-error
   messages (none notify here); Desktop's all-attachments-too-big text

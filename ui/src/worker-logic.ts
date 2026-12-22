@@ -95,10 +95,10 @@ export interface CoreClient {
   setNotifyContent(content: NotifyContent): Promise<void>;
   /**
    * The notification's text for message `msgId` (`reaction`: for the newest reaction from
-   * someone else to it), by the stored setting: JSON `{"title","body"}`, or null for the
-   * fixed text.
+   * someone else to it), by the stored setting: JSON `{"title","body"}`, null for the fixed
+   * text, or false when there is nothing to notify for (gone, deleted, ours, no reaction left).
    */
-  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null>;
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null | false>;
   /** End the history transfer and delete its state; rejects when locked (or racing a lock). */
   skipHistory(): Promise<void>;
   /** Stop this session's history work, keeping its state for the next unlock. */
@@ -974,11 +974,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen !== generation) return;
         let text: { title: string; body: string } | null = null;
         if (ask && c) {
+          let answer: unknown = null;
           try {
-            text = parseCoreNotificationText(await c.notificationText(convId, msgId, reaction));
+            answer = await c.notificationText(convId, msgId, reaction);
           } catch {
             // Locked meanwhile, or the core failed: the fixed text (or nothing, below).
           }
+          // Nothing to notify for (deleted or gone meanwhile): no notification at all.
+          if (answer === false) return;
+          text = parseCoreNotificationText(answer);
         }
         if (gen !== generation) return;
         post(text ? { t: "incoming", convId, msgId, title: text.title, body: text.body } : { t: "incoming", convId, msgId });

@@ -2719,3 +2719,24 @@ test("a_text_that_never_answers_does_not_hold_up_the_next_session", async () => 
     "at once, not behind the old session's text");
   await paired;
 });
+
+test("nothing_to_notify_is_dropped_not_the_fixed_text", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  // Deleted while its text was queued: the core says there is nothing (false).
+  core.client.text = false;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.14" }) });
+  await settle();
+  assert.ok(!out.some((e) => e.t === "incoming"), "no notification at all");
+  // null stays the fixed text; any other non-string too.
+  core.client.text = null;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.15" }) });
+  core.client.text = 0;
+  await settle();
+  core.emit({ type: "messageAdded", message: msg({ id: "a.16" }) });
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.15", "a.16"]);
+});

@@ -272,10 +272,11 @@ export class Client {
   setNotifyContent(content: string): Promise<void>;
   /**
    * The notification's text for message `msgId` of `convId` (`reaction`: for the newest
-   * reaction from someone else to it) by the stored setting: JSON `{"title","body"}`, or null
-   * for the fixed text. Rejects when locked.
+   * reaction from someone else to it) by the stored setting: JSON `{"title","body"}`, null
+   * for the fixed text, or false when there is nothing to notify for (gone, deleted, ours, no
+   * reaction left). Rejects when locked.
    */
-  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null>;
+  notificationText(convId: string, msgId: string, reaction: boolean): Promise<string | null | false>;
   lock(): Promise<void>;
   free(): void;
 }

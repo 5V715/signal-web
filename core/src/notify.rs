@@ -168,6 +168,19 @@ impl Drop for NotificationText {
     }
 }
 
+/// What a notification for one message is to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    /// The setting is "No name or content" (or unreadable): the shell's
+    /// fixed text.
+    Fixed,
+    /// Nothing to notify for (the message is gone, deleted or ours; for a
+    /// reaction, none from someone else is left): no notification at all.
+    Nothing,
+    /// The text to show.
+    Text(NotificationText),
+}
+
 /// `s` cut to at most `max` UTF-16 units, at a character boundary.
 fn cut(mut s: String, max: usize) -> String {
     let mut units = 0;

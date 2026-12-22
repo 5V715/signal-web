@@ -880,22 +880,24 @@ impl JsClient {
         })
     }
 
-    /// The text of the notification for message `msgId` of `convId`
-    /// (`reaction`: for the newest reaction from someone else to it), by
-    /// the stored setting, from the vault: `{"title","body"}` as JSON, or
-    /// `null` for the fixed text ([`Client::notification_text`]). Rejects
+    /// The notification for message `msgId` of `convId` (`reaction`: for
+    /// the newest reaction from someone else to it), by the stored setting,
+    /// from the vault ([`Client::notification_outcome`]): `{"title","body"}`
+    /// as JSON, `null` for the fixed text, or `false` when there is nothing
+    /// to notify for (gone, deleted, ours, or no reaction left). Rejects
     /// when locked.
     #[wasm_bindgen(js_name = notificationText)]
     pub fn notification_text(&self, conv_id: String, msg_id: String, reaction: bool) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
             match core
-                .notification_text(&conv_id, &msg_id, reaction)
+                .notification_outcome(&conv_id, &msg_id, reaction)
                 .await
                 .map_err(js_err)?
             {
-                Some(t) => json(&t),
-                None => Ok(JsValue::NULL),
+                crate::notify::NotifyOutcome::Text(t) => json(&t),
+                crate::notify::NotifyOutcome::Fixed => Ok(JsValue::NULL),
+                crate::notify::NotifyOutcome::Nothing => Ok(JsValue::from_bool(false)),
             }
         })
     }

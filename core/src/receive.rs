@@ -273,6 +273,57 @@ pub(crate) async fn sent_flag<B: KvBackend + Clone>(
     }
 }
 
+/// Whether we sent a message in `conv`: its [`NS_SENTIN`] flag, else from
+/// a listing; `None` when neither can be read (the caller decides). Reads
+/// only: [`Receiver::sent_in`] stores the listed answer.
+async fn sent_in_read<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+) -> Result<Option<bool>, CoreError> {
+    if let Some(v) = sent_flag(store, conv).await? {
+        return Ok(Some(v));
+    }
+    match list_messages(store, conv).await {
+        Ok(msgs) => Ok(Some(msgs.iter().any(|m| m.outgoing))),
+        Err(CoreError::Decode(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
+/// name. An unreadable record counts as no.
+async fn is_system_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    sid: &str,
+) -> Result<bool, CoreError> {
+    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
+    match get_contact(store, sid).await {
+        Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `conv` counts as accepted (not a message request), by the rule
+/// read receipts use (facts 6.7, [`Receiver::receipt_targets`]): Note to
+/// Self, a chat we sent a message in, or a direct chat with a system
+/// contact. Stricter than Desktop's `isConversationAccepted` (no profile
+/// sharing or message-request response is stored): a group we never posted
+/// in counts as not accepted. Reads only.
+pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: Option<&str>,
+    conv: &Conversation,
+) -> Result<bool, CoreError> {
+    if me == Some(conv.id.as_str()) {
+        return Ok(true);
+    }
+    if sent_in_read(store, &conv.id).await?.unwrap_or(false) {
+        return Ok(true);
+    }
+    Ok(conv.kind != ConversationKind::Group && is_system_contact(store, &conv.id).await?)
+}
+
 async fn put_sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv: &str,
@@ -3318,11 +3369,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if let Some(v) = sent_flag(&self.store, conv).await? {
             return Ok(v);
         }
-        let sent = match list_messages(&self.store, conv).await {
-            Ok(msgs) => msgs.iter().any(|m| m.outgoing),
-            // Not stored: asked again next time.
-            Err(CoreError::Decode(_)) => return Ok(false),
-            Err(e) => return Err(e),
+        // Unreadable listing: not stored, asked again next time.
+        let Some(sent) = sent_in_read(&self.store, conv).await? else {
+            return Ok(false);
         };
         put_sent_flag(&self.store, conv, sent).await?;
         Ok(sent)
@@ -3331,12 +3380,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
     /// name. An unreadable record counts as no.
     async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
-        let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
-        match get_contact(&self.store, sid).await {
-            Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
-            Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        is_system_contact(&self.store, sid).await
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at
@@ -3630,7 +3674,7 @@ mod reaction;
 pub(crate) use delete::{DeletedMedia, tombstone_targets, wipe_to_tombstone};
 pub(crate) use delete::{Located, locate_target};
 pub(crate) use edit::{
-    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, put_edit_index,
+    MAX_EDIT_INDEX, NS_EDITIDX, drop_edit_index, edit_index_keys, is_view_once_body, put_edit_index,
 };
 pub(crate) use quote::MAX_QUOTE_REPLIES;
 pub(crate) use quote::{

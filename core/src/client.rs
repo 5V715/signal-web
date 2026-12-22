@@ -3307,21 +3307,42 @@ where
         self.inner.commit_then(&store, || {}).await
     }
 
-    /// The text of the notification for message `msg_id` of `conv_id`, by
-    /// the stored setting and Desktop's rules ([`crate::notify`], facts
-    /// 6.13), from the vault only. `reaction`: for the newest reaction from
-    /// someone else to that message (ours); else for the incoming message
-    /// itself. `None`: the setting is "No name or content" (or unreadable),
-    /// or there is nothing to notify for (missing, deleted, not incoming;
-    /// for a reaction, not ours or no reaction from someone else): the
-    /// shell's fixed text. Reads only (no lock, no write). Fails when
-    /// locked.
+    /// The text of the notification for message `msg_id` of `conv_id`
+    /// ([`Self::notification_outcome`]): `Some` only for a text to show.
     pub async fn notification_text(
         &self,
         conv_id: &str,
         msg_id: &str,
         reaction: bool,
     ) -> Result<Option<crate::notify::NotificationText>, CoreError> {
+        Ok(
+            match self.notification_outcome(conv_id, msg_id, reaction).await? {
+                crate::notify::NotifyOutcome::Text(t) => Some(t),
+                _ => None,
+            },
+        )
+    }
+
+    /// The notification for message `msg_id` of `conv_id`, by the stored
+    /// setting and Desktop's rules ([`crate::notify`], facts 6.13), from
+    /// the vault only. `reaction`: for the newest reaction from someone
+    /// else to that message (ours; the last of them to arrive, as the list
+    /// keeps arrival order: a `sent_ts` is the reactor's own claim); else
+    /// for the incoming message itself. [`NotifyOutcome::Fixed`]: the
+    /// setting is "No name or content" (or unreadable);
+    /// [`NotifyOutcome::Nothing`]: the message is missing, deleted or not
+    /// incoming (for a reaction, not ours, or no reaction from someone else
+    /// is left). Reads only (no lock, no write). Fails when locked.
+    ///
+    /// [`NotifyOutcome::Fixed`]: crate::notify::NotifyOutcome::Fixed
+    /// [`NotifyOutcome::Nothing`]: crate::notify::NotifyOutcome::Nothing
+    pub async fn notification_outcome(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        reaction: bool,
+    ) -> Result<crate::notify::NotifyOutcome, CoreError> {
+        use crate::notify::NotifyOutcome;
         let store = self.store()?;
         // Unreadable: the fixed text, never more.
         let content = self
@@ -3329,26 +3350,26 @@ where
             .await
             .unwrap_or(NotifyContent::NoNameOrMessage);
         if content == NotifyContent::NoNameOrMessage {
-            return Ok(None);
+            return Ok(NotifyOutcome::Fixed);
         }
         let Some(conv) = crate::receive::get_conversation(&store, conv_id).await? else {
-            return Ok(None);
+            return Ok(NotifyOutcome::Nothing);
         };
         let Some(m) = crate::receive::get_message(&store, conv_id, msg_id).await? else {
-            return Ok(None);
+            return Ok(NotifyOutcome::Nothing);
         };
         if m.deleted || m.conv_id != conv.id || m.outgoing != reaction {
-            return Ok(None);
+            return Ok(NotifyOutcome::Nothing);
         }
         let me = self.inner.own_aci();
         let react = if reaction {
             let Some(r) = m
                 .reactions
                 .iter()
-                .filter(|r| me.as_deref() != Some(r.reactor.as_str()))
-                .max_by_key(|r| r.sent_ts)
+                .rev()
+                .find(|r| me.as_deref() != Some(r.reactor.as_str()))
             else {
-                return Ok(None);
+                return Ok(NotifyOutcome::Nothing);
             };
             Some((r.reactor.clone(), r.emoji.clone()))
         } else {
@@ -3361,7 +3382,8 @@ where
             .ok()
             .flatten();
         let sender = contact.as_ref().and_then(names::contact_name);
-        let group = if conv.kind == crate::model::ConversationKind::Group {
+        let is_group = conv.kind == crate::model::ConversationKind::Group;
+        let group = if is_group {
             let info = crate::receive::get_group(&store, conv_id)
                 .await
                 .ok()
@@ -3370,19 +3392,7 @@ where
         } else {
             None
         };
-        let accepted = me.as_deref() == Some(conv_id)
-            || match crate::receive::sent_flag(&store, conv_id).await? {
-                Some(v) => v,
-                None => crate::receive::list_messages(&store, conv_id)
-                    .await
-                    .map(|l| l.iter().any(|x| x.outgoing))
-                    .unwrap_or(false),
-            }
-            || (group.is_none()
-                && contact.as_ref().is_some_and(|c| {
-                    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
-                    named(&c.system_given) || named(&c.system_family)
-                }));
+        let accepted = crate::receive::conversation_accepted(&store, me.as_deref(), &conv).await?;
         let view = crate::receive::with_member_names(
             &store,
             &m,
@@ -3390,17 +3400,12 @@ where
             &mut crate::receive::MemberNames::for_account(me.as_deref()),
         )
         .await;
-        let marker = crate::receive::VIEW_ONCE_MARKER;
-        let view_once = m.body == marker
-            || m.body
-                .strip_suffix(marker)
-                .is_some_and(|b| b.ends_with('\n'));
         let text = zeroize::Zeroizing::new(crate::notify::message_text(&crate::notify::Source {
             accepted,
             body: &view.body,
             ranges: &view.ranges,
             attachments: &m.attachments,
-            view_once,
+            view_once: crate::receive::is_view_once_body(&m.body),
         }));
         Ok(crate::notify::build(&crate::notify::Notice {
             content,
@@ -3409,7 +3414,8 @@ where
             text: &text,
             reaction: react.as_ref().map(|r| r.1.as_str()),
             expiring: m.expires_in_ms.is_some_and(|t| t > 0),
-        }))
+        })
+        .map_or(NotifyOutcome::Fixed, NotifyOutcome::Text))
     }
 
     /// Send a text; emits the resulting events to the `connect` sink and

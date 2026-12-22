@@ -646,3 +646,164 @@ fn names_are_bidi_isolated_as_desktop() {
     );
     pool.run_until(client.lock());
 }
+
+#[test]
+fn the_newest_reaction_is_the_last_to_arrive() {
+    // The list keeps arrival order (a reactor's new one goes to the end,
+    // `receive/reaction.rs`); `sent_ts` is the reactor's own claim and may lie.
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let bob = random_aci().service_id_string();
+    let carol = random_aci().service_id_string();
+    name(&mut pool, &client, &bob, "Bob");
+    name(&mut pool, &client, &carol, "Carol");
+    let mut ours = msg(&bob, &me, T0 - 5_000, "x", true);
+    ours.reactions = vec![
+        Reaction {
+            reactor: bob.clone(),
+            emoji: "👍".into(),
+            sent_ts: T0 + 9_999_999, // claims to be far newer
+        },
+        Reaction {
+            reactor: carol.clone(),
+            emoji: "😂".into(),
+            sent_ts: T0 - 4_000,
+        },
+        Reaction {
+            reactor: me.clone(),
+            emoji: "❤️".into(),
+            sent_ts: T0,
+        },
+    ];
+    put_msg(&mut pool, &client, &ours, ConversationKind::Direct);
+    let t = text(&mut pool, &client, &ours, true).unwrap();
+    assert_eq!(
+        t.body,
+        format!("{} reacted {} to: {}", i("Carol"), i("😂"), i("x"))
+    );
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn nothing_to_notify_is_told_apart_from_the_fixed_text() {
+    use crate::notify::NotifyOutcome;
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let bob = random_aci().service_id_string();
+    accepted_direct(&mut pool, &client, &bob, &me);
+    let m = msg(&bob, &bob, T0 - 1_000, "hi", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    let out = |pool: &mut LocalPool, conv: &str, id: &str, reaction: bool| {
+        pool.run_until(client.notification_outcome(conv, id, reaction))
+            .unwrap()
+    };
+    // The default: the fixed text, without looking at the message.
+    assert!(matches!(
+        out(&mut pool, &bob, "nope.1", false),
+        NotifyOutcome::Fixed
+    ));
+    set(&mut pool, &client, NotifyContent::NameOnly);
+    assert!(matches!(
+        out(&mut pool, &bob, &m.id, false),
+        NotifyOutcome::Text(_)
+    ));
+    // Gone, deleted, ours, or a reaction no longer there: nothing at all.
+    assert!(matches!(
+        out(&mut pool, &bob, "nope.1", false),
+        NotifyOutcome::Nothing
+    ));
+    let mut gone = m.clone();
+    gone.deleted = true;
+    gone.body = String::new();
+    put_msg(&mut pool, &client, &gone, ConversationKind::Direct);
+    assert!(matches!(
+        out(&mut pool, &bob, &m.id, false),
+        NotifyOutcome::Nothing
+    ));
+    let ours = msg(&bob, &me, T0 - 900, "mine", true);
+    put_msg(&mut pool, &client, &ours, ConversationKind::Direct);
+    assert!(matches!(
+        out(&mut pool, &bob, &ours.id, false),
+        NotifyOutcome::Nothing
+    ));
+    assert!(matches!(
+        out(&mut pool, &bob, &ours.id, true),
+        NotifyOutcome::Nothing
+    ));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn a_spoiler_partly_over_a_mention_shows_the_name_not_the_spoiler() {
+    // Desktop's `snapSpanToEdgesOfReplacement` (`BodyRange.std.ts` L511-567):
+    // the mention, partly over the replaced spoiler, snaps to its edge and
+    // replaces it too: the name is shown, the spoiler's text never.
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let bob = random_aci().service_id_string();
+    let carol = random_aci().service_id_string();
+    name(&mut pool, &client, &bob, "Bob");
+    name(&mut pool, &client, &carol, "Carol");
+    accepted_direct(&mut pool, &client, &bob, &me);
+    let mut m = msg(&bob, &bob, T0 - 10, "abcdefgh", false);
+    m.ranges = vec![
+        BodyRange::Style {
+            start: 0,
+            length: 4,
+            style: Style::Spoiler,
+        },
+        BodyRange::Mention {
+            start: 3,
+            length: 3,
+            aci: carol.clone(),
+        },
+    ];
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    let body = text(&mut pool, &client, &m, false).unwrap().body.clone();
+    assert_eq!(body, "@Carolgh");
+    assert!(!body.contains("abc") && !body.contains('■'));
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn a_group_we_never_posted_in_is_a_message_request() {
+    // Stricter than Desktop (facts 6.13 DIFFERS): signal-web stores no
+    // `addedBy`, profile sharing or message-request response.
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let bob = random_aci();
+    let bob_id = bob.service_id_string();
+    name(&mut pool, &client, &bob_id, "Bob");
+    let gid = put_group_with(
+        &mut pool,
+        &client,
+        [8; 32],
+        phone.aci,
+        &[bob],
+        &[Some("Bob")],
+    );
+    retitle(&mut pool, &client, &gid, Some("Team"));
+    let g = msg(&gid, &bob_id, T0 - 100, "secret", false);
+    put_msg(&mut pool, &client, &g, ConversationKind::Group);
+    assert_eq!(
+        text(&mut pool, &client, &g, false).unwrap().body,
+        "Message Request"
+    );
+    // Once we posted there: the text.
+    let ours = msg(&gid, &me, T0 - 90, "hi", true);
+    put_msg(&mut pool, &client, &ours, ConversationKind::Group);
+    let g2 = msg(&gid, &bob_id, T0 - 80, "now shown", false);
+    put_msg(&mut pool, &client, &g2, ConversationKind::Group);
+    assert_eq!(
+        text(&mut pool, &client, &g2, false).unwrap().body,
+        "now shown"
+    );
+    pool.run_until(client.lock());
+}
