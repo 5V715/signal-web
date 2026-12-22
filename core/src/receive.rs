@@ -283,11 +283,19 @@ async fn sent_in_read<B: KvBackend + Clone>(
     if let Some(v) = sent_flag(store, conv).await? {
         return Ok(Some(v));
     }
+    #[cfg(test)]
+    SENT_LISTINGS.with(|n| n.set(n.get() + 1));
     match list_messages(store, conv).await {
         Ok(msgs) => Ok(Some(msgs.iter().any(|m| m.outgoing))),
         Err(CoreError::Decode(_)) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test builds: how many times [`sent_in_read`] listed a whole chat.
+    pub(crate) static SENT_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
@@ -309,20 +317,45 @@ async fn is_system_contact<B: KvBackend + Clone>(
 /// Self, a chat we sent a message in, or a direct chat with a system
 /// contact. Stricter than Desktop's `isConversationAccepted` (no profile
 /// sharing or message-request response is stored): a group we never posted
-/// in counts as not accepted. Reads only.
+/// in counts as not accepted. Reads the store only; a chat it had to list
+/// (no `sentin` flag) has its answer kept in `listed`, so it is listed at
+/// most once while `listed` lives (the stored flag, written `true` with
+/// each message of ours, is read first and wins).
 pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     me: Option<&str>,
     conv: &Conversation,
+    listed: Option<&SentListed>,
 ) -> Result<bool, CoreError> {
     if me == Some(conv.id.as_str()) {
         return Ok(true);
     }
-    if sent_in_read(store, &conv.id).await?.unwrap_or(false) {
+    let sent = match sent_flag(store, &conv.id).await? {
+        Some(v) => v,
+        None => match listed.and_then(|l| l.0.borrow().get(&conv.id).copied()) {
+            Some(v) => v,
+            None => {
+                let read = sent_in_read(store, &conv.id).await?;
+                // Unreadable listing: not kept, asked again next time.
+                if let (Some(v), Some(l)) = (read, listed) {
+                    l.0.borrow_mut().insert(conv.id.clone(), v);
+                }
+                read.unwrap_or(false)
+            }
+        },
+    };
+    if sent {
         return Ok(true);
     }
     Ok(conv.kind != ConversationKind::Group && is_system_contact(store, &conv.id).await?)
 }
+
+/// Whether we sent in each chat without a `sentin` flag, as one listing
+/// found ([`conversation_accepted`]): memory only. Only a chat without the
+/// flag is looked up here, and the flag only ever turns `true`, which is
+/// read first.
+#[derive(Default)]
+pub(crate) struct SentListed(std::cell::RefCell<std::collections::HashMap<String, bool>>);
 
 async fn put_sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,

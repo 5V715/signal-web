@@ -1379,6 +1379,10 @@ struct Session<B: KvBackend + Clone> {
     /// (`actions::sweep_quarantine`): `None` not known yet (read the
     /// slots), `Some(None)` no slot is taken. Memory only.
     quarantine_due: Cell<Option<Option<u64>>>,
+    /// Chats without a stored `sentin` flag that a notification's text
+    /// listed once ([`crate::receive::SentListed`]): whether we sent in
+    /// each. Memory only, gone with the session.
+    sent_listed: crate::receive::SentListed,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1454,6 +1458,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             member_handles: RefCell::default(),
             actions_busy: RefCell::default(),
             quarantine_due: Cell::new(None),
+            sent_listed: crate::receive::SentListed::default(),
         })
     }
 }
@@ -3482,28 +3487,43 @@ where
         } else {
             None
         };
-        let accepted = crate::receive::conversation_accepted(&store, me.as_deref(), &conv).await?;
-        let view = crate::receive::with_member_names(
-            &store,
-            &m,
-            MessageView::from(&m),
-            &mut crate::receive::MemberNames::for_account(me.as_deref()),
-        )
-        .await;
-        let text = zeroize::Zeroizing::new(crate::notify::message_text(&crate::notify::Source {
-            accepted,
-            body: &view.body,
-            ranges: &view.ranges,
-            attachments: &m.attachments,
-            view_once: crate::receive::is_view_once_body(&m.body),
-        }));
+        let expiring = m.expires_in_ms.is_some_and(|t| t > 0);
+        // Only what is shown is built: under "Name only", or for a
+        // disappearing message, the body is fixed (review I1).
+        let shows_text = content == NotifyContent::NameAndMessage && !expiring;
+        let text = if shows_text {
+            let listed = self.inner.session.borrow().clone();
+            let accepted = crate::receive::conversation_accepted(
+                &store,
+                me.as_deref(),
+                &conv,
+                listed.as_ref().map(|s| &s.sent_listed),
+            )
+            .await?;
+            let view = crate::receive::with_member_names(
+                &store,
+                &m,
+                MessageView::from(&m),
+                &mut crate::receive::MemberNames::for_account(me.as_deref()),
+            )
+            .await;
+            zeroize::Zeroizing::new(crate::notify::message_text(&crate::notify::Source {
+                accepted,
+                body: &view.body,
+                ranges: &view.ranges,
+                attachments: &m.attachments,
+                view_once: crate::receive::is_view_once_body(&m.body),
+            }))
+        } else {
+            zeroize::Zeroizing::new(String::new())
+        };
         Ok(crate::notify::build(&crate::notify::Notice {
             content,
             sender: sender.as_deref(),
             group: group.as_ref().map(Option::as_deref),
             text: &text,
             reaction: react.as_ref().map(|r| r.1.as_str()),
-            expiring: m.expires_in_ms.is_some_and(|t| t > 0),
+            expiring,
         })
         .map_or(NotifyOutcome::Fixed, NotifyOutcome::Text))
     }

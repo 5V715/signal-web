@@ -807,3 +807,62 @@ fn a_group_we_never_posted_in_is_a_message_request() {
     );
     pool.run_until(client.lock());
 }
+
+/// Listings of a whole chat for its sent flag ([`crate::receive`]'s test
+/// counter), from now.
+fn listings() -> usize {
+    crate::receive::SENT_LISTINGS.with(std::cell::Cell::get)
+}
+
+#[test]
+fn a_chat_is_listed_at_most_once_per_session_for_its_text() {
+    // Review I1: the text's acceptance must not decrypt the whole chat for
+    // every notification.
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let bob = random_aci().service_id_string();
+    name(&mut pool, &client, &bob, "Bob");
+    let mut last = None;
+    for k in 0..5u64 {
+        let m = msg(&bob, &bob, T0 - 1_000 + k, "hello", false);
+        put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+        last = Some(m);
+    }
+    let m = last.unwrap();
+    let before = listings();
+    for _ in 0..4 {
+        assert_eq!(
+            text(&mut pool, &client, &m, false).unwrap().body,
+            "Message Request"
+        );
+    }
+    assert_eq!(listings() - before, 1, "listed once, then remembered");
+    // Once we post there the stored flag wins over the remembered answer.
+    let ours = msg(&bob, &me, T0 - 10, "hi", true);
+    put_msg(&mut pool, &client, &ours, ConversationKind::Direct);
+    assert_eq!(text(&mut pool, &client, &m, false).unwrap().body, "hello");
+    assert_eq!(listings() - before, 1);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn name_only_builds_no_message_text() {
+    // Review I1(c): under "Name only" the body is fixed, so neither the
+    // acceptance nor the text is worked out.
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    set(&mut pool, &client, NotifyContent::NameOnly);
+    let bob = random_aci().service_id_string();
+    name(&mut pool, &client, &bob, "Bob");
+    let m = msg(&bob, &bob, T0 - 1_000, "hello", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    let before = listings();
+    assert_eq!(
+        shown(&mut pool, &client, &m),
+        Some(("Bob".into(), "New Message".into()))
+    );
+    assert_eq!(listings(), before, "no listing for a fixed body");
+    pool.run_until(client.lock());
+}
