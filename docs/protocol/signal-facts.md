@@ -2848,6 +2848,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
 | `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11) |
 | `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
+| `icu:AxoOutgoingStatus.Sending` | 66-69 | `Sending` | startup-speed Task 3: a text sent and not yet answered by the core, after the time where "Sent" goes (6.12) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -3011,6 +3012,37 @@ signal-web, as built:
   worker instead (the vault ends a session on disconnect: vault protocol, state table "Active").
 - A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
   loading screen is not copied (no spinner art, no "Optimizing application...").
+
+### 6.12 Pending outgoing texts (startup speed, Task 3)
+
+Desktop shows a new outgoing message at once, with status `sending`
+(`MessageMetadata.dom.tsx`: after the timestamp, a status icon of class
+`module-message__metadata__status-icon--sending`; its accessible label is
+`icu:AxoOutgoingStatus.Sending` "Sending", _locales/en/messages.json L66-69, "a message that is
+still being sent"). A failed one shows `icu:sendFailed` "Send failed" in place of the time.
+
+signal-web, as built:
+- On Enter the renderer shows the text at once as a pending bubble, built as the stored message
+  will be (the reply's quote as the reply bar showed it, each mention as "@" + the member's
+  name), with "Sending" after the time where "Sent" goes (DIFFERS: text, not an icon; the
+  messages section is the polite live region that announces it). Pending bubbles come after
+  every stored message, in the order sent.
+- Matching: the renderer sends a `token` with `sendText` (32 lowercase hex, 128 random bits,
+  its own choice; strictly parsed by the shell and the worker, never passed to the core,
+  stored, sent or logged). The worker answers exactly once: `textSendDone` after the stored
+  message's `messages`, or `textSendFailed` (the fixed code and text an `error` where "send"
+  would carry, in its place). The shell forwards only the answer for a token it forwarded, for
+  its chat, once; at most 32 tokens are in flight (renderer and shell); the worker sends texts to
+  the core one at a time, in the order they came.
+- Failed: the bubble shows the existing "Not sent" with the fixed reason, Retry (the same
+  text, reply and mentions under a new token) and Remove (drops it; nothing is sent). DIFFERS:
+  Desktop's "Send failed". Refusals the shell makes itself (rate limit, a bad reply or mention,
+  a group that may not send, a chat no longer open) answer the same way.
+- A chat switch, the Lock button, the shell's `wipe` and every screen change drop the pending
+  texts; a failure answered after a switch says "Message not sent: ..." in that chat (no text).
+- Known gap (core, unchanged): a direct text that fails after the network attempt is stored as
+  `Failed` without an event, so it shows ("Not delivered") only after the chat is opened again;
+  a Retry of the pending bubble sends a new message beside it.
 
 ---
 

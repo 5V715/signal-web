@@ -114,6 +114,12 @@ A chat shows the contact's Signal profile picture, or the group's picture, over 
 - **A chat.** "Loading..." in the messages until its first page: the worker always answers `openConversation` with its newest page marked `first: true` (absent or exactly `true`, only with `append`, never with `update`), an empty one too (and before the error, when the load failed). A live message or an update does not end it.
 - Lock and `wipe` start over: nothing of the indicators stays.
 
+## Pending outgoing texts (facts 6.12)
+
+- On Enter the renderer shows the text at once as a pending bubble (`.msg.out.pending`, `renderPendingText`): what was typed only, built like the stored message (quote, mentions as "@" + name), with "Sending" (Desktop's `icu:AxoOutgoingStatus.Sending`) after the time. Pending bubbles follow the stored messages in the order sent.
+- `sendText` carries `token`: 32 lowercase hex characters, 128 random bits (`crypto.getRandomValues`), parsed strictly at the shell and the worker and never passed to the core, stored, sent or logged. The worker answers each token once: `textSendDone` (`convId`, `token`) after the stored message's `messages`, or `textSendFailed` (`convId`, `token`, `code`, `message`: the rules of an `error` where "send", which it replaces). The shell forwards an answer only for a token it forwarded, for that chat, once, and answers its own refusals the same way (rate limit, bad reply or mention, a group that may not send, a chat not open). At most `LIMITS.pendingTexts` (32) in flight in the renderer and the shell. The worker hands texts to the core one at a time, in order. Without a token a send behaves as before.
+- Done: the bubble goes (the stored message is already shown). Failed: the existing "Not sent" with the fixed reason, Retry (same text, reply and mentions, new token) and Remove (drops it). A chat switch, Lock, `wipe` and every screen change drop the pending texts; a failure answered after a switch is a "Message not sent: ..." note in that chat.
+
 ## Release-blocking browser checks (not covered by the node tests)
 
 The tests run in node with linkedom. Before a release, check the following in current Firefox, Chrome and Safari:
