@@ -1813,3 +1813,19 @@ test("text_send_answers_are_strict_and_reach_the_renderer", () => {
     }
   }
 });
+
+test("text_send_answers_carry_only_our_own_stored_message_of_that_chat", () => {
+  const ours = { ...msg, id: "me.1", sender: "me", outgoing: true, status: "sent" };
+  const done = { t: "textSendDone", convId: "aci:1", token: TOKEN, message: ours };
+  const rec = { ...ours, status: "failed" };
+  const failed = { t: "textSendFailed", convId: "aci:1", token: TOKEN, code: "failed", message: "network error", record: rec };
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse(done), done);
+    assert.deepEqual(parse(failed), failed);
+    for (const bad of [{ ...done, message: msg }, { ...done, message: { ...ours, convId: "aci:2" } }, { ...done, message: "x" },
+      { ...failed, record: ours }, { ...failed, record: msg }, { ...failed, record: { ...rec, convId: "aci:2" } },
+      { ...failed, code: "not-member", message: "", record: rec }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+});

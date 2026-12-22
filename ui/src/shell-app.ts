@@ -10,7 +10,7 @@
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type Notice, type Channel, type CoreState, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type ErrorCode, type SendState, type ViewUpdate, type WorkerEvent,
+  type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
@@ -200,6 +200,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // Messages of the open conversation the renderer was given: id -> file name per
   // attachment index. Attachment actions may only name these.
   const shownMsgs = new Map<string, Map<number, string | null>>();
+  // Those of them last shown as our failed message (a direct chat's Retry may name only these).
+  const shownFailed = new Set<string>();
   // Per chat (at most TARGET_CHATS, the latest used last): the message ids the renderer was
   // given while it was open (at most TARGET_IDS each), the only ids a reply may quote; and the
   // member handles of the latest "members" answer for it, the only handles a mention may name.
@@ -289,6 +291,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     openConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
+    shownFailed.clear();
     replyIds.clear();
     handles.clear();
     membersPending.clear();
@@ -769,6 +772,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     worker?.post(cmd);
   }
 
+  /**
+   * Messages of the open chat `convId` given to the renderer: attachment actions, retries and
+   * removals may name them, replies quote them. An update of one it does not hold is dropped
+   * there; not recorded here.
+   */
+  function noteShown(convId: string, items: readonly Message[], update: boolean): void {
+    const ids = chatEntry(replyIds, convId);
+    for (const m of items) {
+      if (update && !shownMsgs.has(m.id)) continue;
+      shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
+      if (m.outgoing && m.status === "failed") shownFailed.add(m.id);
+      else shownFailed.delete(m.id);
+      ids.delete(m.id);
+      ids.add(m.id);
+      if (ids.size > TARGET_IDS) ids.delete(ids.values().next().value as string);
+    }
+  }
+
   /** `map`'s entry for `convId`, made the latest; the oldest chat beyond TARGET_CHATS is dropped. */
   function chatEntry(map: Map<string, Set<string>>, convId: string, fresh = false): Set<string> {
     const cur = fresh ? undefined : map.get(convId);
@@ -898,6 +919,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         membersAsked = false;
         membersWaiting = null;
         shownMsgs.clear(); // the renderer shows only this conversation's messages now
+        shownFailed.clear();
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "refreshGroup":
@@ -909,9 +931,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (screen === "chats" && a.convId === openConv) toWorker({ t: "loadMore", convId: a.convId, before: a.before });
         return;
       case "retryGroupSend": {
-        // Only a shown message of the open group while it may send ("ok"), one retry per
-        // message at a time (the core checks C3 again).
-        if (screen !== "chats" || a.convId !== openConv || groups.get(a.convId) !== "ok" || !shownMsgs.has(a.messageId) ||
+        // Only a shown message of the open group while it may send ("ok"), or of the open
+        // direct chat (our failed text, sent again in place); one retry per message at a time
+        // (the core checks C3 and the message again).
+        const mayRetry = groups.has(a.convId) ? groups.get(a.convId) === "ok" :
+          known.has(a.convId) && shownFailed.has(a.messageId);
+        if (screen !== "chats" || a.convId !== openConv || !mayRetry || !shownMsgs.has(a.messageId) ||
           retrying.has(a.messageId)) return;
         if (!takeSendToken()) {
           renderer?.post({ t: "error", where: "send", code: "failed", message: "sending too fast, retry dropped" });
@@ -1274,7 +1299,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       }
       case "messageRemoved":
-        if (e.convId === openConv) shownMsgs.delete(e.messageId);
+        if (e.convId === openConv) { shownMsgs.delete(e.messageId); shownFailed.delete(e.messageId); }
         replyIds.get(e.convId)?.delete(e.messageId);
         renderer?.post(e);
         return;
@@ -1324,12 +1349,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "textSendDone":
-      case "textSendFailed":
+      case "textSendFailed": {
         // Only the answer for a token this renderer's send carried, for its chat, once.
         if (textTokens.get(e.token) !== e.convId) return;
         textTokens.delete(e.token);
-        if (screen === "chats") renderer?.post(e);
+        if (screen !== "chats") return;
+        // Its stored message is shown as a "messages" one is (a reply, retry or remove may name it).
+        const m = e.t === "textSendDone" ? e.message : e.record;
+        if (m && e.convId === openConv) noteShown(e.convId, [m], false);
+        renderer?.post(e);
         return;
+      }
       case "attachmentSendDone":
       case "attachmentSendFailed":
         // The send in flight ended (only an answer naming its own conversation ends it).
@@ -1351,17 +1381,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "messages": {
-        if (e.convId === openConv) {
-          // An update of a message the renderer does not hold is dropped there; not recorded here.
-          const ids = chatEntry(replyIds, e.convId);
-          for (const m of e.items) {
-            if (e.update === true && !shownMsgs.has(m.id)) continue;
-            shownMsgs.set(m.id, new Map(m.attachments.map((x) => [x.index, x.fileName])));
-            ids.delete(m.id);
-            ids.add(m.id);
-            if (ids.size > TARGET_IDS) ids.delete(ids.values().next().value as string);
-          }
-        }
+        if (e.convId === openConv) noteShown(e.convId, e.items, e.update === true);
         renderer?.post(e);
         return;
       }

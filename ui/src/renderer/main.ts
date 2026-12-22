@@ -1947,22 +1947,30 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     else p.error = "send failed"; // no shell: nothing will answer
   }
 
-  /** A text send was answered: its pending bubble goes (done) or says "Not sent" (failed). */
-  function textAnswered(convId: string, token: string, failed: { code: ErrorCode; message: string } | null): void {
+  /**
+   * A text send was answered: its pending bubble goes (done, or failed with the core's stored
+   * `Failed` record) or says "Not sent" (failed, nothing stored). `stored`: the message that
+   * replaces it, shown in the same render.
+   */
+  function textAnswered(convId: string, token: string, failed: { code: ErrorCode; message: string } | null,
+    stored: Message | undefined): void {
     if (textRoutes.get(token) !== convId) return;
     textRoutes.delete(token);
     const i = pendingTexts.findIndex((p) => p.token === token);
     const text = failed === null ? null : isSendRefusal(failed.code) ? SEND_STATE_TEXT[failed.code] : failed.message;
-    if (i < 0) {
+    const p = i < 0 ? undefined : pendingTexts[i];
+    if (p === undefined && text !== null && stored === undefined) {
       // Its bubble went with a chat switch: the chat still says it was not sent (no text).
-      if (text !== null) sendNote(convId, "Message not sent: " + text);
+      sendNote(convId, "Message not sent: " + text);
       return;
     }
-    const p = pendingTexts[i];
-    if (!p) return;
-    if (text === null) pendingTexts.splice(i, 1);
-    else p.error = text;
-    if (convId === st.current) refreshMessages(false);
+    if (p !== undefined) {
+      if (text === null || stored !== undefined) pendingTexts.splice(i, 1);
+      else p.error = text;
+    }
+    // The stored message goes in as a "messages" one does: one render, without the bubble.
+    if (stored !== undefined) apply({ t: "messages", convId, items: [stored], append: true });
+    else if (p !== undefined && convId === st.current) refreshMessages(false);
   }
 
   /** The bubble of pending text `p` of the open chat. */
@@ -2017,7 +2025,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** The "Not sent" controls of `m` (a failed outgoing attachment message), or undefined. */
   function failedFor(convId: string, m: Message): FailedSendView | undefined {
-    if (!m.outgoing || m.status !== "failed" || m.attachments.length === 0) return undefined;
+    if (!m.outgoing || m.status !== "failed") return undefined;
+    if (m.attachments.length === 0) return failedTextFor(convId, m);
     const id = m.id;
     const err = queue.failedError(convId, id);
     const mode = queue.pending(convId, id) ? "waiting" : err !== null ? "retry" : "again";
@@ -2036,6 +2045,36 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Pending only once posted: an answer ("messageRemoved" or an error where "remove") will come.
         if (!send({ t: "removeFailedMessage", convId, messageId: id })) {
           refreshMessages(false); // the button disabled itself: enable it again
+          return;
+        }
+        st.removing.add(id);
+      },
+    };
+  }
+
+  /**
+   * The "Not sent" controls of our failed text `m` of a direct chat: Retry sends the same
+   * message again in place (retryGroupSend, a direct conversation), Remove removes it. A group
+   * message keeps "Not delivered to N" with its own Retry (notDeliveredFor).
+   */
+  function failedTextFor(convId: string, m: Message): FailedSendView | undefined {
+    if (st.convs.get(convId)?.kind !== "direct" || m.body === "") return undefined;
+    const id = m.id;
+    return {
+      mode: st.retrying.has(id) ? "waiting" : "retry",
+      error: "",
+      removing: st.removing.has(id),
+      label: "",
+      retry: () => {
+        if (st.current !== convId || !st.msgs.has(id) || st.retrying.has(id)) return;
+        st.retrying.add(id);
+        refreshMessages(false);
+        send({ t: "retryGroupSend", convId, messageId: id });
+      },
+      remove: () => {
+        if (st.current !== convId || !st.msgs.has(id) || st.retrying.has(id) || st.removing.has(id)) return;
+        if (!send({ t: "removeFailedMessage", convId, messageId: id })) {
+          refreshMessages(false);
           return;
         }
         st.removing.add(id);
@@ -3229,10 +3268,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.convId === st.current && st.retrying.delete(u.messageId)) refreshMessages(false);
         return;
       case "textSendDone":
-        textAnswered(u.convId, u.token, null);
+        textAnswered(u.convId, u.token, null, u.message);
         return;
       case "textSendFailed":
-        textAnswered(u.convId, u.token, { code: u.code, message: u.message });
+        textAnswered(u.convId, u.token, { code: u.code, message: u.message }, u.record);
         return;
       case "actionDone":
         // The local effect (the reaction, the edit, the wipe) comes as "messages"; a sent edit

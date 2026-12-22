@@ -1035,8 +1035,9 @@ export function renderMessage(
   }
   const nd = m.outgoing && (m.notDelivered ?? 0) > 0;
   // "Not delivered to N" replaces a bare "Not delivered" (everybody failed).
-  // A failed attachment message says "Not sent" in its own controls instead.
-  const showFailed = failed !== undefined && m.outgoing && m.status === "failed" && m.attachments.length > 0;
+  // A failed attachment message, or our failed direct text, says "Not sent" in its own
+  // controls instead (the caller passes them only for those).
+  const showFailed = failed !== undefined && m.outgoing && m.status === "failed" && !nd;
   const label = (nd && m.status === "failed") || showFailed ? "" : STATUS_LABEL[m.status];
   const parts = [formatTime(m.ts)];
   if (m.edited === true) parts.push(EDITED_TEXT);

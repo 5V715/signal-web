@@ -3040,9 +3040,15 @@ signal-web, as built:
   a group that may not send, a chat no longer open) answer the same way.
 - A chat switch, the Lock button, the shell's `wipe` and every screen change drop the pending
   texts; a failure answered after a switch says "Message not sent: ..." in that chat (no text).
-- Known gap (core, unchanged): a direct text that fails after the network attempt is stored as
-  `Failed` without an event, so it shows ("Not delivered") only after the chat is opened again;
-  a Retry of the pending bubble sends a new message beside it.
+- One render swaps them: while a text send with a token runs, the worker holds the core's
+  `messageAdded` of our own messages of that chat (at most 32; dropped with the session) and
+  sends the stored message inside `textSendDone` (`message`), so the bubble and its stored
+  message are never shown together; other held events go out just before the answer.
+- A text that fails after the network attempt (fix round): the core commits its `Failed`
+  record and emits it before the error (as an attachment send does; a failed commit is noted
+  on the error and emits nothing). The answer `textSendFailed` carries it (`record`) and it
+  replaces the bubble: "Not sent" with Retry (the same message sent again in place,
+  `retryGroupSend` on a direct chat: same id and timestamp) and Remove. One message either way.
 
 ---
 

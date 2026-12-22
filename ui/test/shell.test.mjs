@@ -3381,3 +3381,19 @@ test("text_tokens_in_flight_are_bounded_and_forgotten_with_the_renderer", async 
   assert.equal(env.renderers.at(-1).got.some((u) => u.t === "textSendDone"), false);
   assert.equal(r.got.some((u) => u.t === "textSendDone"), false);
 });
+
+test("a_stored_record_in_an_answer_becomes_a_shown_message_and_a_direct_failed_text_can_be_retried", async () => {
+  const { w, r } = await textChat();
+  r.act({ t: "sendText", convId: "c", text: "hi", token: TK(1) });
+  const rec = { id: "me.7", convId: "c", sender: "me", ts: 7, body: "hi", outgoing: true, status: "failed", attachments: [] };
+  w.emit({ t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "network error", record: rec });
+  assert.deepEqual(r.got.at(-1), { t: "textSendFailed", convId: "c", token: TK(1), code: "failed", message: "network error", record: rec });
+  w.sent.length = 0;
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.7" });
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "me.7" });
+  assert.deepEqual(w.sent, [{ t: "retryGroupSend", convId: "c", messageId: "me.7" }, { t: "removeFailedMessage", convId: "c", messageId: "me.7" }]);
+  // A message never shown is not.
+  w.sent.length = 0;
+  r.act({ t: "retryGroupSend", convId: "c", messageId: "me.8" });
+  assert.deepEqual(w.sent, []);
+});

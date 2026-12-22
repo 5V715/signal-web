@@ -426,6 +426,8 @@ impl JsClient {
     /// not reach; resolves and rejects like `sendText` (`nothing to retry`
     /// when there is nothing left to resend; `retry in progress` while
     /// another retry of the message, or its `removeFailedMessage`, runs).
+    /// A direct `convId`: our failed text `messageId` is sent again in
+    /// place (same message and timestamp).
     #[wasm_bindgen(js_name = retryGroupSend)]
     pub fn retry_group_send(&self, conv_id: String, message_id: String) -> Promise {
         let core = self.core.clone();

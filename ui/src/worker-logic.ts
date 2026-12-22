@@ -422,8 +422,16 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   const bumpGeneration = (): number => {
     progressAt.clear();
     pictureLatest.clear();
+    textHold = null; // held core events of the old session's text send go with it
     return ++generation;
   };
+  /**
+   * The text send with a token that runs now (sends are serialized: at most one): the core's
+   * messageAdded events of our own messages of its chat, held until its answer (at most
+   * LIMITS.pendingTexts; more pass through), so its stored message reaches the renderer only
+   * with the answer. Dropped with the session (bumpGeneration).
+   */
+  let textHold: { convId: string; gen: number; held: Message[] } | null = null;
   // Generation whose client is linking (null: none). A link abandoned by
   // lock/unlink belongs to an old generation and never blocks a new one.
   let linkingGen: number | null = null;
@@ -602,6 +610,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "messageUpdated": {
         const m = toMessage(e.message);
         if (!m) return;
+        const hold = textHold;
+        if (e.type === "messageAdded" && hold !== null && hold.gen === generation && m.convId === hold.convId &&
+          m.outgoing && m.deleted !== true && hold.held.length < LIMITS.pendingTexts) {
+          hold.held.push(m);
+          return;
+        }
         if (e.type === "messageUpdated") post({ t: "messages", convId: m.convId, items: [m], append: true, update: true });
         else post({ t: "messages", convId: m.convId, items: [m], append: true });
         // A newly stored incoming message (the core emits messageAdded only from store_message:
@@ -931,23 +945,54 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // The session it came in ended while it waited: never sent in another one.
     if (gen !== generation) return;
     if (!c) { failed("failed", "locked"); return; }
+    const hold = token !== undefined ? { convId: cmd.convId, gen, held: [] as Message[] } : null;
+    textHold = hold;
+    /** The held events but `except`, posted as the core's events would have been (session still current). */
+    const release = (except: (m: Message) => boolean): void => {
+      if (textHold === hold) textHold = null;
+      if (!hold || gen !== generation) return;
+      for (const m of hold.held) if (!except(m)) post({ t: "messages", convId: m.convId, items: [m], append: true });
+      hold.held = [];
+    };
     try {
       const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
         { message?: unknown; persistError?: unknown } | null;
-      if (gen !== generation) return;
+      if (gen !== generation) { release(() => true); return; }
       const m = out ? toMessage(out.message) : null;
-      if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
-      if (out && typeof out.persistError === "string" && out.persistError) {
-        fail("send", NOT_SAVED_LOCALLY);
+      const notSaved = out !== null && typeof out.persistError === "string" && out.persistError !== "";
+      if (token === undefined) {
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        return;
       }
-      // Sent (the core resolved): its message came above or through the core's event.
-      if (token !== undefined) post({ t: "textSendDone", convId: cmd.convId, token });
+      if (m && m.convId === cmd.convId && m.outgoing && m.deleted !== true) {
+        // Sent: the stored message comes with the answer only (its held event is dropped).
+        release((x) => x.id === m.id);
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        post({ t: "textSendDone", convId: cmd.convId, token, message: m });
+      } else {
+        // An answer that cannot be read: the bubble goes first, then the held events.
+        if (notSaved) fail("send", NOT_SAVED_LOCALLY);
+        post({ t: "textSendDone", convId: cmd.convId, token });
+        if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });
+        release(() => false);
+      }
     } catch (e) {
-      if (gen !== generation) return;
+      if (gen !== generation) { release(() => true); return; }
       if (token === undefined) { failSend(e); return; }
-      const m = e instanceof Error ? e.message : undefined;
-      if (m !== undefined && isSendRefusal(m)) failed(m, "");
-      else failed("failed", sendFailureText(e));
+      const code = e instanceof Error ? e.message : undefined;
+      if (code !== undefined && isSendRefusal(code)) {
+        release(() => false);
+        failed(code, "");
+        return;
+      }
+      // A recorded failure: the core emitted the Failed record (our text, no attachments)
+      // while it ran; it replaces the bubble with the answer.
+      const record = hold?.held.find((x) => x.status === "failed" && x.attachments.length === 0 && x.body === cmd.text);
+      release((x) => x === record);
+      const message = sendFailureText(e);
+      if (record && token !== undefined) post({ t: "textSendFailed", convId: cmd.convId, token, code: "failed", message, record });
+      else failed("failed", message);
     }
   }
 

@@ -2292,15 +2292,17 @@ test("a_text_send_with_a_token_is_answered_after_its_message_and_the_token_never
   const { core, out, h } = await boot();
   const n = out.length;
   await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
-  assert.deepEqual(out.slice(n).map((e) => e.t), ["messages", "textSendDone"]);
-  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN });
+  // The stored message comes with the answer only (one render replaces the bubble).
+  assert.deepEqual(out.slice(n).map((e) => e.t), ["textSendDone"]);
+  assert.deepEqual(out.at(-1), { t: "textSendDone", convId: "aci:1", token: TKN,
+    message: msg({ id: "me.2", outgoing: true, status: "sent", body: "yo" }) });
   const call = core.calls.find((c) => c[0] === "sendText");
   assert.ok(!JSON.stringify(call).includes(TKN), "not passed to the core");
   // Sent but not saved: still done (the note as before).
   core.client.sendText = async () => JSON.stringify({ message: msg({ id: "me.3", outgoing: true, status: "sent" }), syncOk: true, persistError: "disk" });
   const m = out.length;
   await h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
-  assert.deepEqual(out.slice(m).map((e) => e.t), ["messages", "error", "textSendDone"]);
+  assert.deepEqual(out.slice(m).map((e) => e.t), ["error", "textSendDone"]);
 });
 
 test("a_failed_text_send_with_a_token_answers_failed_with_the_fixed_text_only", async () => {
@@ -2363,4 +2365,57 @@ test("a_text_send_waiting_behind_another_is_dropped_by_a_lock", async () => {
   for (let i = 0; i < 4; i++) await tick();
   assert.deepEqual(started, ["1"], "the waiting one never reaches the core");
   assert.equal(out.slice(n).some((e) => e.t === "textSendDone" || e.t === "textSendFailed" || e.t === "messages"), false);
+});
+
+test("the_core_event_of_a_tokened_send_is_held_and_comes_with_its_answer", async () => {
+  const { core, out, h } = await boot();
+  const ours = msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" });
+  const transcript = msg({ id: "me.4", outgoing: true, status: "sent", body: "from the phone" });
+  let finish = null;
+  core.client.sendText = () => new Promise((res) => { finish = res; });
+  const n = out.length;
+  const a = h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: ours });
+  core.emit({ type: "messageAdded", message: transcript });
+  // An incoming message and another chat's are not held.
+  core.emit({ type: "messageAdded", message: msg({ id: "b.1", body: "hi" }) });
+  core.emit({ type: "messageAdded", message: msg({ id: "me.9", convId: "aci:2", outgoing: true, status: "sent" }) });
+  const shown = out.slice(n).filter((e) => e.t === "messages").flatMap((e) => e.items.map((m) => m.id));
+  assert.deepEqual(shown, ["b.1", "me.9"], "nothing of ours before the answer");
+  finish(JSON.stringify({ message: ours, syncOk: true, persistError: null }));
+  await a;
+  const tail = out.slice(n).filter((e) => e.t === "messages" || e.t === "textSendDone");
+  assert.deepEqual(tail.slice(-2), [
+    { t: "messages", convId: "aci:1", items: [transcript], append: true },
+    { t: "textSendDone", convId: "aci:1", token: TKN, message: ours },
+  ], "the other held one first, ours only in the answer");
+  assert.equal(out.filter((e) => e.t === "messages" && e.items.some((m) => m.id === "me.5")).length, 0);
+});
+
+test("a_recorded_failure_answers_with_its_stored_record", async () => {
+  const { core, out, h } = await boot();
+  const rec = msg({ id: "me.6", outgoing: true, status: "failed", body: "offline" });
+  core.client.sendText = async () => {
+    core.emit({ type: "messageAdded", message: rec });
+    throw new Error("network error: relay gone");
+  };
+  const n = out.length;
+  await h({ t: "sendText", convId: "aci:1", text: "offline", token: TKN });
+  assert.deepEqual(out.slice(n), [{ t: "textSendFailed", convId: "aci:1", token: TKN, code: "failed", message: "network error", record: rec }]);
+});
+
+test("held_core_events_are_dropped_by_a_lock", async () => {
+  const { core, out, h } = await boot();
+  let finish = null;
+  core.client.sendText = () => new Promise((res) => { finish = res; });
+  const a = h({ t: "sendText", convId: "aci:1", text: "yo", token: TKN });
+  for (let i = 0; i < 4; i++) await tick();
+  core.emit({ type: "messageAdded", message: msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" }) });
+  const n = out.length;
+  await h({ t: "lock" });
+  finish(JSON.stringify({ message: msg({ id: "me.5", outgoing: true, status: "sent", body: "yo" }), syncOk: true, persistError: null }));
+  await a;
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(out.slice(n).some((e) => e.t === "messages" || e.t === "textSendDone"), false);
 });

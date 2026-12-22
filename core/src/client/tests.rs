@@ -43,6 +43,7 @@ mod actions;
 mod compose;
 mod pictures;
 mod receipts;
+mod text_send;
 mod vault;
 pub(crate) mod vaultkit;
 

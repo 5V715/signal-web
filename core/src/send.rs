@@ -601,16 +601,66 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         compose: &compose::Compose,
         now_ms: u64,
     ) -> Result<SendOutcome, CoreError> {
+        self.send_text_recorded(conv_id, text, compose, now_ms)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// [`Self::send_text_composed`] with the failure as it is
+    /// ([`SendFailure`]: a `Failed` record's events, uncommitted), for the
+    /// client to commit and emit before it reports the error.
+    pub(crate) async fn send_text_recorded(
+        &self,
+        conv_id: &str,
+        text: &str,
+        compose: &compose::Compose,
+        now_ms: u64,
+    ) -> Result<SendOutcome, SendFailure> {
+        check_text(text)?;
         if conv_id.starts_with("g:") {
             return self
-                .send_group_composed(conv_id, text, compose, now_ms)
+                .send_group_message(conv_id, text, vec![], compose, now_ms, None)
                 .await
                 .map(SendOutcome::from);
         }
-        check_text(text)?;
         self.send_direct(conv_id, text, vec![], compose, now_ms, None)
             .await
-            .map_err(|f| f.error)
+    }
+
+    /// Send our stored `Failed` text `message_id` (no attachments, not
+    /// deleted) of direct conversation `conv_id` again in place: the same
+    /// message, timestamp, quote and ranges ([`Self::send_direct`] with
+    /// `retry`). `nothing to retry` for any other message.
+    pub(crate) async fn retry_direct_text(
+        &self,
+        conv_id: &str,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<SendOutcome, SendFailure> {
+        // Anything but a stored message of ours is "nothing to retry", a
+        // malformed conversation id too (as a group retry answers it).
+        let conv = ServiceId::parse_from_service_id_string(conv_id)
+            .ok_or_else(|| perr("nothing to retry"))?
+            .service_id_string();
+        let m = crate::receive::get_message(self.receiver.store(), &conv, message_id)
+            .await?
+            .filter(|m| {
+                m.outgoing
+                    && m.sender == self.our_name()
+                    && m.status == MessageStatus::Failed
+                    && m.attachments.is_empty()
+                    && !m.deleted
+            })
+            .ok_or_else(|| perr("nothing to retry"))?;
+        self.send_direct(
+            &conv,
+            &m.body,
+            vec![],
+            &compose::Compose::default(),
+            now_ms,
+            Some(&m),
+        )
+        .await
     }
 
     /// [`Self::send_text`] to a direct conversation, of `body` (may be

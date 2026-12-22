@@ -619,15 +619,19 @@ export type ViewUpdate =
   | { t: "mediaLoadDone"; kept: number; failed: number }
   | { t: "mediaLoadState"; state: MediaLoadState }
   /**
-   * The text send with `token` (SendText) went out: its stored message came as "messages"
-   * first. Ids of the renderer's own choosing only (no core id).
+   * The text send with `token` (SendText) went out. `message`: its stored message (our own,
+   * of `convId`), which comes only here (the worker holds the core's event for it), so the
+   * renderer swaps the pending bubble for it in one render; absent when the core's answer
+   * could not be read (its event then follows).
    */
-  | { t: "textSendDone"; convId: string; token: string }
+  | { t: "textSendDone"; convId: string; token: string; message?: Message }
   /**
    * The text send with `token` was not sent: refused (a C3 code, `message` "") or failed with
    * a fixed text, as an "error" where "send" would carry them (it comes in place of one).
+   * `record`: only with code "failed", the `Failed` message the core stored for it (our own,
+   * of `convId`), which replaces the pending bubble (it is retried in place).
    */
-  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string }
+  | { t: "textSendFailed"; convId: string; token: string; code: ErrorCode; message: string; record?: Message }
   /** A retryGroupSend finished (its result came as "messages" or "error" first). */
   | { t: "retryDone"; convId: string; messageId: string }
   /**
@@ -1153,6 +1157,12 @@ const HANDLE = /^[0-9a-f]{32}$/;
  * own random choice (128 bits); opaque to the shell and the worker, which only echo it.
  */
 export const TEXT_TOKEN = /^[0-9a-f]{32}$/;
+
+/** Own `k` of `o` as our own live message of `convId` (a text send's answer), else null. */
+function ownMessageOf(o: Rec, k: string, convId: string): Message | null {
+  const m = parseMessage(own(o, k));
+  return m && m.convId === convId && m.outgoing && m.deleted !== true ? m : null;
+}
 
 /** Own `token` of `o`: undefined when absent, null when not a TEXT_TOKEN. */
 function tokenOf(o: Rec): string | null | undefined {
@@ -1922,21 +1932,27 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       return state ? { t, state } : null;
     }
     case "textSendDone": {
-      if (!exactKeys(o, ["convId", "token"])) return null;
+      if (!exactKeys(o, ["convId", "token"], ["message"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       const token = tokenOf(o);
-      return convId && token ? { t, convId, token } : null;
+      if (!convId || !token) return null;
+      if (!Reflect.ownKeys(o).includes("message")) return { t, convId, token };
+      const message = ownMessageOf(o, "message", convId);
+      return message ? { t, convId, token, message } : null;
     }
     case "textSendFailed": {
       // The rules of an "error" where "send": a C3 refusal code with no text, else "failed".
-      if (!exactKeys(o, ["convId", "token", "code", "message"])) return null;
+      if (!exactKeys(o, ["convId", "token", "code", "message"], ["record"])) return null;
       const convId = str(o, "convId", LIMITS.id);
       const token = tokenOf(o);
       const code = oneOf(o, "code", CODES);
       const message = str(o, "message", LIMITS.message, 0);
       if (!convId || !token || !code || message === null) return null;
       if (isSendRefusal(code) ? message !== "" : message === "") return null;
-      return { t, convId, token, code, message };
+      if (!Reflect.ownKeys(o).includes("record")) return { t, convId, token, code, message };
+      const record = ownMessageOf(o, "record", convId);
+      if (!record || code !== "failed" || record.status !== "failed") return null;
+      return { t, convId, token, code, message, record };
     }
     case "retryDone": {
       const r = retryRef(o);

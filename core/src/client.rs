@@ -3267,12 +3267,16 @@ where
         // not get it are stored, and counted for the UI (no ids).
         // Boxed: the send paths are a large future, kept off the caller's
         // stack.
-        let out = Box::pin(
+        let out = match Box::pin(
             session
                 .sender
-                .send_text_composed(conv_id, text, &compose, now_ms),
+                .send_text_recorded(conv_id, text, &compose, now_ms),
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(f) => return Err(self.failed_send(&session, f).await),
+        };
         let not_delivered = conv_id
             .starts_with("g:")
             .then_some(out.message.not_delivered.len());
@@ -3384,6 +3388,26 @@ where
         Ok(serde_json::Value::Array(list).to_string())
     }
 
+    /// A send that failed (`f`): a `Failed` record is durable before the
+    /// error is reported, and the UI gets its events; a failed commit is
+    /// noted on the error (never dropped) and emits nothing. Called with
+    /// no send lock held (as every send's commit).
+    async fn failed_send(&self, session: &Session<B>, f: crate::send::SendFailure) -> CoreError {
+        match session.receiver.commit().await {
+            Ok(()) => {
+                let sink = self.inner.sink.borrow().clone();
+                if let Some(sink) = sink {
+                    for e in &f.events {
+                        emit(&sink, e);
+                    }
+                }
+                f.error
+            }
+            Err(_) if f.recorded => crate::send::with_note(f.error, NOTE_NOT_SAVED),
+            Err(_) => f.error,
+        }
+    }
+
     /// Resend the outgoing group message `message_id` of group `conv_id`
     /// to the members it did not reach ([`crate::send::Sender::retry_group`]: same
     /// message and timestamp; members who left are dropped). The same
@@ -3393,7 +3417,9 @@ where
     /// reach (every not-delivered member left the group: the list is
     /// cleared). `retry in progress` (before anything is read or sent)
     /// while another retry of the message, or its
-    /// [`Self::remove_failed_message`], runs.
+    /// [`Self::remove_failed_message`], runs. A direct `conv_id`: our
+    /// `Failed` text `message_id` is sent again in place
+    /// ([`crate::send::Sender::retry_direct_text`]; `notDelivered` null).
     pub async fn retry_group_send(
         &self,
         conv_id: &str,
@@ -3407,6 +3433,21 @@ where
             .retry_guard(conv_id, message_id)
             .ok_or_else(|| perr("retry in progress"))?;
         let now_ms = self.inner.clock.now_ms();
+        if !conv_id.starts_with("g:") {
+            // A direct text that failed: the same message again, in place
+            // (committed and emitted as a first send, failed or not).
+            let out = match Box::pin(
+                session
+                    .sender
+                    .retry_direct_text(conv_id, message_id, now_ms),
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(f) => return Err(self.failed_send(&session, f).await),
+            };
+            return Ok(self.sent_json(&session, out, None).await);
+        }
         let g = session
             .sender
             .retry_group(conv_id, message_id, now_ms)
@@ -3523,26 +3564,7 @@ where
             .await;
         let sent = match sent {
             Ok(s) => s,
-            Err(f) => {
-                // A `Failed` record is durable before the error is
-                // reported, and the UI gets its events; a failed commit
-                // is noted on the error (never dropped).
-                match session.receiver.commit().await {
-                    Ok(()) => {
-                        let sink = self.inner.sink.borrow().clone();
-                        if let Some(sink) = sink {
-                            for e in &f.events {
-                                emit(&sink, e);
-                            }
-                        }
-                        return Err(f.error);
-                    }
-                    Err(_) if f.recorded => {
-                        return Err(crate::send::with_note(f.error, NOTE_NOT_SAVED));
-                    }
-                    Err(_) => return Err(f.error),
-                }
-            }
+            Err(f) => return Err(self.failed_send(&session, f).await),
         };
         let stored = sent.stored;
         Ok((

@@ -5480,10 +5480,9 @@ test("stored_message_replaces_pending", () => {
   const r = actionChat([]);
   const a = sendNow(r, "hello");
   assert.equal(pendingEls(r.document).length, 1, "pending until the core answers");
-  // The core's stored message comes first, then the answer for the token.
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.2")] });
-  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token });
-  assert.deepEqual(pendingEls(r.document), []);
+  // The answer carries the stored message: one render swaps them.
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored(a, "me.2") });
+  assert.equal(pendingEls(r.document).length, 0);
   assert.deepEqual(msgTexts(r.document), ["hello"], "exactly once");
   assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
   // A stale or unknown answer changes nothing.
@@ -5519,7 +5518,7 @@ test("failure_turns_pending_into_not_sent", () => {
   assert.equal(pendingEls(r.document)[0].querySelector(".send-error").textContent, "You're not a member of this group.");
   const remove = [...pendingEls(r.document)[0].querySelectorAll("button")].find((x) => x.textContent === "Remove");
   click(r.document, remove);
-  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(pendingEls(r.document).length, 0);
   assert.equal(sentOf(r, "sendText").length, 2, "Remove sends nothing");
 });
 
@@ -5530,14 +5529,12 @@ test("two_quick_sends_keep_order", () => {
   const three = sendNow(r, "three");
   assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
   // "one" is stored and answered.
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(one, "me.10", { ts: Date.now() })] });
-  r.h.apply({ t: "textSendDone", convId: CONV.id, token: one.token });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: one.token, message: stored(one, "me.10", { ts: Date.now() }) });
   assert.deepEqual(msgTexts(r.document), ["first", "one", "two", "three"]);
   assert.equal(pendingEls(r.document).length, 2);
   // "two" fails while offline, "three" is sent: each keeps its place, none lost or doubled.
   r.h.apply({ t: "textSendFailed", convId: CONV.id, token: two.token, code: "failed", message: "network error" });
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(three, "me.11", { ts: Date.now() + 1 })] });
-  r.h.apply({ t: "textSendDone", convId: CONV.id, token: three.token });
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: three.token, message: stored(three, "me.11", { ts: Date.now() + 1 }) });
   assert.deepEqual(msgTexts(r.document), ["first", "one", "three", "two"], "stored ones by time, the failed one after them");
   assert.equal(pendingEls(r.document).length, 1);
   // A core echo of the same stored message again changes nothing.
@@ -5551,11 +5548,11 @@ test("lock_or_switch_drops_pending", () => {
   assert.equal(pendingEls(r.document).length, 1);
   // Switching chats: the bubble and its text go.
   r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
-  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(pendingEls(r.document).length, 0);
   assert.equal(r.document.body.textContent.includes("secret one"), false);
   r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
-  assert.deepEqual(pendingEls(r.document), [], "not back on return");
+  assert.equal(pendingEls(r.document).length, 0, "not back on return");
   // Its failure still says so in that chat (it was not sent), without its text.
   r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error" });
   assert.ok(r.document.body.textContent.includes("Message not sent: network error"));
@@ -5564,13 +5561,13 @@ test("lock_or_switch_drops_pending", () => {
   sendNow(r, "secret two");
   assert.equal(pendingEls(r.document).length, 1);
   click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Lock"));
-  assert.deepEqual(pendingEls(r.document), []);
+  assert.equal(pendingEls(r.document).length, 0);
   assert.equal(r.document.body.textContent.includes("secret two"), false);
   // And the shell's wipe.
   const r2 = actionChat([]);
   sendNow(r2, "secret three");
   r2.h.apply({ t: "wipe" });
-  assert.deepEqual(pendingEls(r2.document), []);
+  assert.equal(pendingEls(r2.document).length, 0);
   assert.equal(r2.document.body.textContent.includes("secret three"), false);
 });
 
@@ -5594,10 +5591,9 @@ test("reply_and_mentions_shown_in_pending", () => {
   assert.equal(p.querySelector(".body .mention").textContent, "@Bo");
   assert.equal(p.querySelector(".body").textContent, "hi @Bo !");
   // The final bubble shows the same.
-  r.h.apply({ t: "messages", convId: GROUP.id, append: true, items: [{ ...stored(a, "me.3"), convId: GROUP.id,
+  r.h.apply({ t: "textSendDone", convId: GROUP.id, token: a.token, message: { ...stored(a, "me.3"), convId: GROUP.id,
     ranges: [{ start: 3, length: 1, kind: "mention", name: "Bo" }],
-    quote: { authorName: "Ana", text: "where are you?", state: "normal", targetId: "a.1" } }] });
-  r.h.apply({ t: "textSendDone", convId: GROUP.id, token: a.token });
+    quote: { authorName: "Ana", text: "where are you?", state: "normal", targetId: "a.1" } } });
   const fin = [...r.document.querySelectorAll(".msg")].at(-1);
   assert.equal(fin.querySelector(".quote-author").textContent, "Ana");
   assert.equal(fin.querySelector(".body").textContent, "hi @Bo !");
@@ -5620,4 +5616,46 @@ test("a_not_sent_text_keeps_focus_across_a_rerender_and_retry_focuses_the_list",
     click(r.document, [...pendingEls(r.document)[0].querySelectorAll("button")].find((b) => b.textContent === "Retry"));
     assert.ok(f.last === r.document.querySelector(".messages"), "the list");
   } finally { delete r.document.activeElement; f.restore(); }
+});
+
+test("the_stored_message_and_its_pending_bubble_are_never_shown_together", () => {
+  const r = actionChat([]);
+  // Every render of the list is checked: "hello" never shows twice.
+  const counts = [];
+  const section = r.document.querySelector(".messages");
+  const orig = section.replaceChildren.bind(section);
+  section.replaceChildren = (...nodes) => {
+    counts.push(nodes.filter((n) => n.querySelector?.(".body")?.textContent === "hello").length);
+    return orig(...nodes);
+  };
+  const a = sendNow(r, "hello");
+  r.h.apply({ t: "textSendDone", convId: CONV.id, token: a.token, message: stored(a, "me.2") });
+  assert.deepEqual(msgTexts(r.document), ["hello"], "swapped in the answer's render");
+  assert.equal(pendingEls(r.document).length, 0);
+  // Its core event, posted again later, changes nothing.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [stored(a, "me.2")] });
+  assert.ok(counts.length >= 2, String(counts));
+  assert.ok(counts.every((n) => n <= 1), String(counts));
+  assert.deepEqual(msgTexts(r.document), ["hello"]);
+});
+
+test("a_retry_after_a_network_failure_shows_one_message", () => {
+  const r = actionChat([]);
+  const a = sendNow(r, "offline");
+  const rec = stored(a, "me.5", { status: "failed", canReact: undefined, canEdit: undefined, canDelete: undefined });
+  r.h.apply({ t: "textSendFailed", convId: CONV.id, token: a.token, code: "failed", message: "network error", record: rec });
+  assert.equal(pendingEls(r.document).length, 0, "the stored record replaced the bubble");
+  assert.deepEqual(msgTexts(r.document), ["offline"]);
+  const msgEl = r.document.querySelector(".msg");
+  assert.equal(msgEl.querySelector(".send-status").textContent, "Not sent");
+  const retry = [...msgEl.querySelectorAll("button")].find((b) => b.textContent === "Retry");
+  click(r.document, retry);
+  assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: CONV.id, messageId: "me.5" }], "in place");
+  assert.equal(sentOf(r, "sendText").length, 1, "no new message");
+  // The core sends it again in place: the same message, now sent.
+  r.h.apply({ t: "messages", convId: CONV.id, append: false, update: true, items: [{ ...rec, status: "sent" }] });
+  r.h.apply({ t: "retryDone", convId: CONV.id, messageId: "me.5" });
+  assert.deepEqual(msgTexts(r.document), ["offline"], "exactly one message");
+  assert.ok(r.document.querySelector(".msg .meta").textContent.endsWith("Sent"));
+  assert.equal(r.document.body.textContent.includes("Not sent"), false);
 });
