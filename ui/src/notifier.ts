@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Content-free notifications for new incoming messages (shell only; the renderer never
-// touches the Notification API). Every notification is the same fixed text: no name, text,
-// id or count ever reaches the operating system. The chat to open on a click is kept here,
-// in memory only. The browser API is injected (NotifyEnv) so this is testable;
-// browserNotifyEnv is the real one.
+// Notifications for new incoming messages (shell only; the renderer never touches the
+// Notification API). By default every notification is the same fixed text: no name, text,
+// id or count reaches the operating system. With the notification content setting (facts
+// 5.14) the shell hands over a title and body the core built from the vault; nothing else
+// (no id, icon, image, data or actions) ever goes to the OS. The chat and message to act on
+// are kept here, in memory only, and dropped with any pending text by clear(). The browser
+// API is injected (NotifyEnv) so this is testable; browserNotifyEnv is the real one.
 
-/** The one notification there is (fixed text; nothing of a message). */
+/** The fixed notification (the default setting: nothing of a message). */
 export const NOTIFY_TITLE = "Signal";
 export const NOTIFY_BODY = "New message";
 /** One tag: each notification replaces the previous one in the OS, they never pile up. */
@@ -15,12 +17,18 @@ export const NOTIFY_WINDOW_MS = 5000;
 
 export type NotifyPermission = "default" | "granted" | "denied" | "unsupported";
 
+/** What one notification shows. */
+export interface NotifyText { readonly title: string; readonly body: string }
+
+/** The fixed text (No name or content). */
+export const FIXED_TEXT: NotifyText = Object.freeze({ title: NOTIFY_TITLE, body: NOTIFY_BODY });
+
 export interface NotifyEnv {
   permission(): NotifyPermission;
   /** Ask the browser; rejects if it refuses (e.g. no user activation) or there is no API. */
   request(): Promise<"default" | "granted" | "denied">;
-  /** Show the fixed notification; `onClick` runs on its click. null: it could not be shown. */
-  show(onClick: () => void): { close(): void } | null;
+  /** Show `text` (title and body only); `onClick` runs on its click. null: it could not be shown. */
+  show(text: NotifyText, onClick: () => void): { close(): void } | null;
   /** The tab is not visible. */
   hidden(): boolean;
   focus(): void;
@@ -90,12 +98,12 @@ export function browserNotifyEnv(g: {
       }
       if (p && typeof (p as Promise<string>).then === "function") (p as Promise<string>).then(take, refuse);
     }),
-    show: (onClick) => {
+    show: (text, onClick) => {
       if (!N) return null;
       let n: NotificationLike;
       try {
-        // Fixed text only; no data, icon, image, badge, actions or timestamp.
-        n = new N(NOTIFY_TITLE, { body: NOTIFY_BODY, tag: NOTIFY_TAG, silent: false });
+        // Title and body only; no data, icon, image, badge, actions or timestamp.
+        n = new N(text.title, { body: text.body, tag: NOTIFY_TAG, silent: false });
       } catch {
         return null; // e.g. a browser that only allows them from a service worker (Android)
       }
@@ -116,6 +124,10 @@ export class Notifier {
   private timer: unknown = null;
   private pending = false;
   private chat: string | null = null;
+  /** The latest notified message (shown or pending) and its text (null: the fixed text). */
+  private latest: { msgId: string | null; text: NotifyText | null } = { msgId: null, text: null };
+  /** The message the shown notification stands for. */
+  private shownMsg: string | null = null;
   /** Bumped by clear(): a click on a notification of an earlier session does nothing. */
   private gen = 0;
   /** A failed show was reported in this session (reported once). */
@@ -147,11 +159,15 @@ export class Notifier {
    * while on, outside a history import, if the tab is hidden or `convId` is not the open
    * chat, and the browser permission is granted. At most one per NOTIFY_WINDOW_MS.
    */
-  onIncoming(convId: string, openConv: string | null, historyActive: boolean): void {
+  onIncoming(
+    convId: string, openConv: string | null, historyActive: boolean,
+    msgId: string | null = null, text: NotifyText | null = null,
+  ): void {
     if (!this.enabled || historyActive) return;
     if (!this.env.hidden() && convId === openConv) return;
     if (this.env.permission() !== "granted") return;
     this.chat = convId;
+    this.latest = { msgId, text };
     if (this.timer !== null) {
       this.pending = true;
       return;
@@ -164,12 +180,31 @@ export class Notifier {
     return this.chat;
   }
 
-  /** Close any shown notification, forget the chat, cancel the window and stop until re-enabled. */
+  /**
+   * Message `msgId` was deleted or removed: its notification is taken back (Desktop's
+   * `removeBy` on a delete for everyone). A shown one closes; a pending one is dropped.
+   */
+  forget(msgId: string): void {
+    if (this.latest.msgId === msgId) {
+      this.latest = { msgId: null, text: null };
+      this.pending = false;
+    }
+    if (this.shownMsg === msgId) {
+      this.shown?.close();
+      this.shown = null;
+      this.shownMsg = null; // a click on the closed one does nothing (not the shown one)
+    }
+    if (this.shown === null && !this.pending) this.chat = null;
+  }
+
+  /** Close any shown notification, forget the chat and text, cancel the window and stop until re-enabled. */
   clear(): void {
     this.gen++;
     this.enabled = false;
     this.shown?.close();
     this.shown = null;
+    this.shownMsg = null;
+    this.latest = { msgId: null, text: null };
     this.chat = null;
     this.pending = false;
     this.failReported = false;
@@ -181,8 +216,9 @@ export class Notifier {
     this.shown?.close();
     const gen = this.gen;
     let mine: { close(): void } | null = null;
-    mine = this.env.show(() => this.clicked(gen, mine));
+    mine = this.env.show(this.latest.text ?? FIXED_TEXT, () => this.clicked(gen, mine));
     this.shown = mine;
+    this.shownMsg = mine === null ? null : this.latest.msgId;
     if (mine === null && !this.failReported) {
       this.failReported = true;
       this.onFailed();
@@ -200,11 +236,14 @@ export class Notifier {
   }
 
   private clicked(gen: number, n: { close(): void } | null): void {
-    if (gen !== this.gen || !this.enabled) return; // stale: an earlier session's notification
+    // Stale: an earlier session's notification, or one closed since (replaced, taken back).
+    if (gen !== this.gen || !this.enabled || n === null || n !== this.shown) return;
     this.env.focus();
     n?.close();
     this.shown?.close();
     this.shown = null;
+    this.shownMsg = null;
+    this.latest = { msgId: null, text: null };
     this.pending = false; // the user is looking now: no trailing replacement
     if (this.chat === null) return;
     this.onClicked();
