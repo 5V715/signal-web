@@ -572,6 +572,11 @@ where
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
+                } else {
+                    // Refused whole (no slot, a newer record): what its
+                    // sweep wrote (complete changes) is committed now,
+                    // never left to ride on a later commit.
+                    session.receiver.commit_held(&gate).await?;
                 }
                 return Err(e);
             }
@@ -741,6 +746,11 @@ where
                     drop(gate);
                     drop(aci_guard);
                     self.lock().await;
+                } else {
+                    // Refused whole (no slot, a newer record): what its
+                    // sweep wrote (complete changes) is committed now,
+                    // never left to ride on a later commit.
+                    session.receiver.commit_held(&gate).await?;
                 }
                 return Err(e);
             }
@@ -1428,8 +1438,13 @@ where
     /// queue read again.
     async fn quarantine_and_reload(&self, s: &Session<B>) -> Result<ActionQueue, CoreError> {
         let gate = s.receiver.commit_gate().lock().await;
-        self.quarantine_actions(s).await?;
-        s.receiver.commit_held(&gate).await?;
+        let moved = self.quarantine_actions(s).await;
+        // Also on a refusal (no slot, a newer record): the sweep's writes
+        // are committed, not left buffered (unless the session ended).
+        if moved.is_ok() || !s.receiver.is_uncommitted() {
+            s.receiver.commit_held(&gate).await?;
+        }
+        moved?;
         drop(gate);
         load_actions(&s.store).await
     }

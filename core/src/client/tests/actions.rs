@@ -1126,6 +1126,40 @@ fn a_shipped_v3_queue_is_kept_not_quarantined() {
     c.pool.run_until(c.client.lock());
 }
 
+/// Final wave: with every slot taken by an earlier build (no `.at`), the
+/// sweep before a quarantine gives each slot its time; when no slot can be
+/// freed the action is refused, and those writes are committed with the
+/// refusal (never left buffered to ride on a later commit).
+#[test]
+fn a_refused_quarantine_commits_the_sweeps_writes() {
+    let mut c = offline();
+    let m = c.ours(T0 - 1000);
+    for i in 0..8u8 {
+        put_record(
+            &mut c,
+            &format!("action-queue.quarantine.{i}"),
+            &[1, 0xf0, i],
+        );
+    }
+    put_record(&mut c, "action-queue", &[1u8, 0xff, 0xff]);
+    let flushes = c.e.backend.flushes.get();
+    let r = c.pool.run_until(c.client.send_delete(&m.id));
+    assert!(r.is_err(), "{r:?}");
+    assert!(
+        c.e.backend.flushes.get() > flushes,
+        "committed with the refusal"
+    );
+    // Durable: still there after a lock (which drops what is buffered).
+    c.relock_and_connect();
+    for i in 0..8 {
+        assert!(
+            plain_record(&mut c, &format!("action-queue.quarantine.{i}.at")).is_some(),
+            "slot {i}"
+        );
+    }
+    c.pool.run_until(c.client.lock());
+}
+
 /// Minor 6: a quarantine slot lives until max(at, newest + 24 h), capped
 /// at at + 24 h: never past a day after its quarantine, never before its
 /// quarantine (low, corrupt timestamps), and as long as its entries live
