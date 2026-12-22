@@ -3356,10 +3356,12 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   anchor to keep), inserting at the selection the composer had when it opened,
   then after each inserted emoji, through `Mentions.replace` as above. 44 px targets
   (Desktop 40 px), the focus ring `--accent`, colours from the measured palette pairs; the only
-  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. PageUp / PageDown move by
-  the rows that fit the scroll area (its height / 44 px, at least one), in the same column, across
-  sections, to the nearest cell with that column (Desktop measures the viewport the same way, with
-  a small margin, L158-210). **DIFFERS:** no virtualisation (all ~1,900 cells are built; sections
+  motion (a 120 ms hover fade) is off under `prefers-reduced-motion`. PageUp / PageDown follow
+  Desktop's `onPageUp` / `onPageDown` (`GridKeyboardDelegate.dom.tsx` L158-210) on the real layout:
+  from the scroll position, in pixels (section headers count), with its 25% margin (L16) and 20 px
+  scroll paddings (`useFunVirtualGrid.dom.tsx` L455-456). A cell not within 25% of the viewport's
+  bottom (top) first goes to the last (first) cell of its column in the viewport; one already near
+  that edge moves a viewport on (back), in the same column, across sections. **DIFFERS:** no virtualisation (all ~1,900 cells are built; sections
   out of view skip layout and paint with `content-visibility: auto`, still focusable and
   announced); the bar shows an emoji per entry where Desktop draws icons (hidden from screen
   readers; the entries are named by Desktop's labels); no sticker or GIF tabs (and so the composer's button is the emoji

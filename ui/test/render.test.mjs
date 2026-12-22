@@ -6116,30 +6116,46 @@ test("recents_persist_in_vault", () => {
   assert.equal(emojiPicker(r.document).querySelector('[data-section="Recents"]'), null);
 });
 
-test("picker_page_up_and_down_move_by_the_rows_that_fit", () => {
+test("picker_page_up_and_down_page_as_desktop", () => {
+  // Desktop's GridKeyboardDelegate onPageUp / onPageDown (L158-210) on the real layout: a cell
+  // not near the viewport's edge first goes to the column's last (first) cell in view; one near
+  // it moves a viewport; headers count; 25% margin, 20 px scroll paddings.
   const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
   r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
   const f = trackFocus(r.document);
   try {
     click(r.document, emojiButton(r.document));
     const p = emojiPicker(r.document);
-    // Three rows fit (3 * 44 px): a page is three rows, the same column, across sections.
-    Object.defineProperty(p.querySelector(".emoji-body"), "clientHeight", { value: 140, configurable: true });
-    const rows = (sec) => [...p.querySelectorAll(`[data-section="${sec}"] [role=row]`)];
-    const smileys = rows("SMILIES_AND_PEOPLE");
-    const start = smileys[0].querySelectorAll(".emoji-cell")[2];
-    const ev = keyOn(r.document, start, "PageDown");
-    assert.equal(ev.defaultPrevented, true);
-    assert.ok(f.last === smileys[3].querySelectorAll(".emoji-cell")[2]);
-    keyOn(r.document, f.last, "PageUp");
-    assert.ok(f.last === start);
-    // From Smileys' second row a page up crosses into Recents (its one row).
-    keyOn(r.document, smileys[1].querySelectorAll(".emoji-cell")[0], "PageUp");
-    assert.ok(f.last === cellOf(r.document, FIRE, "Recents"), "into the section before");
-    // At the end: the last row with that column.
-    const flags = rows("FLAGS");
-    keyOn(r.document, flags.at(-2).querySelectorAll(".emoji-cell")[0], "PageDown");
-    assert.ok(f.last === flags.at(-1).querySelectorAll(".emoji-cell")[0]);
+    const body = p.querySelector(".emoji-body");
+    // Layout: each section a 44 px header, then 44 px rows; 12 px between sections.
+    let y = 0;
+    for (const sec of p.querySelectorAll(".emoji-section")) {
+      y += 44;
+      for (const row of sec.querySelectorAll("[role=row]")) {
+        const top = y;
+        Object.defineProperty(row, "offsetTop", { value: top, configurable: true });
+        Object.defineProperty(row, "offsetHeight", { value: 44, configurable: true });
+        y += 44;
+      }
+      y += 12;
+    }
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    let scrollTop = 0;
+    Object.defineProperty(body, "scrollTop", { get: () => scrollTop, configurable: true });
+    const smiley = (row) => p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[row].querySelectorAll(".emoji-cell")[0];
+    // Smileys row k starts at 144 + 44k. Not near the bottom: to the column's last cell in view (start <= 400).
+    keyOn(r.document, smiley(0), "PageDown");
+    assert.ok(f.last === smiley(5), "first to the last cell in view");
+    // Near the bottom now: a viewport on (start <= 364 + 440 - 40).
+    keyOn(r.document, smiley(5), "PageDown");
+    assert.ok(f.last === smiley(14), "then a page");
+    // Scrolled to 400; row 14 is not near the top: to the column's first cell in view (end >= 440).
+    scrollTop = 400;
+    keyOn(r.document, smiley(14), "PageUp");
+    assert.ok(f.last === smiley(6), "first to the first cell in view");
+    // Near the top: a viewport back (end >= 452 - 440 + 40), across the header into Recents.
+    keyOn(r.document, smiley(6), "PageUp");
+    assert.ok(f.last === cellOf(r.document, FIRE, "Recents"), "then a page, into the section before");
   } finally { f.restore(); }
 });
 

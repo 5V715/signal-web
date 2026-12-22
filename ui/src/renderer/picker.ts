@@ -13,8 +13,10 @@ import { EMOJI_TEXT } from "./texts.js";
 
 /** Desktop's EMOJI_GRID_COLUMNS (FunPanelEmojis.dom.tsx L104). */
 export const PICKER_COLUMNS = 8;
-/** A cell's size (renderer.css `.emoji-cell`, 44 px targets): a row's height. */
-const CELL_PX = 44;
+/** Desktop's PAGE_MARGIN (GridKeyboardDelegate L16): "near the edge" is within 25% of the viewport. */
+const PAGE_MARGIN = 0.25;
+/** Desktop's scrollPaddingStart / scrollPaddingEnd (useFunVirtualGrid L455-456), px. */
+const SCROLL_PADDING = 20;
 
 /** The bar's glyph per entry (Desktop draws icons; here an emoji of the table, hidden from screen readers). */
 const NAV_GLYPH: Readonly<Record<"Recents" | EmojiCategory, string>> = Object.freeze({
@@ -231,11 +233,38 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
         break;
       case "PageUp":
       case "PageDown": {
-        // Desktop's onPageUp / onPageDown (GridKeyboardDelegate L158-210): a viewport of rows
-        // in the same column, across sections; the nearest cell with that column there.
-        const page = Math.max(1, Math.floor((body.clientHeight || 0) / CELL_PX));
-        if (k.key === "PageUp") to = find((x) => x.col === c.col && x.grow >= c.grow - page && x.grow <= c.grow);
-        else to = find((x) => x.col === c.col && x.grow <= c.grow + page && x.grow >= c.grow, true);
+        // Desktop's onPageUp / onPageDown (GridKeyboardDelegate L158-210) on the layout: rows
+        // are measured in pixels in the scroll area (headers count), with Desktop's 25% margin
+        // and 20 px scroll paddings (useFunVirtualGrid L455-456).
+        const bodyTop = body.getBoundingClientRect?.().top ?? 0;
+        const box = (x: Cell): { start: number; end: number } => {
+          const row = x.button.closest<HTMLElement>("[role=row]");
+          // The row's place in the scroll content: from the layout boxes (whatever the offset
+          // parent is under content-visibility), else its offsetTop in the (relative) body.
+          const r = row?.getBoundingClientRect?.();
+          if (r && r.height > 0) {
+            const start = r.top - bodyTop + (body.scrollTop || 0);
+            return { start, end: start + r.height };
+          }
+          const start = row?.offsetTop ?? 0;
+          return { start, end: start + (row?.offsetHeight ?? 0) };
+        };
+        const h = body.clientHeight || 0;
+        const top = body.scrollTop || 0;
+        const margin = h * PAGE_MARGIN;
+        const padding = 2 * SCROLL_PADDING;
+        const item = box(c);
+        if (k.key === "PageUp") {
+          // Not near the top: the column's first cell in view; near it: a viewport back.
+          const nearTop = item.start <= top + SCROLL_PADDING + margin;
+          const prevPage = nearTop ? item.end - h + padding : top + padding;
+          to = find((x) => x.grow <= c.grow && x.col === c.col && box(x).end >= prevPage);
+        } else {
+          const bottom = top + h;
+          const nearBottom = item.end >= bottom - SCROLL_PADDING - margin;
+          const nextPage = nearBottom ? item.start + h - padding : bottom - padding;
+          to = find((x) => x.grow >= c.grow && x.col === c.col && box(x).start <= nextPage, true);
+        }
         break;
       }
       case "Home":
