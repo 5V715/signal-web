@@ -90,3 +90,31 @@ Record them in facts §6 and in the strings table.
   - `lock_or_switch_drops_pending` (Review Focus 4)
   - `reply_and_mentions_shown_in_pending`
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** Match a pending bubble to its stored message the way attachments' sending items already do (reuse `renderSending`/`updateSending` if they fit). **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
+
+### Task 4: Notification content setting
+
+Owner, 2026-12-22 13:04: "We should also allow if notification shows content or just new message".
+
+Desktop's setting (`_locales/en/messages.json`):
+- `icu:nameAndMessage` "Name, content, and actions" (L3084)
+- `icu:nameOnly` "Name only" (L3092)
+- `icu:noNameOrMessage` "No name or content" (L3088)
+
+Desktop's notification texts: facts §5.11/§5.12 (`icu:notificationSenderInGroup`, `icu:notificationReactionMessage`, `icu:unknownContact`). Pin the message-body rules (attachments, spoilers, mentions, view-once, disappearing) from Desktop's notifications service and getNotificationTextForMessage, with cites.
+
+Rules:
+- **Default:** stays "No name or content", today's behaviour. It's the owner's earlier "Anonymous only" choice and the maximum-security default.
+- **Storage:** the setting is stored in the vault (`settings/notify` record or beside it) and is off on lock.
+- **Notification text:** built in the core or the worker from stored data. It never comes from the renderer.
+- **What never reaches the OS:** spoiler text, view-once content, and anything the setting doesn't allow. Note this in facts.
+- **"Actions":** signal-web has no reply/mark-read actions in notifications. Record this as DIFFERS, and still use Desktop's label.
+- **OS persistence warning:** the settings UI explains, once, that the OS may keep notification text outside the vault. Use Desktop's wording if Desktop has one; otherwise note it in facts as an INFERRED string for owner sign-off.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `default_is_no_name_or_content`
+  - `name_only_shows_sender_and_group`
+  - `name_and_content_shows_text_per_desktop_rules`
+  - `spoiler_and_view_once_never_shown`
+  - `setting_persists_in_vault_and_clears_on_lock`
+  - `reaction_notifications_follow_the_setting`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the full core and ui checks. **Step 5: Commit**
