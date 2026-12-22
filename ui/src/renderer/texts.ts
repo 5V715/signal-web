@@ -7,6 +7,13 @@ import {
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { CONNECTING_TEXT, LOADING_TEXT } from "../loading.js";
+import { SAVE_TEXT } from "../save.js";
+
+/**
+ * Desktop's save strings (facts 6.15), defined in ../save.ts because the shell's save dialogs
+ * use them too: the message menu's Download and the viewer's Save.
+ */
+export const SAVE_ACTION_TEXT = Object.freeze({ download: SAVE_TEXT.download, save: SAVE_TEXT.save });
 
 /**
  * Desktop's loading strings (facts 6.11), defined in ../loading.ts because the shell page

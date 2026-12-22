@@ -331,6 +331,11 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   position: absolute; top: 6px; right: 6px; width: 44px; height: 44px; border-radius: 50%;
   border: 1px solid #ffffff; background: #1b1d22; color: #ffffff; font-size: 18px; line-height: 1; cursor: pointer;
 }
+/* Save (icu:save) left of the close button, as Lightbox__controls: a 44 px target. */
+.viewer-save {
+  position: absolute; top: 6px; right: 58px; height: 44px; padding: 0 16px; border-radius: 22px;
+  border: 1px solid #ffffff; background: #1b1d22; color: #ffffff; font-size: 15px; line-height: 1; cursor: pointer;
+}
 /* Media picker: a dialog over the renderer (like the viewer), two linked sliders. */
 .media-dialog {
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
@@ -353,7 +358,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .media-note[hidden] { display: none; }
 .media-actions { display: flex; justify-content: flex-end; gap: 12px; }
 .media-actions .primary { padding: 0 20px; }
-.viewer-close:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+.viewer-close:focus-visible, .viewer-save:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
 .att-info { display: flex; flex-direction: column; gap: 2px; font-size: 13px; min-width: 0; }
 .att-name { font-weight: 600; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .att-meta { font-size: 12px; color: var(--muted); }

@@ -32,7 +32,8 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_CONTENT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  actionErrorText,
   sendErrorText,
 } from "./texts.js";
 import { formatSize } from "../bytes.js";
@@ -541,14 +542,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     close.setAttribute("type", "button");
     close.setAttribute("aria-label", "Close");
     close.addEventListener("click", () => closeViewer(true));
+    // icu:save (Lightbox.dom.tsx L754-761): the shell asks before anything is saved.
+    const saveIt = (): void => { if (shownAttachment(msgId, index)) send({ t: "saveAttachment", msgId, index }); };
+    const save = el("button", "viewer-save", SAVE_ACTION_TEXT.save, doc);
+    save.setAttribute("type", "button");
+    save.addEventListener("click", saveIt);
     const img = el("img", "viewer-img", "", doc);
     img.setAttribute("alt", "Image");
     img.addEventListener("error", () => brokenImage(key, msgId, index, url));
     img.src = url;
-    // The backdrop closes it; a click on the image (or the button) does not.
+    // The backdrop closes it; a click on the image (or the buttons) does not.
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeViewer(true); });
     modalKeys(overlay, () => closeViewer(true));
-    overlay.append(close, img);
+    // $mod+S saves (Lightbox.dom.tsx L298-315): Ctrl, or Cmd on a Mac.
+    overlay.addEventListener("keydown", (e) => {
+      const k = e as KeyboardEvent;
+      if ((k.ctrlKey || k.metaKey) && !k.altKey && !k.shiftKey && (k.key === "s" || k.key === "S")) {
+        e.preventDefault();
+        saveIt();
+      }
+    });
+    overlay.append(close, save, img);
     doc.body.appendChild(overlay);
     viewer = { key, node: overlay };
     root.inert = true;
@@ -2430,9 +2444,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const state = chatState();
     const composer = state === "ok";
     const acts = composer || state === "admins-only";
-    if (!acts || m.convId !== st.current) return [];
-    const now = Date.now();
+    if (m.convId !== st.current) return [];
     const out: ActionEntry[] = [];
+    // Download first (MessageContextMenu.dom.tsx L77-82), whatever the chat may send: every
+    // attachment of the message (canDownload; a tombstone, view-once and a sticker have none
+    // here). One attachment saves as its Save does; several go to the shell together.
+    if (m.deleted !== true && m.attachments.length > 0) {
+      const id = m.id;
+      const only = m.attachments.length === 1 ? m.attachments[0]!.index : null;
+      out.push({ label: SAVE_ACTION_TEXT.download, act: () => {
+        closeAction("user");
+        if (!st.msgs.has(id)) return;
+        send(only !== null ? { t: "saveAttachment", msgId: id, index: only } : { t: "saveMessage", msgId: id });
+      } });
+    }
+    if (!acts) return out;
+    const now = Date.now();
     if (m.deleted === true) {
       if (m.outgoing && m.deleteFailed === true && Math.abs(now - m.ts) <= ACTION_WINDOW_MS) {
         out.push({ label: ACTION_TEXT.retryDelete, act: () => doAction(m.id, (convId) => ({ t: "retry", convId, msgId: m.id })) });
@@ -3476,7 +3503,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.code === "cancelled") return;
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
-        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: u.code, keeping: false });
+        // Our own message that was never sent has no file on the CDN (the core's placeholder):
+        // "no longer available", not "not in transferred history".
+        const found = shownAttachment(u.msgId, u.index);
+        const code = u.code === "unavailable" && found?.m.outgoing === true && found.m.status === "failed" ? "gone" : u.code;
+        st.tiles.set(key, { url: t?.url ?? null, loading: false, error: code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
       }

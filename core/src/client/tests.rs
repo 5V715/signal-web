@@ -7987,6 +7987,68 @@ fn kept_copy_stored() {
     );
 }
 
+/// Startup speed Task 7: our own sent attachment can be saved. Kept, it
+/// opens from the kept copy (no download); not kept (over the cap), from
+/// our own CDN pointer, downloaded and decrypted as a received one.
+#[test]
+fn sent_attachment_can_be_saved() {
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, 1500);
+    let me = phone.aci.service_id_string();
+    // Kept: from the vault, never the CDN.
+    let kept = png_file(500, 3);
+    let out = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(kept.clone()),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ))
+        .unwrap();
+    assert_eq!(out.message.not_kept, None);
+    let o = pool
+        .run_until(client.open_attachment(&out.message.id, 0))
+        .unwrap();
+    assert!(o.bytes[..] == kept[..]);
+    assert!(e.world.cdn_paths.borrow().is_empty(), "never downloaded");
+
+    // Not kept (1100 more would pass the 1500-byte cap): from our CDN pointer.
+    let plain = png_file(1100, 4);
+    let out = pool
+        .run_until(client.send_attachment(
+            &me,
+            outgoing(plain.clone()),
+            None,
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ))
+        .unwrap();
+    assert_eq!(out.message.not_kept, Some(NotKept::Full));
+    let store = client.store().unwrap();
+    let stored = pool
+        .run_until(crate::receive::get_message(&store, &me, &out.message.id))
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let key = stored.attachments[0].cdn_key.clone().expect("our pointer");
+    let blob = e.world.uploaded.borrow().clone();
+    e.world
+        .cdn
+        .borrow_mut()
+        .insert(format!("/attachments/{key}"), (200, blob));
+    let o = pool
+        .run_until(client.open_attachment(&out.message.id, 0))
+        .unwrap();
+    assert!(o.bytes[..] == plain[..], "decrypted from our own upload");
+    assert_eq!(o.content_type, "image/png");
+    assert_eq!(*e.world.cdn_paths.borrow(), vec![format!("/attachments/{key}")]);
+}
+
 #[test]
 fn over_cap_sets_not_kept_and_evicts_nothing() {
     let (mut pool, e) = env();

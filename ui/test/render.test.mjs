@@ -983,13 +983,17 @@ test("tab stays inside the viewer", () => {
     click(tileImg(document));
     const v = viewerOf(document);
     const close = v.querySelector("button");
+    const save = v.querySelector(".viewer-save");
     assert.ok(f.last === close);
-    // One focusable element: Tab and Shift+Tab stay on it.
+    // Two controls (✕ and Save, Task 7): Tab and Shift+Tab cycle between them.
     for (const shift of [false, true]) {
       const ev = tab(close, shift);
       assert.equal(ev.defaultPrevented, true, `shift=${shift}: the browser does not move focus`);
-      assert.ok(f.last === close, `shift=${shift}`);
+      assert.ok(f.last === save, `shift=${shift}`);
+      tab(save, shift);
+      assert.ok(f.last === close, `shift=${shift}: back`);
     }
+    save.remove();
     // Anything else focusable in the viewer is part of the cycle, both ways.
     const extra = document.createElement("button");
     v.appendChild(extra);
@@ -6362,5 +6366,118 @@ test("arrow_up_in_an_open_list_moves_the_list", () => {
     assert.equal(ta(r.document).value, text, list);
     key(r.document, ta(r.document), "Escape");
     typeIn(r.document, "");
+  }
+});
+
+// ---- saving every attachment (startup speed, Task 7) ------------------------------------------
+
+const KINDS = [
+  ["image/jpeg", "photo.jpg"], ["image/png", null], ["image/gif", null], ["image/webp", null],
+  ["image/heic", null], ["image/svg+xml", "logo.svg"], ["video/mp4", null], ["audio/aac", null],
+  ["audio/mpeg", "song.mp3"], ["application/pdf", "doc.pdf"], ["application/octet-stream", "data.bin"],
+  ["text/plain", "notes.txt"],
+];
+
+test("every_attachment_kind_offers_save", () => {
+  for (const outgoing of [false, true]) {
+    for (const [contentType, fileName] of KINDS) {
+      const label = `${outgoing ? "sent" : "received"} ${contentType}`;
+      const m = { ...msgWith([att({ contentType, fileName })]), outgoing, status: outgoing ? "sent" : "received" };
+      const r = actionChat([m]);
+      const save = button(r.document, "Save");
+      assert.ok(save, label);
+      assert.equal(save.getAttribute("type"), "button", label);
+      click(r.document, save);
+      assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, label);
+      // The message menu offers Download (icu:MessageContextMenu__download), keyboard-reachable.
+      click(r.document, r.document.querySelector(".msg-actions"));
+      const items = menuItems(r.document);
+      assert.equal(items[0]?.textContent, "Download", label);
+      assert.equal(items[0].tagName, "BUTTON", label);
+      click(r.document, items[0]);
+      assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, `${label}: one attachment, one save`);
+      assert.equal(menuOf(r.document), null, label);
+    }
+  }
+  // Ours, kept or not kept, and our failed one: Save on every tile.
+  for (const over of [{ notKept: "full" }, { notKept: "noCopy" }, { status: "failed" }]) {
+    const m = { ...msgWith([att()]), outgoing: true, status: "sent", ...over };
+    const r = actionChat([m]);
+    click(r.document, button(r.document, "Save"));
+    assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 }, JSON.stringify(over));
+    // Never sent: the core's placeholder has no file. Not "transferred history" for ours.
+    r.h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "unavailable" });
+    assert.equal(r.document.querySelector(".att-error").textContent,
+      over.status === "failed" ? "No longer available" : "Not available in transferred history", JSON.stringify(over));
+  }
+  // An album: each item has its own Save; Download saves the message's attachments together.
+  const album = msgWith([0, 1, 2].map((index) => att({ index })));
+  const r = actionChat([album]);
+  const saves = elements(r.document.body).filter((e) => e.tagName === "BUTTON" && e.textContent === "Save");
+  assert.equal(saves.length, 3);
+  saves.forEach((b, i) => {
+    click(r.document, b);
+    assert.deepEqual(r.sent.at(-1), { t: "saveAttachment", msgId: "m1", index: i });
+  });
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document)[0]);
+  assert.deepEqual(r.sent.at(-1), { t: "saveMessage", msgId: "m1" });
+});
+
+test("viewer_has_save", () => {
+  const u = trackUrls();
+  try {
+    const { document, click: tap, sent } = shownImage();
+    tap(tileImg(document));
+    const v = viewerOf(document);
+    const save = [...v.querySelectorAll("button")].find((b) => b.textContent === "Save");
+    assert.ok(save, "icu:save in the lightbox's controls");
+    assert.equal(save.getAttribute("type"), "button");
+    fire(document, save, "click");
+    assert.deepEqual(sent.at(-1), { t: "saveAttachment", msgId: "m1", index: 0 });
+    assert.ok(viewerOf(document), "the viewer stays open (the shell asks)");
+    // $mod+S (Lightbox.dom.tsx L314): Ctrl or Cmd.
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      sent.length = 0;
+      const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(ev, { key: "s", ...mod });
+      v.dispatchEvent(ev);
+      assert.equal(ev.defaultPrevented, true, JSON.stringify(mod));
+      assert.deepEqual(sent, [{ t: "saveAttachment", msgId: "m1", index: 0 }], JSON.stringify(mod));
+    }
+    // A plain "s" does nothing.
+    sent.length = 0;
+    fire(document, v, "keydown", { key: "s" });
+    assert.deepEqual(sent, []);
+  } finally { u.restore(); }
+});
+
+test("view_once_and_deleted_cannot_be_saved", () => {
+  // View-once: the core keeps no pointers (receive.rs view_once_body), so nothing to save.
+  const vo = { ...msgWith([]), body: "View-once media — open it on your phone" };
+  const r = actionChat([vo]);
+  assert.equal(button(r.document, "Save"), undefined);
+  const b = r.document.querySelector(".msg-actions");
+  if (b) {
+    click(r.document, b);
+    assert.ok(!menuItems(r.document).some((i) => i.textContent === "Download"), "view-once");
+  }
+  // Deleted for everyone: a tombstone (no attachments) has no Save and no Download.
+  const del = { ...msgWith([]), outgoing: true, status: "sent", sender: "me", deleted: true, deleteFailed: true, ts: Date.now() };
+  const d = actionChat([del]);
+  assert.equal(button(d.document, "Save"), undefined);
+  const db = d.document.querySelector(".msg-actions");
+  if (db) {
+    click(d.document, db);
+    assert.ok(!menuItems(d.document).some((i) => i.textContent === "Download"), "deleted");
+  }
+  // A shown message deleted for everyone: its tiles and Download go.
+  const live = actionChat([msgWith([att()])]);
+  live.h.apply({ t: "messages", convId: CONV.id, append: true, update: true, items: [{ ...msgWith([]), deleted: true }] });
+  assert.equal(button(live.document, "Save"), undefined);
+  const lb = live.document.querySelector(".msg-actions");
+  if (lb) {
+    click(live.document, lb);
+    assert.ok(!menuItems(live.document).some((i) => i.textContent === "Download"), "deleted later");
   }
 });
