@@ -145,6 +145,7 @@ The tests run in node with linkedom. Before a release, check the following in cu
 5. Pairing (QR, code comparison, waiting, disconnected/retry), Send (button click and Enter) and the link dialog work. The renderer must not use `<form>`, because the sandbox lacks `allow-forms`.
 6. The Attach button opens the file picker in the sandboxed renderer, and a photo sent from each browser is not blocked (`docs/RELEASE.md`, checks 30 to 37).
 7. A second tab shows "open in another tab". A tampered `sw.js` update shows the integrity alert and locks the client.
+8. Emoji (facts 6.14): the picker and the `:shortcode` list show colour emoji in the system font (flags, ZWJ sequences and two-tone people included), the picker scrolls and its category bar follows, and a long press on a cell with skin tones (touch) opens its tone list (`contextmenu`).
 
 ## Message actions in the renderer (facts 6.9, "signal-web, Task 5")
 
