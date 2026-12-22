@@ -4,9 +4,10 @@
 //
 // The stack size is the initial value of the `__stack_pointer` global:
 // rust-lld places the stack first (below the data) and the stack pointer
-// starts at its top, so its initial value is the stack size (with
-// `--no-stack-first` it would be the data end plus the stack size, still at
-// least the stack size). The global is found by its name in the `name`
+// starts at its top, so its initial value is the stack size. That layout is
+// checked too: every active data segment must start at or above the
+// initial pointer (with the data first, the pointer would be the data end
+// plus the stack size, and could pass with a smaller stack). The global is found by its name in the `name`
 // section; a module without global names (stripped) falls back to the
 // first defined mutable i32 global, which is where LLVM puts it (and how
 // wasm-bindgen finds it). Exit 1 when it is below the minimum or cannot be
@@ -80,6 +81,8 @@ export function stackPointerInit(bytes) {
   const globals = [];
   /** @type {Map<number, string>} */
   const names = new Map();
+  /** The lowest offset of an active data segment (none: null). */
+  let lowestData = null;
   while (r.p < u8.length) {
     const id = r.byte();
     const size = r.u32();
@@ -119,6 +122,22 @@ export function stackPointerInit(bytes) {
         if (init === null) while (s.byte() !== 0x0b);
         globals.push({ type, mutable, init });
       }
+    } else if (id === 11) {
+      for (let n = s.u32(); n > 0; n--) {
+        const flags = s.u32();
+        if (flags === 1) {
+          s.bytes(s.u32());
+          continue;
+        }
+        if (flags === 2) s.u32();
+        else if (flags !== 0) throw new Error(`unknown data segment kind ${flags}`);
+        // An active segment: its offset must be a constant to be compared.
+        if (s.byte() !== 0x41) throw new Error("data segment offset is not an i32.const");
+        const at = Number(BigInt.asUintN(32, s.i32()));
+        if (s.byte() !== 0x0b) throw new Error("data segment offset is not an i32.const");
+        s.bytes(s.u32());
+        lowestData = lowestData === null ? at : Math.min(lowestData, at);
+      }
     } else if (id === 0 && s.name() === "name") {
       while (s.p < s.end) {
         const sub = s.byte();
@@ -152,7 +171,13 @@ export function stackPointerInit(bytes) {
   if (g.type !== I32 || !g.mutable || g.init === null) {
     throw new Error("__stack_pointer is not a mutable i32 with an i32.const initialiser");
   }
-  return { value: Number(BigInt.asUintN(32, g.init)), how };
+  const value = Number(BigInt.asUintN(32, g.init));
+  // The stack must come first (below all data): only then is the initial
+  // pointer, the stack's top, the stack's size.
+  if (lowestData !== null && lowestData < value) {
+    throw new Error(`data segment below the stack pointer (${lowestData} < ${value}): the stack does not come first`);
+  }
+  return { value, how };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

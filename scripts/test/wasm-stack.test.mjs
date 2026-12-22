@@ -43,11 +43,21 @@ const section = (id, body) => [id, ...uleb(body.length), ...body];
  * (one imported immutable i32 global first) and `names` (global index → name;
  * none: no name section).
  */
-function module({ globals, importGlobal = false, names = null }) {
+function module({ globals, importGlobal = false, names = null, data = null }) {
   const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
   if (importGlobal) out.push(...section(2, [1, ...str("env"), ...str("g"), 3, 0x7f, 0]));
+  // A memory (1 page minimum, up to 512 pages) when there is data.
+  if (data) out.push(...section(5, [1, 1, 1, ...uleb(512)]));
   const gs = globals.flatMap(({ init, mutable = true }) => [0x7f, mutable ? 1 : 0, 0x41, ...sleb(init), 0x0b]);
   out.push(...section(6, [...uleb(globals.length), ...gs]));
+  if (data) {
+    // `data`: active segments at these offsets (one byte each), and
+    // `"passive"` entries for passive ones.
+    const segs = data.flatMap((d) =>
+      d === "passive" ? [1, 1, 0x2a] : [0, 0x41, ...sleb(d), 0x0b, 1, 0x2a],
+    );
+    out.push(...section(11, [...uleb(data.length), ...segs]));
+  }
   if (names) {
     const entries = Object.entries(names).flatMap(([i, n]) => [...uleb(Number(i)), ...str(n)]);
     const sub = [...uleb(Object.keys(names).length), ...entries];
@@ -102,6 +112,26 @@ test("the_cli_fails_below_8_mib_and_passes_at_it", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the_stack_must_come_before_every_active_data_segment", () => {
+  const sp = { 0: "__stack_pointer" };
+  // Stack first (rust-lld's layout): the data starts at the stack's top.
+  const first = module({ globals: [{ init: MIN_STACK }], names: sp, data: [MIN_STACK, MIN_STACK + 4096, "passive"] });
+  assert.equal(stackPointerInit(first).value, MIN_STACK);
+  // Data first: the pointer is data end + stack, not the stack size.
+  const after = module({ globals: [{ init: MIN_STACK + 1024 }], names: sp, data: [1024, "passive"] });
+  assert.throws(() => stackPointerInit(after), /data segment below the stack pointer/);
+  // No active data: nothing to compare.
+  const none = module({ globals: [{ init: MIN_STACK }], names: sp, data: ["passive"] });
+  assert.equal(stackPointerInit(none).value, MIN_STACK);
+});
+
+test("bundle_sh_checks_the_release_core_right_after_wasm_pack", () => {
+  const sh = readFileSync(join(ROOT, "scripts/bundle.sh"), "utf8").split("\n");
+  const build = sh.findIndex((l) => l.includes("wasm-pack build core --target web --release"));
+  assert.ok(build > 0);
+  assert.match(sh[build + 1], /node "\$ROOT\/scripts\/check-wasm-stack\.mjs" "\$PKG\/signal_web_core_bg\.wasm"/);
 });
 
 test("the_wasm_job_checks_the_built_core_right_after_the_build", () => {
