@@ -55,6 +55,15 @@ export interface ShellHandle {
   readonly screen: Screen | null;
 }
 
+/**
+ * What shell.ts reports for a worker whose script or core failed to load (its `error` or
+ * `messageerror` event): a fixed core error, without the browser's details. The renderer
+ * shows it in place of the startup "Loading...".
+ */
+export const WORKER_LOAD_FAILED: WorkerEvent = Object.freeze({
+  t: "error", where: "core", code: "failed", message: "could not load the core",
+});
+
 /** How long to wait for the worker to confirm a lock before terminating it. */
 export const LOCK_GRACE_MS = 2000;
 /** The link dialog's "Open" button is disabled this long (no click-through). */

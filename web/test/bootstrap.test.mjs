@@ -145,6 +145,10 @@ test("a_failed_install_hides_the_progress", async () => {
   listeners.statechange();
   assert.equal(p.els.loading.hidden, true);
   assert.match(p.status.textContent, /could not be verified/);
+  // A report still in flight from the failed install never shows the bar again.
+  p.fire("message", progressMsg(50, 100));
+  p.fire("message", progressMsg(60, null));
+  assert.equal(p.els.loading.hidden, true);
 });
 
 test("index_html_has_the_progress_markup_with_desktops_label", () => {

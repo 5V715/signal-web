@@ -470,8 +470,14 @@ test("loading indicators use measured pairs and stop moving for reduced motion",
     assert.ok(UI.some(([x, y]) => x === f && y === b), `${f} on ${b} is measured`);
   }
   assert.ok(TEXT.some(([x, y]) => x === "muted" && y === "surface") && TEXT.some(([x, y]) => x === "muted" && y === "bg"));
+  // One shared file, in both documents (ui/build.mjs); the two stylesheets keep no copy of it.
+  const LCSS = readFileSync(new URL("../src/loading.css", import.meta.url), "utf8");
   const SCSS = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8");
-  for (const css of [RCSS, SCSS]) {
+  for (const other of [RCSS, SCSS]) assert.ok(!/\.progress|@keyframes progress/.test(other), "no second copy");
+  const B = readFileSync(new URL("../build.mjs", import.meta.url), "utf8");
+  assert.match(B, /palette \+ loading \+ readFileSync\(join\(SRC, "renderer", "renderer\.css"\)/);
+  assert.match(B, /palette \+ loading \+ readFileSync\(join\(SRC, "shell\.css"\)/);
+  for (const css of [LCSS]) {
     const rule = (sel) => {
       const m = new RegExp("(?:^|\n)" + sel.replace(/[.[\]"()=:-]/g, "\\$&") + " \\{([^}]*)\\}").exec(css);
       assert.ok(m, `rule ${sel}`);

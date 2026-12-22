@@ -559,13 +559,14 @@ export type ViewUpdate =
   | { t: "conversations"; items: Conversation[]; complete?: true }
   /**
    * Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history.
-   * Opening a chat is always answered with its newest page (`append`, no `update`), an empty
-   * one too: the renderer shows "Loading..." in the chat until it arrives.
+   * Opening a chat is always answered with its newest page, an empty one too, marked
+   * `first: true` (only ever `true`, only with `append` and never with `update`): the renderer
+   * shows "Loading..." in the chat until it arrives. Live messages and older pages have no flag.
    * `update: true` (only ever `true`): the items changed messages that were already stored
    * (edit, delete, receipt, keep, import refresh). The renderer applies them only to messages
    * it has loaded; an addition has no flag.
    */
-  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true }
+  | { t: "messages"; convId: string; items: Message[]; append: boolean; update?: true; first?: true }
   | { t: "linkStatus"; status: "waiting" | "error" }
   | { t: "error"; where: ErrorWhere; code: ErrorCode; message: string }
   | { t: "identityChanged"; convId: string }
@@ -1790,8 +1791,12 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const items = list(o, "items", LIMITS.messages, parseMessage);
       if (convId === null || append === null || items === null) return null;
       if (items.some((m) => m.convId !== convId)) return null;
-      // Absent, or exactly `true`.
+      // Each absent, or exactly `true`; `first` only on an addition.
       const update = own(o, "update");
+      const first = own(o, "first");
+      if (first !== undefined) {
+        return first === true && append && update === undefined ? { t, convId, items, append, first } : null;
+      }
       if (update === undefined) return { t, convId, items, append };
       if (update !== true) return null;
       return { t, convId, items, append, update };

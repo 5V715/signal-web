@@ -11,9 +11,10 @@ const loading = document.getElementById("loading");
 const bar = document.getElementById("progress");
 const reducedMotion = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
+let failed = false; // the install failed: reports still in flight never show the bar again
 
 function showProgress(received, total) {
-  if (!loading || !bar) return;
+  if (!loading || !bar || failed) return;
   loading.hidden = false;
   if (total === null) {
     bar.removeAttribute("value"); // indeterminate: the browser animates it
@@ -89,6 +90,7 @@ async function main() {
   showProgress(0, null); // until the worker reports sizes
   worker?.addEventListener("statechange", () => {
     if (worker.state === "redundant") {
+      failed = true;
       hideProgress();
       say("Installation failed: the app code could not be verified against the pinned release key. Do not enter any secrets. Reload to retry, or report this.");
     }

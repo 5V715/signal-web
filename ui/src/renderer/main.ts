@@ -291,7 +291,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   };
   const root = el("div", "app", "", doc);
   // Until the shell reports the first screen (the worker is loading the core).
-  root.appendChild(loadingIndicator(doc, LOAD_TEXT.loading, "startup"));
+  const startup = loadingIndicator(doc, LOAD_TEXT.loading, "startup");
+  root.appendChild(startup);
   doc.body.appendChild(root);
   // Always visible when the bundle is not an owner release, or another build was refused.
   const banner = el("div", "build-banner", "", doc);
@@ -893,7 +894,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     media.setAttribute("role", "status");
     media.hidden = true;
     // "Connecting..." / "Loading..." until the stored list has loaded (refreshListStatus).
-    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
+    // Not a live region: the connection pill above announces the same moment.
+    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status", false);
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
@@ -2614,7 +2616,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const convId = st.current;
     const msgs = sortedMsgs();
     const nodes: HTMLElement[] = [];
-    if (st.msgsLoading) nodes.push(loadingIndicator(doc, LOAD_TEXT.loading, "msgs-loading"));
+    // The messages section is the live region here.
+    if (st.msgsLoading) nodes.push(loadingIndicator(doc, LOAD_TEXT.loading, "msgs-loading", false));
     const first = msgs[0];
     if (first) {
       const more = el("button", "more", "Load older messages", doc);
@@ -2753,7 +2756,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function apply(u: ViewUpdate): void {
     switch (u.t) {
       case "wipe":
-        // The shell removes this frame in a later task: zero-fill first.
+        // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
+        startup.remove();
+        st.listLoaded = true;
+        st.msgsLoading = false;
+        refreshListStatus();
         wipeSending();
         refreshDrafts();
         refreshMessages(false);
@@ -2823,8 +2830,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "messages":
         if (u.convId !== st.current) return;
-        // The chat's first page (or anything new) ends its "Loading..."; an update does not.
-        if (u.update !== true) st.msgsLoading = false;
+        // Only the answer to the open request ends its "Loading..." (not a live message).
+        if (u.first === true) st.msgsLoading = false;
         // An update of a message that is not loaded (an older page, or one an import changed)
         // is dropped: inserted, it would sit out of context and break "Load older".
         if (u.update === true) {
@@ -3082,6 +3089,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         updatePicker();
         return;
       case "error":
+        // No screen yet: the worker could not load the core (shell.ts maps a failed worker
+        // script to the same error). The error replaces the startup "Loading...".
+        if (st.screen === null) {
+          if (u.where !== "core" || !startup.isConnected) return;
+          const note = el("div", "note err", "", doc);
+          note.setAttribute("role", "alert");
+          note.append(doc.createTextNode("Error: "), safeText(u.message, doc));
+          startup.replaceWith(note);
+          return;
+        }
         // A removal refusal (its own where): the pending ones can be tried again. No other
         // error touches them (a failed text send says nothing about a removal).
         if (u.where === "remove" && st.removing.size > 0) {

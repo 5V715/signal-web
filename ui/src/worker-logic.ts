@@ -431,15 +431,24 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     else { lockRequested = true; abortReason = reason; }
   };
 
-  const postMessages = (convId: string, raw: unknown, append: boolean): void => {
-    if (!Array.isArray(raw) && !append) return;
+  /**
+   * A page of `convId`. `opened`: the answer to openConversation (append, marked `first`, and
+   * posted even when empty or unreadable: it ends the chat's "Loading..."); else an older page
+   * (posted only when it has messages) or a reload.
+   */
+  const postMessages = (convId: string, raw: unknown, append: boolean, opened = false): void => {
+    if (!Array.isArray(raw) && !opened) return;
     const items: Message[] = [];
     for (const x of Array.isArray(raw) ? raw : []) {
       const m = toMessage(x);
       if (m && m.convId === convId) items.push(m);
     }
-    // The newest page (append) is posted even when empty: it ends the chat's "Loading...".
-    if (items.length === 0 && append) post({ t: "messages", convId, items, append });
+    if (opened) {
+      for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.messages) {
+        post({ t: "messages", convId, items: items.slice(i, i + LIMITS.messages), append: true, first: true });
+      }
+      return;
+    }
     for (let i = 0; i < items.length; i += LIMITS.messages) {
       post({ t: "messages", convId, items: items.slice(i, i + LIMITS.messages), append });
     }
@@ -983,12 +992,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const before = cmd.t === "loadMore" ? cmd.before : Number.NaN;
         try {
           const raw = parseJson(await c.messages(cmd.convId, before, PAGE_SIZE));
-          if (gen === generation) postMessages(cmd.convId, raw, cmd.t === "openConversation");
+          const opened = cmd.t === "openConversation";
+          if (gen === generation) postMessages(cmd.convId, raw, opened, opened);
         } catch (e) {
           if (gen !== generation) return;
           // An open that failed still ends the chat's "Loading..." (before the error, which
           // the chat then shows).
-          if (cmd.t === "openConversation") postMessages(cmd.convId, [], true);
+          if (cmd.t === "openConversation") postMessages(cmd.convId, [], true, true);
           fail("core", e);
         }
         return;

@@ -2871,7 +2871,7 @@ test("shell_shows_loading_until_the_renderer_takes_over", async () => {
   assert.equal(card.textContent, "Loading...");
   const bar = card.querySelector("[role=progressbar]");
   assert.ok(bar && !bar.hasAttribute("aria-valuenow"), "indeterminate");
-  assert.equal(bar.getAttribute("aria-label"), "Loading...");
+  assert.equal(env.doc.getElementById(bar.getAttribute("aria-labelledby")).textContent, "Loading...");
   release();
   await started;
   assert.equal(env.doc.body.querySelector(".shell-card.loading"), null, "gone once the renderer is mounted");
@@ -2879,4 +2879,21 @@ test("shell_shows_loading_until_the_renderer_takes_over", async () => {
   const other = fakeEnv({ lock: false });
   await S.startShell(other);
   assert.equal(other.doc.body.querySelector(".loading"), null);
+});
+
+test("worker_script_failure_reaches_the_renderer_as_a_core_error", async () => {
+  // A worker whose script or core fails to load posts no state: shell.ts maps its error and
+  // messageerror events to this fixed core error, which the renderer shows in place of
+  // "Loading...". No browser detail (file name, line) is passed on.
+  assert.deepEqual(S.WORKER_LOAD_FAILED, { t: "error", where: "core", code: "failed", message: "could not load the core" });
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit(S.WORKER_LOAD_FAILED);
+  assert.deepEqual(r.got.at(-1), S.WORKER_LOAD_FAILED);
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/shell.ts", import.meta.url), "utf8");
+  assert.match(src, /w\.onerror = \(\) => onEvent\(WORKER_LOAD_FAILED\);/);
+  assert.match(src, /w\.onmessageerror = \(\) => onEvent\(WORKER_LOAD_FAILED\);/);
 });

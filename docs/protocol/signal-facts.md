@@ -2997,8 +2997,11 @@ signal-web, as built:
   stored list after the connect, so a start that never connects keeps saying so), then
   "Loading..." until the list's `complete` chunk (also after a failed load); "No chats yet."
   only after it. A reconnect later shows nothing new in the list (the pill says it).
-- **A chat**: "Loading..." in the messages until its first page (posted even when empty or
-  failed).
+- **A chat**: "Loading..." in the messages until its first page (marked `first`, posted even
+  when empty or failed); a live message arriving before it does not end it.
+- **A core that cannot load** (wasm `init()` rejects, the worker script fails): its error
+  replaces the startup "Loading...".
+- The bar is named by its text (`aria-labelledby`) and sits in one live region only.
 - A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
   loading screen is not copied (no spinner art, no "Optimizing application...").
 

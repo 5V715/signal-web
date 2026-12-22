@@ -280,7 +280,7 @@ test("messages_and_send", async () => {
   assert.deepEqual(core.calls.at(-1).slice(0, 2), ["messages", "aci:1"]);
   assert.ok(Number.isNaN(core.calls.at(-1)[2]), "newest page");
   assert.equal(core.calls.at(-1)[3], PAGE_SIZE);
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true }, "foreign conv filtered");
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, first: true }, "foreign conv filtered");
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.deepEqual(core.calls.at(-1), ["messages", "aci:1", 1, PAGE_SIZE]);
   assert.equal(out.at(-1).append, false);
@@ -2120,10 +2120,15 @@ test("messages_show_loading_until_first_page", async () => {
   // to stop showing "Loading..."; an older page that is empty posts nothing (as before).
   const { core, out, h } = await boot();
   await h({ t: "openConversation", convId: "aci:1" });
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true, first: true });
+  // A live message is not the answer: no marker.
+  core.emit({ type: "messageAdded", message: msg({ id: "a.9" }) });
+  assert.equal("first" in out.findLast((e) => e.t === "messages"), false);
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal("first" in out.at(-1), false, "an older page is not the answer either");
   core.client.messages = async () => "[]";
   await h({ t: "openConversation", convId: "aci:1" });
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
   const n = out.length;
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.equal(out.length, n);
@@ -2143,7 +2148,7 @@ test("a_failed_load_still_ends_the_loading", async () => {
   core.client.messages = async () => { throw new Error("vault read failed"); };
   await h({ t: "openConversation", convId: "aci:1" });
   assert.deepEqual(out.slice(-2).map((e) => e.t), ["messages", "error"]);
-  assert.deepEqual(out.at(-2), { t: "messages", convId: "aci:1", items: [], append: true });
+  assert.deepEqual(out.at(-2), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
   const n = out.length;
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.deepEqual(out.slice(n).map((e) => e.t), ["error"], "an older page that failed posts no page");
@@ -2158,7 +2163,7 @@ test("a_malformed_answer_still_ends_the_loading", async () => {
   assert.deepEqual(out.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [], complete: true }]);
   core.client.messages = async () => JSON.stringify({ not: "a list" });
   await h({ t: "openConversation", convId: "aci:1" });
-  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true, first: true });
   const n = out.length;
   await h({ t: "loadMore", convId: "aci:1", before: 1 });
   assert.equal(out.length, n);

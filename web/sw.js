@@ -940,11 +940,14 @@ async function fetchOk(fetchFn, url, progress = null) {
     n += chunk.byteLength;
     progress.bytes(chunk.byteLength);
   }
+  // Each chunk is released as soon as it is copied, so the copies do not all stay alive
+  // beside the result (never sized from a header: n is what actually arrived).
   const out = new Uint8Array(n);
   let at = 0;
-  for (const c of chunks) {
-    out.set(c, at);
-    at += c.byteLength;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], at);
+    at += chunks[i].byteLength;
+    chunks[i] = null;
   }
   return out;
 }

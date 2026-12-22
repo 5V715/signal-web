@@ -1750,5 +1750,12 @@ test("loading_marker_parses_strictly_at_both_hops", () => {
     for (const v of [false, 1, "true", null]) assert.equal(parse({ t: "conversations", items: [], complete: v }), null, String(v));
     // An empty page (the answer to opening an empty chat) is a valid addition.
     assert.deepEqual(parse(messages([])), messages([]));
+    // `first: true` marks the answer to openConversation: absent or exactly `true`, only on an
+    // addition (never on an update or an older page).
+    assert.deepEqual(parse({ ...messages([]), first: true }), { ...messages([]), first: true });
+    assert.deepEqual(parse({ ...messages([msg]), first: true }), { ...messages([msg]), first: true });
+    for (const v of [false, 1, "true", null]) assert.equal(parse({ ...messages([]), first: v }), null, String(v));
+    assert.equal(parse({ ...messages([msg]), first: true, update: true }), null);
+    assert.equal(parse({ ...messages([msg]), append: false, first: true }), null);
   }
 });

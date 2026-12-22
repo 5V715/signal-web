@@ -608,7 +608,7 @@ function chatWith(attachments, convs = [CONV, CONV2]) {
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: convs });
   r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith(attachments)] });
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith(attachments)] });
   return r;
 }
 
@@ -5163,17 +5163,31 @@ const listOf = (document) => document.querySelector("nav.list");
 const statusOf = (node) => elements(node).filter((e) => e.getAttribute("role") === "status");
 const msg = (over = {}) => ({ ...msgWith([], "m0", CONV.id), body: "hi", ...over });
 
-/** The one loading indicator below `node`: its text, and an indeterminate progressbar. */
-function indicator(node) {
+/** Live regions the element is in (itself included): role status/alert or aria-live. */
+function liveRegions(e) {
+  let n = 0;
+  for (let x = e; x && x.getAttribute; x = x.parentNode) {
+    if (["status", "alert"].includes(x.getAttribute("role")) || x.hasAttribute("aria-live")) n++;
+  }
+  return n;
+}
+
+/**
+ * The one loading indicator below `node`: its text. The bar is indeterminate (no
+ * aria-valuenow) and named by the visible text through aria-labelledby (said once, not twice),
+ * and sits in exactly `live` polite live regions: 1 for the startup and a chat (the messages
+ * section is the live region there), 0 for the list line (the connection pill announces).
+ */
+function indicator(node, live = 1) {
   const b = bars(node);
   assert.equal(b.length, 1, "one progressbar");
-  // Indeterminate: no value (ARIA: aria-valuenow is omitted), named by the visible text.
   assert.equal(b[0].hasAttribute("aria-valuenow"), false);
-  const label = b[0].getAttribute("aria-label");
-  const live = statusOf(node).find((e) => e.textContent === label);
-  assert.ok(live, "the text is a polite status");
-  assert.notEqual(live.getAttribute("aria-live"), "assertive");
-  return label;
+  assert.equal(b[0].hasAttribute("aria-label"), false, "named by its text, not a second copy");
+  const label = b[0].ownerDocument.getElementById(b[0].getAttribute("aria-labelledby"));
+  assert.ok(label && node.contains(label), "labelled by the visible text");
+  assert.equal(liveRegions(b[0]), live, "live regions");
+  for (let x = b[0]; x && x.getAttribute; x = x.parentNode) assert.notEqual(x.getAttribute("aria-live"), "assertive");
+  return label.textContent;
 }
 
 test("startup_shows_loading_until_core_ready", () => {
@@ -5200,16 +5214,16 @@ test("compile_step_shows_indeterminate_loading", () => {
 test("connecting_shown_until_online", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "chats" });
-  assert.equal(indicator(listOf(document).parentNode.querySelector(".list-status")), CONNECTING);
+  assert.equal(indicator(listOf(document).parentNode.querySelector(".list-status"), 0), CONNECTING);
   assert.ok(!text(document).includes("No chats yet."), "no empty list before it loaded");
   // A live update while connecting shows its row; the indicator stays.
   h.apply({ t: "conversations", items: [CONV] });
   assert.ok(listOf(document).textContent.includes("Lena"));
-  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
+  assert.equal(indicator(document.querySelector(".list-status"), 0), CONNECTING);
   // Never online: it keeps saying "Connecting...", never "Loading...".
   assert.ok(!text(document).includes(LOADING));
   h.apply({ t: "connection", state: "online" });
-  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
+  assert.equal(indicator(document.querySelector(".list-status"), 0), LOADING);
   h.apply({ t: "conversations", items: [CONV, CONV2], complete: true });
   assert.equal(bars(document.body).length, 0);
   assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
@@ -5220,14 +5234,14 @@ test("connecting_shown_until_online", () => {
   const o = renderer();
   o.h.apply({ t: "screen", screen: "chats" });
   o.h.apply({ t: "connection", state: "offline" });
-  assert.equal(indicator(o.document.querySelector(".list-status")), LOADING);
+  assert.equal(indicator(o.document.querySelector(".list-status"), 0), LOADING);
 });
 
 test("chat_list_shows_loading_until_first_list", () => {
   const { h, document } = renderer();
   h.apply({ t: "screen", screen: "chats" });
   h.apply({ t: "connection", state: "online" });
-  assert.equal(indicator(document.querySelector(".list-status")), LOADING);
+  assert.equal(indicator(document.querySelector(".list-status"), 0), LOADING);
   assert.ok(!listOf(document).textContent.includes("No chats yet."));
   h.apply({ t: "conversations", items: [], complete: true });
   assert.equal(bars(document.body).length, 0);
@@ -5238,7 +5252,7 @@ test("chat_list_shows_loading_until_first_list", () => {
   f.h.apply({ t: "screen", screen: "chats" });
   f.h.apply({ t: "connection", state: "offline" });
   f.h.apply({ t: "error", where: "core", code: "failed", message: "could not connect" });
-  assert.equal(indicator(f.document.querySelector(".list-status")), LOADING);
+  assert.equal(indicator(f.document.querySelector(".list-status"), 0), LOADING);
 });
 
 test("messages_show_loading_until_first_page", () => {
@@ -5251,25 +5265,29 @@ test("messages_show_loading_until_first_page", () => {
   assert.ok(sent.some((a) => a.t === "openConversation" && a.id === CONV.id));
   const pane = () => document.querySelector("main.pane");
   assert.equal(indicator(pane()), LOADING);
-  // Its first page, empty here: the indicator goes, and the empty chat shows nothing more.
-  h.apply({ t: "messages", convId: CONV.id, items: [], append: true });
+  // A live message before the page is shown, but the chat is still loading.
+  h.apply({ t: "messages", convId: CONV.id, items: [msg({ id: "live", body: "early" })], append: true });
+  assert.ok(pane().textContent.includes("early"));
+  assert.equal(indicator(pane()), LOADING);
+  // Its first page, empty here: the indicator goes.
+  h.apply({ t: "messages", convId: CONV.id, items: [], append: true, first: true });
   assert.equal(bars(pane()).length, 0);
   assert.ok(!pane().textContent.includes(LOADING));
   // Another chat: loading again; a late page of the chat left behind changes nothing.
   click(row("Max"));
   assert.equal(indicator(pane()), LOADING);
-  h.apply({ t: "messages", convId: CONV.id, items: [msg({ id: "late" })], append: true });
+  h.apply({ t: "messages", convId: CONV.id, items: [msg({ id: "late" })], append: true, first: true });
   assert.equal(indicator(pane()), LOADING);
   // An update is not the page.
   h.apply({ t: "messages", convId: CONV2.id, items: [msg({ id: "u", convId: CONV2.id })], append: true, update: true });
   assert.equal(indicator(pane()), LOADING);
-  h.apply({ t: "messages", convId: CONV2.id, items: [msg({ id: "m1", convId: CONV2.id, body: "hello" })], append: true });
+  h.apply({ t: "messages", convId: CONV2.id, items: [msg({ id: "m1", convId: CONV2.id, body: "hello" })], append: true, first: true });
   assert.equal(bars(pane()).length, 0);
   assert.ok(pane().textContent.includes("hello"));
   // A failed open: the worker's empty page, then its error, which stays shown.
   click(row("Lena"));
   assert.equal(indicator(pane()), LOADING);
-  h.apply({ t: "messages", convId: CONV.id, items: [], append: true });
+  h.apply({ t: "messages", convId: CONV.id, items: [], append: true, first: true });
   h.apply({ t: "error", where: "core", code: "failed", message: "could not load" });
   assert.equal(bars(pane()).length, 0);
   assert.ok(pane().textContent.includes("could not load"));
@@ -5281,15 +5299,48 @@ test("indicators_clear_on_lock", () => {
   h.apply({ t: "conversations", items: [CONV] });
   click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
   assert.equal(bars(document.body).length, 2, "list and messages loading");
+  const ids = bars(document.body).map((b) => b.getAttribute("aria-labelledby"));
+  assert.notEqual(ids[0], ids[1], "each bar names its own label");
   click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent === "Lock"));
   h.apply({ t: "screen", screen: "pair" });
   assert.equal(bars(document.body).length, 0);
   assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
   // The next unlock starts over: connecting, no list or chat of the earlier session.
   h.apply({ t: "screen", screen: "chats" });
-  assert.equal(indicator(document.querySelector(".list-status")), CONNECTING);
+  assert.equal(indicator(document.querySelector(".list-status"), 0), CONNECTING);
   assert.ok(!listOf(document).textContent.includes("Lena"));
   assert.equal(document.querySelector("main.pane").textContent, "Select a chat to start messaging.");
   // On wipe (the shell retires this renderer) nothing is left loading either.
+  h.apply({ t: "conversations", items: [CONV] });
+  click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  assert.equal(bars(document.body).length, 2);
   h.apply({ t: "wipe" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING) && !text(document).includes(CONNECTING));
+  // Also while still starting up.
+  const s = renderer();
+  s.h.apply({ t: "wipe" });
+  assert.equal(bars(s.document.body).length, 0);
+  assert.ok(!text(s.document).includes(LOADING));
+});
+
+test("core_load_failure_ends_startup_loading", () => {
+  // The worker could not load the core (init() rejected, or the script failed): there is no
+  // screen, so the startup indicator gives way to the error.
+  const { h, document } = renderer();
+  h.apply({ t: "error", where: "core", code: "failed", message: "could not load the core: bad wasm" });
+  assert.equal(bars(document.body).length, 0);
+  assert.ok(!text(document).includes(LOADING));
+  const note = document.querySelector(".note.err");
+  assert.ok(note, "the error note");
+  assert.equal(note.getAttribute("role"), "alert");
+  assert.equal(note.textContent, "Error: could not load the core: bad wasm");
+  // Shown as text only.
+  const x = renderer();
+  x.h.apply({ t: "error", where: "core", code: "failed", message: "<img src=x onerror=alert(1)>" });
+  assert.deepEqual(elements(x.document.querySelector(".note.err")).map((e) => e.tagName).filter((t) => t === "IMG"), []);
+  // Other errors before a screen are not a failed start (they are dropped, as before).
+  const y = renderer();
+  y.h.apply({ t: "error", where: "send", code: "failed", message: "x" });
+  assert.equal(bars(y.document.body).length, 1);
 });
