@@ -378,7 +378,7 @@ fn apply_kind<'a>(
     others: Vec<Span<'a>>,
     insert: impl Fn(&Span<'a>) -> Vec<u16>,
 ) -> Vec<Span<'a>> {
-    matched.sort_by(|a, b| b.start.cmp(&a.start));
+    matched.sort_by_key(|s| std::cmp::Reverse(s.start));
     matched.into_iter().fold(others, |others, rep| {
         let ins = insert(&rep);
         apply_one(units, others, &rep, &ins)
