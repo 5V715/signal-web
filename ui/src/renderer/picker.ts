@@ -17,6 +17,8 @@ export const PICKER_COLUMNS = 8;
 const PAGE_MARGIN = 0.25;
 /** Desktop's scrollPaddingStart / scrollPaddingEnd (useFunVirtualGrid L455-456), px. */
 const SCROLL_PADDING = 20;
+/** Desktop's EMOJI_GRID_SECTION_GAP (FunPanelEmojis.dom.tsx L108): the scroll observer's root margin. */
+const SECTION_GAP = 20;
 
 /** The bar's glyph per entry (Desktop draws icons; here an emoji of the table, hidden from screen readers). */
 const NAV_GLYPH: Readonly<Record<"Recents" | EmojiCategory, string>> = Object.freeze({
@@ -208,6 +210,17 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     return cell;
   }
 
+  /** Section `s` in the scroll content (px), as `box` measures a row. */
+  function sectionBox(s: HTMLElement): { start: number; end: number } {
+    const r = s.getBoundingClientRect?.();
+    if (r && r.height > 0) {
+      const start = r.top - (body.getBoundingClientRect?.().top ?? 0) + (body.scrollTop || 0);
+      return { start, end: start + r.height };
+    }
+    const start = s.offsetTop ?? 0;
+    return { start, end: start + (s.offsetHeight ?? 0) };
+  }
+
   /**
    * Cell `x`'s row in the scroll content (px): from the layout boxes and the scroll position,
    * else from its offsetTop in the (relative) body.
@@ -300,9 +313,15 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
   }
 
   let sectionsShown: { id: SectionId; emojis: string[] }[] = [];
+  /** The scroll observer's state (Desktop's history and lastId); a redraw starts it again. */
+  let entered = new Map<SectionId, number>();
+  let lastSection: SectionId | null = null;
+  let tick = 0;
 
   function drawBody(): void {
     cells = [];
+    entered = new Map();
+    lastSection = null;
     sectionsShown = sectionsNow();
     const total = sectionsShown.reduce((n, s) => n + s.emojis.length, 0);
     if (total === 0) {
@@ -435,14 +454,31 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     drawNav();
     drawBody();
   });
-  // The visible section follows scrolling (Desktop's onScrollSectionChange).
+  // The bar follows scrolling as Desktop's FunScroller does (FunScroller.dom.tsx L64-96): an
+  // IntersectionObserver on the sections with root margin -20 px (the section gap) top and bottom;
+  // a section that enters that view is stamped with the time, one that leaves is dropped, and the
+  // bar shows the latest stamped (lodash maxBy: the first of equal stamps). Desktop reports only a
+  // change of that section (lastId), so a bar choice stands until another section enters.
+  // Measured on each scroll, in the body's scroll content (its offsetTop is not subtracted).
   body.addEventListener("scroll", () => {
     if (search !== "") return;
-    let now: SectionId | null = null;
+    const top = body.scrollTop || 0;
+    const view = { from: top + SECTION_GAP, to: top + (body.clientHeight || 0) - SECTION_GAP };
+    tick += 1;
     for (const s of body.querySelectorAll<HTMLElement>(".emoji-section")) {
-      if (typeof s.offsetTop === "number" && s.offsetTop - body.offsetTop <= body.scrollTop + 1) now = s.getAttribute("data-section") as SectionId | null;
+      const sid = s.getAttribute("data-section") as SectionId | null;
+      if (!sid) continue;
+      const { start, end } = sectionBox(s);
+      const inView = end >= view.from && start <= view.to;
+      if (inView && !entered.has(sid)) entered.set(sid, tick);
+      else if (!inView) entered.delete(sid);
     }
-    if (now && now !== selected && now !== "ThisMessage") { selected = now; drawNav(); }
+    let needle: SectionId | null = null;
+    let at = -1;
+    for (const [sid, t] of entered) if (t > at) { needle = sid; at = t; }
+    if (needle === null || needle === lastSection) return;
+    lastSection = needle;
+    if (needle !== selected && needle !== "ThisMessage") { selected = needle; drawNav(); }
   });
   // A click outside the open skin tone list closes it (Desktop's modal popover; capture, so a
   // click that opens another one still does).

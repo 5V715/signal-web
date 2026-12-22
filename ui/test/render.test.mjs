@@ -6521,3 +6521,68 @@ test("picker_sections_have_no_content_visibility_placeholders", async () => {
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
   assert.ok(!/content-visibility|contain-intrinsic-size/.test(css));
 });
+
+test("picker_layout_fits_the_grid_and_keeps_the_bar", async () => {
+  // Real Chrome (classic scrollbars): rows of 8 x 44 px overflowed a 349 px body, and the bar, a
+  // shrinking flex item, was 2 px tall. Desktop: FunScroller__Viewport has scrollbar-width thin and
+  // scrollbar-gutter stable (FunScroller.scss L58-59), its sub nav does not shrink.
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const rule = (sel) => {
+    const m = css.match(new RegExp(`(?:^|\\n)${sel.replace(/[.]/g, "\\.")} \\{([^}]*)\\}`));
+    assert.ok(m, `rule ${sel}`);
+    return m[1];
+  };
+  const picker = rule(".emoji-picker");
+  assert.match(picker, /width: max-content;/, "the picker takes the grid's width plus the gutter");
+  assert.ok(!/calc\(8 \* 44px/.test(picker), "no fixed width that guesses the scrollbar");
+  const nav = rule(".emoji-nav");
+  assert.match(nav, /flex: none;/, "the bar keeps its height");
+  assert.match(nav, /contain: inline-size;/, "the bar does not widen the picker");
+  const body = rule(".emoji-body");
+  assert.match(body, /scrollbar-gutter: stable;/);
+  assert.match(body, /scrollbar-width: thin;/);
+  assert.ok(!/overflow-x: (hidden|clip)/.test(body), "no cell is clipped");
+  assert.match(rule(".emoji-row"), /grid-template-columns: repeat\(8, 44px\);/);
+  assert.match(rule(".emoji-empty"), /width: calc\(8 \* 44px\);/, "an empty search keeps the grid's width");
+});
+
+test("picker_bar_follows_the_scroll_as_desktop", () => {
+  // Desktop's FunScroller (L64-96): an IntersectionObserver on the sections, root margin -20 px top
+  // and bottom; the bar shows the section that entered that view last (ties: the first in order).
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  click(r.document, emojiButton(r.document));
+  const p = emojiPicker(r.document);
+  const body = p.querySelector(".emoji-body");
+  const nav = p.querySelector(".emoji-nav");
+  // Each section: a 44 px header and 44 px rows, 12 px between sections. The body is offset in the
+  // picker, which the sections' offsetTop (relative to the body) must not count.
+  Object.defineProperty(body, "offsetTop", { value: 120, configurable: true });
+  Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+  Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+  const top = {};
+  let y = 0;
+  for (const sec of p.querySelectorAll(".emoji-section")) {
+    const h = 44 + 44 * sec.querySelectorAll("[role=row]").length;
+    top[sec.getAttribute("data-section")] = y;
+    Object.defineProperty(sec, "offsetTop", { value: y, configurable: true });
+    Object.defineProperty(sec, "offsetHeight", { value: h, configurable: true });
+    y += h + 12;
+  }
+  const at = (st) => {
+    body.scrollTop = st;
+    body.dispatchEvent(new r.document.defaultView.Event("scroll"));
+    return nav.querySelector("[aria-selected=true]").getAttribute("aria-label");
+  };
+  assert.equal(top.Recents, 0);
+  assert.equal(top.SMILIES_AND_PEOPLE, 100);
+  assert.equal(at(0), "Recently Used", "both in view at once: the first");
+  assert.equal(at(60), "Recently Used", "Recents' end is still in the view (88 > 80)");
+  assert.equal(at(70), "Smileys & People", "Recents left the view (88 < 90)");
+  // The next section enters 20 px above the bottom edge: Desktop shows it while Smileys fills the view.
+  const next = top.ANIMALS_AND_NATURE;
+  assert.equal(at(next - 440 + 19), "Smileys & People", "Animals not yet 20 px in");
+  assert.equal(at(next - 440 + 21), "Animals & Nature", "Animals entered last");
+  assert.equal(at(next - 440 + 10), "Smileys & People", "Animals left again: Smileys");
+});

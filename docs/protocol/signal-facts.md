@@ -3344,6 +3344,13 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   Search Results, or "No emoji found 🙁" (L443-454). The initial bar entry is Recently Used when
   there are recents, else Smileys & People (L131-143); a bar entry clears the search and scrolls
   to its section (L276-287); scrolling and keyboard focus move the bar's selection (L289-306).
+  The scroll rule is `FunScroller.dom.tsx` L64-96: an IntersectionObserver on the sections with
+  root margin -20 px (the section gap, L108) top and bottom; the bar shows the section that
+  entered that view last (the first of those entering together), reported only when it changes.
+  signal-web measures the same on each scroll event. The grid is 8 x 40 px in a 352 px panel,
+  with a thin, stable scrollbar gutter (`FunConstants.scss` L10, `FunScroller.scss` L58-59);
+  signal-web's 44 px cells make the picker as wide as 8 x 44 px plus that gutter (nothing
+  overflows or is clipped above ~420 px of window), and the bar keeps its height (no shrinking).
   Recents and This Message do not change while the picker is open (L182-184). 8 columns
   (L104). Each section is its own `grid` labelled by its title (`FunGrid.dom.tsx` L197-215),
   `row`s and `gridcell`s with their indexes; the tab stops are the focused cell, else each
