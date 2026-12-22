@@ -154,6 +154,13 @@ fn retain_wiping(list: &mut Vec<Reaction>, keep: impl Fn(&Reaction) -> bool) {
 }
 
 impl<B: KvBackend + Clone> Receiver<B> {
+    /// Fresh Signal server time for the next envelope (the expiry sweep's
+    /// clock, `ServerTime::fresh_now_ms`): a reaction's target whose timer
+    /// ran out by it is gone, even before the sweep removes it.
+    pub(crate) fn set_server_now(&self, now: Option<u64>) {
+        self.server_now.set(now);
+    }
+
     /// Held early reactions (tests).
     #[cfg(test)]
     pub(crate) fn held_reaction_count(&self) -> usize {
@@ -290,7 +297,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(h) = h else {
             return Ok(vec![]);
         };
-        match self.try_reaction(&h).await? {
+        match self.try_reaction(&h, self.server_now.get()).await? {
             Outcome::Missing => {
                 self.hold_reaction(h);
                 Ok(vec![])
@@ -382,14 +389,25 @@ impl<B: KvBackend + Clone> Receiver<B> {
         })
     }
 
-    /// Find the target of `h` and apply it (written once).
-    async fn try_reaction(&self, h: &HeldReaction) -> Result<Outcome, CoreError> {
+    /// Find the target of `h` and apply it (written once). A target whose
+    /// timer ran out by `server_now` (Signal server time, the expiry
+    /// sweep's clock) is gone, as for a reply or a send action, even before
+    /// the sweep removes it: the reaction is dropped.
+    async fn try_reaction(
+        &self,
+        h: &HeldReaction,
+        server_now: Option<u64>,
+    ) -> Result<Outcome, CoreError> {
         let mut msg = match locate_target(&self.store, &h.author, h.target_ts).await? {
             Located::Missing => return Ok(Outcome::Missing),
             Located::Dropped => return Ok(Outcome::Dropped),
             Located::Found(m) => *m,
         };
-        if msg.conv_id != h.conv_id || msg.sender != h.author || msg.deleted {
+        if msg.conv_id != h.conv_id
+            || msg.sender != h.author
+            || msg.deleted
+            || crate::send::compose::expired(&msg, server_now)
+        {
             return Ok(Outcome::Dropped);
         }
         match self.may_react(&msg, h).await? {
@@ -530,8 +548,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         });
         let mut last = None;
         let mut pending = vec![];
+        let server_now = self.server_now.get();
         for h in mine {
-            match self.try_reaction(&h).await? {
+            match self.try_reaction(&h, server_now).await? {
                 Outcome::Applied(m) => {
                     self.track_notify(&mut pending, &m, &h);
                     last = Some(m);
@@ -578,12 +597,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// The group `conv_id`'s state was just stored (the caller holds the
     /// persist lock; the client commits): replay the reactions that waited
-    /// for it. A reactor who is still no member is dropped. One
+    /// for it; `server_now` is Signal server time (an expired target is
+    /// gone). A reactor who is still no member is dropped. One
     /// [`Event::MessageUpdated`] per changed message, then at most one
     /// [`Event::ReactionNotify`], to be emitted after the commit.
     pub(crate) async fn settle_held_reactions_of_group(
         &self,
         conv_id: &str,
+        server_now: Option<u64>,
     ) -> Result<Vec<Event>, CoreError> {
         if self.held_reactions.borrow().is_empty() {
             return Ok(vec![]);
@@ -594,7 +615,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         for mut h in mine {
             // One refresh settles it, whatever the revision.
             h.settled = true;
-            match self.try_reaction(&h).await? {
+            match self.try_reaction(&h, server_now).await? {
                 Outcome::Applied(m) => {
                     self.track_notify(&mut pending, &m, &h);
                     events.push(self.updated_event(&m).await?);
@@ -687,6 +708,26 @@ fn last_per_reactor(sorted: Vec<Reaction>) -> Vec<Reaction> {
         }
     }
     list
+}
+
+/// Server time for the held reactions replayed within a scope (the history
+/// import's); the previous value is restored on drop, also on an error.
+pub(super) struct ServerNowScope<'a> {
+    cell: &'a Cell<Option<u64>>,
+    old: Option<u64>,
+}
+
+impl<'a> ServerNowScope<'a> {
+    pub(super) fn set(cell: &'a Cell<Option<u64>>, now: Option<u64>) -> Self {
+        let old = cell.replace(now);
+        Self { cell, old }
+    }
+}
+
+impl Drop for ServerNowScope<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.old);
+    }
 }
 
 /// Overwrite and forget a reaction list (a staged message's, once written

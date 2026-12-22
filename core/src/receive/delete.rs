@@ -452,6 +452,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if self.is_wiped() {
             return Err(CoreError::Storage("locked".into()));
         }
+        // The held reactions replayed here judge expiry by the import's
+        // server time; the envelope clock comes back after.
+        let _now = super::reaction::ServerNowScope::set(&self.server_now, Some(now_ms));
         let mut changed: Vec<String> = vec![];
         let mut messages: Vec<String> = vec![];
         // Held modifiers and tombstones: nothing to do for neither, and the

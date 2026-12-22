@@ -1328,3 +1328,53 @@ fn held_reaction_to_our_message_notifies_after_the_refresh() {
         );
     });
 }
+
+/// Fix round 1: a reaction held for the group's state whose target (our
+/// message) expired by the refresh's server time is dropped: no reaction,
+/// no notification.
+#[test]
+fn held_reaction_to_an_expired_message_is_dropped_by_the_refresh() {
+    block_on(async {
+        let f = fixture(None).await;
+        let rx = f.env.receiver.borrow().clone().unwrap();
+        let member = Aci::from_uuid_bytes([0x02; 16]).service_id_string();
+        let me = Aci::from_uuid_bytes([0x01; 16]).service_id_string();
+        let ts = 1_800_000_000_000u64;
+        let mut m = sample_message(&f.gid, &me, ts);
+        m.outgoing = true;
+        m.status = crate::model::MessageStatus::Sent;
+        m.expires_in_ms = Some(5_000);
+        m.expires_at = Some(FETCHED * 1000 + 5);
+        crate::receive::put_message(&f.store, &m).await.unwrap();
+        f.store
+            .put(crate::receive::NS_MSGIDX, &m.id, &f.gid)
+            .await
+            .unwrap();
+        let ev = rx
+            .react_for_test(&f.gid, true, &member, reaction_dm(&me, ts, ts + 1))
+            .await
+            .unwrap();
+        assert!(ev.is_empty());
+        assert_eq!(rx.held_reaction_count(), 1);
+        f.at(FETCHED + 10);
+        f.answer(Ok(fetched(3, None)));
+        assert_eq!(
+            f.refresh(RefreshReason::Opened).await.unwrap(),
+            RefreshOutcome::Fetched
+        );
+        assert_eq!(rx.held_reaction_count(), 0);
+        let ev = f.env.events.borrow().clone();
+        assert!(
+            ev.iter().all(|e| !matches!(
+                e,
+                Event::ReactionNotify { .. } | Event::MessageUpdated { .. }
+            )),
+            "{ev:?}"
+        );
+        let got = crate::receive::get_message(&f.store, &f.gid, &m.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.reactions.is_empty());
+    });
+}

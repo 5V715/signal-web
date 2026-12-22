@@ -6420,6 +6420,10 @@ where
                     .unwrap_or(local);
                 // Err: not persisted; no ack, so the server redelivers.
                 s.receiver.set_kept_chunk(self.kept_chunk.get());
+                // The expiry sweep's clock: a reaction's target whose timer
+                // ran out by it is gone.
+                s.receiver
+                    .set_server_now(self.server_offset_ms.fresh_now_ms(self.clock.now_ms()));
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     events.extend(evs);
                     acks.push(cur.id);

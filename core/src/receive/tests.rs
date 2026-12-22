@@ -10660,3 +10660,52 @@ fn held_reaction_replay_notifies_as_desktop() {
         assert_eq!(notifies(&ev), vec![a.aci()], "{ev:?}");
     });
 }
+
+/// Fix round 1: our outgoing message whose timer ran out by server time
+/// (the sweep's clock) is gone, even before the sweep: a reaction to it is
+/// refused (not stored, no notification), live and replayed. The control:
+/// the same message before its expiry takes it and notifies.
+#[test]
+fn expired_target_takes_no_reaction_and_never_notifies() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        let ph = phone(&us).await;
+        establish(&a, &us, 0).await;
+        establish(&ph, &us, 1).await;
+        let me = us.aci_str();
+        deliver(&rx, &us, &ph, &sync_text(&a.aci(), "mine", T0, None), T0).await;
+        let mut m = stored(&us, &a.aci(), &me, T0).await;
+        m.expires_in_ms = Some(1_000);
+        m.expires_at = Some(T0 + 1_000);
+        put_message(&us.store, &m).await.unwrap();
+        // Live, before the expiry: the control.
+        rx.set_server_now(Some(T0 + 999));
+        let ev = deliver(&rx, &us, &a, &react(&me, T0, THUMB, T0 + 10), T0 + 10).await;
+        assert_eq!(notifies(&ev), vec![a.aci()], "control: {ev:?}");
+        // Live, expired: refused.
+        rx.set_server_now(Some(T0 + 1_000));
+        let ev = deliver(&rx, &us, &a, &react(&me, T0, HEART, T0 + 20), T0 + 20).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        let got = stored(&us, &a.aci(), &me, T0).await;
+        assert_eq!(pairs(&got), vec![(a.aci(), THUMB.into(), T0 + 10)]);
+        // Replayed: held before our message arrives, already expired then.
+        let t2 = T0 + 5_000;
+        rx.set_server_now(Some(t2 + 60_000));
+        deliver(&rx, &us, &a, &react(&me, t2, THUMB, t2 + 1), t2 + 1).await;
+        assert_eq!(rx.held_reaction_count(), 1);
+        let ev = deliver(
+            &rx,
+            &us,
+            &ph,
+            &sync_text(&a.aci(), "brief", t2, Some(1)),
+            t2,
+        )
+        .await;
+        assert!(notifies(&ev).is_empty(), "{ev:?}");
+        assert!(updated(&ev).is_empty(), "{ev:?}");
+        assert_eq!(rx.held_reaction_count(), 0, "dropped, not held");
+        assert!(stored(&us, &a.aci(), &me, t2).await.reactions.is_empty());
+    });
+}

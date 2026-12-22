@@ -1331,6 +1331,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// Plaintext bytes per kept chunk, as the client's (set before each
     /// envelope); sizes the chunks a delete wipes.
     kept_chunk: Cell<usize>,
+    /// Fresh Signal server time, the expiry sweep's clock (set by the
+    /// client before each envelope); `None`: unknown, nothing counts as
+    /// expired ([`crate::send::compose::expired`]).
+    server_now: Cell<Option<u64>>,
     /// The stored account's read receipt setting (provisioning): what
     /// [`Self::read_receipts`] answers until a configuration sync stored
     /// its own (`client/read-receipts`).
@@ -1427,6 +1431,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             held_reads: RefCell::new(vec![]),
             deleted_media: RefCell::default(),
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
+            server_now: Cell::new(None),
             read_receipts: Cell::new(false),
         })
     }
