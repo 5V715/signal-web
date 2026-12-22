@@ -130,3 +130,34 @@ Rules:
   - `setting_persists_in_vault_and_clears_on_lock`
   - `reaction_notifications_follow_the_setting`
 - [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the full core and ui checks. **Step 5: Commit**
+
+### Task 5: Emoji `:shortcode` completion and emoji picker
+
+Owner, 2026-12-22 13:57: "I'm missing the signal desktop way of writing emojis with :something and a picker".
+
+Mirror Desktop. Pin the behaviour and strings with cites in a new facts section.
+
+- **Sources:**
+  - Desktop's fun picker: `ts/components/fun/*`, strings `icu:FunPicker__*` and `icu:FunPanelEmojis__*` (messages.json L4045 ff.).
+  - The emoji completion in the composition input: Desktop's quill emoji completion. Pin its trigger (`:` plus a minimum length), matching, the number of results, keyboard handling, and how the chosen result is inserted.
+  - Skin tones: Desktop's default skin tone setting and per-emoji choice.
+- **Data:** names, keywords and categories for every emoji in core's table (core/tools/gen_emoji.py, pinned emoji-data commit 457ad4f, SHA-256 0f4bf05a…). Generate them from the same pinned source, deterministically, and ship them in the renderer bundle as public static data. No network fetch at runtime.
+- **Picker:**
+  - a composer button that opens it;
+  - Desktop's categories and Recents, search, skin tones, arrow-key grid navigation, and Escape to close;
+  - inserting at the caret, which keeps the mention ranges (`Mentions.sync`) correct.
+- **Reactions:** the reaction menu gets Desktop's "more" entry, which opens the same picker. Any emoji in core's table is then allowed. This replaces the six-only limit; update the protocol's `react` validation to core's table and facts §6.6.
+- **Recents and skin tone:** stored in the vault through the worker. They are owner settings, not renderer storage, and stay bounded.
+- **Rendering:** emoji render as text (system font). Desktop's image sprites are not bundled; record this as DIFFERS.
+- **Accessibility:** a labelled grid, roving focus, 44 px targets, and reduced motion.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `colon_two_chars_opens_completion`
+  - `enter_or_tab_inserts_emoji_and_keeps_mentions`
+  - `picker_search_categories_recents`
+  - `skin_tone_applies`
+  - `reaction_more_opens_picker_any_table_emoji`
+  - `protocol_rejects_non_table_emoji`
+  - `recents_persist_in_vault`
+  - `emoji_data_generation_is_deterministic`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the full ui, web and core checks. **Step 5: Commit**
