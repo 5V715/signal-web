@@ -280,3 +280,60 @@ export function actionErrorText(action: ActionKind, error: ActionError, deleting
     case "retry": return deleting ? ACTION_TOAST.deleteFailed : ACTION_TOAST.error;
   }
 }
+
+/**
+ * The emoji picker and the `:shortcode` completion (facts 6.14): Desktop's strings
+ * (_locales/en/messages.json, Desktop 8.42.0-alpha.1), keys and lines in the comments.
+ */
+export const EMOJI_TEXT = Object.freeze({
+  /** icu:FunButton__Label--EmojiPicker (L4333): the composer's button; it names the picker it opens. */
+  button: "Add an Emoji",
+  /** icu:Reactions--more (L4753): the reaction picker's "More"; it names the picker it opens. */
+  more: "More",
+  /** icu:FunPanelEmojis__SearchLabel (L4057). */
+  searchLabel: "Search emoji",
+  /** icu:FunPanelEmojis__SearchPlaceholder (L4061). */
+  searchPlaceholder: "Search emoji",
+  /** icu:FunPanelEmojis__SubNavLabel (L4065). */
+  navLabel: "Emoji Categories",
+  /** icu:FunPanelEmojis__SearchResults__EmptyHeading (L4105), then 🙁 (presentation). */
+  empty: "No emoji found",
+  /** icu:FunPanelEmojis__SkinTonePicker__SelectSkinToneForSelectedEmoji (L4109), {emojiName} isolated as Desktop's i18n does. */
+  selectToneFor: (emojiName: string): string => `Select skin tone for \u2068${emojiName}\u2069`,
+  /** icu:FunPanelEmojis__ChangeSkinToneButtonLabel (L4113). */
+  changeTone: "Change Skin Tone Preference",
+  /** icu:FunPanelEmojis__SkinTonePicker__LongPressAccessibilityDescription (L4117). */
+  longPress: "Long press to select skin tone",
+  /** icu:FunPanelEmojis__SkinTonePicker__ChooseDefaultLabel (L4121). */
+  chooseDefault: "Choose your default skintone",
+  /** icu:FunSkinTones__List (L4301). */
+  toneList: "Skin tone",
+  /** icu:FunSkinTones__ListItem--None/Light/MediumLight/Medium/MediumDark/Dark (L4305-4328), by tone index. */
+  tones: Object.freeze(["None", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone", "Dark skin tone"] as const),
+  /** Section titles: icu:FunPanelEmojis__SectionTitle--* (L4125-4168). */
+  section: Object.freeze({
+    SearchResults: "Search Results",
+    ThisMessage: "This Message",
+    Recents: "Recently Used",
+    SMILIES_AND_PEOPLE: "Smileys & People",
+    ANIMALS_AND_NATURE: "Animals & Nature",
+    FOOD_AND_DRINK: "Food & Drink",
+    TRAVEL_AND_PLACES: "Travel & Places",
+    ACTIVITIES: "Activities",
+    OBJECTS: "Objects",
+    SYMBOLS: "Symbols",
+    FLAGS: "Flags",
+  }),
+  /** The category bar: icu:FunPanelEmojis__SubNavCategoryLabel--* (L4069-4104). */
+  nav: Object.freeze({
+    Recents: "Recently Used",
+    SMILIES_AND_PEOPLE: "Smileys & People",
+    ANIMALS_AND_NATURE: "Animals & Nature",
+    FOOD_AND_DRINK: "Food & Drink",
+    TRAVEL_AND_PLACES: "Travel & Places",
+    ACTIVITIES: "Activities",
+    OBJECTS: "Objects",
+    SYMBOLS: "Symbols",
+    FLAGS: "Flags",
+  }),
+});
