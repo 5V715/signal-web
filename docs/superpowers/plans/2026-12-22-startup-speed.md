@@ -1,0 +1,92 @@
+# Startup speed, loading indicators and pending messages Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Faster start, loading indicators while the app fills in, and outgoing text messages that show at once with a "Sending" status. Owner: "Build all that please", 2026-12-22.
+
+**Architecture:**
+- The relay gets three changes:
+  - it serves a strong ETag and answers 304 on a matching If-None-Match;
+  - it serves precompressed `.br`/`.gz` siblings, built into the image, when the client accepts them;
+  - the release build gets LTO.
+- The shell and renderer get a startup screen ("Loading...", then "Connecting...") and a "Loading messages" state while the first lists arrive.
+- The renderer shows a sent text immediately as a pending bubble with "Sending". The core's stored message replaces it when it arrives; on failure it becomes the existing "Not sent".
+
+**Tech Stack:** Rust relay (hyper), Rust core (wasm-pack), TypeScript shell, worker and renderer, the Dockerfile, scripts/bundle.sh.
+
+**Spec:** this plan header, and the design the owner approved in chat (2026-12-22 12:49–12:55). Desktop strings come from `_locales/en/messages.json`:
+- `icu:loading` "Loading..." (L442)
+- `icu:connecting` "Connecting..." (L1130)
+- `icu:AxoOutgoingStatus.Sending` "Sending" (L66)
+
+Record them in facts §6 and in the strings table.
+
+## Global Constraints
+
+- Maximum security.
+  - Compression applies only to public static bundle files, never to API or tunnel responses (no BREACH surface).
+  - The signed-bundle verification must keep working. Hashes are over the decoded bytes; check how the shell, worker and service worker verify, and keep that intact.
+  - `.br`/`.gz` siblings are generated deterministically, so the build stays reproducible. Each is served only when its decoded bytes equal the original; check this at build time.
+  - Path resolution stays as strict as it is now. A request for `x.br` directly gets nothing new.
+- **ETag:** a strong ETag from a hash of the file bytes, together with `cache-control: no-cache`. A 304 has no body. Signed headers from `.headers.json` still apply.
+- The renderer stays untrusted.
+  - A pending bubble holds only what the renderer itself typed. No ids from the core until the core answers.
+  - DOM is built with textContent only, and the CSP is unchanged.
+  - Pending text is zero-filled or dropped on lock and wipe, like the existing sending queue (`wipeSending`).
+- Desktop's strings only, kept in texts.ts. Accessibility: status text is announced politely and is keyboard-reachable where it is interactive.
+- Lock order, no ids in logs, test first, commit only (the controller pushes). Commit trailers:
+  - `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+  - `Claude-Session: https://claude.ai/code/session_019sALvTRSTdS4PZJbSXGRqj`
+
+## Review Focus
+
+1. **A browser that sends no Accept-Encoding, or only `identity`,** gets the plain file with the same headers and ETag rules.
+2. **A second load with an unchanged bundle** gets 304 for every file, and the app still verifies and starts.
+3. **Pressing Enter twice quickly, or sending while offline:** each message gets its own pending bubble, in order. None is lost or duplicated when the core's messages arrive.
+4. **Locking, or switching chats, while a text is pending:** nothing stale stays on screen. The pending text is wiped on lock.
+5. **A start that never connects** shows "Connecting..." and does not hang on "Loading..." forever.
+
+---
+
+### Task 1: Relay ETag, precompressed files, smaller build
+
+**Files:** `relay/src/static_files.rs`, relay tests, `scripts/bundle.sh` (plus a small deterministic compressor, either `scripts/` or a relay build step), `Dockerfile`, `Cargo.toml` (`[profile.release] lto = true`, `codegen-units = 1`), README/docs.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `etag_and_304`
+  - `serves_br_or_gz_when_accepted_else_identity` (Review Focus 1)
+  - `vary_accept_encoding_set`
+  - `compressed_sibling_not_served_directly`
+  - `headers_json_still_applied_to_compressed`
+  - a bundle test: siblings are deterministic, and their decoded bytes equal the original
+- [ ] **Step 2: Run** → FAIL.
+- [ ] **Step 3: Implement.**
+  - Measure the wasm size before and after LTO, and gzip and br sizes, and report them.
+  - If `opt-level` changes, keep crypto speed in mind and justify the choice.
+- [ ] **Step 4: Run** the relay tests, core checks, and scripts tests.
+- [ ] **Step 5: Commit**
+
+### Task 2: Loading indicators
+
+**Files:** `ui/src/shell-app.ts`, `ui/src/worker-logic.ts` (only if a state is missing), `ui/src/protocol.ts`, `ui/src/renderer/{main,render,texts}.ts`, `renderer.css`, `ui/README.md`, facts.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `startup_shows_loading_until_core_ready`
+  - `connecting_shown_until_online` (Review Focus 5)
+  - `chat_list_shows_loading_until_first_list`
+  - `messages_show_loading_until_first_page`
+  - `indicators_clear_on_lock`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
+
+### Task 3: Pending outgoing text messages
+
+**Files:** `ui/src/renderer/{main,render,compose,texts}.ts`, `renderer.css`, plus shell/worker only if an answer id is needed to match pending to stored.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `enter_shows_pending_bubble_with_sending`
+  - `stored_message_replaces_pending`
+  - `failure_turns_pending_into_not_sent`
+  - `two_quick_sends_keep_order` (Review Focus 3)
+  - `lock_or_switch_drops_pending` (Review Focus 4)
+  - `reply_and_mentions_shown_in_pending`
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** Match a pending bubble to its stored message the way attachments' sending items already do (reuse `renderSending`/`updateSending` if they fit). **Step 4: Run** the ui tests, tsc and check-sinks. **Step 5: Commit**
