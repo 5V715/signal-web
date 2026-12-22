@@ -3401,7 +3401,7 @@ test("a_stored_record_in_an_answer_becomes_a_shown_message_and_a_direct_failed_t
 
 // ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
 
-const FIXED = { title: "Signal", body: "New message" };
+const FIXED = { title: "Signal", body: "New Message" };
 const withText = (convId, msgId, title, body) => ({ t: "incoming", convId, msgId, title, body });
 
 test("default_is_no_name_or_content", async () => {
@@ -3414,7 +3414,7 @@ test("default_is_no_name_or_content", async () => {
   w.emit({ t: "notifyContent", content: "count" });
   w.emit(withText("a", "a.2", "Bob", "secret"));
   notify.fire(5000);
-  assert.ok(notify.shown.every((x) => x.text.title === "Signal" && x.text.body === "New message"));
+  assert.ok(notify.shown.every((x) => x.text.title === "Signal" && x.text.body === "New Message"));
 });
 
 test("name_only_shows_sender_and_group", async () => {
@@ -3422,7 +3422,7 @@ test("name_only_shows_sender_and_group", async () => {
   w.emit({ t: "notifySetting", on: true });
   w.emit({ t: "notifyContent", content: "name" });
   w.emit(withText("a", "a.1", "Bob in Team", "the body is not allowed"));
-  assert.deepEqual(notify.shown[0].text, { title: "Bob in Team", body: "New message" }, "the setting's fixed body");
+  assert.deepEqual(notify.shown[0].text, { title: "Bob in Team", body: "New Message" }, "the setting's fixed body");
   notify.fire(5000);
   w.emit({ t: "incoming", convId: "a", msgId: "a.2" }); // no text from the core: fixed
   assert.deepEqual(notify.shown.at(-1).text, FIXED);
@@ -3506,7 +3506,7 @@ test("a_stricter_setting_applies_to_pending_and_shown_notifications", async () =
   w.emit({ t: "notifyContent", content: "name" });
   assert.ok(notify.shown.at(-1).closed);
   notify.fire(5000);
-  assert.deepEqual(notify.shown.at(-1).text, { title: "Bob", body: "New message" });
+  assert.deepEqual(notify.shown.at(-1).text, { title: "Bob", body: "New Message" });
 });
 
 // ---- Task 5: emoji recents and skin tone (facts 6.14) --------------------------------------

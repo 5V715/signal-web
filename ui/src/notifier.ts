@@ -9,7 +9,7 @@
 
 /** The fixed notification (the default setting: nothing of a message). */
 export const NOTIFY_TITLE = "Signal";
-export const NOTIFY_BODY = "New message";
+export const NOTIFY_BODY = "New Message";
 /** One tag: each notification replaces the previous one in the OS, they never pile up. */
 export const NOTIFY_TAG = "signal-web";
 /** At most one notification per this window; later messages replace it once it ends. */

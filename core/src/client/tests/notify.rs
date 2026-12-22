@@ -127,7 +127,7 @@ fn name_only_shows_sender_and_group() {
     put_msg(&mut pool, &client, &m, ConversationKind::Direct);
     assert_eq!(
         shown(&mut pool, &client, &m),
-        Some(("Bob".into(), "New message".into())),
+        Some(("Bob".into(), "New Message".into())),
         "the name, never the text"
     );
     // A direct chat with nobody named: Desktop's "Unknown contact", no id.
@@ -137,7 +137,7 @@ fn name_only_shows_sender_and_group() {
     let (title, body) = shown(&mut pool, &client, &m2).unwrap();
     assert_eq!(
         (title.as_str(), body.as_str()),
-        ("Unknown contact", "New message")
+        ("Unknown contact", "New Message")
     );
     // A group: "{sender} in {group}"; an unnamed member is "Unknown contact".
     let carol = random_aci();
@@ -155,12 +155,12 @@ fn name_only_shows_sender_and_group() {
     // The group has no title yet: Desktop's "Unknown group".
     assert_eq!(
         shown(&mut pool, &client, &g),
-        Some((sig("Bob", "Unknown group"), "New message".into()))
+        Some((sig("Bob", "Unknown group"), "New Message".into()))
     );
     retitle(&mut pool, &client, &gid, Some("Book club"));
     assert_eq!(
         shown(&mut pool, &client, &g),
-        Some((sig("Bob", "Book club"), "New message".into()))
+        Some((sig("Bob", "Book club"), "New Message".into()))
     );
     let g2 = msg(&gid, &carol.service_id_string(), T0 - 700, "y", false);
     put_msg(&mut pool, &client, &g2, ConversationKind::Group);
@@ -296,13 +296,13 @@ fn name_and_content_shows_text_per_desktop_rules() {
         }),
         "newest"
     );
-    // A disappearing message: "New message" (Desktop on Windows, always here).
+    // A disappearing message: "New Message" (Desktop on Windows, always here).
     assert_eq!(
         body_of(&mut pool, &|m| {
             m.body = "gone soon".into();
             m.expires_in_ms = Some(60_000);
         }),
-        "New message"
+        "New Message"
     );
     // A long text: cut to the bound at a character boundary, no marker.
     let long = format!("{}{}", "a".repeat(crate::notify::MAX_BODY_UNITS - 1), "😀b");
@@ -427,7 +427,7 @@ fn spoiler_and_view_once_never_shown() {
     set(&mut pool, &client, NotifyContent::NameOnly);
     assert_eq!(
         text(&mut pool, &client, &m, false).unwrap().body,
-        "New message"
+        "New Message"
     );
     pool.run_until(client.lock());
 }
@@ -535,7 +535,7 @@ fn reaction_notifications_follow_the_setting() {
     assert!(text(&mut pool, &client, &ours, true).is_none());
     set(&mut pool, &client, NotifyContent::NameOnly);
     let t = text(&mut pool, &client, &ours, true).unwrap();
-    assert_eq!((t.title.as_str(), t.body.as_str()), ("Bob", "New message"));
+    assert_eq!((t.title.as_str(), t.body.as_str()), ("Bob", "New Message"));
     set(&mut pool, &client, NotifyContent::NameAndMessage);
     // The newest reaction from someone else (ours is never notified), on
     // our message's text by the same rules (the spoiler hidden).
@@ -577,14 +577,14 @@ fn reaction_notifications_follow_the_setting() {
             .as_str()
         )
     );
-    // A disappearing target: "New message".
+    // A disappearing target: "New Message".
     let mut exp = msg(&bob_id, &me, T0 - 900, "soon gone", true);
     exp.expires_in_ms = Some(10_000);
     exp.reactions = vec![react(&bob_id, "👍", T0 - 800)];
     put_msg(&mut pool, &client, &exp, ConversationKind::Direct);
     assert_eq!(
         text(&mut pool, &client, &exp, true).unwrap().body,
-        "New message"
+        "New Message"
     );
     // Only our own reaction left, or someone else's message: none.
     let mut only_mine = msg(&bob_id, &me, T0 - 700, "x", true);

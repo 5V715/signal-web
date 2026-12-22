@@ -2658,11 +2658,11 @@ test("reaction_notifications_follow_the_setting", async () => {
   core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
   assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1" });
   await h({ t: "setNotifyContent", content: "name" });
-  core.client.text = JSON.stringify({ title: "Bob in Team", body: "New message" });
+  core.client.text = JSON.stringify({ title: "Bob in Team", body: "New Message" });
   core.emit({ type: "reactionNotify", convId: "g:abc", messageId: "me.1" });
   await settle();
   assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText").at(-1), ["notificationText", "g:abc", "me.1", true]);
-  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1", title: "Bob in Team", body: "New message" });
+  assert.deepEqual(out.at(-1), { t: "incoming", convId: "g:abc", msgId: "me.1", title: "Bob in Team", body: "New Message" });
 });
 
 test("setting_persists_in_vault_and_clears_on_lock", async () => {

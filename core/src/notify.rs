@@ -26,11 +26,10 @@ pub const MAX_TITLE_UNITS: usize = 1024;
 /// Longest body, in UTF-16 units (as [`MAX_TITLE_UNITS`]).
 pub const MAX_BODY_UNITS: usize = 4096;
 
-/// The body without content: signal-web's fixed notification text (the
-/// shell's `NOTIFY_BODY`). Desktop's `icu:newMessage` reads "New Message"
-/// (`_locales/en/messages.json` L3096-3099); DIFFERS: kept as signal-web
-/// has always shown it.
-pub const NEW_MESSAGE: &str = "New message";
+/// The body without content: Desktop's `icu:newMessage`
+/// (`_locales/en/messages.json` L3096-3099), the same text as the shell's
+/// `NOTIFY_BODY`.
+pub const NEW_MESSAGE: &str = "New Message";
 /// `icu:unknownContact` (L214-217).
 pub const UNKNOWN_CONTACT: &str = "Unknown contact";
 /// `icu:unknownGroup` (L226-229); the same text as

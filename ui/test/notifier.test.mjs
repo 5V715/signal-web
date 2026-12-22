@@ -146,7 +146,7 @@ test("fixed_content_only", () => {
   const h = env.show(FIXED, () => { clicked++; });
   assert.equal(made.length, 1);
   assert.equal(made[0].title, "Signal");
-  assert.deepEqual(made[0].options, { body: "New message", tag: "signal-web", silent: false });
+  assert.deepEqual(made[0].options, { body: "New Message", tag: "signal-web", silent: false });
   assert.deepEqual(Object.keys(made[0].options).sort(), ["body", "silent", "tag"], "no data, icon, image or anything else");
   made[0].onclick();
   assert.equal(clicked, 1);
@@ -162,7 +162,7 @@ test("fixed_content_only", () => {
   n.onIncoming("aci:secret-id", null, false);
   assert.equal(made.length, 2);
   assert.equal(made[1].title, "Signal");
-  assert.deepEqual(made[1].options, { body: "New message", tag: "signal-web", silent: false });
+  assert.deepEqual(made[1].options, { body: "New Message", tag: "signal-web", silent: false });
   n.clear();
 
   // No Notification API at all: unsupported, and nothing is shown.

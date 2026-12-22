@@ -2173,7 +2173,7 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   Never: a removal, our own (sync or live), someone else's message, a deleted or failed target (the
   reaction is not applied, 5.3, 5.5), the history import (archive reactions, and held reactions the
   import applies: `settle_imported` keeps only the updates). The worker posts the existing
-  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New message", one
+  `incoming` for it, so the shell shows its one fixed notification ("Signal" / "New Message", one
   tag) under the same switch (`settings/notify`), the same tab-hidden or other-chat rule, the same
   5 s window and the same "importing" pause as for messages. None of the 5.12 notification strings
   are used; nothing of the reaction (emoji, name, text, id) reaches the OS.
@@ -2874,7 +2874,7 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:message--getNotificationText--file` | 3685-3688 | `File` | Task 4: 📎 |
 | `icu:mediaMessage` | 3183-3186 | `Media Message` | Task 4: 📎, a view-once message (no media type known) |
 | (`SPOILER_REPLACEMENT`, `types/BodyRange.std.ts` L483) | - | `■■■■` | Task 4: each spoiler in a notification (a constant, not a string) |
-| `icu:newMessage` | 3096-3099 | `New Message` | Task 4: NOT used verbatim: signal-web keeps its existing `New message` (DIFFERS, case; owner sign-off) |
+| `icu:newMessage` | 3096-3099 | `New Message` | Task 4: used verbatim (`NOTIFY_BODY` and the core's `NEW_MESSAGE`: the fixed body, and the body under "Name only") |
 | (none) | - | `Your device may keep notification text after you lock.` | Task 4: the one-time OS note (INFERRED: Desktop has no such text; owner sign-off) |
 | `icu:FunButton__Label--EmojiPicker` | 4333-4336 | `Add an Emoji` | Task 5 (6.14): the composer's emoji button, and the name of the picker it opens (DIFFERS: Desktop's composer button is the Fun picker's `icu:FunButton__Label--FunPicker` "Add an Emoji, Sticker, or GIF", L4329; no stickers or GIFs here; DIFFERS: the picker is a modal overlay, Desktop's an anchored FunPopover) |
 | `icu:Reactions--more` | 4753-4756 | `More` | Task 5: the reaction picker's More button, and the name of the picker it opens |
@@ -3195,7 +3195,7 @@ message". Desktop (Signal-Desktop checkout; `services/notifications.dom.ts`,
 signal-web, as built:
 - **Stored** in the vault as `settings/notify-content` beside `settings/notify`
   (`NotifyContentRecord` V1: one byte 0/1/2; missing = `count`; a damaged record is an error,
-  read by the worker as `count`). Default `count`: today's fixed "Signal" / "New message"
+  read by the worker as `count`). Default `count`: today's fixed "Signal" / "New Message"
   (DIFFERS from Desktop's default `message`: the owner's earlier "Anonymous only" and the
   maximum-security choice). It stays stored across a lock; notifications stop with the session.
 - **Built in the core** (`core/src/notify.rs`, `Client::notification_text`) from the vault
@@ -3212,14 +3212,14 @@ signal-web, as built:
   body 4096 UTF-16 units; the core cuts at a character boundary, DIFFERS: Desktop does not
   cut). The core's `reactionNotify` now names our message (`messageId`, never the reactor).
   The shell enforces the setting again on every text (`count`: the fixed text; `name`: the
-  title and "New message"; `message`: both), so nothing the setting does not allow reaches the
+  title and "New Message"; `message`: both), so nothing the setting does not allow reaches the
   OS. The text lives in the shell's notifier memory only until it is shown, replaced, taken
   back or the session ends (`clear()` on lock drops it).
 - **Never shown:** spoiler text (each spoiler becomes `■■■■`; DIFFERS: the ranges are applied
   to the stored body before trimming, so a spoiler always covers its own text, where Desktop
   applies untrimmed offsets to the trimmed body); a view-once message's text (stored as its
   marker, with or without the real caption: always `📎 Media Message`, DIFFERS: signal-web
-  keeps no media type); a disappearing message's text (always `New message`, DIFFERS: Desktop
+  keeps no media type); a disappearing message's text (always `New Message`, DIFFERS: Desktop
   only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
   timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
   Note to Self, we sent in the chat, or a direct chat with a system contact,
@@ -3244,8 +3244,8 @@ signal-web, as built:
 - **Take-back:** a message deleted for everyone (`messages` update with `deleted`) or removed
   (`messageRemoved`) closes its shown notification or drops it if pending (Desktop's
   `removeBy`). A reaction removed later is still not taken back (5.11).
-- **Body without content:** signal-web's existing `New message` (Desktop's `icu:newMessage` is
-  `New Message`: DIFFERS in case, kept so the default is unchanged; owner sign-off).
+- **Body without content:** Desktop's `icu:newMessage`, `New Message`, verbatim (the shell's
+  `NOTIFY_BODY` and the core's `NEW_MESSAGE`).
 - **UI:** a "Show" select under the notifications switch, Desktop's three labels in Desktop's
   order, disabled while notifications are off (showing the stored value; DIFFERS: Desktop shows
   no value then, its placeholder "Name, content, and actions"), not optimistic (it shows the
