@@ -33,6 +33,13 @@ opt-level = 3
 [profile.test.package.argon2]
 opt-level = 3
 
+# The relay hashes each static file for its ETag before the first byte goes out;
+# unoptimised sha2 takes ~1 s for 32 MiB, as long as the tests' static_timeout.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.test.package.sha2]
+opt-level = 3
+
 # Group state (1000-member groups): zkgroup's Ristretto arithmetic is ~50x slower
 # unoptimised; keep endorsement issue/verify and uid encryption fast in debug builds/tests.
 [profile.dev.package.curve25519-dalek]
