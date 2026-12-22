@@ -3857,6 +3857,11 @@ pub enum Event {
     /// back ([`crate::receive::drop_taken_back`]).
     ReactionNotify {
         conv_id: String,
+        /// The message reacted to (the newest of `keys`): the worker asks
+        /// the core for the notification's text by it
+        /// ([`crate::client::Client::notification_text`]). An id the UI
+        /// already has; never the reactor.
+        message_id: String,
         #[serde(skip)]
         keys: NotifyKeys,
     },
@@ -4184,21 +4189,20 @@ mod tests {
         assert_eq!(
             j(&Event::ReactionNotify {
                 conv_id: "g:00".into(),
+                message_id: "a.1".into(),
                 keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
             }),
-            json!({"type": "reactionNotify", "convId": "g:00"})
+            json!({"type": "reactionNotify", "convId": "g:00", "messageId": "a.1"})
         );
         let dbg = format!(
             "{:?}",
             Event::ReactionNotify {
                 conv_id: "g:00".into(),
+                message_id: "a.1".into(),
                 keys: NotifyKeys(vec![("a.1".into(), "secret-reactor".into())]),
             }
         );
-        assert!(
-            !dbg.contains("secret-reactor") && !dbg.contains("a.1"),
-            "{dbg}"
-        );
+        assert!(!dbg.contains("secret-reactor"), "{dbg}");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::client::{
     remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
-use crate::model::ThemeMode;
+use crate::model::{NotifyContent, ThemeMode};
 use crate::send::OutgoingAttachment;
 use crate::store::VaultKv;
 use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
@@ -244,8 +244,9 @@ impl JsClient {
     }
 
     /// Start the connection loop in the background; `onEvent(json)` gets
-    /// every event. Among them `{"type":"reactionNotify","convId"}`
-    /// (content-free: no emoji, name or message id): someone else added a
+    /// every event. Among them `{"type":"reactionNotify","convId","messageId"}`
+    /// (no emoji, name or reactor; `messageId` names our message, for
+    /// `notificationText`): someone else added a
     /// reaction to our outgoing message in `convId`, after the commit that
     /// stored it and after its `messageUpdated` (facts 5.11; never for a
     /// removal, our own, a sync transcript or the history import).
@@ -850,6 +851,52 @@ impl JsClient {
         future_to_promise(async move {
             core.set_notify(on).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// What notifications show: `"count"` (no name or content, when none
+    /// was set), `"name"` or `"message"` (Desktop's stored values). Rejects
+    /// when locked or when the stored record is unreadable.
+    #[wasm_bindgen(js_name = getNotifyContent)]
+    pub fn get_notify_content(&self) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let c = core.get_notify_content().await.map_err(js_err)?;
+            Ok(JsValue::from_str(c.as_str()))
+        })
+    }
+
+    /// Store what notifications show: exactly `"count"`, `"name"` or
+    /// `"message"`. Rejects for any other string, when locked, or if the
+    /// vault write failed.
+    #[wasm_bindgen(js_name = setNotifyContent)]
+    pub fn set_notify_content(&self, content: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            let c = NotifyContent::parse(&content)
+                .ok_or_else(|| JsValue::from(js_sys::Error::new("unknown notification content")))?;
+            core.set_notify_content(c).await.map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The text of the notification for message `msgId` of `convId`
+    /// (`reaction`: for the newest reaction from someone else to it), by
+    /// the stored setting, from the vault: `{"title","body"}` as JSON, or
+    /// `null` for the fixed text ([`Client::notification_text`]). Rejects
+    /// when locked.
+    #[wasm_bindgen(js_name = notificationText)]
+    pub fn notification_text(&self, conv_id: String, msg_id: String, reaction: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            match core
+                .notification_text(&conv_id, &msg_id, reaction)
+                .await
+                .map_err(js_err)?
+            {
+                Some(t) => json(&t),
+                None => Ok(JsValue::NULL),
+            }
         })
     }
 

@@ -10246,7 +10246,7 @@ fn sweep_emits_the_replies_whose_copied_quote_it_wiped() {
 /// Facts 5.11: the history import never notifies, also for a reaction of
 /// someone else to our message in the archive (it emits no `messageAdded`
 /// either). The control: a live reaction of the same contact to the same
-/// imported message does, as `{"type":"reactionNotify","convId"}` only.
+/// imported message does, as `{"type":"reactionNotify","convId","messageId"}` only.
 #[test]
 fn imported_reaction_never_notifies() {
     use crate::backup::import::tests as fx;
@@ -10331,7 +10331,7 @@ fn imported_reaction_never_notifies() {
         .collect();
     assert_eq!(
         n,
-        vec![&json!({"type": "reactionNotify", "convId": bob})],
+        vec![&json!({"type": "reactionNotify", "convId": bob, "messageId": msgs[0]["id"]})],
         "{ev:?}"
     );
     pool.run_until(client.lock());
@@ -10448,7 +10448,12 @@ fn taken_back_in_the_same_batch() {
         &mut pool,
         vec![(&bob, react(ours[0], thumb, false, T0 + 1), T0 + 1)],
     );
-    assert_eq!(n, vec![json!({"type": "reactionNotify", "convId": bob_id})]);
+    assert_eq!(
+        n,
+        vec![
+            json!({"type": "reactionNotify", "convId": bob_id, "messageId": format!("{me}.{}", ours[0])})
+        ]
+    );
     // Added, then removed by Bob in the same batch: none.
     let n = batch(
         &mut pool,
