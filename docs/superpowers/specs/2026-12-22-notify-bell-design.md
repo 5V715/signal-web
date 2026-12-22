@@ -23,15 +23,17 @@ store what is shown.
   - count: "Notifications: no name or content. Your device only learns that a message arrived."
   - name: "Notifications: name only. Your device's system can see and store the sender's name,
     outside the encrypted vault."
-  - message: "Notifications: name, content and actions. Your device's system can see and store the
-    sender's name and the message text, outside the encrypted vault."
+  - message: "Notifications: name and content. Your device's system can see and store the sender's
+    name and the message text, outside the encrypted vault."
 - **After each click:** a short status line (`role="status"`) names the new state for about 2 s,
   because touch devices have no hover.
 - **Behaviour:**
   - Unchanged: the permission request on the first step out of Off, the blocked and unsupported
     notes, and the rule that nothing is optimistic (the icon shows only what the shell last reported).
   - A click while an answer is pending is ignored.
-  - Off -> on sends `setNotify on` and then `setNotifyContent count`. The steps from count to name to
+  - Off -> on sends `setNotifyContent count` first and then `setNotify on`, and the bell waits
+    for both answers. The worker turns notifications on only after that content is stored (and
+    not at all if storing it failed), so they are never on with older content. The steps from count to name to
     message send `setNotifyContent`. Message -> off sends `setNotify off`. The stored content stays
     at its last value; turning on again starts at count.
 - **Desktop:** facts §6.13 records this as a UI difference (Desktop: dropdown), by owner ruling.

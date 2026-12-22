@@ -3961,3 +3961,24 @@ test("a_switch_on_that_ends_without_a_setting_is_still_answered", async () => {
     assert.deepEqual(notifyCmds(x.w), [], answer);
   }
 });
+
+test("a_switch_on_with_another_dialog_open_is_still_answered", async () => {
+  const x = await notifyChats("default", ["default"]);
+  x.r.act({ t: "setNotify", on: true });
+  x.r.act({ t: "openLink", url: "https://example.org/" }); // opens before the browser answers
+  const offs = () => x.r.got.filter((u) => u.t === "notifySetting" && u.on === false).length;
+  const before = offs();
+  await tick();
+  assert.equal(notifyDialog(x.env), null, "no second dialog");
+  assert.equal(x.env.doc.querySelectorAll("[role=dialog]").length, 1, "the link dialog stays");
+  assert.equal(offs(), before + 1);
+  assert.deepEqual(notifyCmds(x.w), []);
+});
+
+test("content_count_reaches_the_worker_before_the_switch_on", async () => {
+  const x = await notifyChats("granted");
+  x.r.act({ t: "setNotifyContent", content: "count" });
+  x.r.act({ t: "setNotify", on: true });
+  assert.deepEqual(x.w.sent.filter((c) => c.t === "setNotify" || c.t === "setNotifyContent"),
+    [{ t: "setNotifyContent", content: "count" }, { t: "setNotify", on: true }]);
+});

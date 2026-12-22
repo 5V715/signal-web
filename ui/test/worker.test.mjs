@@ -3048,3 +3048,62 @@ test("a_fixed_notification_queued_for_a_removed_message_is_dropped", async () =>
   await settle();
   assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.30"]);
 });
+
+test("switching_on_waits_for_the_content_write_sent_before_it", async () => {
+  // The bell sends content "count", then on: the old content is never in force with the switch on.
+  const { core, out, h } = await boot();
+  await h({ t: "setNotifyContent", content: "message" });
+  core.client.text = JSON.stringify({ title: "Bob", body: "secret" });
+  let finish;
+  core.client.setNotifyContent = (c) => new Promise((res) => { finish = () => { core.client.content = c; res(); }; });
+  const n = out.length;
+  const a = h({ t: "setNotifyContent", content: "count" });
+  const b = h({ t: "setNotify", on: true });
+  await settle();
+  assert.equal(core.calls.filter((c) => c[0] === "setNotify").length, 0, "not stored on yet");
+  core.emit({ type: "messageAdded", message: msg({ id: "a.1" }) });
+  await settle();
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "notifySetting"), []);
+  finish();
+  await a;
+  await b;
+  core.emit({ type: "messageAdded", message: msg({ id: "a.2" }) });
+  await settle();
+  const after = out.slice(n).filter((e) => e.t === "notifyContent" || e.t === "notifySetting");
+  assert.deepEqual(after, [{ t: "notifyContent", content: "count" }, { t: "notifySetting", on: true }]);
+  assert.deepEqual(core.calls.filter((c) => c[0] === "notificationText"), [], "no text was ever built");
+  assert.ok(out.slice(n).filter((e) => e.t === "incoming").every((e) => e.title === undefined && e.body === undefined));
+});
+
+test("a_failed_content_write_keeps_notifications_off", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "setNotifyContent", content: "message" });
+  core.client.setNotifyContent = async () => { throw new Error("vault write failed"); };
+  const a = h({ t: "setNotifyContent", content: "count" });
+  const b = h({ t: "setNotify", on: true });
+  await a;
+  await b;
+  assert.equal(core.calls.filter((c) => c[0] === "setNotify").length, 0);
+  assert.deepEqual(out.filter((e) => e.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
+  // Off is never held back, and a later good write lets it switch on.
+  await h({ t: "setNotify", on: false });
+  assert.deepEqual(core.calls.at(-1), ["setNotify", false]);
+  core.client.setNotifyContent = async (c) => { core.client.content = c; };
+  await h({ t: "setNotifyContent", content: "count" });
+  await h({ t: "setNotify", on: true });
+  assert.deepEqual(core.calls.at(-1), ["setNotify", true]);
+});
+
+test("a_switch_off_wins_over_a_switch_on_still_waiting_for_its_content", async () => {
+  const { core, out, h } = await boot();
+  let finish;
+  core.client.setNotifyContent = () => new Promise((res) => { finish = res; });
+  const a = h({ t: "setNotifyContent", content: "count" });
+  const b = h({ t: "setNotify", on: true });
+  await h({ t: "setNotify", on: false });
+  finish();
+  await a;
+  await b;
+  assert.deepEqual(core.calls.filter((c) => c[0] === "setNotify"), [["setNotify", false]]);
+  assert.deepEqual(out.filter((e) => e.t === "notifySetting").at(-1), { t: "notifySetting", on: false });
+});

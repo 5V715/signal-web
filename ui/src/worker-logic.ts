@@ -491,6 +491,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // The old session's notification texts are dropped; one hanging never holds up the next.
     notifyQueue = [];
     notifyRunning = false;
+    contentWrite = Promise.resolve(true);
     // The old session's text sends (even one that never answers) hold up nothing now.
     textSends.clear();
     return ++generation;
@@ -527,6 +528,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let notifyContent: NotifyContent = "count";
   /** Bumped by every setNotifyContent: a read that started before one is stale. */
   let notifyContentWrites = 0;
+  /**
+   * The latest setNotifyContent (false: it could not be stored). Switching on waits for it, so
+   * notifications are never on with the content the bell just replaced.
+   */
+  let contentWrite: Promise<boolean> = Promise.resolve(true);
   /** The emoji settings of the open session, as last reported (none until read). */
   let emojiPrefs: EmojiPrefs = NO_EMOJI_PREFS;
   /** Bumped by every emoji write: a read that started before one is stale. */
@@ -1661,8 +1667,18 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const c = client;
         if (!c) return;
         const gen = generation;
-        notifyWrites++;
+        const nth = ++notifyWrites;
         try {
+          // Off is never held back.
+          if (cmd.on) {
+            const stored = await contentWrite;
+            // A later setNotify (off) wins over this waiting one.
+            if (gen !== generation || nth !== notifyWrites) return;
+            if (!stored) {
+              post({ t: "notifySetting", on: notifySetting });
+              return;
+            }
+          }
           await c.setNotify(cmd.on);
           if (gen !== generation) return;
           notifySetting = cmd.on;
@@ -1678,8 +1694,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (!c) return;
         const gen = generation;
         notifyContentWrites++;
+        const write = c.setNotifyContent(cmd.content);
+        contentWrite = write.then(() => true, () => false);
         try {
-          await c.setNotifyContent(cmd.content);
+          await write;
           if (gen !== generation) return;
           notifyContent = cmd.content;
         } catch (e) {

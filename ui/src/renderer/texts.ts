@@ -112,7 +112,7 @@ export const NOTIFY_STATE_TEXT = Object.freeze({
   off: "Notifications off",
   count: "Notifications: no name or content. Your device only learns that a message arrived.",
   name: "Notifications: name only. Your device's system can see and store the sender's name, outside the encrypted vault.",
-  message: "Notifications: name, content and actions. Your device's system can see and store the sender's name and the message text, outside the encrypted vault.",
+  message: "Notifications: name and content. Your device's system can see and store the sender's name and the message text, outside the encrypted vault.",
 });
 
 /** The meta-line marker of an edited message. */

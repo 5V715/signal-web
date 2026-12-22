@@ -3251,7 +3251,8 @@ signal-web, as built:
 - **UI, DIFFERS** (Desktop: the "Show" dropdown under the switch; owner ruling 2026-12-22):
   one bell button in the chats header, no dropdown. A click cycles off → No name or content →
   Name only → Name, content, and actions → off; turning on always starts at `count`
-  (`setNotify on`, then `setNotifyContent count`), and turning off leaves the stored content.
+  (`setNotifyContent count`, then `setNotify on`; the worker switches on only once that content
+  is stored, not at all if storing it failed), and turning off leaves the stored content.
   Each state has its own icon, a hover text (also the `aria-label`) that says what the mode does
   and that the OS can see and store what is shown, and the accent colour when on. After a click
   that changed the state the same text shows for 2 s in a `role="status"` line (touch has no

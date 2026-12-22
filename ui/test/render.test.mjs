@@ -3480,7 +3480,7 @@ const BELL = {
   off: ["bell-off", "Notifications off"],
   count: ["bell", "Notifications: no name or content. Your device only learns that a message arrived."],
   name: ["bell-name", "Notifications: name only. Your device's system can see and store the sender's name, outside the encrypted vault."],
-  message: ["bell-message", "Notifications: name, content and actions. Your device's system can see and store the sender's name and the message text, outside the encrypted vault."],
+  message: ["bell-message", "Notifications: name and content. Your device's system can see and store the sender's name and the message text, outside the encrypted vault."],
 };
 
 /** Chats screen with fake timeouts: `run(ms)` fires the pending ones of that delay. */
@@ -3559,7 +3559,7 @@ test("no select, label or content row remains", () => {
 test("the bell cycles off, count, name, message, off with exact messages and no optimistic change", () => {
   const r = bellRenderer();
   const steps = [
-    ["off", "count", [{ t: "setNotify", on: true }, { t: "setNotifyContent", content: "count" }]],
+    ["off", "count", [{ t: "setNotifyContent", content: "count" }, { t: "setNotify", on: true }]],
     ["count", "name", [{ t: "setNotifyContent", content: "name" }]],
     ["name", "message", [{ t: "setNotifyContent", content: "message" }]],
     ["message", "off", [{ t: "setNotify", on: false }]],
@@ -3583,7 +3583,7 @@ test("turning on starts at count whatever was stored", () => {
   r.h.apply({ t: "notifyContent", content: "message" });
   assertBell(r, "off");
   r.click();
-  assert.deepEqual(r.acts(), [{ t: "setNotify", on: true }, { t: "setNotifyContent", content: "count" }]);
+  assert.deepEqual(r.acts(), [{ t: "setNotifyContent", content: "count" }, { t: "setNotify", on: true }], "content first");
 });
 
 test("clicks are ignored while an answer is pending", () => {

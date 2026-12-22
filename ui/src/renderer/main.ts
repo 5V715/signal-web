@@ -988,8 +988,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (from === "off") {
       // Turning on always starts at the most private content, whatever is stored.
       notifyWaits.add("setting").add("content");
-      send({ t: "setNotify", on: true });
+      // Content first: the worker stores it before it turns notifications on.
       send({ t: "setNotifyContent", content: "count" });
+      send({ t: "setNotify", on: true });
     } else if (from === "message") {
       notifyWaits.add("setting");
       send({ t: "setNotify", on: false });
