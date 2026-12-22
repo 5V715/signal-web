@@ -3142,15 +3142,16 @@ signal-web, as built:
   (DIFFERS from Desktop's default `message`: the owner's earlier "Anonymous only" and the
   maximum-security choice). It stays stored across a lock; notifications stop with the session.
 - **Built in the core** (`core/src/notify.rs`, `Client::notification_text`) from the vault
-  only: the stored message (or, for a reaction, our message and its newest reaction from
-  someone else), the contact names (`names::contact_name`, else `Unknown contact`), the
+  only: the stored message (or, for a reaction, our message and the last reaction from
+  someone else to arrive: the list keeps arrival order, a `sent_ts` is the reactor's claim), the contact names (`names::contact_name`, else `Unknown contact`), the
   group's title (`names::group_name`, else `Unknown group`), the mention names of the views
   (`with_member_names`; `Unknown member` without one, DIFFERS from Desktop's contact title).
   Read only (no lock, no write). The renderer never sends text and never receives any.
 - **Path:** the worker asks the core (`notificationText(convId, msgId, reaction)`) only when the
   setting is not `count`, one at a time in arrival order (a fixed-text notification waits behind
-  one still being built; a lock drops the queue), and drops an answer that comes after the
-  session ended; it posts `incoming {convId, msgId, title?, body?}` (bounded: title 1024,
+  one still being built; a lock drops the queue), drops an answer that comes after the
+  session ended, and drops the notification when the core answers `false` (nothing to notify
+  for: deleted or gone meanwhile, ours, no reaction left; `null` is the fixed text); it posts `incoming {convId, msgId, title?, body?}` (bounded: title 1024,
   body 4096 UTF-16 units; the core cuts at a character boundary, DIFFERS: Desktop does not
   cut). The core's `reactionNotify` now names our message (`messageId`, never the reactor).
   The shell enforces the setting again on every text (`count`: the fixed text; `name`: the
