@@ -686,12 +686,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        // Deleted for everyone (or unreadable) since it was read: `nothing
-        // to retry`, as the other resend paths say under this lock. A record
-        // that is gone passes here; its replace below then fails (`message
-        // not found`).
+        // Deleted for everyone, gone (its timer ran out) or unreadable since
+        // it was read: `nothing to retry`, as the other resend paths say
+        // under this lock; nothing is stored or uploaded.
         if let Some(r) = retry {
-            super::resend_still_wanted(self.receiver.store(), conv, r).await?;
+            super::resend_still_wanted(self.receiver.store(), conv, r, false).await?;
         }
         let ts = match retry {
             Some(r) => r.ts,

@@ -751,10 +751,11 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err().into());
         }
-        // A resend of a record deleted for everyone (or gone) since is
-        // never sent ([`super::resend_still_wanted`]).
+        // A resend of a record deleted for everyone since is never sent
+        // (one gone since goes without a record,
+        // [`super::resend_still_wanted`]).
         if let Some(r) = retry {
-            super::resend_still_wanted(self.receiver.store(), conv_id, r).await?;
+            super::resend_still_wanted(self.receiver.store(), conv_id, r, true).await?;
         }
 
         let (ts, skdm_ts) = match retry {

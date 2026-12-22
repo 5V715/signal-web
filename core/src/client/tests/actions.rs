@@ -1662,6 +1662,106 @@ fn an_attachment_resend_of_a_message_deleted_meanwhile_is_nothing_to_retry() {
     assert!(hit >= 1);
 }
 
+/// Task 2 (item 7): a resend of an attachment message whose record is gone
+/// (its timer ran out and the sweep removed it) while the retry read its
+/// conversation answers `nothing to retry`, not a storage error: nothing is
+/// stored, uploaded or sent.
+#[test]
+fn an_attachment_resend_of_a_message_gone_meanwhile_is_nothing_to_retry() {
+    let mut hit = 0;
+    for n in 0..4 {
+        let (mut pool, e) = env();
+        let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+        let me = phone.aci.service_id_string();
+        pool.run_until(client.send_attachment(
+            &me,
+            outgoing(png_file(500, 58)),
+            Some("cap"),
+            None,
+            |_| {},
+            || true,
+            &mut |_| {},
+        ))
+        .unwrap_err();
+        let store = client.store().unwrap();
+        let msgs: Value =
+            serde_json::from_str(&pool.run_until(client.messages(&me, u64::MAX, 10)).unwrap())
+                .unwrap();
+        let id = msgs[0]["id"].as_str().unwrap().to_owned();
+        let conv_key = store.physical_key_for_test(crate::receive::NS_CONV, &me);
+        *e.backend.gate.watch.borrow_mut() = Some((conv_key, n));
+        e.backend.gate.seen.set(0);
+        let result: Rc<RefCell<Option<Result<(), CoreError>>>> = Rc::default();
+        let started = Rc::new(Cell::new(false));
+        let (c, r, id2, me2, st) = (
+            client.clone(),
+            result.clone(),
+            id.clone(),
+            me.clone(),
+            started.clone(),
+        );
+        pool.spawner()
+            .spawn_local(async move {
+                let out = c
+                    .send_attachment(
+                        &me2,
+                        outgoing(png_file(500, 58)),
+                        Some("cap"),
+                        Some(&id2),
+                        |_| {},
+                        || false,
+                        &mut |_| st.set(true),
+                    )
+                    .await;
+                *r.borrow_mut() = Some(out.map(|_| ()));
+            })
+            .unwrap();
+        pool.run_until_stalled();
+        if !e.backend.gate.held.get() || started.get() {
+            // Not held, or held after `store_failed` (the record it wrote
+            // is a new message's pending record by then).
+            e.backend.gate.release();
+            pool.run_until_stalled();
+            continue;
+        }
+        hit += 1;
+        // Gone meanwhile (as the expiry sweep removes it).
+        pool.run_until(async {
+            store
+                .delete(&crate::receive::msg_ns(&me), &id)
+                .await
+                .unwrap();
+            store.delete(crate::receive::NS_MSGIDX, &id).await.unwrap();
+            store.flush().await.unwrap();
+        });
+        e.backend.gate.release();
+        pool.run_until_stalled();
+        let r = result.borrow_mut().take().expect("finished");
+        assert!(
+            matches!(&r, Err(CoreError::Protocol(m)) if m == "nothing to retry"),
+            "n={n}: {r:?}"
+        );
+        assert!(!started.get(), "n={n}: refused before `started`");
+        assert!(
+            e.world.uploaded.borrow().is_empty(),
+            "n={n}: nothing uploaded"
+        );
+        assert!(
+            e.world
+                .requests_to("PUT", &format!("/v1/messages/{me}"))
+                .is_empty(),
+            "n={n}: nothing sent"
+        );
+        assert!(
+            pool.run_until(crate::receive::get_message(&store, &me, &id))
+                .unwrap()
+                .is_none(),
+            "n={n}: nothing stored"
+        );
+    }
+    assert!(hit >= 1);
+}
+
 // ------------------------------------------------- Task 5 fix round 1: edit keeps
 
 use crate::client::KeepIn;

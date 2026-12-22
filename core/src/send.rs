@@ -683,10 +683,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(CoreError::Storage("store wiped (unlinked)".into()).into());
         }
-        // A resend of a record deleted for everyone (or gone) since is
-        // never sent.
+        // A resend of a record deleted for everyone since is never sent
+        // (one gone since goes without a record, `resend_still_wanted`).
         if let Some(r) = retry {
-            resend_still_wanted(self.receiver.store(), &dest_str, r).await?;
+            resend_still_wanted(self.receiver.store(), &dest_str, r, true).await?;
         }
         // The quote as it may go now (a delete handled meanwhile under
         // this lock wiped it), read before anything is built or sent.
@@ -1488,16 +1488,21 @@ pub(crate) fn check_text(text: &str) -> Result<(), CoreError> {
 /// ACI lock, right before anything is built: a record deleted for everyone
 /// since (a delete of our own `Failed` message handled while the upload or
 /// refresh ran), or one that no longer decodes, is never sent: `nothing to
-/// retry`, nothing is sent or stored. A record that is gone (its
-/// disappearing timer ran out during the upload) is still sent, without a
-/// record, as before. Reads only.
+/// retry`, nothing is sent or stored. A record that is gone: with
+/// `gone_sends`, the pending record of a send whose upload ran (its
+/// disappearing timer ran out meanwhile) is still sent, without a record,
+/// as before; without it (a resend before anything is stored or uploaded,
+/// `store_failed`), there is nothing left to resend: `nothing to retry`.
+/// Reads only.
 pub(crate) async fn resend_still_wanted<B: KvBackend + Clone>(
     store: &crate::store::EncryptedStore<B>,
     conv: &str,
     r: &Message,
+    gone_sends: bool,
 ) -> Result<(), CoreError> {
     match crate::receive::get_message(store, conv, &r.id).await {
-        Ok(None) => Ok(()),
+        Ok(None) if gone_sends => Ok(()),
+        Ok(None) => Err(perr("nothing to retry")),
         Ok(Some(m)) if !m.deleted && m.ts == r.ts => Ok(()),
         Ok(Some(_)) | Err(CoreError::Decode(_)) => Err(perr("nothing to retry")),
         Err(e) => Err(e),
