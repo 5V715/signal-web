@@ -551,9 +551,16 @@ export type ViewUpdate =
   | { t: "pairSas"; sas: string }
   | { t: "pairState"; state: PairProgress }
   | { t: "pairState"; state: "closed"; reason: CloseReason }
-  | { t: "conversations"; items: Conversation[] }
+  /**
+   * Upsert by conversation id. `complete: true` (only ever `true`): the last chunk of the
+   * stored list's load after unlock (possibly empty); live updates have no flag. The
+   * renderer shows "Loading..." in the list until it arrives.
+   */
+  | { t: "conversations"; items: Conversation[]; complete?: true }
   /**
    * Upsert by message id into `convId`; `append` = live/new (scroll to end), else older history.
+   * Opening a chat is always answered with its newest page (`append`, no `update`), an empty
+   * one too: the renderer shows "Loading..." in the chat until it arrives.
    * `update: true` (only ever `true`): the items changed messages that were already stored
    * (edit, delete, receipt, keep, import refresh). The renderer applies them only to messages
    * it has loaded; an addition has no flag.
@@ -1771,7 +1778,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
     }
     case "conversations": {
       const items = list(o, "items", LIMITS.conversations, parseConversation);
-      return items ? { t, items } : null;
+      if (!items) return null;
+      // Absent, or exactly `true`.
+      const complete = own(o, "complete");
+      if (complete === undefined) return { t, items };
+      return complete === true ? { t, items, complete } : null;
     }
     case "messages": {
       const convId = str(o, "convId", LIMITS.id);

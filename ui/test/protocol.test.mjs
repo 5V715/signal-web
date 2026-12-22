@@ -1741,3 +1741,14 @@ test("protocol_lists_match_the_core", async () => {
   // The attachment list plus the wasm layer's own "bad dimensions" (order free).
   assert.deepEqual([...P.ATTACHMENT_SEND_ERRORS].sort(), [...array("ATTACHMENT_SEND_ERRORS"), "bad dimensions"].sort());
 });
+
+test("loading_marker_parses_strictly_at_both_hops", () => {
+  // `complete: true` closes the stored chat list's load (possibly empty); absent or exactly `true`.
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    assert.deepEqual(parse({ t: "conversations", items: [], complete: true }), { t: "conversations", items: [], complete: true });
+    assert.deepEqual(parse({ t: "conversations", items: [conv] }), { t: "conversations", items: [conv] });
+    for (const v of [false, 1, "true", null]) assert.equal(parse({ t: "conversations", items: [], complete: v }), null, String(v));
+    // An empty page (the answer to opening an empty chat) is a valid addition.
+    assert.deepEqual(parse(messages([])), messages([]));
+  }
+});

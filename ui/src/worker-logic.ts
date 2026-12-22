@@ -432,12 +432,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   };
 
   const postMessages = (convId: string, raw: unknown, append: boolean): void => {
-    if (!Array.isArray(raw)) return;
+    if (!Array.isArray(raw) && !append) return;
     const items: Message[] = [];
-    for (const x of raw) {
+    for (const x of Array.isArray(raw) ? raw : []) {
       const m = toMessage(x);
       if (m && m.convId === convId) items.push(m);
     }
+    // The newest page (append) is posted even when empty: it ends the chat's "Loading...".
+    if (items.length === 0 && append) post({ t: "messages", convId, items, append });
     for (let i = 0; i < items.length; i += LIMITS.messages) {
       post({ t: "messages", convId, items: items.slice(i, i + LIMITS.messages), append });
     }
@@ -739,10 +741,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
     const raw = parseJson(await c.conversations());
-    if (gen !== generation || !Array.isArray(raw)) return;
-    const items = raw.map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
-    for (let i = 0; i < items.length; i += LIMITS.conversations) {
-      post({ t: "conversations", items: items.slice(i, i + LIMITS.conversations) });
+    if (gen !== generation) return;
+    // Not a list (never, from the core): an empty one, so the load still ends.
+    const items = (Array.isArray(raw) ? raw : []).map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
+    // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
+    for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {
+      const chunk = items.slice(i, i + LIMITS.conversations);
+      post(i + LIMITS.conversations >= items.length
+        ? { t: "conversations", items: chunk, complete: true }
+        : { t: "conversations", items: chunk });
     }
   }
 
@@ -803,7 +810,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     try {
       await loadConversations(c, gen);
     } catch (e) {
-      if (gen === generation) fail("core", e);
+      if (gen === generation) {
+        // The load ended all the same: the list stops saying "Loading...".
+        post({ t: "conversations", items: [], complete: true });
+        fail("core", e);
+      }
     }
     // A media load still running from an earlier session resumes: show it.
     if (gen === generation) await postMediaLoadStatus(c, gen);
@@ -974,7 +985,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           const raw = parseJson(await c.messages(cmd.convId, before, PAGE_SIZE));
           if (gen === generation) postMessages(cmd.convId, raw, cmd.t === "openConversation");
         } catch (e) {
-          if (gen === generation) fail("core", e);
+          if (gen !== generation) return;
+          // An open that failed still ends the chat's "Loading..." (before the error, which
+          // the chat then shows).
+          if (cmd.t === "openConversation") postMessages(cmd.convId, [], true);
+          fail("core", e);
         }
         return;
       }

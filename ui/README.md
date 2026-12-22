@@ -102,6 +102,14 @@ A chat shows the contact's Signal profile picture, or the group's picture, over 
 - **The permission itself is the browser's.** The browser keeps this site's notification permission in its own site settings; it is a browser setting, not app data, and is neither in the vault nor removed by a lock, reset or unlink.
 - There is no service worker push subscription.
 
+## Loading indicators (facts 6.11)
+
+- **First load.** `web/bootstrap.js` shows a native `<progress>` labelled "Loading..." (Desktop's `icu:loading`) while the service worker installs the bundle: decoded bytes received of the files' announced sizes, from the worker's `install-progress` messages (`received`, `total` or null; numbers only, strict shape). Indeterminate while a size is unknown, and not shown then under `prefers-reduced-motion`. Progress is display only: `web/release.mjs` reads each file in chunks to count it and still hashes the whole file before caching.
+- **Until the core is ready.** The shell shows "Loading..." until it mounts the renderer; the renderer shows it until the first `screen` (the worker compiles the wasm meanwhile). `src/loading.ts` builds the indicator (textContent and fixed attributes only): a polite `role="status"` with the text and an indeterminate `role="progressbar"` (no `aria-valuenow`) named by it, animated in CSS and hidden under `prefers-reduced-motion`; `--accent` in a `--border-strong` outline, measured in `test/contrast.test.mjs`.
+- **Chat list.** "Connecting..." (`icu:connecting`) while the connection is `connecting`, then "Loading..." until `conversations` with `complete: true` (the worker marks the last chunk of the stored list's load, sends an empty one for an empty list and after a failed load; live updates never carry it; absent or exactly `true`). "No chats yet." only after that.
+- **A chat.** "Loading..." in the messages until its first page: the worker always answers `openConversation` with its newest page, an empty one too (and before the error, when the load failed). An update (`update: true`) does not end it.
+- Lock and `wipe` start over: nothing of the indicators stays.
+
 ## Release-blocking browser checks (not covered by the node tests)
 
 The tests run in node with linkedom. Before a release, check the following in current Firefox, Chrome and Safari:

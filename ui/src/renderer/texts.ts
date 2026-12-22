@@ -6,6 +6,15 @@ import {
   MAX_SEND_ATTACHMENT_BYTES, type ActionError, type ActionKind, type AttachmentSendError, type NotKept, type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
+import { CONNECTING_TEXT, LOADING_TEXT } from "../loading.js";
+
+/**
+ * Desktop's loading strings (facts 6.11), defined in ../loading.ts because the shell page
+ * shows "Loading..." too: `icu:loading` until the core is ready, the chat list has loaded and
+ * a chat's first page arrived (Desktop has no string of its own for messages);
+ * `icu:connecting` in the chat list until the connection is up.
+ */
+export const LOAD_TEXT = Object.freeze({ loading: LOADING_TEXT, connecting: CONNECTING_TEXT });
 
 /** What a group chat shows in place of the composer, per sendState (constraint C3). */
 export const SEND_STATE_TEXT: Readonly<Record<Exclude<SendState, "ok">, string>> = Object.freeze({

@@ -13,6 +13,7 @@ import {
   type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
+import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { Notifier, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission } from "./notifier.js";
 
 export interface WorkerPort {
@@ -1363,6 +1364,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   // ---- boot --------------------------------------------------------------------
+  // Until the renderer is mounted (it then says "Loading..." until the core is ready).
+  doc.body.replaceChildren(loadingIndicator(doc, LOADING_TEXT, "shell-card"));
   let haveLock: boolean;
   try {
     haveLock = await env.acquireLock(() => stop("otherTab"));

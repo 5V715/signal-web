@@ -2857,3 +2857,26 @@ test("lock_forgets_targets_and_handles", async () => {
   r2.act({ t: "delete", convId: "g:abc", msgId: "me.1" });
   assert.deepEqual(w.sent, []);
 });
+
+test("shell_shows_loading_until_the_renderer_takes_over", async () => {
+  // Before the renderer is mounted (lock, integrity check), the shell's own page says
+  // "Loading..."; the renderer then shows it until the core is ready.
+  let release;
+  const env = fakeEnv({ integrity: () => new Promise((r) => { release = () => r({ version: 7, channel: "release", signer: SIG }); }) });
+  const started = S.startShell(env);
+  await sleep(0);
+  const card = env.doc.body.querySelector(".shell-card.loading");
+  assert.ok(card, "loading card");
+  assert.equal(card.getAttribute("role"), "status");
+  assert.equal(card.textContent, "Loading...");
+  const bar = card.querySelector("[role=progressbar]");
+  assert.ok(bar && !bar.hasAttribute("aria-valuenow"), "indeterminate");
+  assert.equal(bar.getAttribute("aria-label"), "Loading...");
+  release();
+  await started;
+  assert.equal(env.doc.body.querySelector(".shell-card.loading"), null, "gone once the renderer is mounted");
+  // A second tab or a refused integrity check replaces it with its own card.
+  const other = fakeEnv({ lock: false });
+  await S.startShell(other);
+  assert.equal(other.doc.body.querySelector(".loading"), null);
+});

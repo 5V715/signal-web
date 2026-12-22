@@ -31,9 +31,11 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText, sendErrorText,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, LOAD_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SEND_STATE_TEXT, actionErrorText,
+  sendErrorText,
 } from "./texts.js";
 import { formatSize } from "../bytes.js";
+import { loadingIndicator, setLoadingText } from "../loading.js";
 import { safeText } from "./text.js";
 
 const MAX_MESSAGES = 2000;
@@ -62,6 +64,10 @@ interface RendererState {
   signer: string | null;
   refused: BuildRefusal | null;
   connection: "connecting" | "online" | "offline";
+  /** The stored chat list has loaded (`conversations` with `complete`) since the unlock. */
+  listLoaded: boolean;
+  /** The open chat's first page has not arrived yet. */
+  msgsLoading: boolean;
   linkStatus: "idle" | "waiting" | "error";
   qr: boolean[][] | null;
   search: string;
@@ -275,7 +281,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let port: MessagePort | null = null;
   const st: RendererState = {
     screen: null, convs: new Map(), current: null, msgs: new Map(), safety: new Set(),
-    release: null, channel: null, signer: null, refused: null, connection: "connecting", linkStatus: "idle", qr: null, search: "",
+    release: null, channel: null, signer: null, refused: null, connection: "connecting", listLoaded: false, msgsLoading: false,
+    linkStatus: "idle", qr: null, search: "",
     pair: { ...PAIR_START }, tiles: new Map(), capNotice: "none", theme: "dark", notify: false, notifyNote: "none",
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
@@ -283,6 +290,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     revealed: new Map(), flash: null,
   };
   const root = el("div", "app", "", doc);
+  // Until the shell reports the first screen (the worker is loading the core).
+  root.appendChild(loadingIndicator(doc, LOAD_TEXT.loading, "startup"));
   doc.body.appendChild(root);
   // Always visible when the bundle is not an owner release, or another build was refused.
   const banner = el("div", "build-banner", "", doc);
@@ -415,7 +424,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let ui: {
     footer?: HTMLElement; notice?: HTMLElement; pairBody?: HTMLElement;
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
-    list?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
+    list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
@@ -883,10 +892,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const media = el("div", "history media-load", "", doc);
     media.setAttribute("role", "status");
     media.hidden = true;
+    // "Connecting..." / "Loading..." until the stored list has loaded (refreshListStatus).
+    const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    aside.append(head, searchWrap, pill, history, media, list, foot);
+    aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
     const pane = el("main", "pane", "", doc);
     // Files dropped on the open chat (messages or composer) become drafts. A file drag is
     // always swallowed (the frame never navigates to a dropped file); other drags are not.
@@ -903,10 +914,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, history, media, mediaEntry };
+    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, history, media, mediaEntry };
     refreshTheme();
     refreshNotify();
     refreshPill();
+    refreshListStatus();
     refreshHistory();
     refreshMediaPanel();
     refreshList();
@@ -1364,6 +1376,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.pill.className = "pill " + st.connection;
   }
 
+  /**
+   * The list's loading line: "Connecting..." while the connection comes up (the worker loads
+   * the stored list after it, so a start that never connects keeps saying so), then
+   * "Loading..." until the list has loaded; hidden from then on.
+   */
+  function refreshListStatus(): void {
+    const box = ui.listStatus;
+    if (!box) return;
+    box.hidden = st.listLoaded;
+    // Emptied once hidden: no stale text is left in the page.
+    setLoadingText(box, st.listLoaded ? "" : st.connection === "connecting" ? LOAD_TEXT.connecting : LOAD_TEXT.loading);
+  }
+
   /** The conversations in list order, without the search filter. */
   function orderedConvs(): Conversation[] {
     return [...st.convs.values()].sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
@@ -1390,6 +1415,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.ndOpen.clear();
     st.revealed.clear();
     st.flash = null;
+    st.msgsLoading = true;
     forgetCompose();
     const c = st.convs.get(id);
     send({ t: "openConversation", id });
@@ -1415,7 +1441,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       rowEls.set(c.id, row);
       return row;
     });
-    if (rows.length === 0) rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+    // Before the list has loaded, its loading line says what is happening instead.
+    if (rows.length === 0 && (st.listLoaded || st.convs.size)) {
+      rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
+    }
     ui.list.replaceChildren(...rows);
   }
 
@@ -2585,6 +2614,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const convId = st.current;
     const msgs = sortedMsgs();
     const nodes: HTMLElement[] = [];
+    if (st.msgsLoading) nodes.push(loadingIndicator(doc, LOAD_TEXT.loading, "msgs-loading"));
     const first = msgs[0];
     if (first) {
       const more = el("button", "more", "Load older messages", doc);
@@ -2676,6 +2706,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     stopCountdown();
     st.linkStatus = "idle";
     st.connection = "connecting";
+    st.listLoaded = false;
+    st.msgsLoading = false;
     st.pair = { ...PAIR_START };
     msgSection = null;
   }
@@ -2784,11 +2816,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
           else if (c.id === st.current) refreshComposer(prev);
         }
+        if (u.complete === true) st.listLoaded = true;
         refreshAutoKeep();
+        refreshListStatus();
         refreshList();
         return;
       case "messages":
         if (u.convId !== st.current) return;
+        // The chat's first page (or anything new) ends its "Loading..."; an update does not.
+        if (u.update !== true) st.msgsLoading = false;
         // An update of a message that is not loaded (an older page, or one an import changed)
         // is dropped: inserted, it would sit out of context and break "Load older".
         if (u.update === true) {
@@ -2952,6 +2988,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "connection":
         st.connection = u.state;
         refreshPill();
+        refreshListStatus();
         if (u.state === "online") retryMediaBacklog();
         return;
       case "mediaBacklog": {

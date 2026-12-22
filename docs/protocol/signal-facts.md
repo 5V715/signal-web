@@ -2846,6 +2846,8 @@ Exactly these, for the owner's sign-off. "Used for" is signal-web's use.
 | `icu:DiscardDraftDialog__description` | 7558-7561 | `This action can't be undone.` | its text |
 | `icu:discard` | 1451-1453 | `Discard` | its action (INFERRED: the dialog component is not in the checkout) |
 | `icu:Toast--error` | 3415-3418 | `An error has occurred` | any other failed action (Task 5: a refused edit that is not `CannotEditMessage`, a full queue, a bad mention, a rate-limited action); Desktop's general error toast (mapping INFERRED, ToastManager not in the checkout) |
+| `icu:loading` | 442-445 | `Loading...` | startup-speed Task 2: the first-load install progress label, the shell and renderer until the core is ready, the chat list until it has loaded, an opened chat until its first page arrived (6.11) |
+| `icu:connecting` | 1130-1133 | `Connecting...` | startup-speed Task 2: the chat list while the connection comes up (6.11) |
 
 The reply bar has no header text: it is the quote box in compose mode (author, text, close),
 using section 4.9's strings (`You`, `Photo`, ...). **The mention picker has no strings** (6.3):
@@ -2965,6 +2967,40 @@ UI string.
 | Edit of a message nobody got | refused | DIFFERS (Desktop allows) |
 | Revision ranges | kept per revision (V8); a superseded queued edit sends its own | CONFIRMED |
 | Group actions | ended, not a member, pending: refused up front; announcement-only: allowed | CONFIRMED (ended, announcement-only) / DIFFERS (not a member, pending: stricter) |
+
+
+### 6.11 Loading indicators (startup speed, Task 2)
+
+Desktop shows `icu:loading` "Loading..." on its loading screen "before we've loaded any
+messages" (the key's description, L442-445) and `icu:connecting` "Connecting..." "when the
+desktop client is currently connecting to the server" (L1130-1133). Desktop has **no string of
+its own for loading a chat's messages** (`_locales/en/messages.json` searched for
+"loading", any case: `icu:loading`, `icu:loadingPreview` "Loading Preview...", the Axo
+components' accessibility labels `icu:AxoLoadingIndicator.Loading` and
+`icu:AxoProgressIndicator.Loading` "Loading", `icu:FunPanelGifs__SearchResults__LoadingLabel`
+"Loading GIFs", and descriptions of other keys; none is about messages), so signal-web uses
+`icu:loading` there too.
+
+signal-web, as built:
+- **First load** (`web/index.html`, `web/bootstrap.js`): while the service worker installs the
+  signed bundle, a native `<progress>` labelled "Loading..." shows the decoded bytes received of
+  the files' announced sizes (Content-Length for a plain body, the relay's `X-Decoded-Length`
+  for an encoded one; the signed manifest has hashes, not sizes). It is indeterminate while a
+  size is unknown, and then not shown under `prefers-reduced-motion` (the label stays). The
+  worker posts numbers only (`install-progress`: `received`, `total`); every file is still
+  hashed in full before it is cached, whatever is reported.
+- **Core load**: the shell shows "Loading..." until the renderer is mounted, the renderer until
+  the shell reports the first screen (the worker compiles and instantiates the wasm first). An
+  indeterminate bar (`role="progressbar"` without `aria-valuenow`, named by the text) in a
+  polite `role="status"`.
+- **Chat list**: "Connecting..." while the connection is `connecting` (the worker loads the
+  stored list after the connect, so a start that never connects keeps saying so), then
+  "Loading..." until the list's `complete` chunk (also after a failed load); "No chats yet."
+  only after it. A reconnect later shows nothing new in the list (the pill says it).
+- **A chat**: "Loading..." in the messages until its first page (posted even when empty or
+  failed).
+- A lock, unlink or reset starts over (nothing stays shown). DIFFERS: Desktop's full-window
+  loading screen is not copied (no spinner art, no "Optimizing application...").
 
 ---
 

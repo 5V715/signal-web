@@ -252,7 +252,7 @@ test("connects_and_lists_after_approval", async () => {
     { t: "notifySetting", on: false },
     { t: "connection", state: "connecting" },
     { t: "connection", state: "online" },
-    { t: "conversations", items: [conv] },
+    { t: "conversations", items: [conv], complete: true },
   ]);
   core.emit({ type: "messageAdded", message: msg({ body: "<b>x</b>" }) });
   assert.deepEqual(out.slice(-2), [
@@ -2096,4 +2096,70 @@ test("a_session_closed_inside_the_core_callback_is_freed_after_it_returns_once",
   assert.deepEqual(out.slice(-2), [{ t: "state", state: "pair" }, { t: "pairState", state: "closed", reason: "terminated" }]);
   for (let i = 0; i < 3; i++) await tick();
   assert.deepEqual(frees, [false], "freed once, after the callback returned");
+});
+
+test("chat_list_shows_loading_until_first_list", async () => {
+  // The stored list's load ends with `complete: true`, even when it is empty, so the
+  // renderer knows when to stop showing "Loading..."; live updates never carry it.
+  const { core, out } = await boot();
+  assert.deepEqual(out.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [conv], complete: true }]);
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, title: "L" } });
+  await tick();
+  assert.deepEqual(out.filter((e) => e.t === "conversations").at(-1), { t: "conversations", items: [{ ...conv, title: "L" }] });
+
+  const empty = fakeCore();
+  empty.client.conversations = async () => "[]";
+  const got = [];
+  startWorker(empty, "wss://relay.example", "https://app.example", (e) => got.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(got.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [], complete: true }]);
+});
+
+test("messages_show_loading_until_first_page", async () => {
+  // Opening a chat always answers with a page, an empty one too, so the renderer knows when
+  // to stop showing "Loading..."; an older page that is empty posts nothing (as before).
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [msg()], append: true });
+  core.client.messages = async () => "[]";
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal(out.length, n);
+});
+
+test("a_failed_load_still_ends_the_loading", async () => {
+  // The list: an empty complete list, then the error. A chat: an empty page, then the error
+  // (in that order, so the chat keeps showing the error).
+  const core = fakeCore();
+  core.client.conversations = async () => { throw new Error("vault read failed"); };
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  const at = out.findIndex((e) => e.t === "conversations");
+  assert.deepEqual(out[at], { t: "conversations", items: [], complete: true });
+  assert.equal(out[at + 1].t, "error");
+  core.client.messages = async () => { throw new Error("vault read failed"); };
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.slice(-2).map((e) => e.t), ["messages", "error"]);
+  assert.deepEqual(out.at(-2), { t: "messages", convId: "aci:1", items: [], append: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.deepEqual(out.slice(n).map((e) => e.t), ["error"], "an older page that failed posts no page");
+});
+
+test("a_malformed_answer_still_ends_the_loading", async () => {
+  const core = fakeCore();
+  core.client.conversations = async () => JSON.stringify({ not: "a list" });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(out.filter((e) => e.t === "conversations"), [{ t: "conversations", items: [], complete: true }]);
+  core.client.messages = async () => JSON.stringify({ not: "a list" });
+  await h({ t: "openConversation", convId: "aci:1" });
+  assert.deepEqual(out.at(-1), { t: "messages", convId: "aci:1", items: [], append: true });
+  const n = out.length;
+  await h({ t: "loadMore", convId: "aci:1", before: 1 });
+  assert.equal(out.length, n);
 });
