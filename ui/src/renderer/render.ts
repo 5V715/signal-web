@@ -66,19 +66,28 @@ export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGEl
 }
 
 /**
- * The notifications switch's icon, 20 px, currentColor, one path: "bell" (on) or
- * "bell-off" (a bell crossed by a slash). Built element by element.
+ * The notification bell's icon, 20 px, currentColor, one path: the bell, plus a slash
+ * ("bell-off"), a person ("bell-name") or text lines ("bell-message"). Built element by element.
  */
-export function bellIcon(kind: "bell" | "bell-off", doc: Document = document): SVGElement {
+export function bellIcon(kind: BellKind, doc: Document = document): SVGElement {
   const svg = svgEl("svg", {
     viewBox: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor",
     "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
     "aria-hidden": "true", focusable: "false", "data-icon": kind,
   }, doc);
   const bell = "M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0";
-  svg.appendChild(svgEl("path", { d: kind === "bell" ? bell : bell + "M3 3l18 18" }, doc));
+  svg.appendChild(svgEl("path", { d: bell + BELL_MARK[kind] }, doc));
   return svg;
 }
+
+export type BellKind = "bell" | "bell-off" | "bell-name" | "bell-message";
+
+const BELL_MARK: Record<BellKind, string> = {
+  bell: "",
+  "bell-off": "M3 3l18 18",
+  "bell-name": "M12 6.5a1.75 1.75 0 1 0 0 3.5a1.75 1.75 0 1 0 0-3.5M9 14a3 2 0 0 1 6 0",
+  "bell-message": "M10 7.5h4M9.5 10.5h5M9.5 13.5h3",
+};
 
 const STATUS_LABEL: Record<MessageStatus, string> = {
   received: "", sent: "Sent", delivered: "Delivered", read: "Read", failed: "Not delivered",

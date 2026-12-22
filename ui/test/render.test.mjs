@@ -3474,92 +3474,209 @@ test("after_the_lock_button_no_pictures_are_asked_until_the_next_screen", () => 
   assert.equal(picturesSent(r.sent), n + 1, "asked again after the screen update");
 });
 
-// ---- notifications switch ----
+// ---- notification bell (facts 6.13) ----
 
-/** The notifications switch: the one button labelled "Turn on/off notifications". */
-const notifySwitch = (document) =>
-  elements(document.body).filter((e) => e.tagName === "BUTTON" && /^Turn (on|off) notifications$/.test(e.getAttribute("aria-label") ?? ""));
+const BELL = {
+  off: ["bell-off", "Notifications off"],
+  count: ["bell", "Notifications: no name or content. Your device only learns that a message arrived."],
+  name: ["bell-name", "Notifications: name only. Your device's system can see and store the sender's name, outside the encrypted vault."],
+  message: ["bell-message", "Notifications: name, content and actions. Your device's system can see and store the sender's name and the message text, outside the encrypted vault."],
+};
 
-test("notify switch follows notifySetting and starts off", () => {
-  const { h, document } = rendererWithPort();
-  h.apply({ t: "screen", screen: "pair" });
-  assert.deepEqual(notifySwitch(document), [], "on the chats screen only");
+/** Chats screen with fake timeouts: `run(ms)` fires the pending ones of that delay. */
+function bellRenderer() {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const timers = [];
+  const win = {
+    parent, addEventListener: (_t, fn) => { onMsg = fn; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
+  };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
   h.apply({ t: "screen", screen: "chats" });
-  let [b, ...rest] = notifySwitch(document);
-  assert.ok(b && rest.length === 0, "one switch");
+  const bell = () => {
+    const all = [...document.querySelectorAll(".notify-toggle")];
+    assert.equal(all.length, 1, "one bell");
+    return all[0];
+  };
+  return {
+    h, document, bell,
+    click: () => bell().dispatchEvent(new window.Event("click")),
+    run: (ms) => { for (const t of timers.filter((x) => x.ms === ms && x.fn)) { const f = t.fn; t.fn = null; f(); } },
+    status: () => document.querySelector(".notify-status").textContent,
+    acts: () => sent.filter((a) => a.t === "setNotify" || a.t === "setNotifyContent"),
+    /** The shell reports the state. */
+    report: (state) => {
+      if (state === "off") h.apply({ t: "notifySetting", on: false });
+      else { h.apply({ t: "notifyContent", content: state }); h.apply({ t: "notifySetting", on: true }); }
+    },
+  };
+}
+
+const assertBell = (r, state, why) => {
+  const [icon, text] = BELL[state];
+  const b = r.bell();
+  assert.equal(iconOf(b), icon, why);
+  assert.equal(b.getAttribute("title"), text, why);
+  assert.equal(b.getAttribute("aria-label"), text, why);
+  assert.equal(b.getAttribute("data-state"), state, why);
+};
+
+test("the bell shows each state: icon, title and aria-label", () => {
+  const r = bellRenderer();
+  assertBell(r, "off", "off until a setting arrives");
+  const b = r.bell();
+  assert.equal(b.tagName, "BUTTON");
   assert.equal(b.getAttribute("type"), "button");
   assert.ok(b.closest(".side-head"), "in the chats header");
-  assert.equal(b.getAttribute("aria-label"), "Turn on notifications", "off until a setting arrives");
-  assert.equal(b.getAttribute("aria-pressed"), "false");
   assert.equal(b.textContent, "");
-  assert.equal(iconOf(b), "bell-off");
-  h.apply({ t: "notifySetting", on: true });
-  [b] = notifySwitch(document);
-  assert.equal(b.getAttribute("aria-label"), "Turn off notifications");
-  assert.equal(b.getAttribute("aria-pressed"), "true");
-  assert.equal(iconOf(b), "bell");
-  h.apply({ t: "screen", screen: "link" });
-  h.apply({ t: "screen", screen: "chats" });
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "true", "a fresh chats screen keeps the last setting");
-  h.apply({ t: "notifySetting", on: false });
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
+  assert.equal(b.getAttribute("aria-pressed"), null, "four states, not a pressed toggle");
+  const shapes = new Set();
+  for (const state of ["count", "name", "message", "off"]) {
+    r.report(state);
+    assertBell(r, state);
+    shapes.add(r.bell().querySelector("path").getAttribute("d"));
+  }
+  assert.equal(shapes.size, 4, "four different drawings");
+  r.report("name");
+  r.h.apply({ t: "screen", screen: "link" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  assertBell(r, "name", "a fresh chats screen keeps the last report");
 });
 
-test("notify switch sends the opposite and never flips by itself", () => {
-  const { h, document, sent, click } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  const acts = () => sent.filter((a) => a.t === "setNotify");
-  click(notifySwitch(document)[0]);
-  assert.deepEqual(acts(), [{ t: "setNotify", on: true }]);
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false", "not optimistic, no pending state");
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-label"), "Turn on notifications");
-  click(notifySwitch(document)[0]);
-  assert.equal(acts().length, 2, "clickable again: nothing waits for an answer");
-  h.apply({ t: "notifySetting", on: true });
-  click(notifySwitch(document)[0]);
-  assert.deepEqual(acts().at(-1), { t: "setNotify", on: false });
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "true");
+test("no select, label or content row remains", () => {
+  const r = bellRenderer();
+  r.report("message");
+  assert.equal(elements(r.document.body).filter((e) => e.tagName === "SELECT" || e.tagName === "OPTION").length, 0);
+  assert.equal(r.document.querySelector(".notify-content-row"), null);
+  assert.ok(!elements(r.document.body).some((e) => e.tagName === "LABEL" && e.textContent === "Show"));
 });
 
-test("notifyBlocked shows the fixed note and the switch stays off", () => {
-  const { h, document } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  const note = () => elements(document.body).filter((e) => e.textContent === "Notifications are blocked in this browser.");
-  assert.equal(note().length, 0);
-  h.apply({ t: "notifyBlocked" });
-  const [n, ...more] = note();
-  assert.ok(n && more.length === 0);
+test("the bell cycles off, count, name, message, off with exact messages and no optimistic change", () => {
+  const r = bellRenderer();
+  const steps = [
+    ["off", "count", [{ t: "setNotify", on: true }, { t: "setNotifyContent", content: "count" }]],
+    ["count", "name", [{ t: "setNotifyContent", content: "name" }]],
+    ["name", "message", [{ t: "setNotifyContent", content: "message" }]],
+    ["message", "off", [{ t: "setNotify", on: false }]],
+  ];
+  for (const [from, to, msgs] of steps) {
+    const before = r.acts().length;
+    r.click();
+    assert.deepEqual(r.acts().slice(before), msgs, `${from} -> ${to}`);
+    assertBell(r, from, "not optimistic");
+    assert.equal(r.status(), "", "nothing said before the shell reports");
+    r.report(to);
+    assertBell(r, to);
+    assert.equal(r.status(), BELL[to][1]);
+    r.run(2000);
+    assert.equal(r.status(), "", "gone after about 2 s");
+  }
+});
+
+test("turning on starts at count whatever was stored", () => {
+  const r = bellRenderer();
+  r.h.apply({ t: "notifyContent", content: "message" });
+  assertBell(r, "off");
+  r.click();
+  assert.deepEqual(r.acts(), [{ t: "setNotify", on: true }, { t: "setNotifyContent", content: "count" }]);
+});
+
+test("clicks are ignored while an answer is pending", () => {
+  const r = bellRenderer();
+  r.h.apply({ t: "notifyContent", content: "message" });
+  r.click();
+  r.click();
+  assert.equal(r.acts().length, 2);
+  // Both answers of the first step are awaited, in either order.
+  r.h.apply({ t: "notifySetting", on: true });
+  r.click();
+  assert.equal(r.acts().length, 2, "the content answer is still pending");
+  assert.equal(r.status(), "", "the stale stored content is not announced");
+  r.h.apply({ t: "notifyContent", content: "count" });
+  assert.equal(r.status(), BELL.count[1]);
+  r.click();
+  assert.equal(r.acts().length, 3);
+  r.click();
+  r.h.apply({ t: "notifySetting", on: true });
+  r.click();
+  assert.equal(r.acts().length, 3, "a content step waits for the content answer");
+  r.h.apply({ t: "notifyContent", content: "name" });
+  r.click();
+  assert.equal(r.acts().length, 4);
+});
+
+test("a content answer alone does not end the wait for the permission", () => {
+  const r = bellRenderer();
+  r.click();
+  r.h.apply({ t: "notifyContent", content: "count" });
+  r.click();
+  assert.equal(r.acts().length, 2);
+  // Refused ("Not now"): the shell reports off; nothing changed, so no status line.
+  r.h.apply({ t: "notifySetting", on: false });
+  assert.equal(r.status(), "");
+  r.click();
+  assert.equal(r.acts().length, 4);
+});
+
+test("leaving the chats screen drops a pending answer and the status line", () => {
+  const r = bellRenderer();
+  r.click();
+  r.h.apply({ t: "screen", screen: "link" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.click();
+  assert.equal(r.acts().length, 4);
+  r.report("count");
+  r.h.apply({ t: "screen", screen: "link" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.equal(r.status(), "");
+});
+
+test("the status line is a live region that exists before it is filled", () => {
+  const r = bellRenderer();
+  const n = r.document.querySelector(".notify-status");
   assert.equal(n.getAttribute("role"), "status");
-  assert.ok(n.closest(".side-head"), "in the header");
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
-  h.apply({ t: "screen", screen: "link" });
-  h.apply({ t: "screen", screen: "chats" });
-  assert.equal(note().length, 1, "kept across a screen rebuild");
-  h.apply({ t: "notifySetting", on: true });
-  assert.equal(note().length, 0, "gone once notifications are on");
+  assert.ok(n.closest(".side-head"));
+  r.report("name");
+  assert.equal(r.status(), "", "a report nobody clicked for says nothing");
 });
 
-test("notifyUnsupported shows its fixed note where the blocked one goes", () => {
-  const { h, document, click } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  const text = "Notifications can't be shown in this browser.";
-  const note = () => elements(document.body).filter((e) => e.textContent === text);
-  h.apply({ t: "notifyUnsupported" });
-  const [n, ...more] = note();
-  assert.ok(n && more.length === 0);
-  assert.equal(n.getAttribute("role"), "status");
-  assert.ok(n.classList.contains("notify-note"));
-  assert.equal(notifySwitch(document)[0].getAttribute("aria-pressed"), "false");
-  // One note at a time: blocked replaces it, and back.
-  h.apply({ t: "notifyBlocked" });
-  assert.equal(note().length, 0);
-  h.apply({ t: "notifyUnsupported" });
-  assert.equal(note().length, 1);
-  h.apply({ t: "notifySetting", on: true });
-  assert.equal(note().length, 0, "gone once notifications are on");
-  h.apply({ t: "notifyUnsupported" });
-  click(notifySwitch(document)[0]);
-  assert.equal(note().length, 0, "gone on a click, as the blocked note");
+for (const [type, text] of [["notifyBlocked", "Notifications are blocked in this browser."],
+  ["notifyUnsupported", "Notifications can't be shown in this browser."]]) {
+  test(`${type} shows its fixed note, ends the wait and leaves the bell off`, () => {
+    const r = bellRenderer();
+    const note = () => elements(r.document.body).filter((e) => e.textContent === text);
+    r.click();
+    r.h.apply({ t: "notifyContent", content: "count" });
+    r.h.apply({ t: type });
+    const [n, ...more] = note();
+    assert.ok(n && more.length === 0);
+    assert.equal(n.getAttribute("role"), "status");
+    assert.ok(n.classList.contains("notify-note"));
+    assert.ok(n.closest(".side-head"));
+    assertBell(r, "off");
+    assert.equal(r.status(), "");
+    r.h.apply({ t: "screen", screen: "link" });
+    r.h.apply({ t: "screen", screen: "chats" });
+    assert.equal(note().length, 1, "kept across a screen rebuild");
+    r.click();
+    assert.equal(note().length, 0, "gone on a click");
+    assert.equal(r.acts().length, 4);
+    r.h.apply({ t: type });
+    r.h.apply({ t: "notifySetting", on: true });
+    assert.equal(note().length, 0, "gone once notifications are on");
+  });
+}
+
+test("an unknown content report is dropped", () => {
+  const r = bellRenderer();
+  r.report("count");
+  r.h.apply({ t: "notifyContent", content: "everything" });
+  assertBell(r, "count");
 });
 
 test("openChat opens the chat like a row click", async () => {
@@ -5712,86 +5829,6 @@ test("a_failed_group_text_becomes_its_stored_record_with_not_delivered_and_retry
   const retry = [...r.document.querySelectorAll(".msg button")].find((b) => b.textContent === "Retry");
   click(r.document, retry);
   assert.deepEqual(sentOf(r, "retryGroupSend"), [{ t: "retryGroupSend", convId: GROUP.id, messageId: "me.8" }]);
-});
-
-// ---- Task 4: what notifications show (facts 6.13) ------------------------------------------
-
-const contentSelect = (document) => elements(document.body).filter((e) => e.tagName === "SELECT" && e.classList.contains("notify-content"));
-const choose = (document, sel, value) => {
-  const opts = [...sel.querySelectorAll("option")];
-  for (const o of opts) o.selected = false;
-  for (const o of opts) if (o.value === value) o.selected = true;
-  sel.dispatchEvent(new document.defaultView.Event("change"));
-};
-
-test("default_is_no_name_or_content", () => {
-  const { h, document } = rendererWithPort();
-  h.apply({ t: "screen", screen: "pair" });
-  assert.deepEqual(contentSelect(document), [], "on the chats screen only");
-  h.apply({ t: "screen", screen: "chats" });
-  const [sel, ...more] = contentSelect(document);
-  assert.ok(sel && more.length === 0, "one select");
-  assert.ok(sel.closest(".side-head"), "beside the notifications switch");
-  // Desktop's label and its three options, in Desktop's order.
-  const label = elements(document.body).find((e) => e.tagName === "LABEL" && e.getAttribute("for") === sel.id);
-  assert.equal(label.textContent, "Show");
-  assert.deepEqual([...sel.querySelectorAll("option")].map((o) => [o.value, o.textContent]), [
-    ["message", "Name, content, and actions"],
-    ["name", "Name only"],
-    ["count", "No name or content"],
-  ]);
-  assert.equal(sel.value, "count", "the default until told");
-  assert.equal(sel.disabled, true, "disabled while notifications are off, as Desktop");
-  h.apply({ t: "notifySetting", on: true });
-  assert.equal(contentSelect(document)[0].disabled, false);
-});
-
-test("name_only_shows_sender_and_group", () => {
-  // Choosing sends the value only, never optimistic; the shell's answer sets it.
-  const { h, document, sent } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "notifySetting", on: true });
-  const sel = contentSelect(document)[0];
-  choose(document, sel, "name");
-  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: "name" }]);
-  assert.equal(contentSelect(document)[0].value, "count", "not optimistic");
-  h.apply({ t: "notifyContent", content: "name" });
-  assert.equal(contentSelect(document)[0].value, "name");
-  h.apply({ t: "screen", screen: "link" });
-  h.apply({ t: "screen", screen: "chats" });
-  assert.equal(contentSelect(document)[0].value, "name", "a fresh chats screen keeps the last setting");
-});
-
-test("choosing_name_content_and_actions_applies_at_once_with_no_warning", () => {
-  // Owner ruling 2026-12-22: what the OS is shown is the user's choice; no note about it.
-  for (const value of ["message", "name"]) {
-    const { h, document, sent } = rendererWithPort();
-    h.apply({ t: "screen", screen: "chats" });
-    h.apply({ t: "notifySetting", on: true });
-    const shown = () => elements(document.body).filter((e) => !e.hidden &&
-      (e.classList.contains("notify-note") || e.getAttribute("role")?.endsWith("dialog"))).map((e) => e.textContent);
-    choose(document, contentSelect(document)[0], value);
-    assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [{ t: "setNotifyContent", content: value }]);
-    assert.deepEqual(shown(), [], `${value}: nothing else is shown`);
-    h.apply({ t: "notifyContent", content: value });
-    assert.equal(contentSelect(document)[0].value, value);
-    assert.deepEqual(shown(), [], `${value}: nor once stored`);
-  }
-});
-
-test("setting_persists_in_vault_and_clears_on_lock", () => {
-  // A bad value from anywhere is dropped (the protocol parses strictly).
-  const { h, document, sent } = rendererWithPort();
-  h.apply({ t: "screen", screen: "chats" });
-  h.apply({ t: "notifySetting", on: true });
-  h.apply({ t: "notifyContent", content: "everything" });
-  assert.equal(contentSelect(document)[0].value, "count");
-  const sel = contentSelect(document)[0];
-  const opt = document.createElement("option");
-  opt.value = "everything";
-  sel.appendChild(opt);
-  choose(document, sel, "everything");
-  assert.deepEqual(sent.filter((a) => a.t === "setNotifyContent"), [], "only the three values are sent");
 });
 
 // ---- Task 5: emoji :shortcode completion and picker (facts 6.14) ---------------------------

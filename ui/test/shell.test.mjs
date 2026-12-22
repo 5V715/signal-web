@@ -3939,3 +3939,25 @@ test("view_bytes_not_shown_are_wiped", async () => {
   assert.equal(r.got.filter((u) => u.t === "attachment").length, 0);
   assert.ok(new Uint8Array(late.bytes).every((x) => x === 0), "not shown any more");
 });
+
+test("a_switch_on_that_ends_without_a_setting_is_still_answered", async () => {
+  // The bell ignores clicks until the shell answers: every dead end reports the setting in force.
+  const offs = (x) => x.r.got.filter((u) => u.t === "notifySetting" && u.on === false).length;
+  for (const answer of ["cancel", "Escape", "allow"]) {
+    const x = await notifyChats("default", ["default", "default"]);
+    x.r.act({ t: "setNotify", on: true });
+    await tick();
+    const d = notifyDialog(x.env);
+    assert.ok(d);
+    const before = offs(x);
+    if (answer === "Escape") {
+      const esc = new x.env.doc.defaultView.Event("keydown", { bubbles: true });
+      Object.defineProperty(esc, "key", { value: "Escape" });
+      d.dispatchEvent(esc);
+    } else d.querySelector("button." + answer).click();
+    await tick();
+    assert.equal(notifyDialog(x.env), null, answer);
+    assert.equal(offs(x), before + 1, answer);
+    assert.deepEqual(notifyCmds(x.w), [], answer);
+  }
+});
