@@ -910,7 +910,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
-    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock);
+    // The bell's status line hangs under the buttons as an overlay (renderer.css).
+    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, notifyStatus);
     head.append(el("h1", "", "Chats", doc), actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
@@ -935,8 +936,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
     const foot = el("div", "side-foot", footerText(), doc);
-    // The bell's status line sits under the list: showing it moves neither the header nor the rows.
-    aside.append(head, searchWrap, pill, history, media, listStatus, list, notifyStatus, foot);
+    aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
     const pane = el("main", "pane", "", doc);
     // Files dropped on the open chat (messages or composer) become drafts. A file drag is
     // always swallowed (the frame never navigates to a dropped file); other drags are not.

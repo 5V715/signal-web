@@ -3660,10 +3660,9 @@ test("the status line is a live region that exists before it is filled", () => {
   const r = bellRenderer();
   const n = r.document.querySelector(".notify-status");
   assert.equal(n.getAttribute("role"), "status");
-  // Between the list and the footer: showing it moves neither the header nor the rows.
-  assert.ok(!n.closest(".side-head"), "not in the header");
-  assert.ok(n.previousElementSibling.classList.contains("list"));
-  assert.ok(n.nextElementSibling.classList.contains("side-foot"));
+  // Hung under the bell's button row (an overlay, renderer.css).
+  assert.ok(n.parentElement === r.bell().parentElement, "in the buttons' box");
+  assert.ok(n.parentElement.classList.contains("side-actions"));
   r.report("name");
   assert.equal(r.status(), "", "a report nobody clicked for says nothing");
 });

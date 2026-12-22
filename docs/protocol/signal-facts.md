@@ -3256,8 +3256,8 @@ signal-web, as built:
   declined switch-on ("Not now", cooldown, denied, unsupported) has still stored `count`.
   Each state has its own icon, a hover text (also the `aria-label`) that says what the mode does
   and that the OS can see and store what is shown, and the accent colour when on. After a click
-  that changed the state the same text shows for 2 s in a `role="status"` line above the side
-  column's footer (touch has no hover). Not optimistic (the bell shows what the shell last
+  that changed the state the same text shows for 2 s in a `role="status"` line overlaid under
+  the header buttons, letting clicks through (touch has no hover). Not optimistic (the bell shows what the shell last
   reported); clicks are ignored until the session's first report and then until the click's
   answers are in (answers carry no request id, so an unrelated report of the same kind can end
   that wait early; the bell still shows only what was reported). The renderer sends only the value, parsed strictly at every
