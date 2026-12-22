@@ -119,3 +119,20 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
   assert.equal(signer("verify", out, join(t, "release.pub")), "OK");
   assert.ok(existsSync(join(out, "manifest.sig")));
 });
+
+// The relay serves <file>.br / <file>.gz as encodings of <file> and never under
+// their own names, so the signed bundle itself may hold no such file (the
+// Dockerfile adds the siblings after `signer verify`).
+test("bundle_sh_refuses_a_br_or_gz_file", { skip, timeout: 600_000 }, () => {
+  for (const name of ["x.js.br", "y.js.GZ"]) {
+    const t = mkdtempSync(join(tmpdir(), "bundle-br-"));
+    const pkg = join(t, "pkg");
+    mkdirSync(pkg);
+    stubPkg(pkg);
+    writeFileSync(join(pkg, "snippets", "signal-web-core-0123", "js", name), "x");
+    writeFileSync(join(t, "ok.pub"), Buffer.alloc(32, 1));
+    const r = run(BUNDLE, [join(t, "dist"), "1"], { SKIP_WASM: "1", CORE_PKG: pkg, RELEASE_PUB: join(t, "ok.pub") });
+    assert.notEqual(r.status, 0, name);
+    assert.match(r.stderr, /\.br or \.gz file/, name);
+  }
+});

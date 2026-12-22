@@ -15,6 +15,8 @@
 #   core/                              wasm-pack output (js glue, snippets/, _bg.wasm)
 #   .headers.json                      signed response headers (scripts/bundle-tools.mjs)
 #   manifest.json                      written by `signer manifest`; sign it offline
+# No .br/.gz files: the image build adds those beside the verified files
+# (tools/precompress), outside the manifest.
 #
 # Environment:
 #   RELEASE_PUB=<file>  pinned public key (default keys/release.pub, 32 raw bytes)
@@ -109,6 +111,11 @@ for f in sw-src.mjs release.mjs build-sw.mjs package.json test; do
 done
 if find "$OUT" \( -type l -o -name '*.key' -o -name '*.ts' -o -name 'package*.json' \) | grep -q .; then
   die "bundle contains a symlink, key, TypeScript or package file"
+fi
+# The relay serves <f>.br / <f>.gz only as encodings of <f>, never under their
+# own names; the Dockerfile writes them (tools/precompress) after verification.
+if find "$OUT" \( -iname '*.br' -o -iname '*.gz' \) | grep -q .; then
+  die "bundle contains a .br or .gz file (precompressed siblings are added by the image build)"
 fi
 node "$ROOT/scripts/bundle-tools.mjs" check-imports "$OUT"
 (cd "$ROOT" && cargo run --quiet --locked -p signer -- manifest "$OUT" --version "$VERSION" --channel "$CHANNEL" --pub "$PUB")
