@@ -3349,7 +3349,12 @@ and a picker". Desktop (Signal-Desktop 8.42.0-alpha.1 checkout, commit 2ad75a9;
   signal-web measures the same on each scroll event. The grid is 8 x 40 px in a 352 px panel,
   with a thin, stable scrollbar gutter (`FunConstants.scss` L10, `FunScroller.scss` L58-59);
   signal-web's 44 px cells make the picker as wide as 8 x 44 px plus that gutter (nothing
-  overflows or is clipped above ~420 px of window), and the bar keeps its height (no shrinking).
+  overflows or is clipped above ~420 px of window; below that the body scrolls sideways and a key
+  move also brings the focused cell fully into view horizontally, which Desktop's always-fitting
+  panel never needs), and the bar keeps its height (no shrinking). The bar has no scrollbar and the
+  wheel scrolls it sideways by deltaX + deltaY (`FunSubNav.scss` L81, `FunSubNav.dom.tsx` L72-83);
+  the selected entry is scrolled into view inline "nearest" within the 100 px scroll padding
+  (L230-240, `FunSubNav.scss` L82), done on the bar's own scrollLeft.
   Recents and This Message do not change while the picker is open (L182-184). 8 columns
   (L104). Each section is its own `grid` labelled by its title (`FunGrid.dom.tsx` L197-215),
   `row`s and `gridcell`s with their indexes; the tab stops are the focused cell, else each

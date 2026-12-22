@@ -6586,3 +6586,106 @@ test("picker_bar_follows_the_scroll_as_desktop", () => {
   assert.equal(at(next - 440 + 21), "Animals & Nature", "Animals entered last");
   assert.equal(at(next - 440 + 10), "Smileys & People", "Animals left again: Smileys");
 });
+
+test("picker_arrow_keys_keep_the_cell_in_view_sideways", () => {
+  // A window narrower than the grid (Chrome, classic scrollbars, below about 418 px): the body
+  // scrolls sideways, so a key move also brings the focused cell fully into view horizontally.
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const f = trackFocus(r.document);
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const body = p.querySelector(".emoji-body");
+    Object.defineProperty(body, "clientHeight", { value: 440, configurable: true });
+    Object.defineProperty(body, "clientWidth", { value: 300, configurable: true });
+    Object.defineProperty(body, "scrollTop", { value: 0, writable: true, configurable: true });
+    Object.defineProperty(body, "scrollLeft", { value: 0, writable: true, configurable: true });
+    body.getBoundingClientRect = () => ({ top: 0, bottom: 440, height: 440, left: 0, right: 300, width: 300 });
+    const row = p.querySelectorAll('[data-section="SMILIES_AND_PEOPLE"] [role=row]')[0];
+    row.getBoundingClientRect = () => ({ top: 100 - body.scrollTop, bottom: 144 - body.scrollTop, height: 44, left: -body.scrollLeft, right: 352 - body.scrollLeft, width: 352 });
+    const cells = [...row.querySelectorAll(".emoji-cell")];
+    cells.forEach((c, col) => {
+      c.getBoundingClientRect = () => ({ top: 100 - body.scrollTop, bottom: 144 - body.scrollTop, height: 44, left: col * 44 - body.scrollLeft, right: col * 44 + 44 - body.scrollLeft, width: 44 });
+    });
+    body.scrollTop = 60;
+    const steps = [
+      ["ArrowRight", 1, 0], ["ArrowRight", 2, 0], ["ArrowRight", 3, 0], ["ArrowRight", 4, 0], ["ArrowRight", 5, 0],
+      ["ArrowRight", 6, 8], ["ArrowRight", 7, 52], ["ArrowLeft", 6, 52], ["ArrowLeft", 1, 44], ["ArrowLeft", 0, 0],
+    ];
+    let at = cells[0];
+    for (const [k, col, left] of steps) {
+      if (k === "ArrowLeft" && col === 1) { for (let i = 0; i < 4; i++) { keyOn(r.document, at, k); at = f.last; } }
+      keyOn(r.document, at, k);
+      assert.ok(f.last === cells[col], `${k}: to column ${col}`);
+      assert.equal(body.scrollLeft, left, `${k} to column ${col}: scrollLeft ${left}`);
+      assert.equal(body.scrollTop, 60, "the row was in view: no vertical scroll");
+      at = f.last;
+    }
+  } finally { f.restore(); }
+});
+
+test("picker_bar_hides_its_scrollbar_and_maps_the_wheel_sideways_as_desktop", async () => {
+  // Desktop: FunSubNav__ScrollerViewport has scrollbar-width none (FunSubNav.scss L81), and a
+  // non-passive wheel listener turns deltaX + deltaY into an instant sideways scroll (FunSubNav.dom.tsx L72-83).
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const m = css.match(/\n\.emoji-nav \{([^}]*)\}/);
+  assert.ok(m, "rule .emoji-nav");
+  assert.match(m[1], /scrollbar-width: none;/);
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  click(r.document, emojiButton(r.document));
+  const nav = emojiPicker(r.document).querySelector(".emoji-nav");
+  const calls = [];
+  nav.scrollBy = (o) => calls.push(o);
+  const ev = new r.document.defaultView.Event("wheel", { bubbles: true, cancelable: true });
+  Object.assign(ev, { deltaX: 3, deltaY: 40 });
+  nav.dispatchEvent(ev);
+  assert.ok(ev.defaultPrevented, "the wheel's own scroll is prevented");
+  assert.deepEqual(calls, [{ left: 43, behavior: "instant" }]);
+});
+
+test("picker_bar_scrolls_the_selected_entry_into_view_as_desktop", () => {
+  // Desktop's FunSubNavListBoxItemButton: the selected entry is scrolled into view, inline
+  // "nearest", within the viewport's 100 px scroll padding (FunSubNav.dom.tsx L230-240, FunSubNav.scss L82).
+  const r = actionChat([rich({ id: "a.1", body: "x", ts: Date.now() })]);
+  r.h.apply({ t: "emojiPrefs", skinTone: 0, recents: [FIRE] });
+  const proto = r.document.defaultView.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  try {
+    click(r.document, emojiButton(r.document));
+    const p = emojiPicker(r.document);
+    const nav = p.querySelector(".emoji-nav");
+    const n = nav.querySelectorAll(".emoji-nav-item").length;
+    assert.equal(n, 9);
+    Object.defineProperty(nav, "clientWidth", { value: 300, configurable: true });
+    Object.defineProperty(nav, "scrollWidth", { value: n * 46 - 2, configurable: true });
+    Object.defineProperty(nav, "scrollLeft", { value: 0, writable: true, configurable: true });
+    proto.getBoundingClientRect = function () {
+      if (this === nav) return { left: 0, right: 300, width: 300, top: 0, bottom: 44, height: 44 };
+      if (this.classList?.contains("emoji-nav-item")) {
+        const i = [...nav.children].indexOf(this);
+        return { left: i * 46 - nav.scrollLeft, right: i * 46 + 44 - nav.scrollLeft, width: 44, top: 0, bottom: 44, height: 44 };
+      }
+      return { left: 0, right: 0, width: 0, top: 0, bottom: 0, height: 0 };
+    };
+    const select = (sid) => {
+      const b = p.querySelector(`[data-section="${sid}"] .emoji-cell`);
+      b.dispatchEvent(new r.document.defaultView.Event("focus"));
+      const sel = nav.querySelector("[aria-selected=true]");
+      return [...nav.children].indexOf(sel);
+    };
+    // Entry 5 (Travel) ends at 274: with the 100 px padding it needs 374, so 74.
+    assert.equal(select("TRAVEL_AND_PLACES"), 5);
+    assert.equal(nav.scrollLeft, 74);
+    assert.equal(select("SMILIES_AND_PEOPLE"), 1, "46 - 100 < 74: to the start");
+    assert.equal(nav.scrollLeft, 0);
+    assert.equal(select("FLAGS"), 8, "the last entry: clamped to the end");
+    assert.equal(nav.scrollLeft, n * 46 - 2 - 300);
+    assert.equal(select("ACTIVITIES"), 4, "184 - 100 = 84 < 112");
+    assert.equal(nav.scrollLeft, 84);
+    assert.equal(select("OBJECTS"), 6, "276 + 44 + 100 = 420 > 384: 120, clamped to 112");
+    assert.equal(nav.scrollLeft, 112);
+  } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
+});

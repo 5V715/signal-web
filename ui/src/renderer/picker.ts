@@ -19,6 +19,8 @@ const PAGE_MARGIN = 0.25;
 const SCROLL_PADDING = 20;
 /** Desktop's EMOJI_GRID_SECTION_GAP (FunPanelEmojis.dom.tsx L108): the scroll observer's root margin. */
 const SECTION_GAP = 20;
+/** Desktop's FunSubNav__ScrollerViewport scroll-padding (FunSubNav.scss L82): the bar's selected entry keeps it. */
+const NAV_SCROLL_PADDING = 100;
 
 /** The bar's glyph per entry (Desktop draws icons; here an emoji of the table, hidden from screen readers). */
 const NAV_GLYPH: Readonly<Record<"Recents" | EmojiCategory, string>> = Object.freeze({
@@ -97,6 +99,13 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
   nav.setAttribute("aria-orientation", "horizontal");
   const body = el("div", "emoji-body", "", doc);
   node.append(head, nav, body);
+  // Desktop's FunSubNav (FunSubNav.dom.tsx L72-83): its scrollbar is hidden, so the wheel scrolls
+  // the bar sideways, instantly, by deltaX + deltaY.
+  nav.addEventListener("wheel", (e) => {
+    const w = e as WheelEvent;
+    e.preventDefault();
+    nav.scrollBy?.({ left: w.deltaX + w.deltaY, behavior: "instant" });
+  }, { passive: false });
 
   const sectionsNow = (): { id: SectionId; emojis: string[] }[] => {
     const t = tone ?? 0;
@@ -140,6 +149,28 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
       }
     }));
     nav.replaceChildren(...opts);
+    navToSelected();
+  }
+
+  /**
+   * Desktop's FunSubNavListBoxItemButton (FunSubNav.dom.tsx L230-240): the selected entry is
+   * scrolled into view, inline "nearest", within the viewport's 100 px scroll padding. Done on the
+   * bar's scrollLeft alone, so no other scroll container moves (scrollIntoView would scroll all).
+   */
+  function navToSelected(): void {
+    const w = nav.clientWidth || 0;
+    const sel = nav.querySelector<HTMLElement>("[aria-selected=true]");
+    const r = sel?.getBoundingClientRect?.();
+    if (w <= 0 || !r || r.width <= 0) return;
+    const sl = nav.scrollLeft || 0;
+    const left = r.left - (nav.getBoundingClientRect?.().left ?? 0) + sl;
+    const right = left + r.width;
+    const pad = Math.max(0, Math.min(NAV_SCROLL_PADDING, (w - r.width) / 2));
+    let to = sl;
+    if (left - pad < sl) to = left - pad;
+    else if (right + pad > sl + w) to = right + pad - w;
+    to = Math.max(0, Math.min(to, Math.max(0, (nav.scrollWidth || 0) - w)));
+    if (to !== sl) nav.scrollLeft = to;
   }
 
   /** A section chosen in the bar: the search clears and the section is scrolled to (Desktop's handleSelectSection). */
@@ -243,6 +274,16 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
    * it, else nothing scrolls.
    */
   function scrollToCell(x: Cell): void {
+    // Sideways too: below about 418 px of window the grid is wider than the body, which then
+    // scrolls sideways (Desktop's panel always fits, so it has no such case): the cell fully in view.
+    const w = body.clientWidth || 0;
+    const r = x.button.getBoundingClientRect?.();
+    if (w > 0 && r && r.width > 0) {
+      const sl = body.scrollLeft || 0;
+      const left = r.left - (body.getBoundingClientRect?.().left ?? 0) + sl;
+      if (left < sl) body.scrollLeft = Math.max(0, left);
+      else if (left + r.width > sl + w) body.scrollLeft = left + r.width - w;
+    }
     const h = body.clientHeight || 0;
     if (h <= 0) return;
     const top = body.scrollTop || 0;
