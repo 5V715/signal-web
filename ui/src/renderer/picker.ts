@@ -379,6 +379,12 @@ export function renderEmojiPicker(o: EmojiPickerOptions, doc: Document = documen
     }
     if (now && now !== selected && now !== "ThisMessage") { selected = now; drawNav(); }
   });
+  // A click outside the open skin tone list closes it (Desktop's modal popover; capture, so a
+  // click that opens another one still does).
+  node.addEventListener("click", (e) => {
+    const p = popover;
+    if (p && !p.node.contains(e.target as Node | null)) closeTones(false);
+  }, true);
   node.addEventListener("keydown", (e) => {
     if ((e as KeyboardEvent).key !== "Escape") return;
     e.preventDefault();

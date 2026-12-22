@@ -6015,7 +6015,15 @@ test("skin_tone_applies", () => {
     ["None", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone", "Dark skin tone"]);
   assert.deepEqual(opts.map((o) => o.textContent), [UP, ...["\u{1F3FB}", "\u{1F3FC}", "\u{1F3FD}", "\u{1F3FE}", "\u{1F3FF}"].map((t) => UP + t)]);
   assert.equal(sentOf(r, "useEmoji").length, 0, "nothing picked yet");
-  click(r.document, opts[3]);
+  // A click elsewhere in the picker closes the list (Desktop's modal popover); Escape too.
+  p.querySelector("input.emoji-search").dispatchEvent(new r.document.defaultView.Event("click", { bubbles: true }));
+  assert.ok(p.querySelector(".emoji-tones") === null, "closed by a click elsewhere");
+  click(r.document, up);
+  keyOn(r.document, p.querySelector(".emoji-tone"), "Escape");
+  assert.ok(p.querySelector(".emoji-tones") === null, "closed by Escape");
+  assert.ok(emojiPicker(r.document), "Escape closed the list only");
+  click(r.document, up);
+  click(r.document, p.querySelectorAll(".emoji-tones [role=option]")[3]);
   assert.deepEqual(sentOf(r, "setSkinTone"), [{ t: "setSkinTone", tone: 3 }]);
   assert.equal(ta(r.document).value, `${UP}\u{1F3FD}`);
   assert.deepEqual(sentOf(r, "useEmoji").at(-1), { t: "useEmoji", emoji: `${UP}\u{1F3FD}` });
