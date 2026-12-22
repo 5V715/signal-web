@@ -1130,7 +1130,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let textSends: Promise<void> = Promise.resolve();
 
   /**
-   * Send one text. With a token, exactly one textSendDone (after its message) or
+   * Send one text. With a token, exactly one textSendDone (carrying its stored message) or
    * textSendFailed (in place of the error) answers it; the token goes nowhere else.
    */
   async function sendText(cmd: Extract<ShellCommand, { t: "sendText" }>, c: CoreClient | null, gen: number): Promise<void> {

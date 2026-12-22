@@ -3109,8 +3109,8 @@ signal-web, as built:
   every stored message, in the order sent.
 - Matching: the renderer sends a `token` with `sendText` (32 lowercase hex, 128 random bits,
   its own choice; strictly parsed by the shell and the worker, never passed to the core,
-  stored, sent or logged). The worker answers exactly once: `textSendDone` after the stored
-  message's `messages`, or `textSendFailed` (the fixed code and text an `error` where "send"
+  stored, sent or logged). The worker answers exactly once: `textSendDone` carrying the stored
+  message inside it (`message`, when it is still there to show), or `textSendFailed` (the fixed code and text an `error` where "send"
   would carry, in its place). The shell forwards only the answer for a token it forwarded, for
   its chat, once; at most 32 tokens are in flight (renderer and shell); the worker sends texts to
   the core one at a time, in the order they came.
