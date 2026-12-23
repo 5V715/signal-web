@@ -1156,12 +1156,19 @@ pub(crate) async fn titled<B: KvBackend + Clone>(
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
-/// ([`titled`]).
+/// ([`titled`]). Their acceptance records (whether each is hidden) are
+/// asked of the vault in one round first.
 pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<Vec<Conversation>, CoreError> {
+    let convs = list_conversations(store).await?;
+    let keys: Vec<(&str, &str)> = convs
+        .iter()
+        .map(|c| (accept::NS_ACCEPT, c.id.as_str()))
+        .collect();
+    store.prefetch(&keys).await?;
     let mut out = vec![];
-    for c in list_conversations(store).await? {
+    for c in convs {
         out.push(titled(store, c).await?);
     }
     Ok(out)
@@ -2909,7 +2916,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// the caller holds the persist lock. Every message of `conv_id` goes
     /// with everything that hangs off it (as a removal by the sweep,
     /// [`expiry::remove`], and its expiry entries); its kept chunks and
-    /// ids go to [`Self::take_deleted_media`] for the client's caches. Its
+    /// ids go to [`Self::take_deleted_media`] for the client's caches as
+    /// each one goes (also when a later one fails). Its
     /// `sentin` flag goes, and so do its queued actions
     /// ([`crate::send::queue::drop_conversation`]; a send that runs now is
     /// not cancelled, R7). The conversation keeps its record, emptied
@@ -2922,13 +2930,21 @@ impl<B: KvBackend + Clone> Receiver<B> {
     async fn wipe_history(&self, conv_id: &str) -> Result<Vec<Event>, CoreError> {
         let chunk = self.kept_chunk.get().max(1);
         let mut swept = expiry::Swept::default();
-        let mut removed: Vec<String> = vec![];
         for m in list_messages(&self.store, conv_id).await? {
-            expiry::remove(&self.store, &m, chunk, &mut swept).await?;
+            let removed = expiry::remove(&self.store, &m, chunk, &mut swept).await;
+            // What went so far reaches the client's caches even if a later
+            // step fails: the removals stand with the batch, and a replay
+            // lists only the rest. A message whose removal failed partway
+            // is forgotten too (only a cache miss if it is still there).
+            {
+                let mut gone = self.deleted_media.borrow_mut();
+                gone.chunks.append(&mut swept.chunks);
+                gone.messages.push(m.id.clone());
+            }
+            removed?;
             expiry::untrack(&self.store, &m).await?;
             self.drop_held_edits_of(&m);
             self.drop_held_reactions_of(&m);
-            removed.push(m.id.clone());
         }
         self.store.delete(NS_SENTIN, conv_id).await?;
         crate::send::queue::drop_conversation(&self.store, conv_id).await?;
@@ -2942,11 +2958,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             None => None,
         };
-        {
-            let mut gone = self.deleted_media.borrow_mut();
-            gone.chunks.append(&mut swept.chunks);
-            gone.messages.append(&mut removed);
-        }
         let own = self.our_aci_str();
         let mut events = vec![];
         for r in &swept.cleared {

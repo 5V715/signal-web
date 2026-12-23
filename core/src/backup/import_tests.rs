@@ -5340,3 +5340,49 @@ fn import_skips_staged_messages_of_a_chat_deleted_mid_batch() {
         1
     );
 }
+
+/// Fix M3: listing the conversations asks the vault for their acceptance
+/// records (whether each is hidden) in one prefetch round, not one read
+/// after the other.
+#[test]
+fn listed_conversations_prefetch_their_acceptance_records() {
+    let first = TestVault::new(Staged::default());
+    let ids: Vec<String> = (0..20u8).map(|i| sid([0x40 + i; 16])).collect();
+    block_on(async {
+        for id in &ids {
+            put_conversation(
+                &first.store,
+                &Conversation {
+                    id: id.clone(),
+                    kind: ConversationKind::Direct,
+                    title: "t".into(),
+                    last_ts: 1,
+                    unread: 0,
+                    auto_keep: false,
+                    expire_timer_s: None,
+                    expire_timer_version: 0,
+                    send_state: None,
+                    hidden: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        deleted_on_phone(&first.store, &ids[3]).await;
+        first.store.flush().await.unwrap();
+    });
+    // A new session over the committed data: an empty cache.
+    let vault = TestVault::new(first.backend.reopen().with_cache());
+    let listed = block_on(crate::receive::list_titled_conversations(&vault.store)).unwrap();
+    assert_eq!(listed.len(), 20);
+    let hidden: Vec<&str> = listed
+        .iter()
+        .filter(|c| c.hidden == Some(true))
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(hidden, vec![ids[3].as_str()]);
+    // One read per contact record (names), the acceptance records in one
+    // round.
+    assert_eq!(vault.backend.rpcs.get(), 20);
+    assert_eq!(vault.backend.prefetch_rounds.get(), 1);
+}

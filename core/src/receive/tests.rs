@@ -11621,3 +11621,100 @@ fn stored_conversation_record_never_carries_hidden() {
     let read: Conversation = serde_json::from_value(back).unwrap();
     assert_eq!(read.hidden, None);
 }
+
+/// Fix M2: a wiped message's copied quote goes from a private reply in
+/// another chat (its `MessageUpdated` is emitted), and a reply inside the
+/// wiped chat that quotes a wiped message goes with the chat (no event,
+/// no record, no index entry).
+#[test]
+fn synced_delete_clears_quotes_in_other_chats_and_wipes_replies_inside() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let g = group_conversation_id(&mk);
+        let gid = group_identifier(&mk);
+        let me = us.aci_str();
+        // Our message in the group (its text: "own").
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0), T0).await;
+        // Her reply inside the group, quoting it.
+        let mut inside = group_data("inside reply", T0 + 1, mk);
+        dm_mut(&mut inside).quote = Some(quote_proto(T0, &me, "own"));
+        take(&rx, &a, &us, inside, T0 + 1).await;
+        let inside_id = format!("{}.{}", a.aci(), T0 + 1);
+        assert!(stored_quote(&us, &g, &a.aci(), T0 + 1).await.is_some());
+        // Her private reply in the direct chat.
+        let mut q = quote_proto(T0, &me, "forged");
+        q.group_id = Some(gid.to_vec());
+        take(&rx, &a, &us, reply_content("private", T0 + 2, q), T0 + 2).await;
+        let before = stored_quote(&us, &a.aci(), &a.aci(), T0 + 2).await.unwrap();
+        assert_eq!(before.text, "own");
+
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, None, Some(gid.to_vec())),
+            T0 + 3,
+        )
+        .await;
+        let reply_id = format!("{}.{}", a.aci(), T0 + 2);
+        let views = updated(&ev);
+        assert_eq!(views.len(), 1, "{ev:?}");
+        assert_eq!(views[0].id, reply_id);
+        let after = stored_quote(&us, &a.aci(), &a.aci(), T0 + 2).await.unwrap();
+        assert!(after.text.is_empty(), "the copied text went");
+        assert_eq!(
+            stored(&us, &a.aci(), &a.aci(), T0 + 2).await.body,
+            "private"
+        );
+        assert!(us.messages(&g).await.is_empty());
+        assert!(!has_key(&us, NS_MSGIDX, &inside_id).await);
+        assert!(
+            get_message(&us.store, &g, &inside_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+/// Fix M1: a wipe that fails halfway still hands the messages it already
+/// removed to the client's caches (their removals stand with the batch,
+/// and the replay lists only the rest).
+#[test]
+fn a_wipe_failing_halfway_still_reports_what_it_removed() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let (a, ph) = alice_and_phone(&us).await;
+        for (body, ts) in [("first", T0), ("second", T0 + 1)] {
+            rx.handle(&send(&a, &us, &text(body, ts), ts).await, ts)
+                .await
+                .unwrap();
+        }
+        // The wipe removes them in listing order: the second one's read
+        // fails (a vault outage).
+        let listed = list_messages(&store, &a.aci()).await.unwrap();
+        let (first, second) = (listed[0].id.clone(), listed[1].id.clone());
+        *fk.key.borrow_mut() =
+            Some(store.physical_key_for_test(super::quote::NS_QUOTEDBY, &second));
+        let _ = rx.take_deleted_media();
+        let c = mrr(Type::Delete, Some(&a.aci()), None);
+        let r = rx.handle(&send(&ph, &us, &c, T0 + 3).await, T0 + 3).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        let gone = rx.take_deleted_media();
+        // The one removed before the failure; the failing one too (its
+        // removal may have gone partway, so its cached bytes go as well).
+        assert!(gone.messages.contains(&first), "{:?}", gone.messages);
+        assert!(
+            get_message(&store, &a.aci(), &first)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
