@@ -466,18 +466,23 @@ pub async fn put_group<B: KvBackend + Clone>(
         *t = names::bound(t);
     }
     store.put_encoded(NS_GROUP, &id, &encode_group(&b)?).await?;
-    store
-        .put(NS_GROUPIDX, &group_index_key(&b.master_key), &id)
-        .await
+    let gid = hex(&group_identifier(&b.master_key));
+    let known = store.get::<String>(NS_GROUPIDX, &gid).await;
+    let new = absent_if_undecodable(known)?.is_none();
+    store.put(NS_GROUPIDX, &gid, &id).await?;
+    if new {
+        // A response or block that named the group before it was known.
+        accept::adopt_pending(store, &gid, &id).await?;
+    }
+    Ok(())
 }
 
-/// The `groupidx` key of the group with `master_key`: its zkgroup
-/// identifier in hex (one derivation).
-fn group_index_key(master_key: &[u8; 32]) -> String {
+/// The zkgroup identifier of the group with `master_key` (one
+/// derivation); its hex is the `groupidx` key.
+pub(crate) fn group_identifier(master_key: &[u8; 32]) -> [u8; 32] {
     use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
-    let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
-        .get_group_identifier();
-    hex(&id)
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
+        .get_group_identifier()
 }
 
 /// Remove group conversation `conv_id`'s record and its `groupidx` entries
@@ -514,7 +519,7 @@ pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
     for (_, g) in groups {
         let id = group_conversation_id(&g.master_key);
         store
-            .put(NS_GROUPIDX, &group_index_key(&g.master_key), &id)
+            .put(NS_GROUPIDX, &hex(&group_identifier(&g.master_key)), &id)
             .await?;
     }
     Ok(())
@@ -1182,7 +1187,7 @@ pub(crate) fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
         .collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -2490,6 +2495,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         content: sp::Content,
     ) -> Result<Vec<Event>, CoreError> {
         use sp::content::Content as C;
+        if self.is_blocked_content(d, &content).await? {
+            return Ok(vec![]);
+        }
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
@@ -2508,6 +2516,40 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // ignored in M1 (acked, no events).
             _ => Ok(vec![]),
         }
+    }
+
+    /// Whether `content` is to be dropped as blocked (Desktop drops it after
+    /// decryption: no message, notification or receipt): anything from a
+    /// blocked sender, and a message or edit of a blocked group. Never our
+    /// own account's (sync transcripts are kept).
+    async fn is_blocked_content(
+        &self,
+        d: &Decrypted,
+        content: &sp::Content,
+    ) -> Result<bool, CoreError> {
+        use sp::content::Content as C;
+        if d.sender == self.our_aci_str() {
+            return Ok(false);
+        }
+        let blocked = accept::load_blocked(&self.store).await?;
+        if let Some(aci) = Aci::parse_from_service_id_string(&d.sender)
+            && accept::is_sender_blocked(&self.store, &blocked, &aci).await?
+        {
+            return Ok(true);
+        }
+        let dm = match &content.content {
+            Some(C::DataMessage(dm)) => Some(dm),
+            Some(C::EditMessage(em)) => em.data_message.as_ref(),
+            _ => None,
+        };
+        let key = dm
+            .and_then(|dm| dm.group_v2.as_ref())
+            .and_then(|g| g.master_key.as_deref())
+            .and_then(|k| <&[u8; 32]>::try_from(k).ok());
+        Ok(match key {
+            Some(k) if !blocked.groups.is_empty() => blocked.group_blocked(&group_identifier(k)),
+            _ => false,
+        })
     }
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
@@ -2784,6 +2826,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
                         .await?;
                 }
             }
+            Some(sp::sync_message::Content::MessageRequestResponse(r)) => {
+                self.on_message_request_response(&r, client_ts).await?;
+            }
+            Some(sp::sync_message::Content::Blocked(b)) => {
+                accept::apply_blocked_sync(&self.store, &self.our_aci, &b).await?;
+            }
             _ => {}
         }
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
@@ -2797,6 +2845,54 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
         }
         Ok(events)
+    }
+
+    /// The phone's answer to a message request (Desktop
+    /// `handleMessageRequestResponse`): applied to the acceptance record and
+    /// the block lists. A `groupId` that is set but not 32 bytes drops it,
+    /// as does a thread that is neither a group nor an ACI. Caller holds the
+    /// persist lock.
+    async fn on_message_request_response(
+        &self,
+        r: &sp::sync_message::MessageRequestResponse,
+        sent_at: u64,
+    ) -> Result<(), CoreError> {
+        let thread = match r.group_id.as_deref().filter(|g| !g.is_empty()) {
+            Some(g) => {
+                let Ok(group_id) = <[u8; 32]>::try_from(g) else {
+                    return Ok(());
+                };
+                accept::Thread::Group {
+                    group_id,
+                    conv_id: None,
+                }
+            }
+            None => {
+                let id = parse_service_id(r.thread_aci_binary.as_deref(), r.thread_aci.as_deref());
+                let Some(ServiceId::Aci(aci)) = id else {
+                    return Ok(());
+                };
+                accept::Thread::Direct(aci)
+            }
+        };
+        let mut blocked = accept::load_blocked(&self.store).await?;
+        let before = blocked.clone();
+        // The history of a deleted chat is not wiped yet.
+        accept::apply_response(
+            &self.store,
+            &mut blocked,
+            &thread,
+            accept::MrrType::from_proto(r.r#type),
+            accept::ResponseSource::MrrSync,
+            Some(sent_at).filter(|t| *t > 0),
+        )
+        .await?;
+        // Desktop refuses to block Note to Self.
+        blocked.unblock_aci(&self.our_aci);
+        if blocked != before {
+            accept::store_blocked(&self.store, &blocked).await?;
+        }
+        Ok(())
     }
 
     async fn on_sent(
@@ -3311,9 +3407,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// direct chat: its peer), only in an accepted conversation
     /// ([`accept::is_accepted`], `sent_any`: we sent a message in it), and
     /// for a group's message only when the sender's own 1:1 chat is
-    /// accepted too (`shouldSendToDirectConversation`). No block list
-    /// exists (DIFFERS: Desktop skips blocked senders). Caller holds the
-    /// persist lock.
+    /// accepted too, and never to a blocked sender
+    /// (`shouldSendToDirectConversation`). Caller holds the persist lock.
     async fn receipt_targets(
         &self,
         conv: &Conversation,
@@ -3328,6 +3423,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !accept::is_accepted(&self.store, &me, &conv.id, conv.kind, sent_any).await? {
             return Ok(vec![]);
         }
+        let blocked = accept::load_blocked(&self.store).await?;
         let mut senders: std::collections::HashMap<&str, bool> = Default::default();
         let mut out = vec![];
         for (sender, ts) in reads {
@@ -3337,12 +3433,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if *sender == me || (!group && *sender != conv.id) {
                 continue;
             }
-            let allowed = if !group {
-                true
-            } else if let Some(v) = senders.get(sender.as_str()) {
+            let allowed = if let Some(v) = senders.get(sender.as_str()) {
                 *v
             } else {
-                let v = self.direct_accepted(sender).await?;
+                let v = !accept::is_sender_blocked(&self.store, &blocked, &aci).await?
+                    && (!group || self.direct_accepted(sender).await?);
                 senders.insert(sender, v);
                 v
             };

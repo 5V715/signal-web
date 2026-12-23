@@ -1885,7 +1885,8 @@ for this section.
   `!isDirectConversation(...)`, so direct chats have no member rule there. **INFERRED and adopted:** in a
   direct conversation the reactor is the peer (the conversation's id) or us; anyone else is ignored.
 - **CONFIRMED** (L191-196). Desktop ignores a reaction when the target's conversation or the
-  reactor's conversation is **blocked**. signal-web has no blocking: not applicable.
+  reactor's conversation is **blocked**. signal-web drops a blocked sender's or group's
+  messages, reactions with them, before this (7.2).
 - **CONFIRMED** (L215-236). **A reaction to an outgoing message** needs the reactor to be in the
   message's `sendStateByConversationId` (for the timestamp named) with a status at least `Sent`
   (`messages/MessageSendState.std.ts` L83-84: `Sent`, `Delivered`, `Read`, `Viewed`; not `Pending`,
@@ -2183,9 +2184,9 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   - No mute and no notification profiles: signal-web stores neither, for messages either, so
     Desktop's `isAllowedByConversation` and profile checks (`maybeNotify.preload.ts` L144-164,
     L339-363) have nothing to apply to.
-  - No block list: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
+  - Blocked: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
     before it is applied (`isMessageAMatchForReaction`, `Reactions.preload.ts` L191-196), so it never
-    notifies; signal-web stores no blocked state (5.13 "Blocked"), so every sender that passes 5.3 counts.
+    notifies; signal-web drops it on arrival (7.2).
   - A shown notification is never taken back: the shell has one fixed notification, not one per
     reactor or message. Within one receive batch (the envelopes committed together) the core does
     take it back before anything is emitted: a `reactionNotify` is dropped when a later envelope of
@@ -2238,7 +2239,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Direct reactor | the peer, or us | INFERRED |
 | Reactor to our outgoing message | must have been sent it (group: member, not in `not_delivered`; direct: not `Failed`) | CONFIRMED / INFERRED mapping |
 | Outgoing message that failed | ignored | CONFIRMED / INFERRED mapping |
-| Blocked | ignored | CONFIRMED; not applicable (no blocking) |
+| Blocked | ignored | CONFIRMED; dropped on arrival (7.2) |
 | One reaction per reactor | by reactor ACI | CONFIRMED |
 | Which wins | someone else: the last arrival, whatever `sent_ts`, its `sent_ts` stored; our sync reaction: the greater `sent_ts` (tie: the new one) | CONFIRMED (`Reactions.preload.ts` L479-531, L517-522) |
 | Removal | someone else: removes the reactor's reaction unconditionally, emoji not compared, no-op with none stored; our sync removal: only when stored `sent_ts` <= the removal's | CONFIRMED (L498-508) |
@@ -2467,9 +2468,8 @@ what Desktop **sends** and when.
     so equal names keep the server's member order (as Desktop's stable sort; it reveals no ACI).
     **Blocked and unregistered members: DIFFERS.** Desktop leaves them out
     (`util/getConversationMembers.dom.ts` L35-40: `isUnregistered() || isBlocked()`); signal-web
-    keeps no block list (the blocked sync is requested at linking but not applied) and no
-    unregistered state, so nobody is left out on these grounds. When such state exists, the list
-    and the mention check must drop those members.
+    keeps a block list (7.2) but does not apply it here, and has no unregistered state, so nobody
+    is left out on these grounds. The list and the mention check should drop such members.
     DIFFERS in detail: Desktop's ICU collator (`sensitivity: 'base'`) also ignores accents and uses
     the locale's order; the core has no collator (no ICU in the wasm core), so "Émile" sorts after
     "Eve" here. Handles are never derived from ACIs. A direct
@@ -2776,7 +2776,7 @@ what Desktop **sends** and when.
   the history job rewrites). Sent 1:1 sealed when possible, `urgent: false`, no transcript, no group
   state read (Desktop sends receipts in terminated groups too, `jobs/helpers/sendReceipts.preload.ts`).
   "Accepted" is Desktop's rule (7.1); a group sender also needs an accepted 1:1 chat
-  (`shouldSendToDirectConversation`). No block list (DIFFERS). No error state on incoming messages
+  (`shouldSendToDirectConversation`). Blocked senders get none (7.2). No error state on incoming messages
   (Desktop's `hasErrors` filter has nothing to filter). The renderer marks read while the page is visible
   (`visibilityState`), Desktop while the window is focused (DIFFERS, UI).
 - **signal-web (Task 3 fix round 1):** a receipt whose sender the server does not know (`recipient not
@@ -3553,6 +3553,39 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   `models/conversations.preload.ts` L2499-2521, called at L2747; `isLocalAction = source ===
   LOCAL`, L2611). A synced or storage ACCEPT sends none. signal-web has no local accept, so it
   holds none; reads in a chat accepted later get receipts as usual.
+
+### 7.2 Message request responses, block lists and the blocked drop
+
+- **The response, CONFIRMED** (`textsecure/MessageReceiver.preload.ts` L3330-3375): the thread
+  is `threadAciBinary`, else `threadAci`, or `groupId` (the zkgroup group identifier). A
+  `groupId` that is set and not 32 bytes drops the message.
+- **What each type does, CONFIRMED** (`models/conversations.preload.ts` L2682-2821, for a
+  synced action): the type is always recorded. ACCEPT unblocks (the ACI and its stored number,
+  or the group), restores a removed contact (not from storage) and turns profile sharing on.
+  BLOCK blocks and turns profile sharing off; DELETE turns it off and deletes the local
+  history; BLOCK_AND_DELETE does both; SPAM marks reported; BLOCK_AND_SPAM blocks and marks
+  reported. Nothing is sent and no group is left. signal-web: `accept::apply_response`.
+  Deleting the history is not implemented yet.
+- **A group not known yet:** Desktop drops the response (`MessageRequests.dom.ts` L62-67).
+  **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
+  record when a message or the archive makes the group known (`accept::adopt_pending`).
+- **DIFFERS: a block by response adds the ACI or group only**, not the contact's phone number
+  (`block`, L1062-1066, adds it too). Numbers come from the Blocked sync.
+- **Blocked sync, CONFIRMED** (`MessageReceiver.preload.ts` L4091-4420): the timed fields when
+  any is set or no legacy one is; else `numbers`, `acisBinary` (else `acis`) and `groupIds`,
+  where kept entries keep their times and ACIs stay if neither ACI field is set. A new ACI or
+  group gets BLOCK, a removed one ACCEPT; then the lists are replaced. Group ids that are not
+  32 bytes are skipped. Note to Self is never blocked (`block`, L1019).
+- **signal-web:** each list holds at most 4096 entries. Unreadable block lists count as empty,
+  and the next Blocked sync replaces them.
+- **The drop, CONFIRMED** (`MessageReceiver.preload.ts` L1653-1661, L2268-2271, L2446-2451,
+  L2572-2577): after decryption, everything from a blocked sender (by ACI or stored number),
+  and messages and edits of a blocked group, are dropped: no message, notification or receipt.
+  Our own transcripts are kept. **DIFFERS:** a blocked sender's sender key distribution is
+  still processed, and a server delivery receipt (no content) is still applied.
+- **No read receipt to a blocked sender, CONFIRMED** (`util/sendReceipts.preload.ts`,
+  `shouldSendToDirectConversation`). A receipt queued before the block is still sent
+  (**DIFFERS**).
 
 ---
 

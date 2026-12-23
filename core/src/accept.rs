@@ -12,15 +12,21 @@
 //! The adder's trust is checked when the question is asked
 //! ([`is_accepted`]), not when the adder is stored, so it follows later
 //! changes, as Desktop does.
+//!
+//! The block lists ([`Blocked`], client key [`K_BLOCKED`]) are one record.
+//! [`apply_response`] applies a message request response from the phone to
+//! both, [`apply_blocked_sync`] a Blocked sync (signal-facts 7.2).
 
 use crate::CoreError;
 use crate::model::{
     ConversationKind, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
-use crate::receive::{get_contact, get_conversation};
+use crate::provision::proto as sp;
+use crate::receive::{NS_GROUPIDX, get_contact, get_conversation, hex};
 use crate::store::{EncryptedStore, KvBackend};
 use libsignal_core::Aci;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -32,7 +38,6 @@ const WHAT: &str = "acceptance";
 
 /// A message request response (`SyncMessage.MessageRequestResponse.Type`);
 /// the variant index is the proto number, and is what is stored.
-#[cfg_attr(not(test), allow(dead_code))] // built by the sync handlers
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum MrrType {
     Unknown,
@@ -46,7 +51,6 @@ pub(crate) enum MrrType {
 
 impl MrrType {
     /// The proto number `v`; absent or not known: [`MrrType::Unknown`].
-    #[cfg_attr(not(test), allow(dead_code))] // for the sync handlers
     pub(crate) fn from_proto(v: Option<i32>) -> Self {
         match v {
             Some(1) => Self::Accept,
@@ -62,7 +66,7 @@ impl MrrType {
 
 /// Desktop's `removalStage` of a removed or hidden contact; either value
 /// makes the chat not accepted. Stored as the variant index.
-#[cfg_attr(not(test), allow(dead_code))] // built by the sync handlers
+#[cfg_attr(not(test), allow(dead_code))] // built by the storage sync
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RemovalStage {
     JustNotification,
@@ -169,7 +173,6 @@ pub(crate) async fn get_acceptance<B: KvBackend + Clone>(
 }
 
 /// Store `a` for chat `key`; the default is no record.
-#[cfg_attr(not(test), allow(dead_code))] // for the sync handlers
 pub(crate) async fn put_acceptance<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     key: &str,
@@ -180,6 +183,465 @@ pub(crate) async fn put_acceptance<B: KvBackend + Clone>(
     }
     let bytes = AcceptanceRecord::V1(a.clone()).encode()?;
     store.put_encoded(NS_ACCEPT, key, &bytes).await
+}
+
+/// The client key of the [`Blocked`] record.
+pub(crate) const K_BLOCKED: &str = "blocked";
+
+/// The most entries of each block list; the excess is dropped on write.
+pub(crate) const MAX_BLOCKED: usize = 4096;
+
+/// The record's name in errors.
+const BLOCKED_WHAT: &str = "blocked";
+
+/// Who and what we block, each with its `blockedAt` (ms) if known. `Debug`
+/// gives the list sizes only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Blocked {
+    pub acis: Vec<(Aci, Option<u64>)>,
+    pub e164s: Vec<(String, Option<u64>)>,
+    /// zkgroup group identifiers.
+    pub groups: Vec<([u8; 32], Option<u64>)>,
+    /// Set by the phone's live data: the history archive does not
+    /// overwrite it.
+    pub live: bool,
+}
+
+impl fmt::Debug for Blocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Blocked")
+            .field("acis", &self.acis.len())
+            .field("e164s", &self.e164s.len())
+            .field("groups", &self.groups.len())
+            .field("live", &self.live)
+            .finish()
+    }
+}
+
+impl Blocked {
+    /// Whether the contact `aci`, with the stored phone number `e164`, is
+    /// blocked.
+    pub(crate) fn sender_blocked(&self, aci: &Aci, e164: Option<&str>) -> bool {
+        self.acis.iter().any(|(a, _)| a == aci)
+            || e164.is_some_and(|n| self.e164s.iter().any(|(b, _)| b == n))
+    }
+
+    pub(crate) fn group_blocked(&self, group_id: &[u8; 32]) -> bool {
+        self.groups.iter().any(|(g, _)| g == group_id)
+    }
+
+    /// Block `aci`; an entry already there keeps its time.
+    pub(crate) fn block_aci(&mut self, aci: Aci, at: Option<u64>) {
+        if !self.acis.iter().any(|(a, _)| *a == aci) {
+            self.acis.push((aci, at));
+        }
+    }
+
+    /// Whether `aci` was blocked.
+    pub(crate) fn unblock_aci(&mut self, aci: &Aci) -> bool {
+        let n = self.acis.len();
+        self.acis.retain(|(a, _)| a != aci);
+        self.acis.len() != n
+    }
+
+    /// Block the group `id`; an entry already there keeps its time.
+    pub(crate) fn block_group(&mut self, id: [u8; 32], at: Option<u64>) {
+        if !self.group_blocked(&id) {
+            self.groups.push((id, at));
+        }
+    }
+
+    /// Whether the group `id` was blocked.
+    pub(crate) fn unblock_group(&mut self, id: &[u8; 32]) -> bool {
+        let n = self.groups.len();
+        self.groups.retain(|(g, _)| g != id);
+        self.groups.len() != n
+    }
+
+    /// Whether the number `e164` was blocked (and no longer is).
+    fn unblock_e164(&mut self, e164: &str) -> bool {
+        let n = self.e164s.len();
+        self.e164s.retain(|(b, _)| b != e164);
+        self.e164s.len() != n
+    }
+}
+
+/// The stored layout of [`Blocked`] `V1`: its fields in order, ACIs as the
+/// 16 UUID bytes.
+#[derive(Serialize, Deserialize)]
+struct BlockedV1 {
+    acis: Vec<([u8; 16], Option<u64>)>,
+    e164s: Vec<(String, Option<u64>)>,
+    groups: Vec<([u8; 32], Option<u64>)>,
+    live: bool,
+}
+
+/// The stored block lists. `V1` is postcard discriminant 1 followed by the
+/// fields of [`Blocked`] in declaration order, each list cut at
+/// [`MAX_BLOCKED`]. There is no M1 layout; unknown versions and trailing
+/// bytes are errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BlockedRecord {
+    V1(Blocked),
+}
+
+impl BlockedRecord {
+    pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        let Self::V1(b) = self;
+        let v = BlockedV1 {
+            acis: b
+                .acis
+                .iter()
+                .take(MAX_BLOCKED)
+                .map(|(a, at)| (uuid::Uuid::from(*a).into_bytes(), *at))
+                .collect(),
+            e164s: b.e164s.iter().take(MAX_BLOCKED).cloned().collect(),
+            groups: b.groups.iter().take(MAX_BLOCKED).copied().collect(),
+            live: b.live,
+        };
+        encode_tagged(BLOCKED_WHAT, V1, &v)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let v: BlockedV1 = match record_layout(bytes) {
+            Layout::Version(V1) => exact(BLOCKED_WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(BLOCKED_WHAT, tag)),
+            Layout::M1 => return Err(record_err(BLOCKED_WHAT, "not a versioned record")),
+        };
+        Ok(Self::V1(Blocked {
+            acis: v
+                .acis
+                .into_iter()
+                .map(|(a, at)| (Aci::from_uuid_bytes(a), at))
+                .collect(),
+            e164s: v.e164s,
+            groups: v.groups,
+            live: v.live,
+        }))
+    }
+}
+
+/// The stored block lists; none, or unreadable: empty (receiving never
+/// fails on them, and the next Blocked sync replaces them).
+pub(crate) async fn load_blocked<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Blocked, CoreError> {
+    let r = store
+        .get_with(crate::client::NS, K_BLOCKED, BlockedRecord::decode)
+        .await;
+    match r {
+        Ok(r) => Ok(r.map(|BlockedRecord::V1(b)| b).unwrap_or_default()),
+        Err(CoreError::Decode(_)) => Ok(Blocked::default()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) async fn store_blocked<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &Blocked,
+) -> Result<(), CoreError> {
+    let bytes = BlockedRecord::V1(blocked.clone()).encode()?;
+    store
+        .put_encoded(crate::client::NS, K_BLOCKED, &bytes)
+        .await
+}
+
+/// The phone number stored for contact `sid`; an unreadable record has
+/// none.
+async fn stored_e164<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    sid: &str,
+) -> Result<Option<String>, CoreError> {
+    match get_contact(store, sid).await {
+        Ok(c) => Ok(c.and_then(|c| c.e164.clone())),
+        Err(CoreError::Decode(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`Blocked::sender_blocked`] with `aci`'s stored phone number, read only
+/// when a number is blocked.
+pub(crate) async fn is_sender_blocked<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &Blocked,
+    aci: &Aci,
+) -> Result<bool, CoreError> {
+    let e164 = if blocked.e164s.is_empty() {
+        None
+    } else {
+        stored_e164(store, &aci.service_id_string()).await?
+    };
+    Ok(blocked.sender_blocked(aci, e164.as_deref()))
+}
+
+/// The chat a message request response is about.
+pub(crate) enum Thread {
+    Direct(Aci),
+    /// `conv_id` is set when the master key is known.
+    Group {
+        group_id: [u8; 32],
+        conv_id: Option<String>,
+    },
+}
+
+/// Where a response comes from (never a click here).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseSource {
+    #[cfg_attr(not(test), allow(dead_code))] // for the storage sync
+    Storage,
+    MrrSync,
+    BlockSync,
+    #[cfg_attr(not(test), allow(dead_code))] // for the archive import
+    Import,
+}
+
+/// What [`apply_response`] did.
+#[cfg_attr(not(test), allow(dead_code))] // read by the wipe and storage sync
+pub(crate) struct Applied {
+    /// The acceptance record's key.
+    pub key: String,
+    /// The chat's local history is to be deleted.
+    pub wipe: bool,
+    /// The acceptance record or the block lists changed.
+    pub list_changed: bool,
+}
+
+/// The acceptance key of the group `group_id`: its conversation id, else
+/// `gid:<hex>` while no stored group has this identifier.
+async fn group_key<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    group_id: &[u8; 32],
+    conv_id: Option<&str>,
+) -> Result<String, CoreError> {
+    if let Some(id) = conv_id {
+        return Ok(id.to_owned());
+    }
+    let id = hex(group_id);
+    match store.get::<String>(NS_GROUPIDX, &id).await {
+        Ok(Some(conv)) => Ok(conv),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok(format!("gid:{id}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// Desktop `applyMessageRequestResponse` for a response that is not our own
+/// click (`models/conversations.preload.ts` L2682-2821): the acceptance
+/// record of `thread` is written, and `blocked` changed; the caller stores
+/// `blocked`. Sends nothing, leaves no group. Caller holds the persist
+/// lock.
+pub(crate) async fn apply_response<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &mut Blocked,
+    thread: &Thread,
+    response: MrrType,
+    source: ResponseSource,
+    blocked_at: Option<u64>,
+) -> Result<Applied, CoreError> {
+    use MrrType::*;
+    let key = match thread {
+        Thread::Direct(aci) => aci.service_id_string(),
+        Thread::Group { group_id, conv_id } => {
+            group_key(store, group_id, conv_id.as_deref()).await?
+        }
+    };
+    // An unreadable record is replaced.
+    let old = match get_acceptance(store, &key).await {
+        Ok(a) => a.unwrap_or_default(),
+        Err(CoreError::Decode(_)) => Acceptance::default(),
+        Err(e) => return Err(e),
+    };
+    let mut a = old.clone();
+    a.response = Some(response);
+    let live = source != ResponseSource::Import;
+    a.live |= live;
+    let mut block_changed = false;
+    if response == Accept {
+        block_changed = match thread {
+            Thread::Direct(aci) => {
+                let by_aci = blocked.unblock_aci(aci);
+                let by_number = match stored_e164(store, &key).await? {
+                    Some(n) => blocked.unblock_e164(&n),
+                    None => false,
+                };
+                by_aci || by_number
+            }
+            Thread::Group { group_id, .. } => blocked.unblock_group(group_id),
+        };
+        if source != ResponseSource::Storage {
+            a.removal_stage = None;
+        }
+        a.profile_sharing = true;
+    }
+    if matches!(response, Block | BlockAndDelete | BlockAndSpam) {
+        let n = (blocked.acis.len(), blocked.groups.len());
+        match thread {
+            Thread::Direct(aci) => blocked.block_aci(*aci, blocked_at),
+            Thread::Group { group_id, .. } => blocked.block_group(*group_id, blocked_at),
+        }
+        block_changed = n != (blocked.acis.len(), blocked.groups.len());
+    }
+    if matches!(response, Block | Delete | BlockAndDelete) {
+        a.profile_sharing = false;
+    }
+    a.reported |= matches!(response, Spam | BlockAndSpam);
+    blocked.live |= live && block_changed;
+    let list_changed = block_changed || a != old;
+    put_acceptance(store, &key, &a).await?;
+    Ok(Applied {
+        key,
+        wipe: matches!(response, Delete | BlockAndDelete),
+        list_changed,
+    })
+}
+
+/// Move what is known of a group by its identifier alone (`gid:<hex>`) to
+/// its conversation `conv_id`, unless that has a record. An unreadable
+/// pending record is left.
+pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    group_id_hex: &str,
+    conv_id: &str,
+) -> Result<(), CoreError> {
+    let pending = format!("gid:{group_id_hex}");
+    let a = match get_acceptance(store, &pending).await {
+        Ok(Some(a)) => a,
+        Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match get_acceptance(store, conv_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(CoreError::Decode(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    put_acceptance(store, conv_id, &a).await?;
+    store.delete(NS_ACCEPT, &pending).await
+}
+
+/// The entries of a synced list, each value once, at most [`MAX_BLOCKED`].
+fn distinct<T: std::hash::Hash + Eq + Clone>(
+    items: impl Iterator<Item = (T, Option<u64>)>,
+) -> Vec<(T, Option<u64>)> {
+    let mut seen = HashSet::new();
+    items
+        .filter(|(v, _)| seen.insert(v.clone()))
+        .take(MAX_BLOCKED)
+        .collect()
+}
+
+/// A legacy list (values only) as entries: a kept one keeps its time.
+fn keeping_times<T: PartialEq + std::hash::Hash + Eq + Clone>(
+    previous: &[(T, Option<u64>)],
+    values: impl Iterator<Item = T>,
+) -> Vec<(T, Option<u64>)> {
+    let times: HashMap<&T, Option<u64>> = previous.iter().map(|(v, at)| (v, *at)).collect();
+    distinct(values.map(|v| {
+        let at = times.get(&v).copied().flatten();
+        (v, at)
+    }))
+}
+
+/// The block lists a Blocked sync gives, over `previous` (Desktop
+/// `_handleBlocked`, `textsecure/MessageReceiver.preload.ts` L4091-4420):
+/// the fields with times, unless none of them is set and a legacy one is.
+/// Legacy ACIs are kept as they are when neither ACI field is set.
+/// Malformed entries are skipped.
+fn synced_lists(msg: &sp::sync_message::Blocked, previous: &Blocked) -> Blocked {
+    let number = |n: &String| (!n.is_empty()).then(|| n.clone());
+    let aci = |b: &[u8]| <[u8; 16]>::try_from(b).ok().map(Aci::from_uuid_bytes);
+    let group = |b: &[u8]| <[u8; 32]>::try_from(b).ok();
+    let modern = !msg.blocked_e164s.is_empty()
+        || !msg.blocked_acis.is_empty()
+        || !msg.blocked_groups.is_empty();
+    let legacy_acis = !msg.acis_binary.is_empty() || !msg.acis.is_empty();
+    let legacy = legacy_acis || !msg.numbers.is_empty() || !msg.group_ids.is_empty();
+    if modern || !legacy {
+        return Blocked {
+            acis: distinct(
+                msg.blocked_acis
+                    .iter()
+                    .filter_map(|e| Some((aci(e.aci_binary.as_deref()?)?, e.timestamp))),
+            ),
+            e164s: distinct(
+                msg.blocked_e164s
+                    .iter()
+                    .filter_map(|e| Some((number(e.e164.as_ref()?)?, e.timestamp))),
+            ),
+            groups: distinct(
+                msg.blocked_groups
+                    .iter()
+                    .filter_map(|e| Some((group(e.group_id.as_deref()?)?, e.timestamp))),
+            ),
+            live: true,
+        };
+    }
+    let acis = if !msg.acis_binary.is_empty() {
+        keeping_times(
+            &previous.acis,
+            msg.acis_binary.iter().filter_map(|b| aci(b)),
+        )
+    } else if !msg.acis.is_empty() {
+        keeping_times(
+            &previous.acis,
+            msg.acis
+                .iter()
+                .filter_map(|s| Aci::parse_from_service_id_string(s)),
+        )
+    } else {
+        previous.acis.clone()
+    };
+    Blocked {
+        acis,
+        e164s: keeping_times(&previous.e164s, msg.numbers.iter().filter_map(number)),
+        groups: keeping_times(
+            &previous.groups,
+            msg.group_ids.iter().filter_map(|b| group(b)),
+        ),
+        live: true,
+    }
+}
+
+/// Apply a Blocked sync from our phone: an ACI or group no longer listed is
+/// accepted (Desktop's unblock), a new one is blocked, then the lists are
+/// replaced. `me` is never blocked (Desktop refuses to block Note to Self).
+/// Caller holds the persist lock.
+pub(crate) async fn apply_blocked_sync<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &Aci,
+    msg: &sp::sync_message::Blocked,
+) -> Result<(), CoreError> {
+    let mut blocked = load_blocked(store).await?;
+    let mut new = synced_lists(msg, &blocked);
+    new.unblock_aci(me);
+    let old_acis: HashSet<Aci> = blocked.acis.iter().map(|(a, _)| *a).collect();
+    let new_acis: HashSet<Aci> = new.acis.iter().map(|(a, _)| *a).collect();
+    let old_groups: HashSet<[u8; 32]> = blocked.groups.iter().map(|(g, _)| *g).collect();
+    let new_groups: HashSet<[u8; 32]> = new.groups.iter().map(|(g, _)| *g).collect();
+    let group = |group_id| Thread::Group {
+        group_id,
+        conv_id: None,
+    };
+    let mut changes = vec![];
+    for (a, _) in blocked.acis.iter().filter(|(a, _)| !new_acis.contains(a)) {
+        changes.push((Thread::Direct(*a), MrrType::Accept, None));
+    }
+    for (g, _) in blocked
+        .groups
+        .iter()
+        .filter(|(g, _)| !new_groups.contains(g))
+    {
+        changes.push((group(*g), MrrType::Accept, None));
+    }
+    for (a, at) in new.acis.iter().filter(|(a, _)| !old_acis.contains(a)) {
+        changes.push((Thread::Direct(*a), MrrType::Block, *at));
+    }
+    for (g, at) in new.groups.iter().filter(|(g, _)| !old_groups.contains(g)) {
+        changes.push((group(*g), MrrType::Block, *at));
+    }
+    for (thread, response, at) in changes {
+        let source = ResponseSource::BlockSync;
+        apply_response(store, &mut blocked, &thread, response, source, at).await?;
+    }
+    store_blocked(store, &new).await
 }
 
 /// The inputs of [`desktop_rule`].

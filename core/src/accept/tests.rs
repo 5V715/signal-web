@@ -284,3 +284,140 @@ fn unreadable_acceptance_record_counts_not_accepted() {
         assert!(!is_trusted_contact(&s, ME, CAROL).await.unwrap());
     });
 }
+
+#[test]
+fn blocked_record_strict_and_bounded() {
+    block_on(async {
+        let s = store();
+        assert!(load_blocked(&s).await.unwrap() == Blocked::default());
+        let mut b = Blocked {
+            live: true,
+            ..Default::default()
+        };
+        b.block_aci(aci(BOB), Some(5));
+        b.block_aci(aci(BOB), Some(9));
+        b.block_group([4; 32], None);
+        b.e164s.push(("+4930111".into(), None));
+        assert_eq!(b.acis, vec![(aci(BOB), Some(5))]);
+        assert!(b.sender_blocked(&aci(BOB), None));
+        assert!(b.sender_blocked(&aci(CAROL), Some("+4930111")));
+        assert!(!b.sender_blocked(&aci(CAROL), Some("+4930112")));
+        assert!(b.group_blocked(&[4; 32]) && !b.group_blocked(&[5; 32]));
+        store_blocked(&s, &b).await.unwrap();
+        assert!(load_blocked(&s).await.unwrap() == b);
+
+        let bytes = BlockedRecord::V1(b.clone()).encode().unwrap();
+        assert_eq!(bytes[0], 1);
+        let mut v2 = bytes.to_vec();
+        v2[0] = 2;
+        let err = BlockedRecord::decode(&v2).unwrap_err().to_string();
+        assert!(err.contains("blocked") && err.contains("unknown record version 2"));
+        let mut tail = bytes.to_vec();
+        tail.push(0);
+        assert!(BlockedRecord::decode(&tail).is_err());
+        let text = format!("{b:?} {:?}", BlockedRecord::V1(b.clone()));
+        assert!(
+            !text.contains("2222") && !text.contains("4930111"),
+            "{text}"
+        );
+
+        assert!(b.unblock_aci(&aci(BOB)) && !b.unblock_aci(&aci(BOB)));
+        assert!(b.unblock_group(&[4; 32]) && !b.unblock_group(&[4; 32]));
+
+        // Each list is cut at the bound when written.
+        for i in 0..MAX_BLOCKED + 3 {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b.groups.push((id, None));
+            b.e164s.push((format!("+{i}"), None));
+            b.acis
+                .push((Aci::from_uuid_bytes(id[..16].try_into().unwrap()), None));
+        }
+        store_blocked(&s, &b).await.unwrap();
+        let got = load_blocked(&s).await.unwrap();
+        assert_eq!(got.acis.len(), MAX_BLOCKED);
+        assert_eq!(got.e164s.len(), MAX_BLOCKED);
+        assert_eq!(got.groups.len(), MAX_BLOCKED);
+
+        // Unreadable: empty.
+        s.put_encoded(crate::client::NS, K_BLOCKED, &[9, 9])
+            .await
+            .unwrap();
+        assert!(load_blocked(&s).await.unwrap() == Blocked::default());
+    });
+}
+
+#[test]
+fn apply_response_by_type_and_source() {
+    block_on(async {
+        let s = store();
+        let bob = Thread::Direct(aci(BOB));
+        let mut blocked = Blocked::default();
+        let start = Acceptance {
+            profile_sharing: true,
+            removal_stage: Some(RemovalStage::JustNotification),
+            ..Default::default()
+        };
+        // (response, blocked, wipe, reported, profile sharing kept)
+        for (response, blocks, wipe, reported, shared) in [
+            (MrrType::Unknown, false, false, false, true),
+            (MrrType::Delete, false, true, false, false),
+            (MrrType::Block, true, false, false, false),
+            (MrrType::BlockAndDelete, true, true, false, false),
+            (MrrType::Spam, false, false, true, true),
+            (MrrType::BlockAndSpam, true, false, true, true),
+        ] {
+            put_acceptance(&s, BOB, &start).await.unwrap();
+            blocked = Blocked::default();
+            let source = ResponseSource::MrrSync;
+            let got = apply_response(&s, &mut blocked, &bob, response, source, Some(3))
+                .await
+                .unwrap();
+            assert_eq!(got.key, BOB);
+            assert_eq!(got.wipe, wipe, "{response:?}");
+            assert!(got.list_changed);
+            assert_eq!(blocked.sender_blocked(&aci(BOB), None), blocks);
+            assert_eq!(blocked.live, blocks);
+            let a = get_acceptance(&s, BOB).await.unwrap().unwrap();
+            assert_eq!(a.response, Some(response));
+            assert_eq!(a.reported, reported, "{response:?}");
+            assert_eq!(a.profile_sharing, shared, "{response:?}");
+            assert!(a.live && a.removal_stage.is_some());
+        }
+
+        // Storage unblocks but does not restore a removed contact; the
+        // import is not live.
+        blocked.block_aci(aci(BOB), None);
+        for (source, removed, live) in [
+            (ResponseSource::Storage, true, true),
+            (ResponseSource::Import, false, false),
+        ] {
+            put_acceptance(&s, BOB, &start).await.unwrap();
+            apply_response(&s, &mut blocked, &bob, MrrType::Accept, source, None)
+                .await
+                .unwrap();
+            let a = get_acceptance(&s, BOB).await.unwrap().unwrap();
+            assert_eq!(a.removal_stage.is_some(), removed);
+            assert_eq!(a.live, live);
+            assert!(!blocked.sender_blocked(&aci(BOB), None));
+        }
+
+        // Nothing new: not a change.
+        let source = ResponseSource::Import;
+        let got = apply_response(&s, &mut blocked, &bob, MrrType::Accept, source, None)
+            .await
+            .unwrap();
+        assert!(!got.list_changed && !got.wipe);
+
+        // A group whose conversation the caller knows.
+        let group = Thread::Group {
+            group_id: [4; 32],
+            conv_id: Some(GROUP.into()),
+        };
+        let got = apply_response(&s, &mut blocked, &group, MrrType::Block, source, None)
+            .await
+            .unwrap();
+        assert_eq!(got.key, GROUP);
+        assert!(blocked.group_blocked(&[4; 32]));
+    });
+}

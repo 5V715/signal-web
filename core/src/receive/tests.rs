@@ -10902,3 +10902,434 @@ fn drop_taken_back_follows_the_batch_order() {
     );
     assert_eq!(only(vec![two, back("a.1", "x"), back("a.1", "y")]), 0);
 }
+
+// Message request responses, the block lists and the blocked drop
+// (signal-facts 7.2).
+
+fn sid_bytes(sid: &str) -> Vec<u8> {
+    Aci::parse_from_service_id_string(sid)
+        .unwrap()
+        .service_id_binary()
+}
+
+fn mrr(
+    ty: sp::sync_message::message_request_response::Type,
+    aci: Option<&str>,
+    group_id: Option<Vec<u8>>,
+) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: None,
+                group_id,
+                r#type: Some(ty as i32),
+                thread_aci_binary: aci.map(aci_bytes),
+            },
+        )),
+        ..Default::default()
+    })
+}
+
+fn blocked_sync(b: sp::sync_message::Blocked) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Blocked(b)),
+        ..Default::default()
+    })
+}
+
+fn blocked_aci(sid: &str) -> sp::sync_message::blocked::BlockedAci {
+    sp::sync_message::blocked::BlockedAci {
+        aci_binary: Some(sid_bytes(sid)),
+        timestamp: Some(T0),
+    }
+}
+
+fn group_data(body: &str, ts: u64, mk: [u8; 32]) -> sp::Content {
+    let mut c = text(body, ts);
+    dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+        master_key: Some(mk.to_vec()),
+        revision: Some(1),
+        group_change: None,
+    });
+    c
+}
+
+/// A transcript from our phone of a text to `dest` (`group`: its master key).
+fn transcript(dest: Option<&str>, group: Option<[u8; 32]>, ts: u64) -> sp::Content {
+    let message = match group {
+        Some(mk) => group_data("own", ts, mk),
+        None => text("own", ts),
+    };
+    let Some(sp::content::Content::DataMessage(dm)) = message.content else {
+        unreachable!()
+    };
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: dest.map(str::to_owned),
+            timestamp: Some(ts),
+            message: Some(dm),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+/// Alice and our phone, both with a session to us.
+async fn alice_and_phone(us: &Us) -> (Peer, Peer) {
+    let a = alice().await;
+    establish(&a, us, 0).await;
+    let ph = phone(us).await;
+    establish(&ph, us, 1).await;
+    (a, ph)
+}
+
+async fn take(
+    rx: &Receiver<MemoryBackend>,
+    p: &Peer,
+    us: &Us,
+    c: sp::Content,
+    ts: u64,
+) -> Vec<Event> {
+    rx.handle(&send(p, us, &c, ts).await, ts).await.unwrap()
+}
+
+async fn acceptance(us: &Us, key: &str) -> Option<accept::Acceptance> {
+    accept::get_acceptance(&us.store, key).await.unwrap()
+}
+
+async fn blocks(us: &Us) -> accept::Blocked {
+    accept::load_blocked(&us.store).await.unwrap()
+}
+
+fn parsed(sid: &str) -> Aci {
+    Aci::parse_from_service_id_string(sid).unwrap()
+}
+
+#[test]
+fn mrr_accept_makes_direct_chat_accepted_and_unblocks() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mut names = ContactNames::default();
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        // Blocked by ACI and by number; with a removal stage.
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            blocked_e164s: vec![sp::sync_message::blocked::BlockedE164 {
+                e164: Some("+4930111".into()),
+                timestamp: Some(T0),
+            }],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        let mut before = acceptance(&us, &a.aci()).await.unwrap();
+        before.removal_stage = Some(accept::RemovalStage::MessageRequest);
+        accept::put_acceptance(&us.store, &a.aci(), &before)
+            .await
+            .unwrap();
+        assert!(blocks(&us).await.sender_blocked(&parsed(&a.aci()), None));
+        let c = mrr(Type::Accept, Some(&a.aci()), None);
+        take(&rx, &ph, &us, c, T0 + 1).await;
+        let b = blocks(&us).await;
+        assert!(!b.sender_blocked(&parsed(&a.aci()), Some("+4930111")));
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(got.profile_sharing && got.live);
+        assert!(got.removal_stage.is_none());
+    });
+}
+
+#[test]
+fn mrr_block_drops_later_messages_receipts_and_notifications() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &ph, &us, mrr(Type::Block, Some(&a.aci()), None), T0).await;
+        let b = blocks(&us).await;
+        assert!(b.live && b.sender_blocked(&parsed(&a.aci()), None));
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Block));
+        assert!(!got.profile_sharing && got.live);
+
+        let ev = take(&rx, &a, &us, text("hi", T0 + 1), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversation(&a.aci()).await.is_none());
+        assert!(
+            us.store
+                .list::<Vec<u8>>(NS_UNPROCESSED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Our own message to her is stored; her receipt changes nothing.
+        take(
+            &rx,
+            &ph,
+            &us,
+            transcript(Some(&a.aci()), None, T0 + 2),
+            T0 + 2,
+        )
+        .await;
+        let r = receipt(sp::receipt_message::Type::Delivery, &[T0 + 2]);
+        let ev = take(&rx, &a, &us, r, T0 + 3).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(us.messages(&a.aci()).await[0].status, MessageStatus::Sent);
+    });
+}
+
+#[test]
+fn mrr_group_id_must_be_32_bytes() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        // Even with a thread ACI beside it, the message is dropped.
+        let c = mrr(Type::Block, Some(&a.aci()), Some(vec![7; 31]));
+        take(&rx, &ph, &us, c, T0).await;
+        assert!(acceptance(&us, &a.aci()).await.is_none());
+        let none = us.store.list::<Vec<u8>>(accept::NS_ACCEPT).await.unwrap();
+        assert!(none.is_empty());
+        assert!(blocks(&us).await == accept::Blocked::default());
+    });
+}
+
+#[test]
+fn spam_sets_reported_only() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &ph, &us, mrr(Type::Spam, Some(&a.aci()), None), T0).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(got.reported);
+        assert_eq!(got.response, Some(accept::MrrType::Spam));
+        assert!(!blocks(&us).await.sender_blocked(&parsed(&a.aci()), None));
+    });
+}
+
+#[test]
+fn group_response_before_group_known_applies_on_first_message() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let id = group_identifier(&mk);
+        let c = mrr(Type::Accept, None, Some(id.to_vec()));
+        take(&rx, &ph, &us, c, T0).await;
+        let pending = format!("gid:{}", hex(&id));
+        assert!(acceptance(&us, &pending).await.is_some());
+
+        take(&rx, &a, &us, group_data("hi", T0 + 1, mk), T0 + 1).await;
+        let conv = group_conversation_id(&mk);
+        let got = acceptance(&us, &conv).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(acceptance(&us, &pending).await.is_none());
+
+        // A response for a group already known goes to its record.
+        let c = mrr(Type::Spam, None, Some(id.to_vec()));
+        take(&rx, &ph, &us, c, T0 + 2).await;
+        assert!(acceptance(&us, &conv).await.unwrap().reported);
+        assert!(acceptance(&us, &pending).await.is_none());
+    });
+}
+
+#[test]
+fn unblock_by_blocked_sync_accepts_and_receives_again() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        assert_eq!(blocks(&us).await.acis, vec![(parsed(&a.aci()), Some(T0))]);
+        assert!(blocks(&us).await.live);
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Block));
+        take(&rx, &a, &us, text("dropped", T0 + 1), T0 + 1).await;
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        take(&rx, &ph, &us, blocked_sync(Default::default()), T0 + 2).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        take(&rx, &a, &us, text("back", T0 + 3), T0 + 3).await;
+        assert_eq!(us.messages(&a.aci()).await[0].body, "back");
+    });
+}
+
+#[test]
+fn blocked_e164_drops_sender_with_that_stored_number() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let b = sp::sync_message::Blocked {
+            blocked_e164s: vec![sp::sync_message::blocked::BlockedE164 {
+                e164: Some("+4930111".into()),
+                timestamp: None,
+            }],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        // No stored number: not blocked.
+        take(&rx, &a, &us, text("one", T0 + 1), T0 + 1).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        let mut names = ContactNames::default();
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn blocked_group_drops_incoming_but_keeps_own_transcripts() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let conv = group_conversation_id(&mk);
+        let b = sp::sync_message::Blocked {
+            blocked_groups: vec![
+                sp::sync_message::blocked::BlockedGroup {
+                    group_id: Some(group_identifier(&mk).to_vec()),
+                    timestamp: Some(T0),
+                },
+                // Wrong length: skipped.
+                sp::sync_message::blocked::BlockedGroup {
+                    group_id: Some(vec![1; 31]),
+                    timestamp: Some(T0),
+                },
+            ],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        assert_eq!(blocks(&us).await.groups.len(), 1);
+        let ev = take(&rx, &a, &us, group_data("hi", T0 + 1, mk), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        // An edit of a message of the group is dropped too.
+        let em = edit_content(sp::EditMessage {
+            target_sent_timestamp: Some(T0 + 1),
+            data_message: match group_data("edited", T0 + 2, mk).content {
+                Some(sp::content::Content::DataMessage(dm)) => Some(dm),
+                _ => None,
+            },
+        });
+        let ev = take(&rx, &a, &us, em, T0 + 2).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversation(&conv).await.is_none());
+        // The sender's direct messages still arrive.
+        take(&rx, &a, &us, text("direct", T0 + 3), T0 + 3).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0 + 4), T0 + 4).await;
+        assert_eq!(us.messages(&conv).await.len(), 1);
+    });
+}
+
+#[test]
+fn legacy_blocked_fields_used_only_without_modern_ones() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let bob = random_aci().service_id_string();
+        let gid = [3u8; 32];
+        // Modern fields present: the legacy ones are ignored.
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            acis: vec![bob.clone()],
+            numbers: vec!["+1".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        let got = blocks(&us).await;
+        assert_eq!(got.acis, vec![(parsed(&a.aci()), Some(T0))]);
+        assert!(got.e164s.is_empty() && got.groups.is_empty());
+
+        // Legacy only: binary ACIs are preferred; a kept entry keeps its
+        // time.
+        let b = sp::sync_message::Blocked {
+            acis_binary: vec![sid_bytes(&a.aci()), sid_bytes(&bob)],
+            numbers: vec!["+1".into()],
+            group_ids: vec![gid.to_vec(), vec![1; 31]],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 1).await;
+        let got = blocks(&us).await;
+        assert_eq!(
+            got.acis,
+            vec![(parsed(&a.aci()), Some(T0)), (parsed(&bob), None)]
+        );
+        assert_eq!(got.e164s, vec![("+1".to_string(), None)]);
+        assert_eq!(got.groups, vec![(gid, None)]);
+        let r = acceptance(&us, &bob).await.unwrap().response;
+        assert_eq!(r, Some(accept::MrrType::Block));
+
+        // Legacy without ACI fields leaves the ACIs (Desktop), and replaces
+        // the numbers and groups.
+        let b = sp::sync_message::Blocked {
+            numbers: vec!["+2".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 2).await;
+        let got = blocks(&us).await;
+        assert_eq!(got.acis.len(), 2);
+        assert_eq!(got.e164s, vec![("+2".to_string(), None)]);
+        assert!(got.groups.is_empty());
+
+        // The string ACIs, without binary ones.
+        let b = sp::sync_message::Blocked {
+            acis: vec![bob.clone()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 3).await;
+        assert_eq!(blocks(&us).await.acis, vec![(parsed(&bob), None)]);
+        let r = acceptance(&us, &a.aci()).await.unwrap().response;
+        assert_eq!(r, Some(accept::MrrType::Accept));
+    });
+}
+
+#[test]
+fn blocked_sender_gets_no_read_receipt() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        rx.store_read_receipts(true).await.unwrap();
+        // A system contact stays accepted when blocked by number.
+        let mut names = ContactNames::default();
+        names.system_given = Some("Alice".into());
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        take(&rx, &a, &us, text("hi", T0), T0).await;
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        let reads = [(a.aci(), T0)];
+        let got = rx.receipt_targets(&conv, false, &reads).await.unwrap();
+        assert_eq!(got, vec![(parsed(&a.aci()), T0)]);
+        let b = sp::sync_message::Blocked {
+            numbers: vec!["+4930111".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 1).await;
+        let mut a_record = acceptance(&us, &a.aci()).await.unwrap_or_default();
+        a_record.response = Some(accept::MrrType::Accept);
+        accept::put_acceptance(&us.store, &a.aci(), &a_record)
+            .await
+            .unwrap();
+        let got = rx.receipt_targets(&conv, false, &reads).await.unwrap();
+        assert!(got.is_empty());
+    });
+}
