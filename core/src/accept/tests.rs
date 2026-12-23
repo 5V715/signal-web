@@ -146,7 +146,8 @@ fn acceptance_record_round_trips_strictly() {
     let m1 = AcceptanceRecord::decode(&[36, 0]).unwrap_err().to_string();
     assert!(m1.contains("acceptance"), "{m1}");
     let text = format!("{r:?} {r:#?} {a:?}");
-    assert!(!text.contains("2222") && !text.contains("34"), "{text}");
+    assert!(text.contains("<redacted>"), "{text}");
+    assert!(!text.contains("2222"), "{text}");
 }
 
 #[test]

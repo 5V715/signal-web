@@ -3354,10 +3354,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Whether our 1:1 chat with `sid` counts as accepted
-    /// ([`accept::is_accepted`]): no chat record counts as empty. A chat
-    /// record whose messages are all gone counts as not empty (stricter
-    /// than Desktop's `messageCount === 0`: no listing). An unreadable
-    /// record counts as not accepted.
+    /// ([`accept::is_accepted`]; what counts as an empty chat: ruling R5,
+    /// signal-facts 7.1).
     async fn direct_accepted(&self, sid: &str) -> Result<bool, CoreError> {
         let sent = self.sent_in(sid).await?;
         let me = self.our_aci_str();

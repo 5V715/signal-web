@@ -132,11 +132,7 @@ impl AcceptanceRecord {
             profile_sharing: a.profile_sharing,
             removal_stage: a.removal_stage,
             reported: a.reported,
-            added_by: a.added_by.map(|aci| aci.service_id_binary()).map(|b| {
-                let mut out = [0; 16];
-                out.copy_from_slice(&b);
-                out
-            }),
+            added_by: a.added_by.map(|aci| uuid::Uuid::from(aci).into_bytes()),
             cleared: a.cleared,
             live: a.live,
         };
