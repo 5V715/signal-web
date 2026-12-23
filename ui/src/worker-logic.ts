@@ -731,7 +731,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   };
 
   /**
-   * The core hid chat `id` (deleted on the phone, or a hidden contact; facts 7.3): its pending
+   * The core hid chat `id` (deleted on the phone; facts 7.3): its pending
    * update goes, the others are posted first, then "conversationRemoved". Its queued
    * notifications are dropped, and a held text send's messages of it count as removed (the
    * wipe took them; never brought back by the send's answer).

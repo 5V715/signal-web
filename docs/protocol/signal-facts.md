@@ -3622,12 +3622,24 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   `conversationRemoved` for the renderer, which never sees the flag.
 - **The open chat stays open, CONFIRMED** (L2714-2721: only a local action closes it): the
   renderer empties its timeline and keeps its header and composer.
-- **A hidden contact** (`removalStage` `justNotification`, from the storage service's `hidden`,
-  research §1.5-1.6) is not listed either; its first incoming message makes it
-  `messageRequest` and lists it again (L1634-1643, CONFIRMED). Our own message does not change
-  the stage (Desktop checks `isIncoming`).
+- **A removed (hidden) contact stays listed, CONFIRMED.** `removeContact`
+  (`models/conversations.preload.ts` L1130-1188, from the storage service's `hidden`, research
+  §1.5-1.6) sets `removalStage` `justNotification` and turns profile sharing off; it deletes
+  nothing and leaves `active_at`. The left pane (`_getLeftPaneLists`,
+  `state/selectors/conversations.dom.ts` L448-500) asks only `activeAt`; `removalStage` filters
+  only the compose and search lists (L724, L739). So the stage affects acceptance only (7.1):
+  signal-web's `hidden` is `cleared` alone. The first incoming message makes it
+  `messageRequest` (L1634-1643, CONFIRMED); our own message does not change the stage (Desktop
+  checks `isIncoming`).
 - **DIFFERS: a shown notification of the deleted chat is taken back** (Desktop leaves it until
   read); the notifier closes it and drops a pending one.
+- **DIFFERS: drafts are kept.** Desktop clears the draft fields (`GENERIC_CLEANUP_FIELDS`
+  `draft*`, `safeCleanupDraftFiles` L5846); the renderer keeps the open chat's composer text
+  (drafts of other chats are cleared on a chat switch anyway).
+- **The history archive never brings a deleted chat back** (signal-web; Desktop applies the
+  queued sync after its backup import, INFERRED): chat items of a chat whose acceptance record
+  is `cleared` by live data are skipped and counted with the expired items, also when the
+  DELETE lands while their batch is staged (checked again under the persist lock).
 
 ---
 

@@ -626,7 +626,7 @@ export type ViewUpdate =
   /** A message was deleted (its disappearing timer ran out). */
   | { t: "messageRemoved"; convId: string; messageId: string }
   /**
-   * The chat leaves the list (deleted on the phone, or a hidden contact) until a new message
+   * The chat leaves the list (deleted on the phone; facts 7.3) until a new message
    * brings it back in a "conversations". If it is open, its messages go and it stays open, empty.
    */
   | { t: "conversationRemoved"; convId: string }

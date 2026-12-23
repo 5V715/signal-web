@@ -2961,8 +2961,8 @@ where
 
     /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
     /// with titles computed from the name records ([`crate::names`]).
-    /// Hidden chats (deleted on our phone, hidden contacts; signal-facts
-    /// 7.3) are not listed.
+    /// Chats deleted on our phone (hidden until their next message;
+    /// signal-facts 7.3) are not listed.
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
         let mut convs = list_titled_conversations(&store).await?;

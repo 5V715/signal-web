@@ -102,8 +102,7 @@ pub struct Conversation {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub send_state: Option<SendState>,
     /// `Some(true)` only for a chat that leaves the list: deleted on our
-    /// phone (`cleared`) or a hidden contact (`removal_stage`
-    /// `JustNotification`) until its next message (signal-facts 7.3). Set
+    /// phone (`cleared`) until its next message (signal-facts 7.3). Set
     /// where the UI gets the conversation ([`crate::receive::titled`]);
     /// `None` otherwise and in the stored record. Never persisted (no
     /// record layout carries it), never read from outside.

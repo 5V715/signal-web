@@ -3154,8 +3154,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &message).await?;
         // The media index entries, in the same commit as the message.
         media::put_for_message(&self.store, &message).await?;
-        // A chat deleted on the phone or a hidden contact comes back with
-        // a new message (signal-facts 7.3).
+        // A chat deleted on the phone comes back with a new message; a
+        // removed contact's first incoming one makes it a message request
+        // (signal-facts 7.3).
         accept::note_new_message(&self.store, &target.id, !message.outgoing).await?;
         match index_quote {
             quote::Settle::Missing => put_quote_index(&self.store, &message).await?,

@@ -1474,7 +1474,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         renderer?.post(e);
         return;
       case "conversationRemoved":
-        // Deleted on the phone (or a hidden contact): its notification is taken back, and
+        // Deleted on the phone (facts 7.3): its notification is taken back, and
         // nothing of its messages may be named any more. Still known: it may stay open.
         notifier.forgetChat(e.convId);
         if (e.convId === openConv) { shownMsgs.clear(); shownFailed.clear(); }

@@ -185,15 +185,16 @@ pub(crate) async fn put_acceptance<B: KvBackend + Clone>(
 }
 
 /// Whether chat `conv_id` leaves the list (signal-facts 7.3): deleted on
-/// our phone (`cleared`) or a hidden contact no message came from since
-/// (`removal_stage` `JustNotification`, Desktop's `removeContact`). An
-/// unreadable record hides nothing. Reads only.
+/// our phone (`cleared`) with no message since, as Desktop clears
+/// `active_at` then. A removed contact (`removal_stage`) stays listed
+/// (Desktop's left pane asks only `activeAt`); its stage affects
+/// acceptance only. An unreadable record hides nothing. Reads only.
 pub(crate) async fn is_hidden<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv_id: &str,
 ) -> Result<bool, CoreError> {
     match get_acceptance(store, conv_id).await {
-        Ok(Some(a)) => Ok(a.cleared || a.removal_stage == Some(RemovalStage::JustNotification)),
+        Ok(Some(a)) => Ok(a.cleared),
         Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
         Err(e) => Err(e),
     }

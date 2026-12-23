@@ -11534,24 +11534,35 @@ fn deleted_chat_hidden_until_new_message() {
     });
 }
 
+/// Fix I2 (Desktop wins): a removed contact (`removalStage`
+/// `justNotification`, Desktop `removeContact`) stays listed, as Desktop's
+/// left pane asks only `activeAt` (`state/selectors/conversations.dom.ts`
+/// L448-500); the stage only makes it not accepted, and its first incoming
+/// message (not ours) makes it `messageRequest`.
 #[test]
-fn hidden_contact_hidden_until_incoming_then_message_request() {
+fn removed_contact_stays_listed_and_incoming_makes_it_a_message_request() {
     block_on(async {
         let us = us().await;
         let rx = us.receiver();
         let (a, ph) = alice_and_phone(&us).await;
         take(&rx, &a, &us, text("one", T0), T0).await;
-        let hidden = accept::Acceptance {
+        let removed = accept::Acceptance {
             removal_stage: Some(accept::RemovalStage::JustNotification),
             live: true,
             ..Default::default()
         };
-        accept::put_acceptance(&us.store, &a.aci(), &hidden)
+        accept::put_acceptance(&us.store, &a.aci(), &removed)
             .await
             .unwrap();
+        let me = us.aci_str();
         let c = us.conversation(&a.aci()).await.unwrap();
-        assert_eq!(titled(&us.store, c).await.unwrap().hidden, Some(true));
-        // Our own message from the phone does not bring it back.
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None, "listed");
+        // Our own message from the phone leaves the stage.
         let ev = take(
             &rx,
             &ph,
@@ -11560,7 +11571,7 @@ fn hidden_contact_hidden_until_incoming_then_message_request() {
             T0 + 1,
         )
         .await;
-        assert_eq!(conv_updates(&ev)[0].hidden, Some(true));
+        assert_eq!(conv_updates(&ev)[0].hidden, None);
         let got = acceptance(&us, &a.aci()).await.unwrap();
         assert_eq!(
             got.removal_stage,
@@ -11576,7 +11587,6 @@ fn hidden_contact_hidden_until_incoming_then_message_request() {
         );
         assert!(got.live);
         let c = us.conversation(&a.aci()).await.unwrap();
-        let me = us.aci_str();
         assert!(
             !conversation_accepted(&us.store, Some(&me), &c, None)
                 .await
