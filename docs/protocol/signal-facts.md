@@ -3646,6 +3646,63 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   the DELETE lands while their batch is staged (asked again under the persist lock; the staged
   items move from `messages` to `skipped_expired`).
 
+### 7.4 The storage service reader (read-only)
+
+Research §1.1-§1.5, §1.8; signal-web: `core/src/storage_service/` (`keys`, `http`, `records`),
+proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy).
+
+- **Credentials, CONFIRMED** (`textsecure/WebAPI.preload.ts` L857, L1468-1471, L2067-2075):
+  `GET /v1/storage/auth` on the chat service answers JSON `{username, password}`; the storage
+  calls use `Basic base64(username:password)` and never the chat credentials (L1833-1849).
+  Desktop fetches them every sync (`services/storage.preload.ts` L1630). signal-web: fresh per
+  sync, memory only, zeroized (`http::Credentials`). **INFERRED:** a username with `:` or an
+  empty field is rejected (Basic auth could not carry it).
+- **Host and headers, CONFIRMED** (`config/production.json` L3; WebAPI.preload.ts L2219-2262):
+  `storage.signal.org`, `application/x-protobuf` for all three calls. signal-web sends it as
+  `Content-Type` and `Accept`, one TLS connection per call with `Connection: close`, and the
+  timeouts of the group state fetch.
+- **`x-signal-timestamp` is required, CONFIRMED** (WebAPI.preload.ts L544-567): an answer from
+  the storage host with a status below 500 and without it is dropped (a CDN in front may answer
+  403 by itself). signal-web: `Network("storage: no timestamp")`.
+- **Manifest, CONFIRMED** (WebAPI.preload.ts L2219-2245; storage.preload.ts L1652-1666):
+  `GET /v1/storage/manifest` for the latest, `.../version/{v}` for one newer than `v`; 204 = no
+  newer one. **DIFFERS: 404** (no manifest): Desktop creates and uploads one; signal-web does
+  nothing (`ManifestAnswer::NoManifest`) and never writes to the storage service.
+- **Version check, CONFIRMED** (storage.preload.ts L2940-2953): a version `<=` the local one is
+  rejected, except 0/0 (`ManifestError::Stale`). **INFERRED:** a plaintext `ManifestRecord`
+  whose version differs from the answer's, or listing more than 50 000 identifiers, is
+  `Malformed`.
+- **Key chain, CONFIRMED** (`Crypto.node.ts` L224-271): storage key = HMAC-SHA256(master,
+  "Storage Service Encryption"); manifest key = HMAC(storage key, "Manifest_" ‖ decimal
+  version); item key = HKDF-SHA256(recordIkm, no salt, "20240801_SIGNAL_STORAGE_SERVICE_ITEM_"
+  ‖ raw id) when the manifest's `recordIkm` is not empty (storage.preload.ts L2056-2060), else
+  HMAC(storage key, "Item_" ‖ padded standard base64(raw id)). Master key from an AEP:
+  HKDF-SHA256(AEP, no salt, "20240801_SIGNAL_SVR_MASTER_KEY") (libsignal account-keys lib.rs
+  L45-51), only for exactly 64 of `[0-9a-z]` (L174-195). Checked against libsignal
+  (`SvrKey::derive_storage_service_key`, `AccountEntropyPool::derive_svr_key`, the
+  `[0x2a; 32]` known answer) and against an independent node:crypto generator
+  (`scripts/storage-vectors.mjs`).
+- **Opening, CONFIRMED** (`decryptProfile`, Crypto.node.ts L628-650): AES-256-GCM, value =
+  iv(12) ‖ ct ‖ tag(16), at least 29 bytes.
+- **Records read, CONFIRMED** (research §1.5): only CONTACT and GROUPV2 identifiers are read
+  (ACCOUNT holds the profile key and payment entropy). `PUT /v1/storage/read` takes at most
+  2500 keys (`storageConstants.std.ts` L4-5). An item without key or value, that does not
+  open, or whose key was not requested fails the whole batch (storage.preload.ts L2481-2525); a
+  requested key without an item does not (L2474-2542).
+- **Contacts, CONFIRMED** (`storageRecordOps.preload.ts` L1567-1606): `aciBinary` is preferred
+  to `aci`; a record with our own id or a reserved one (`types/ReservedConversations.std.ts`
+  L6-21) is dropped. **DIFFERS (ruling R10):** a contact without an ACI (PNI only) is skipped,
+  as blocks and acceptance are by ACI. Groups without a 32-byte master key are dropped
+  (L1442-1444).
+- **DIFFERS: a record whose authenticated plaintext does not decode** is skipped; Desktop's
+  `StorageRecord.decode` throws and fails the sync, which would fail every later sync too.
+- **Trimmed proto, INFERRED:** fields not declared (profile and identity keys, names, notes)
+  are skipped by prost while decoding and never become fields in memory.
+- **The keys of a `Keys` sync** are stored in `client/account-keys` (`KeysRecord::V1`,
+  ruling R4) and override the provisioned ones; a record with neither key means no key
+  (Desktop removes it). **INFERRED:** a record that does not decode also means no key (so the
+  phone is asked again), never the provisioned keys.
+
 ---
 
 ## Design deltas

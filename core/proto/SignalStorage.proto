@@ -1,0 +1,92 @@
+/*
+ * Copyright 2020-2021 Signal Messenger, LLC
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+// Trimmed copy of Signal Desktop's protos/SignalStorage.proto at 2ad75a9
+// (2026-12-17), read-only storage service (signal-facts §7.4): only what the
+// reader needs. Copied lines, field numbers unchanged:
+//   StorageManifest L20-23, StorageItem L25-28, StorageItems L30-32,
+//   ReadOperation L41-43, ManifestRecord L45-71 (sourceDevice 3 left out),
+//   StorageRecord L73-87 (contact 1 and groupV2 3 only),
+//   ContactRecord L113-155 (aci 1, blocked 9, whitelisted 10, pni 15,
+//   hidden 20, aciBinary 25, pniBinary 26, blockedAtTimestamp 27 only),
+//   GroupV2Record L167-191 (masterKey 1, blocked 2, whitelisted 3,
+//   blockedAtTimestamp 13 only).
+// Every other field (profile and identity keys, names, account data) is not
+// declared: prost skips it while decoding, so it never reaches memory as a
+// field. The package is `signalstorage` (not Desktop's `signalservice`) so its
+// names cannot clash with SignalService.proto.
+
+syntax = "proto3";
+
+package signalstorage;
+
+message StorageManifest {
+  uint64 version = 1;
+  bytes value = 2;
+}
+
+message StorageItem {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message StorageItems {
+  repeated StorageItem items = 1;
+}
+
+message ReadOperation {
+  repeated bytes readKey = 1;
+}
+
+message ManifestRecord {
+  message Identifier {
+    enum Type {
+      UNKNOWN = 0;
+      CONTACT = 1;
+      GROUPV1 = 2;
+      GROUPV2 = 3;
+      ACCOUNT = 4;
+      STORY_DISTRIBUTION_LIST = 5;
+      STICKER_PACK = 6;
+      CALL_LINK = 7;
+      CHAT_FOLDER = 8;
+      NOTIFICATION_PROFILE = 9;
+      HIDDEN_STICKER_PACK = 10;
+      FAVORITE_STICKER_PACK = 11;
+    }
+
+    bytes raw = 1;
+    Type type = 2;
+  }
+
+  uint64 version = 1;
+  repeated Identifier identifiers = 2;
+  bytes recordIkm = 4;
+}
+
+message StorageRecord {
+  oneof record {
+    ContactRecord contact = 1;
+    GroupV2Record groupV2 = 3;
+  }
+}
+
+message ContactRecord {
+  string aci = 1;
+  bool blocked = 9;
+  bool whitelisted = 10;
+  string pni = 15;
+  bool hidden = 20;
+  bytes aciBinary = 25; // 16-byte UUID
+  bytes pniBinary = 26; // 16-byte UUID
+  uint64 blockedAtTimestamp = 27; // if `blocked` is true, 0 means unknown block time
+}
+
+message GroupV2Record {
+  bytes masterKey = 1;
+  bool blocked = 2;
+  bool whitelisted = 3;
+  uint64 blockedAtTimestamp = 13; // if `blocked` is true, 0 means unknown block time
+}

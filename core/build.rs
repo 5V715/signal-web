@@ -18,6 +18,7 @@ const PROTOS: &[&str] = &[
     "proto/DeviceName.proto",
     "proto/Groups.proto",
     "proto/SignalService.proto",
+    "proto/SignalStorage.proto",
 ];
 
 fn main() {

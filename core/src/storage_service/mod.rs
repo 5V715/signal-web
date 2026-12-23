@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Read-only storage service reader (signal-facts §7.4; research §1): the
+//! phone's contact and group flags (blocked, whitelisted, hidden) from
+//! `storage.signal.org`.
+//!
+//! - [`keys`]: the key chain (master key → storage key → manifest and item
+//!   keys), AES-256-GCM opening, and the [`keys::KeysRecord`] a `Keys` sync
+//!   leaves behind.
+//! - [`http`]: storage credentials from the chat service, then
+//!   `GET /v1/storage/manifest[/version/{v}]` and `PUT /v1/storage/read`
+//!   (a read, despite the verb) on `storage.signal.org`.
+//! - [`records`]: decrypting and decoding the manifest and the records.
+//!
+//! Nothing here writes to the storage service: there is no
+//! `PUT /v1/storage/`, and a missing manifest (404) is not created.
+//! Plaintexts are `Zeroizing` and dropped right after decoding; keys are
+//! derived for each sync and zeroized on drop; credentials live in memory
+//! only. Errors are fixed strings with at most an HTTP status, and every
+//! type that holds an id or a key has a redacted `Debug`.
+
+pub(crate) mod http;
+pub(crate) mod keys;
+pub(crate) mod records;
+
+/// The trimmed `SignalStorage.proto` (package `signalstorage`), with the
+/// redacted `Debug` of `build.rs`.
+#[allow(dead_code, clippy::all, clippy::pedantic)]
+pub(crate) mod proto {
+    include!(concat!(env!("OUT_DIR"), "/signalstorage.rs"));
+}
+
+#[cfg(test)]
+mod tests;
