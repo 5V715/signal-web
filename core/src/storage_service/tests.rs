@@ -5,8 +5,9 @@
 //! implementation of Desktop's chain with `node:crypto` only (inputs:
 //! master `[0x2a; 32]`, version 7, raw id `[0x01; 16]`, recordIkm
 //! `[0x03; 32]`, iv `[0x04; 12]`, a contact record with `aciBinary`
-//! `[0x05; 16]` made a version-4 UUID, and `blocked`). The HTTP tests run against a fake TLS
-//! server for `storage.signal.org`.
+//! `[0x05; 16]` made a version-4 UUID, and `blocked`). The HTTP tests run
+//! against a fake TLS server for `storage.signal.org`; the sync itself is
+//! tested through the client (`client/tests/storage.rs`).
 
 use super::http::*;
 use super::keys::*;
@@ -1278,4 +1279,53 @@ fn effective_master_prefers_keys_record() {
     // A record that does not decode: no key either.
     block_on(s.put_encoded(crate::client::NS, K_ACCOUNT_KEYS, &[9, 9, 9])).unwrap();
     assert_eq!(effective(&s, &a), None);
+}
+
+// ---------------------------------------------------------------------------
+// The sync's backoff and stored version
+
+#[test]
+fn backoff_matches_desktop() {
+    use super::sync::Backoff;
+    let mut b = Backoff::default();
+    let mut waits = vec![];
+    let mut full = vec![];
+    for _ in 0..6 {
+        waits.push(b.delay_and_increment());
+        full.push(b.is_full());
+    }
+    assert_eq!(waits, [1_000, 5_000, 30_000, 120_000, 300_000, 300_000]);
+    // Full after the fourth wait (Desktop's `isFull`: the last step).
+    assert_eq!(full, [false, false, false, true, true, true]);
+    b.reset();
+    assert!(!b.is_full());
+    assert_eq!(b.delay_and_increment(), 1_000);
+}
+
+#[test]
+fn storage_state_record_round_trip_and_strict_decode() {
+    use super::sync::{K_STORAGE_STATE, StorageStateRecord, load_version, store_version};
+    let rec = StorageStateRecord::V1 {
+        manifest_version: 1 << 40,
+    };
+    let bytes = rec.encode().unwrap();
+    assert_eq!(bytes[0], 1, "V1 tag");
+    assert_eq!(StorageStateRecord::decode(&bytes).unwrap(), rec);
+    let mut trailing = bytes.to_vec();
+    trailing.push(0);
+    assert!(matches!(
+        StorageStateRecord::decode(&trailing),
+        Err(CoreError::Decode(_))
+    ));
+    assert!(matches!(
+        StorageStateRecord::decode(&[2, 0]),
+        Err(CoreError::Decode(_))
+    ));
+    // None, or unreadable: version 0.
+    let s = store();
+    assert_eq!(block_on(load_version(&s)).unwrap(), 0);
+    block_on(store_version(&s, 9)).unwrap();
+    assert_eq!(block_on(load_version(&s)).unwrap(), 9);
+    block_on(s.put_encoded(crate::client::NS, K_STORAGE_STATE, &[7, 7])).unwrap();
+    assert_eq!(block_on(load_version(&s)).unwrap(), 0);
 }

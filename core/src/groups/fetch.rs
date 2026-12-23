@@ -5,9 +5,9 @@
 //!
 //! One TLS 1.3 connection per fetch (Signal roots only, from
 //! [`roots_for_host`]), one request with `Connection: close`, through
-//! [`crate::net::storage_host`] (shared with the storage service reader). Authorization is Basic
-//! base64(`hex(groupPublicParams):hex(presentation)`), the presentation made
-//! fresh from today's auth credential (the caller's
+//! [`crate::net::storage_host`] (shared with the storage service reader).
+//! Authorization is Basic base64(`hex(groupPublicParams):hex(presentation)`),
+//! the presentation made fresh from today's auth credential (the caller's
 //! [`crate::groups::auth::credential_for_today`]) against the pinned server
 //! params. The header and the encoded request live in zeroized buffers.
 //!
@@ -74,8 +74,8 @@ fn net(msg: &str) -> CoreError {
 /// membership by ACI or PNI, §2.6.3).
 ///
 /// This makes a relay round trip: it must not be called while holding the
-/// gate (lock order keep → aci → gate → read-sync → persist; only a commit
-/// may go to the relay under the gate).
+/// gate (lock order keep → aci → gate → read-sync → persist; only a
+/// commit may go to the relay under the gate).
 pub async fn fetch_group<F: TransportFactory, C: Clock>(
     factory: &F,
     clock: &C,

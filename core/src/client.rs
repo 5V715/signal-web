@@ -1383,6 +1383,20 @@ struct Session<B: KvBackend + Clone> {
     /// listed once ([`crate::receive::SentListed`]): whether we sent in
     /// each. Memory only, gone with the session.
     sent_listed: crate::receive::SentListed,
+    /// The storage sync of this session's first connection was asked for
+    /// (once per session, not per reconnect).
+    storage_ran: Cell<bool>,
+    /// Desktop's backoff after a storage sync that did not decrypt.
+    storage_backoff: Cell<crate::storage_service::sync::Backoff>,
+    /// The storage key was dropped after a decrypt failure (Desktop removes
+    /// `storageKey`): syncs end `NoKey` until a `Keys` sync clears it.
+    storage_key_dropped: Cell<bool>,
+    /// A storage sync is wanted and has not started yet.
+    storage_pending: Cell<bool>,
+    /// Bumped with each storage trigger (wakes the storage worker).
+    storage_wake: Pulse,
+    /// `Keys` syncs seen in this session (whether one came during a run).
+    storage_keys_seen: Cell<u64>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1459,11 +1473,23 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             actions_busy: RefCell::default(),
             quarantine_due: Cell::new(None),
             sent_listed: crate::receive::SentListed::default(),
+            storage_ran: Cell::new(false),
+            storage_backoff: Cell::default(),
+            storage_key_dropped: Cell::new(false),
+            storage_pending: Cell::new(false),
+            storage_wake: Pulse::default(),
+            storage_keys_seen: Cell::new(0),
         })
     }
 }
 
 impl<B: KvBackend + Clone> Session<B> {
+    /// Ask for a storage sync (the storage worker runs it, debounced).
+    fn want_storage(&self) {
+        self.storage_pending.set(true);
+        self.storage_wake.bump();
+    }
+
     fn identity_for(
         &self,
         kind: IdentityKind,
@@ -6083,6 +6109,129 @@ where
         }
     }
 
+    /// Run the wanted storage syncs while the connection is up (`ended` not
+    /// fired), one at a time, each after [`STORAGE_DEBOUNCE_MS`] without a
+    /// new trigger (Desktop's debounced, serialized job,
+    /// `storage.preload.ts` L3298-3338). Then, by outcome
+    /// (L1366-1394, L2888-2897):
+    /// - `NoKey`: the backoff is reset and the phone asked for its keys
+    ///   once;
+    /// - `Undecryptable`: after the backoff's wait (no lock held) the key is
+    ///   dropped and, unless the backoff is full, the phone asked for its
+    ///   keys. A `Keys` sync during the run or the wait makes both moot (its
+    ///   own sync is pending). The connection ending during the wait drops
+    ///   the key and leaves a sync pending, so the next connection asks;
+    /// - anything else: nothing (the next trigger tries again), except a
+    ///   sync cut off by the connection's end, which the next connection
+    ///   runs again.
+    async fn storage_worker(&self, s: &Session<B>, chat: &Chat, ended: &Signal) {
+        use crate::storage_service::sync::SyncOutcome;
+        loop {
+            let seen = s.storage_wake.count();
+            if !s.storage_pending.get() {
+                if unless_stopped(s.storage_wake.after(seen), ended)
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+                continue;
+            }
+            // Debounced: a new trigger starts the wait again.
+            let quiet = self.clock.sleep_ms(STORAGE_DEBOUNCE_MS);
+            let woken = s.storage_wake.after(seen);
+            pin_mut!(quiet, woken);
+            match unless_stopped(select(quiet, woken), ended).await {
+                None => return,
+                Some(Either::Right(_)) => continue,
+                Some(Either::Left(_)) => {}
+            }
+            s.storage_pending.set(false);
+            let keys_seen = s.storage_keys_seen.get();
+            // Boxed: the sync's future (TLS calls) stays off the
+            // connection future's stack.
+            match Box::pin(self.storage_sync(s, chat, ended)).await {
+                SyncOutcome::NoKey => {
+                    let mut b = s.storage_backoff.get();
+                    b.reset();
+                    s.storage_backoff.set(b);
+                    self.request_keys(s).await;
+                }
+                SyncOutcome::Undecryptable => {
+                    let mut b = s.storage_backoff.get();
+                    let wait = b.delay_and_increment();
+                    s.storage_backoff.set(b);
+                    let slept = unless_stopped(self.clock.sleep_ms(wait), ended).await;
+                    if s.storage_keys_seen.get() != keys_seen {
+                        continue;
+                    }
+                    s.storage_key_dropped.set(true);
+                    if slept.is_none() {
+                        s.storage_pending.set(true);
+                        return;
+                    }
+                    if !b.is_full() {
+                        self.request_keys(s).await;
+                    }
+                }
+                // Cut off by the connection's end: the next one tries again.
+                SyncOutcome::Failed if ended.is_set() => {
+                    s.storage_pending.set(true);
+                    return;
+                }
+                SyncOutcome::Done
+                | SyncOutcome::Same
+                | SyncOutcome::NoManifest
+                | SyncOutcome::Failed => {}
+            }
+        }
+    }
+
+    /// Ask our phone for its keys (`Request{KEYS}`); a failure is dropped
+    /// (the next trigger asks again). Boxed: a send is a large future.
+    async fn request_keys(&self, s: &Session<B>) {
+        use sp::sync_message::request::Type;
+        let send = s.sender.request_sync(Type::Keys, self.clock.now_ms());
+        let _ = Box::pin(send).await;
+    }
+
+    /// One storage sync of session `s` ([`crate::storage_service::sync::run_sync`]):
+    /// credentials over `chat`, storage calls through the transport
+    /// factory, events to the sink. A failure after staging ends the
+    /// session uncommitted; the connection loop's end tears it down.
+    async fn storage_sync(
+        &self,
+        s: &Session<B>,
+        chat: &Chat,
+        ended: &Signal,
+    ) -> crate::storage_service::sync::SyncOutcome {
+        #[cfg(test)]
+        let roots = self.roots.borrow().clone();
+        #[cfg(not(test))]
+        let roots = None;
+        let sink = self.sink.borrow().clone();
+        let emit_to = |e: &Event| {
+            if let Some(sink) = &sink {
+                emit(sink, e);
+            }
+        };
+        let end = || self.end_uncommitted(s);
+        let env = crate::storage_service::sync::SyncEnv {
+            store: &s.store,
+            receiver: &s.receiver,
+            factory: &self.factory,
+            clock: &self.clock,
+            roots,
+            chat,
+            account: &s.account,
+            storage_key_dropped: &s.storage_key_dropped,
+            emit: &emit_to,
+            end_uncommitted: &end,
+            ended,
+        };
+        crate::storage_service::sync::run_sync(&env).await
+    }
+
     /// Send the queued read syncs while the connection is up (`ended` not
     /// fired): at once when it starts and whenever reads are queued; after
     /// a failure again after [`READ_SYNC_RETRY_MIN_MS`], doubling up to
@@ -6791,11 +6940,13 @@ where
                     self.sweeper(s, &served),
                     self.read_sync_worker(s, &served),
                 ),
-                futures::future::join3(
+                futures::future::join4(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
                     // Boxed: it holds the send paths, a large future.
                     Box::pin(self.action_worker(s, &served)),
+                    // Boxed: kept off the connection future's stack.
+                    Box::pin(self.storage_worker(s, &chat, &served)),
                 ),
             )
             .await;
@@ -6832,8 +6983,12 @@ where
         emit(sink, &ev);
     }
 
-    /// Pre-key maintenance and pending sync requests.
+    /// The session's storage sync (on its first connection only), pre-key
+    /// maintenance and pending sync requests.
     async fn after_connect(&self, s: &Session<B>, chat: &Chat) {
+        if !s.storage_ran.replace(true) {
+            s.want_storage();
+        }
         let _ = refill_prekeys(s, chat, IdentityKind::Aci).await;
         if s.pni_stores.is_some() {
             let _ = refill_prekeys(s, chat, IdentityKind::Pni).await;
@@ -6946,6 +7101,15 @@ where
                 for seen in s.receiver.take_revisions_seen() {
                     let _ = group_revisions.unbounded_send(seen);
                 }
+                // A `FetchLatest` or `Keys` sync: the storage worker syncs.
+                if let Some(why) = s.receiver.take_storage_wanted() {
+                    if why == crate::receive::StorageWanted::NewKeys {
+                        s.storage_key_dropped.set(false);
+                        s.storage_keys_seen
+                            .set(s.storage_keys_seen.get().wrapping_add(1));
+                    }
+                    s.want_storage();
+                }
                 // A reaction notification a later envelope of this batch
                 // took back (removal, delete for everyone) is not shown.
                 crate::receive::drop_taken_back(&mut events);
@@ -6995,6 +7159,10 @@ where
 fn is_message(req: &IncomingRequest) -> bool {
     req.verb == "PUT" && req.path == "/api/v1/message"
 }
+
+/// A storage sync starts after this long without a new trigger (Desktop's
+/// `debounce`, `storage.preload.ts` L3337).
+const STORAGE_DEBOUNCE_MS: u64 = 500;
 
 /// At most this many envelopes are committed and acked together.
 const BATCH_MAX: usize = 64;

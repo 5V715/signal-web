@@ -15,14 +15,14 @@
 //!
 //! Each storage call is one TLS 1.3 connection to `storage.signal.org`
 //! (Signal roots only) with one request and `Connection: close`, through
-//! [`crate::net::storage_host`] (shared with [`crate::groups::fetch`]). Authorization is
-//! `Basic base64(username:password)` of the storage credentials; the chat
-//! credentials never go there. The header and the encoded request live in
-//! zeroized buffers. Every answer with a status below 500 must carry
-//! `x-signal-timestamp`, else it is a network error: a CDN in front of the
-//! server has answered by itself, and acting on it could be destructive
-//! (WebAPI.preload.ts L544-567). Errors are fixed strings with at most the
-//! status.
+//! [`crate::net::storage_host`] (shared with [`crate::groups::fetch`]).
+//! Authorization is `Basic base64(username:password)` of the storage
+//! credentials; the chat credentials never go there. The header and the
+//! encoded request live in zeroized buffers. Every answer with a status
+//! below 500 must carry `x-signal-timestamp`, else it is a network error: a
+//! CDN in front of the server has answered by itself, and acting on it
+//! could be destructive (WebAPI.preload.ts L544-567). Errors are fixed
+//! strings with at most the status.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;

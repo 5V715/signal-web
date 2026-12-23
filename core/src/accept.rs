@@ -22,7 +22,10 @@ use crate::model::{
     ConversationKind, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
 use crate::provision::proto as sp;
-use crate::receive::{NS_GROUPIDX, get_contact, get_conversation, hex};
+use crate::receive::{
+    NS_GROUPIDX, get_contact, get_conversation, group_conversation_id, group_identifier, hex,
+};
+use crate::storage_service::records::Remote;
 use crate::store::{EncryptedStore, KvBackend};
 use libsignal_core::Aci;
 use serde::{Deserialize, Serialize};
@@ -499,7 +502,6 @@ pub(crate) enum Thread {
 /// Where a response comes from (never a click here).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseSource {
-    #[cfg_attr(not(test), allow(dead_code))] // for the storage sync
     Storage,
     MrrSync,
     BlockSync,
@@ -508,7 +510,6 @@ pub(crate) enum ResponseSource {
 }
 
 /// What [`apply_response`] did.
-#[cfg_attr(not(test), allow(dead_code))] // `changed`: read by the storage sync
 pub(crate) struct Applied {
     /// The acceptance record's key.
     pub key: String,
@@ -536,6 +537,28 @@ async fn group_key<B: KvBackend + Clone>(
     }
 }
 
+/// Desktop `unblock` (`models/conversations.preload.ts` L1084-1125): the
+/// thread's ACI and its stored number, or its group, leave the block
+/// lists (`key`: its acceptance key). Whether any was blocked.
+async fn unblock<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &mut Blocked,
+    thread: &Thread,
+    key: &str,
+) -> Result<bool, CoreError> {
+    Ok(match thread {
+        Thread::Direct(aci) => {
+            let by_aci = blocked.unblock_aci(aci);
+            let by_number = match stored_e164(store, key).await? {
+                Some(n) => blocked.unblock_e164(&n),
+                None => false,
+            };
+            by_aci || by_number
+        }
+        Thread::Group { group_id, .. } => blocked.unblock_group(group_id),
+    })
+}
+
 /// Desktop `applyMessageRequestResponse` for a response that is not our own
 /// click (`models/conversations.preload.ts` L2682-2821): the acceptance
 /// record of `thread` is written, and `blocked` changed; the caller stores
@@ -557,28 +580,14 @@ pub(crate) async fn apply_response<B: KvBackend + Clone>(
         }
     };
     // An unreadable record is replaced.
-    let old = match get_acceptance(store, &key).await {
-        Ok(a) => a.unwrap_or_default(),
-        Err(CoreError::Decode(_)) => Acceptance::default(),
-        Err(e) => return Err(e),
-    };
+    let old = acceptance_or_default(store, &key).await?;
     let mut a = old.clone();
     a.response = Some(response);
     let live = source != ResponseSource::Import;
     a.live |= live;
     let mut block_changed = false;
     if response == Accept {
-        block_changed = match thread {
-            Thread::Direct(aci) => {
-                let by_aci = blocked.unblock_aci(aci);
-                let by_number = match stored_e164(store, &key).await? {
-                    Some(n) => blocked.unblock_e164(&n),
-                    None => false,
-                };
-                by_aci || by_number
-            }
-            Thread::Group { group_id, .. } => blocked.unblock_group(group_id),
-        };
+        block_changed = unblock(store, blocked, thread, &key).await?;
         if source != ResponseSource::Storage {
             a.removal_stage = None;
         }
@@ -609,6 +618,121 @@ pub(crate) async fn apply_response<B: KvBackend + Clone>(
         wipe: matches!(response, Delete | BlockAndDelete),
         changed,
     })
+}
+
+/// The acceptance record of `key`; none, or one that does not decode (it
+/// is replaced): the default.
+async fn acceptance_or_default<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+) -> Result<Acceptance, CoreError> {
+    match get_acceptance(store, key).await {
+        Ok(a) => Ok(a.unwrap_or_default()),
+        Err(CoreError::Decode(_)) => Ok(Acceptance::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// One storage service record applied (research §1.6, Desktop
+/// `applyMessageRequestState`, `services/storageRecordOps.preload.ts`
+/// L1134-1179, then a contact's `hidden`, L1822-1832):
+///
+/// - blocked: BLOCK at `blocked_at`; else whitelisted: ACCEPT (which also
+///   unblocks); else only unblocked;
+/// - not whitelisted: profile sharing off;
+/// - a contact's `hidden` set: when it has no removal stage yet
+///   (`removeContact`, `models/conversations.preload.ts` L1131-1189), the
+///   stage `JustNotification`, profile sharing off and the response
+///   UNKNOWN; `hidden` clear: no stage (`restoreContact`).
+///
+/// The record is marked `live` (R8). A chat not known yet keeps its flags
+/// by id: a contact by its ACI, a group by its conversation id (moved
+/// nowhere: it is the id the group gets). Returns the acceptance key when
+/// the record or the block lists changed. The caller holds the persist
+/// lock and stores `blocked`.
+pub(crate) async fn apply_remote<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &mut Blocked,
+    r: &Remote,
+) -> Result<Option<String>, CoreError> {
+    let (thread, is_blocked, whitelisted, blocked_at, hidden) = match r {
+        Remote::Contact {
+            aci,
+            blocked,
+            whitelisted,
+            hidden,
+            blocked_at,
+        } => (
+            Thread::Direct(*aci),
+            *blocked,
+            *whitelisted,
+            *blocked_at,
+            Some(*hidden),
+        ),
+        Remote::Group {
+            master_key,
+            blocked,
+            whitelisted,
+            blocked_at,
+        } => (
+            Thread::Group {
+                group_id: group_identifier(master_key),
+                conv_id: Some(group_conversation_id(master_key)),
+            },
+            *blocked,
+            *whitelisted,
+            *blocked_at,
+            None,
+        ),
+    };
+    let key = match &thread {
+        Thread::Direct(aci) => aci.service_id_string(),
+        Thread::Group { group_id, conv_id } => {
+            group_key(store, group_id, conv_id.as_deref()).await?
+        }
+    };
+    let mut changed = if is_blocked || whitelisted {
+        let response = if is_blocked {
+            MrrType::Block
+        } else {
+            MrrType::Accept
+        };
+        let at = blocked_at.filter(|_| is_blocked);
+        apply_response(
+            store,
+            blocked,
+            &thread,
+            response,
+            ResponseSource::Storage,
+            at,
+        )
+        .await?
+        .changed
+    } else {
+        let unblocked = unblock(store, blocked, &thread, &key).await?;
+        blocked.live |= unblocked;
+        unblocked
+    };
+    let mut a = acceptance_or_default(store, &key).await?;
+    let before = a.clone();
+    if !whitelisted {
+        a.profile_sharing = false;
+    }
+    match hidden {
+        Some(true) if a.removal_stage.is_none() => {
+            a.removal_stage = Some(RemovalStage::JustNotification);
+            a.profile_sharing = false;
+            a.response = Some(MrrType::Unknown);
+        }
+        Some(false) => a.removal_stage = None,
+        _ => {}
+    }
+    a.live = true;
+    if a != before {
+        put_acceptance(store, &key, &a).await?;
+        changed = true;
+    }
+    Ok(changed.then_some(key))
 }
 
 /// Move what is known of a group by its identifier alone (`gid:<hex>`) to

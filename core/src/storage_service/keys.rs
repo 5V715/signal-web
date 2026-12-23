@@ -250,13 +250,23 @@ impl KeysRecord {
 
     /// Its master key, else the one of its entropy pool; `None` with
     /// neither (Desktop removes the key, background.preload.ts L3815-3876).
-    fn master(&self) -> Option<Zeroizing<[u8; 32]>> {
+    pub(crate) fn master(&self) -> Option<Zeroizing<[u8; 32]>> {
         let Self::V1 { master_key, aep } = self;
         match (master_key, aep) {
             (Some(m), _) => Some(Zeroizing::new(*m)),
             (None, Some(a)) => master_from_aep(a),
             (None, None) => None,
         }
+    }
+}
+
+/// The account's provisioned master key, else that of its provisioned
+/// entropy pool.
+pub(crate) fn provisioned_master(account: &Account) -> Option<Zeroizing<[u8; 32]>> {
+    match (&account.master_key, &account.account_entropy_pool) {
+        (Some(m), _) => Some(Zeroizing::new(*m)),
+        (None, Some(a)) => master_from_aep(a),
+        (None, None) => None,
     }
 }
 
@@ -274,16 +284,20 @@ pub(crate) async fn effective_master<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     account: &Account,
 ) -> Result<Option<Zeroizing<[u8; 32]>>, CoreError> {
+    effective_master_or(store, provisioned_master(account).as_deref()).await
+}
+
+/// [`effective_master`] with the account's [`provisioned_master`] given.
+pub(crate) async fn effective_master_or<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    provisioned: Option<&[u8; 32]>,
+) -> Result<Option<Zeroizing<[u8; 32]>>, CoreError> {
     match store
         .get_with(crate::client::NS, K_ACCOUNT_KEYS, KeysRecord::decode)
         .await
     {
         Ok(Some(rec)) => Ok(rec.master()),
-        Ok(None) => Ok(match (&account.master_key, &account.account_entropy_pool) {
-            (Some(m), _) => Some(Zeroizing::new(*m)),
-            (None, Some(a)) => master_from_aep(a),
-            (None, None) => None,
-        }),
+        Ok(None) => Ok(provisioned.map(|m| Zeroizing::new(*m))),
         Err(CoreError::Decode(_)) => Ok(None),
         Err(e) => Err(e),
     }

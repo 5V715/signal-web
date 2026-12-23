@@ -3705,9 +3705,9 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   L6-21) is dropped. So is one whose ACI fails `isAciString` (L1592-1594) = `isValidUuid`
   (`util/isAciString.std.ts` L7-9, `util/isValidUuid.std.ts` L4-19): accepted are version 4
   or 7 with variant 8-b, in any case, and the zero UUID; a binary ACI is turned into its string
-  first (`util/ServiceId.node.ts` L66-73), so the same holds for it. **DIFFERS (ruling R10):** a contact without an ACI (PNI only) is skipped,
-  as blocks and acceptance are by ACI. Groups without a 32-byte master key are dropped
-  (L1442-1444).
+  first (`util/ServiceId.node.ts` L66-73), so the same holds for it. **DIFFERS (ruling R10):**
+  a contact without an ACI (PNI only) is skipped, as blocks and acceptance are by ACI. Groups
+  without a 32-byte master key are dropped (L1442-1444).
 - **DIFFERS: a record whose authenticated plaintext does not decode** is skipped; Desktop's
   `StorageRecord.decode` throws and fails the sync, which would fail every later sync too.
 - **Trimmed proto, INFERRED:** fields not declared (profile and identity keys, names, notes)
@@ -3718,6 +3718,62 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   ruling R4) and override the provisioned ones; a record with neither key means no key
   (Desktop removes it). **INFERRED:** a record that does not decode also means no key (so the
   phone is asked again), never the provisioned keys.
+
+### 7.5 The storage sync: when, how it applies, Keys and backoff
+
+Research §1.6-§1.8; signal-web: `core/src/storage_service/sync.rs`, `accept::apply_remote`,
+the client's storage worker.
+
+- **Triggers, CONFIRMED** (research §1.7): after the first authenticated connection
+  (`background.preload.ts` L2052, `afterFirstAuthSocketConnect`), on
+  `FetchLatest{STORAGE_MANIFEST}` from our phone (L3795-3797; other types do nothing here) and
+  after a `Keys` sync (L3876, `syncAfterNewKey`). No timer. signal-web: once per session (not
+  per reconnect), and after the commit of the envelope that asked; a sync cut off by the
+  connection's end runs on the next connection.
+- **Debounced and one at a time, CONFIRMED** (`services/storage.preload.ts` L3298-3338): 500 ms
+  without a new trigger, then one job; triggers during a job give one more job.
+- **Applying a record, CONFIRMED** (`storageRecordOps.preload.ts` L1134-1179, L1822-1832):
+  blocked → BLOCK at `blockedAtTimestamp` (0: unknown); else whitelisted → ACCEPT (which
+  unblocks; from storage it does not restore a removed contact); else only unblocked (the ACI
+  and its stored number, or the group, `unblock` `models/conversations.preload.ts`
+  L1084-1125); not whitelisted → profile sharing off. Then a contact's `hidden`: set and no
+  removal stage yet → `justNotification`, profile sharing off, response UNKNOWN
+  (`removeContact` L1131-1189); clear → no stage (`restoreContact` L1191-1222). signal-web
+  marks every record it writes `live` (R8). A chat not known yet keeps its flags under its id
+  (ACI, or the group's `g:` conversation id), used when it appears.
+- **INFERRED: a record the reader skipped is no information.** Only the records decoded are
+  applied; no chat's flags are reset because its record is missing or skipped.
+- **The manifest version, CONFIRMED** (`manifestVersion`, storage.preload.ts L2940-2953): kept in
+  `client/storage-state` (`StorageStateRecord::V1`, unreadable = 0); the next sync asks for a
+  newer one. It is written in the sync's commit with the records.
+- **Locks (signal-web):** credentials, manifest and records are fetched with no lock held; the
+  connection's end cancels that part. The records are applied under the commit gate and the
+  persist lock, nothing applied when the store was wiped or the effective key changed meanwhile
+  (a `Keys` sync; its own sync follows). A failure after staging ends the session uncommitted.
+  The credentials and the storage key are dropped when the sync returns, never stored or
+  emitted. After the commit, each changed chat that has a conversation gets a
+  `ConversationUpdated`.
+- **Keys sync, CONFIRMED** (`onKeysSync`, `background.preload.ts` L3814-3876;
+  `MessageReceiver.preload.ts` L3394-3412): `master` (when not empty) is preferred to the
+  master key of `accountEntropyPool`; `mediaRootBackupKey` is not used here. signal-web: from our
+  own account only (as every sync message), stored as `KeysRecord::V1`; `master` counts only with
+  32 bytes, the pool only when valid (64 of `[0-9a-z]`), a field that is not counts as absent.
+  When the effective key changed, the manifest version goes back to 0 (`syncAfterNewKey`
+  erases the storage state, storage.preload.ts L3114-3142), and a dropped key is restored.
+- **DIFFERS: a `Keys` sync that leaves no key starts no sync.** Desktop syncs anyway, which can
+  only end "missing key" and ask the phone for keys again.
+- **Decrypt failure, CONFIRMED** (`runStopStorageServiceSync`, storage.preload.ts L1366-1394;
+  `BackOff` L162-168, `util/BackOff.std.ts`): only a manifest or record that does not decrypt
+  (`CannotDecryptError`); a stale or malformed manifest or an unrequested record is a plain
+  failure (no Keys request). Wait 1 s, 5 s, 30 s, 2 min, then 5 min (each failure one step;
+  full after the fourth), then drop the storage key and, unless full, send `Request{KEYS}` to
+  our devices. Nothing is applied. signal-web: the wait holds no lock; a `Keys` sync during the
+  sync or the wait skips the drop and the request (its own sync is pending).
+- **No key, CONFIRMED** (storage.preload.ts L2888-2897): a sync without a storage key resets the
+  backoff and sends one `Request{KEYS}`.
+- **Never written, CONFIRMED read-only (DIFFERS from Desktop's uploads):** no `PUT /v1/storage/`,
+  no manifest created on 404, no re-key; the backoff is never reset by an upload (Desktop's
+  `uploadManifest` L1346-1347), only by a sync without a key.
 
 ---
 

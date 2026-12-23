@@ -23,12 +23,9 @@ pub mod receive;
 pub mod sealed;
 pub mod send;
 pub mod sniff;
+pub(crate) mod storage_service;
 pub mod store;
 pub mod stores;
-// The storage sync job that calls this reader comes with the next commit
-// of the message-acceptance plan (Task 5); until then it is used by its tests only.
-#[allow(dead_code)]
-pub(crate) mod storage_service;
 #[cfg(test)]
 mod testutil;
 pub(crate) mod upload;

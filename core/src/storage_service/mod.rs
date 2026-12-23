@@ -11,6 +11,8 @@
 //!   `GET /v1/storage/manifest[/version/{v}]` and `PUT /v1/storage/read`
 //!   (a read, despite the verb) on `storage.signal.org`.
 //! - [`records`]: decrypting and decoding the manifest and the records.
+//! - [`sync`]: one sync (network outside every lock, then the records
+//!   applied in one commit) and Desktop's backoff for decrypt failures.
 //!
 //! Nothing here writes to the storage service: there is no
 //! `PUT /v1/storage/`, and a missing manifest (404) is not created.
@@ -22,6 +24,7 @@
 pub(crate) mod http;
 pub(crate) mod keys;
 pub(crate) mod records;
+pub(crate) mod sync;
 
 /// The trimmed `SignalStorage.proto` (package `signalstorage`), with the
 /// redacted `Debug` of `build.rs`.

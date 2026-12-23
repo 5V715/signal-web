@@ -1421,6 +1421,22 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// [`Self::read_receipts`] answers until a configuration sync stored
     /// its own (`client/read-receipts`).
     read_receipts: Cell<bool>,
+    /// The account's provisioned master key
+    /// ([`crate::storage_service::keys::provisioned_master`]): what a
+    /// `Keys` sync compares the new effective key with. Memory only.
+    provisioned_master: Option<Zeroizing<[u8; 32]>>,
+    /// A storage sync was asked for since the last
+    /// [`Self::take_storage_wanted`] (a `FetchLatest` or a `Keys` sync).
+    storage_wanted: Cell<Option<StorageWanted>>,
+}
+
+/// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageWanted {
+    /// `FetchLatest{STORAGE_MANIFEST}`.
+    Manifest,
+    /// A `Keys` sync was stored: the client clears its dropped key.
+    NewKeys,
 }
 
 /// Key of the read receipt setting set by the configuration sync, in the
@@ -1515,6 +1531,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
             server_now: Cell::new(None),
             read_receipts: Cell::new(false),
+            provisioned_master: None,
+            storage_wanted: Cell::new(None),
         })
     }
 
@@ -1525,7 +1543,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         pni_stores: Option<ProtocolStores<B>>,
     ) -> Result<Self, CoreError> {
         let pni = account.pni.zip(pni_stores);
-        let r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        let mut r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        r.provisioned_master = crate::storage_service::keys::provisioned_master(account);
         // The stored account's setting (provisioning, then each
         // configuration sync).
         r.read_receipts.set(account.read_receipts);
@@ -1676,6 +1695,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// [`Self::handle`].
     pub(crate) fn take_revisions_seen(&self) -> Vec<(String, u32)> {
         std::mem::take(&mut *self.revisions_seen.borrow_mut())
+    }
+
+    /// Whether a storage sync was asked for since the last call (by a
+    /// `FetchLatest{STORAGE_MANIFEST}` or a `Keys` sync; the latter wins),
+    /// cleared. Call after the envelopes' commit: the sync is network work.
+    pub(crate) fn take_storage_wanted(&self) -> Option<StorageWanted> {
+        self.storage_wanted.take()
+    }
+
+    fn want_storage(&self, why: StorageWanted) {
+        if self.storage_wanted.get() != Some(StorageWanted::NewKeys) {
+            self.storage_wanted.set(Some(why));
+        }
     }
 
     /// [`Self::note_group`] for `dm`'s group, if it has one. Called only
@@ -2844,6 +2876,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Some(sp::sync_message::Content::Blocked(b)) => {
                 accept::apply_blocked_sync(&self.store, &self.our_aci, &b).await?;
             }
+            // Desktop `onFetchLatestSync` (`background.preload.ts`
+            // L3795-3797): only the storage manifest is acted on.
+            Some(sp::sync_message::Content::FetchLatest(f)) => {
+                use sp::sync_message::fetch_latest::Type;
+                if f.r#type == Some(Type::StorageManifest as i32) {
+                    self.want_storage(StorageWanted::Manifest);
+                }
+            }
+            // Boxed: rare, kept off the stack of every envelope's future.
+            Some(sp::sync_message::Content::Keys(k)) => Box::pin(self.on_keys(k)).await?,
             _ => {}
         }
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
@@ -2857,6 +2899,55 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
         }
         Ok(events)
+    }
+
+    /// Our phone's keys (Desktop `onKeysSync`, `background.preload.ts`
+    /// L3815-3876; ruling R4): stored as the [`KeysRecord`] that overrides
+    /// the provisioned keys, in this envelope's commit (the caller holds
+    /// the persist lock). `master` counts only with exactly 32 bytes, the
+    /// entropy pool only when it is one (`master_from_aep`); a field that
+    /// is not is treated as absent. When the effective master key changes,
+    /// the stored manifest version goes back to 0 (Desktop
+    /// `syncAfterNewKey` erases the storage state, `storage.preload.ts`
+    /// L3114-3142). A sync is then wanted ([`Self::take_storage_wanted`]),
+    /// unless no key is left (DIFFERS: Desktop syncs anyway, which only
+    /// asks the phone for keys again). `mediaRootBackupKey` is ignored.
+    /// The decoded keys are zeroized.
+    ///
+    /// [`KeysRecord`]: crate::storage_service::keys::KeysRecord
+    async fn on_keys(&self, k: sp::sync_message::Keys) -> Result<(), CoreError> {
+        use crate::storage_service::keys::{
+            K_ACCOUNT_KEYS, KeysRecord, effective_master_or, master_from_aep,
+        };
+        let sp::sync_message::Keys {
+            master,
+            account_entropy_pool,
+            media_root_backup_key,
+        } = k;
+        let master = Zeroizing::new(master);
+        let aep = Zeroizing::new(account_entropy_pool);
+        drop(Zeroizing::new(media_root_backup_key));
+        let provisioned = self.provisioned_master.as_deref();
+        let old = effective_master_or(&self.store, provisioned).await?;
+        let rec = KeysRecord::V1 {
+            master_key: master.as_deref().and_then(|m| <[u8; 32]>::try_from(m).ok()),
+            aep: aep
+                .as_deref()
+                .filter(|a| master_from_aep(a).is_some())
+                .map(str::to_owned),
+        };
+        let new = rec.master();
+        self.store
+            .put_encoded(crate::client::NS, K_ACCOUNT_KEYS, &rec.encode()?)
+            .await?;
+        drop(rec);
+        if old.as_deref() != new.as_deref() {
+            crate::storage_service::sync::store_version(&self.store, 0).await?;
+        }
+        if new.is_some() {
+            self.want_storage(StorageWanted::NewKeys);
+        }
+        Ok(())
     }
 
     /// The phone's answer to a message request (Desktop
