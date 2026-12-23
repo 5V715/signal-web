@@ -627,23 +627,26 @@ pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
         Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let wins = match get_acceptance(store, conv_id).await {
-        Ok(None) => true,
-        Ok(Some(t)) => a.live && !t.live,
+    let target = match get_acceptance(store, conv_id).await {
+        Ok(t) => Some(t),
         // Unreadable: not a live record.
-        Err(CoreError::Decode(_)) => a.live,
+        Err(CoreError::Decode(_)) => None,
         Err(e) => return Err(e),
+    };
+    let wins = match &target {
+        Some(None) => true,
+        Some(Some(t)) => a.live && !t.live,
+        None => a.live,
     };
     if wins {
         put_acceptance(store, conv_id, &a).await?;
-    } else if a.wiped {
+    } else if a.wiped
+        && let Some(Some(mut t)) = target
+        && !t.wiped
+    {
         // A wipe under the group's identifier still keeps the archive out.
-        if let Ok(Some(mut t)) = get_acceptance(store, conv_id).await
-            && !t.wiped
-        {
-            t.wiped = true;
-            put_acceptance(store, conv_id, &t).await?;
-        }
+        t.wiped = true;
+        put_acceptance(store, conv_id, &t).await?;
     }
     store.delete(NS_ACCEPT, &pending).await
 }
