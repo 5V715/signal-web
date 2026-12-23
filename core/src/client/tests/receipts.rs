@@ -422,6 +422,79 @@ fn group_message_receipt_goes_to_sender_only() {
 }
 
 #[test]
+fn group_receipt_needs_accepted_group_and_sender() {
+    use crate::accept::{Acceptance, RemovalStage, put_acceptance};
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let carol = random_aci().service_id_string();
+    let gid = put_group_with(
+        &mut c.pool,
+        &c.client,
+        [7; 32],
+        aci(&me),
+        &[aci(&bob), aci(&carol)],
+        &[None, None],
+    );
+    let put = |c: &mut Chat, key: &str, a: Acceptance| {
+        let store = c.client.store().unwrap();
+        c.pool.run_until(async {
+            put_acceptance(&store, key, &a).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    };
+    // Added by Carol, whom we share our profile with: the group counts as
+    // accepted though we never wrote there.
+    put(
+        &mut c,
+        &gid,
+        Acceptance {
+            added_by: Some(aci(&carol)),
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 3000, "a", false)],
+    );
+    c.read(&gid);
+    assert!(c.receipts().is_empty(), "the adder is not trusted");
+    put(
+        &mut c,
+        &carol,
+        Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 2000, "b", false)],
+    );
+    c.read(&gid);
+    let r = c.receipts();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].2, vec![T0 - 2000]);
+    // The sender removed on the phone: their 1:1 chat is not accepted, so
+    // no further receipt.
+    put(
+        &mut c,
+        &bob,
+        Acceptance {
+            removal_stage: Some(RemovalStage::MessageRequest),
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 1000, "c", false)],
+    );
+    c.read(&gid);
+    assert_eq!(c.receipts().len(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
 fn receipts_survive_lock_in_queue() {
     let mut c = offline();
     let me = c.me();

@@ -126,6 +126,7 @@
 //!   the envelope's commit, never inside `handle`.
 
 use crate::CoreError;
+use crate::accept;
 use crate::account::Account;
 use crate::cdn::cdn_location;
 use crate::expiry;
@@ -298,26 +299,9 @@ thread_local! {
     pub(crate) static SENT_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
-/// name. An unreadable record counts as no.
-async fn is_system_contact<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    sid: &str,
-) -> Result<bool, CoreError> {
-    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
-    match get_contact(store, sid).await {
-        Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
-        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Whether `conv` counts as accepted (not a message request), by the rule
-/// read receipts use (facts 6.7, [`Receiver::receipt_targets`]): Note to
-/// Self, a chat we sent a message in, or a direct chat with a system
-/// contact. Stricter than Desktop's `isConversationAccepted` (no profile
-/// sharing or message-request response is stored): a group we never posted
-/// in counts as not accepted. Reads the store only; a chat it had to list
+/// Whether `conv` counts as accepted (not a message request): Desktop's
+/// rule ([`accept::is_accepted`], signal-facts 7.1), as read receipts and
+/// notification text ask it. Reads the store only; a chat it had to list
 /// (no `sentin` flag) has its answer kept in `listed`, so it is listed at
 /// most once while `listed` lives (the stored flag, written `true` with
 /// each message of ours, is read first and wins).
@@ -344,10 +328,7 @@ pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
             }
         },
     };
-    if sent {
-        return Ok(true);
-    }
-    Ok(conv.kind != ConversationKind::Group && is_system_contact(store, &conv.id).await?)
+    accept::is_accepted(store, me.unwrap_or_default(), &conv.id, conv.kind, sent).await
 }
 
 /// Whether we sent in each chat without a `sentin` flag, as one listing
@@ -3327,18 +3308,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// to read, oldest first), those owed a read receipt, as Desktop's
     /// `markConversationRead` and `sendReceipts` choose them (signal-facts
     /// 6.7): never in Note to Self, never ours, only from an ACI (for a
-    /// direct chat: its peer), only in an accepted conversation, and for a
-    /// group's message only when the sender's own 1:1 chat is accepted
-    /// too (`shouldSendToDirectConversation`). signal-web keeps no message
-    /// request state, so "accepted" is the part of Desktop's
-    /// `isConversationAccepted` it can know (stricter, DIFFERS): a
-    /// conversation we sent a message in (`hasSentMessages`), a system
-    /// contact's 1:1 chat (`isInSystemContacts`), and for a sender's 1:1
-    /// chat also an empty one (`isEmptyPrivateConvo`). Profile sharing, an
-    /// accepted message request and "added by a trusted contact" are not
-    /// known here, so such chats get no receipt. No block list exists
-    /// (DIFFERS: Desktop skips blocked senders). Reads only; caller holds
-    /// the persist lock.
+    /// direct chat: its peer), only in an accepted conversation
+    /// ([`accept::is_accepted`], `sent_any`: we sent a message in it), and
+    /// for a group's message only when the sender's own 1:1 chat is
+    /// accepted too (`shouldSendToDirectConversation`). No block list
+    /// exists (DIFFERS: Desktop skips blocked senders). Caller holds the
+    /// persist lock.
     async fn receipt_targets(
         &self,
         conv: &Conversation,
@@ -3350,7 +3325,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let group = conv.kind == ConversationKind::Group;
-        if !(sent_any || (!group && self.system_contact(&conv.id).await?)) {
+        if !accept::is_accepted(&self.store, &me, &conv.id, conv.kind, sent_any).await? {
             return Ok(vec![]);
         }
         let mut senders: std::collections::HashMap<&str, bool> = Default::default();
@@ -3379,20 +3354,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Whether our 1:1 chat with `sid` counts as accepted
-    /// ([`Self::receipt_targets`]): a system contact, no chat, or one we
-    /// sent a message in. A chat record whose messages are all gone counts
-    /// as not empty (stricter than Desktop's `messageCount === 0`: no
-    /// listing). An unreadable record counts as not accepted.
+    /// ([`accept::is_accepted`]): no chat record counts as empty. A chat
+    /// record whose messages are all gone counts as not empty (stricter
+    /// than Desktop's `messageCount === 0`: no listing). An unreadable
+    /// record counts as not accepted.
     async fn direct_accepted(&self, sid: &str) -> Result<bool, CoreError> {
-        if self.system_contact(sid).await? {
-            return Ok(true);
-        }
-        match get_conversation(&self.store, sid).await {
-            Ok(None) => Ok(true),
-            Ok(Some(_)) => self.sent_in(sid).await,
-            Err(CoreError::Decode(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let sent = self.sent_in(sid).await?;
+        let me = self.our_aci_str();
+        accept::is_accepted(&self.store, &me, sid, ConversationKind::Direct, sent).await
     }
 
     /// Whether we sent a message in `conv` ([`NS_SENTIN`]); a chat without
@@ -3408,12 +3377,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         put_sent_flag(&self.store, conv, sent).await?;
         Ok(sent)
-    }
-
-    /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
-    /// name. An unreadable record counts as no.
-    async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
-        is_system_contact(&self.store, sid).await
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at

@@ -2775,8 +2775,7 @@ what Desktop **sends** and when.
   record's provisioning value (DIFFERS in place only: no read-modify-write of the account record, which
   the history job rewrites). Sent 1:1 sealed when possible, `urgent: false`, no transcript, no group
   state read (Desktop sends receipts in terminated groups too, `jobs/helpers/sendReceipts.preload.ts`).
-  "Accepted" (DIFFERS, stricter; no message request state): we sent a message in the conversation, or a
-  1:1 chat with a system contact; a group sender also needs an accepted or empty 1:1 chat
+  "Accepted" is Desktop's rule (7.1); a group sender also needs an accepted 1:1 chat
   (`shouldSendToDirectConversation`). No block list (DIFFERS). No error state on incoming messages
   (Desktop's `hasErrors` filter has nothing to filter). The renderer marks read while the page is visible
   (`visibilityState`), Desktop while the window is focused (DIFFERS, UI).
@@ -3224,17 +3223,11 @@ signal-web, as built:
   keeps no media type); a disappearing message's text (always `New Message`, DIFFERS: Desktop
   only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
   timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
-  Note to Self, we sent in the chat, or a direct chat with a system contact,
-  `receive::conversation_accepted`); quotes; anything of our own messages.
-- **Acceptance, DIFFERS (stricter).** Desktop's `isConversationAccepted`
-  (`util/isConversationAccepted.dom.ts` L21-121) also accepts a stored message-request
-  "accept", profile sharing, a pending join request, messages from before message requests,
-  an empty direct chat or profile-shared empty group, and a group whose `addedBy` is a trusted
-  contact. signal-web stores none of these (no message-request response, profile-sharing flag
-  or `addedBy`), so it cannot tell such chats from requests; it errs toward not showing text.
-  In particular **a group we never posted in shows `Message Request`** as its body, even when
-  a friend added us. Kept on purpose: showing a stranger's text on the lock screen is the
-  worse error; owner sign-off.
+  Desktop's rule, 7.1, `receive::conversation_accepted`); quotes; anything of our own messages.
+- **Acceptance.** Desktop's rule (7.1), read from the acceptance record. Where nothing has
+  stored a chat's state (no message-request response, profile sharing or adder), it is decided by
+  what remains: a group we never posted in, with messages and no known trusted adder, shows
+  `Message Request` as its body.
 - **Not applicable:** stickers (signal-web stores no sticker-only message), gift badges,
   payments, polls, calls, group updates, story replies, end-session and incoming-error
   messages (none notify here); Desktop's all-attachments-too-big text
@@ -3525,10 +3518,41 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
 - **DIFFERS:** "No longer available" also for a sent attachment not kept once the CDN no
   longer holds our upload ("gone"); Desktop keeps its own copy on disk. Keep (or the kept media
   cap) is the way to hold it.
-- **DIFFERS:** no message-request state is modelled, so incoming messages of an unaccepted
-  request are saveable here.
+- **DIFFERS:** saving does not ask the message-request state (7.1), so incoming messages of an
+  unaccepted request are saveable here.
 - **Same as Desktop:** view-once media (the core stores no pointers), stickers (not stored),
   quote thumbnails (not stored, section 4), tombstones and expired messages have nothing to save.
+
+---
+
+## 7. Message acceptance (message requests)
+
+Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §4.
+
+### 7.1 When a chat counts as accepted
+
+- **The rule, CONFIRMED** (`util/isConversationAccepted.dom.ts` L21-122), in this order:
+  Note to Self: accepted. `removalStage` set: not accepted. Message request response ACCEPT:
+  accepted. Otherwise any of: a trusted direct contact (system contact or profile sharing); a
+  group whose `addedBy` is a trusted contact (ourselves, a system contact or profile sharing);
+  a message of ours in it; an empty direct chat; an empty group with profile sharing. For a group
+  that is not empty, profile sharing alone does not count. signal-web: `accept::desktop_rule`,
+  from the record `accept/<chat>` (`accept::Acceptance`).
+- **The adder's trust is checked when asked, CONFIRMED** (same file, L103-122): the adder is
+  stored, not the verdict, so it follows later changes.
+- **DIFFERS: no "requested to join" input** (`hasRequestedToJoin`, L49-55). A requesting member
+  gets 403 on `GET /v2/groups`, so the group state cannot show it.
+- **INFERRED: `messageCountBeforeMessageRequests` is 0** (L58-60): a legacy migration counter
+  that the checked-out Desktop only resets.
+- **DIFFERS (place only): "empty"** (`messageCount === 0`) is: no conversation record, no
+  message time (`last_ts == 0`), or deleted on the phone (`cleared`). No listing is done, so a
+  chat whose messages are all gone otherwise counts as not empty.
+- **signal-web:** an acceptance record that does not decode counts as not accepted.
+- **No read receipts held back for a later ACCEPT, CONFIRMED.** Desktop sends receipts on ACCEPT
+  only for a local action (`handleReadAndDownloadAttachments({ isLocalAction })`,
+  `models/conversations.preload.ts` L2499-2521, called at L2747; `isLocalAction = source ===
+  LOCAL`, L2611). A synced or storage ACCEPT sends none. signal-web has no local accept, so it
+  holds none; reads in a chat accepted later get receipts as usual.
 
 ---
 
