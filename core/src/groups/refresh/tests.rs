@@ -1647,3 +1647,19 @@ fn rejoin_seen_only_in_state_drops_earlier_adder() {
         assert!(!accepted(&f).await);
     });
 }
+
+/// A `NotMember` state (403, revision 0) drops every held adder of the
+/// group: none of them can stand for a membership we no longer have.
+#[test]
+fn not_member_drops_held_adders() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        f.rx.hold_adder(&f.gid, alice, 8);
+        f.rx.hold_adder("g:other", alice, 8);
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.rx.held_adders(), [("g:other".to_owned(), alice, 8)]);
+    });
+}

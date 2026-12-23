@@ -71,7 +71,7 @@
 //! member state takes the adder the receiver holds from a verified change
 //! at exactly our `joinedAtVersion` ([`Receiver::take_held_adders`]: those
 //! at or below the state's revision are decided and dropped, later ones
-//! stay held), else keeps the known one, unless we were a member in the
+//! stay held; a `NotMember` state drops them all), else keeps the known one, unless we were a member in the
 //! stored state and joined after it (a new membership: none). One commit under the gate makes
 //! all of it durable; after it the conversation is reported as
 //! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
@@ -488,7 +488,12 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             // L6474-6476); as a member, a held adder of a verified change
             // at exactly our `joinedAtVersion` (L6266-6281), else what is
             // known. The held adders this state decides go either way.
-            let held = self.receiver.take_held_adders(conv_id, fetched.revision);
+            // A `NotMember` state (revision 0) decides them all.
+            let decides = match fetched.our_status {
+                MembershipStatus::NotMember => u32::MAX,
+                _ => fetched.revision,
+            };
+            let held = self.receiver.take_held_adders(conv_id, decides);
             let adder = match fetched.our_status {
                 MembershipStatus::Pending => fetched.invited_by.map(Some),
                 MembershipStatus::NotMember => Some(None),

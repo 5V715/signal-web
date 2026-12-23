@@ -3825,7 +3825,8 @@ Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (
   change is held in memory (at most 64, the oldest dropped; cleared on lock and wipe) and
   committed by the next successful refresh only when the fetched state shows us a full member
   with `joinedAtVersion` equal to the change's version. A state at or above the change's version
-  decides it either way (a pending or `NotMember` state drops it); a later one stays held. So a
+  decides it either way (a pending state drops it); a later one stays held. A `NotMember` state
+  (403, which carries no revision) drops every held adder of the group. So a
   genuine but stale add (an earlier membership while offline, a replay with no state yet) never
   stands, and an adder held when the session ends is lost (fail closed: the group stays a request
   unless something else accepts it). A change at or below the stored revision is held too, and

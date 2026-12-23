@@ -12049,3 +12049,113 @@ fn bodyless_update_blocked_does_nothing() {
 fn sp_group_change(bytes: &[u8]) -> sp::GroupChange {
     sp::GroupChange::decode(bytes).unwrap()
 }
+
+/// The storage service of [`added_end_to_end`]: one canned state.
+struct OneState(RefCell<Option<crate::groups::state::GroupState>>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::groups::refresh::GroupEnv<MemoryBackend> for OneState {
+    fn server_now_ms(&self) -> Option<u64> {
+        Some(T0)
+    }
+
+    async fn fetch(
+        &self,
+        _: &EncryptedStore<MemoryBackend>,
+        _: Aci,
+        _: Option<Pni>,
+        _: &[u8; 32],
+        _: u64,
+    ) -> Result<crate::groups::state::GroupState, CoreError> {
+        Ok(self.0.borrow_mut().take().expect("one fetch"))
+    }
+
+    fn emit(&self, _: &Event) {}
+
+    fn title_failed(&self) {}
+}
+
+/// The notification text of the newest message of chat `conv_id`.
+async fn notification_text(us: &Us, conv_id: &str) -> String {
+    let me = us.aci_str();
+    let c = us.conversation(conv_id).await.unwrap();
+    let accepted = conversation_accepted(&us.store, Some(&me), &c, None)
+        .await
+        .unwrap();
+    let m = us.messages(conv_id).await.pop().unwrap();
+    crate::notify::message_text(&crate::notify::Source {
+        accepted,
+        body: &m.body,
+        ranges: &[],
+        attachments: &m.attachments,
+        view_once: false,
+    })
+}
+
+/// One receiver end to end: a bodyless signed update from trusted Alice
+/// is held, the refresh's state (we joined at its version) confirms it,
+/// and the group is accepted: its notification shows the text.
+#[test]
+fn added_end_to_end() {
+    use crate::groups::change::tests::TestChange;
+    use crate::groups::refresh::{GroupRefresher, RefreshReason};
+    use crate::groups::state::{GroupMember, GroupState, MembershipStatus};
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = Rc::new(
+            us.receiver()
+                .with_group_server(t.server.get_public_params()),
+        );
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        take(&rx, &a, &us, group_update(None, 3, Some(change), T0), T0).await;
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hello"), 3, None, T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(
+            notification_text(&us, &g).await,
+            crate::notify::MESSAGE_REQUEST
+        );
+
+        let state = GroupState {
+            revision: 3,
+            members: vec![
+                GroupMember {
+                    aci: aci_of(&a),
+                    admin: true,
+                },
+                GroupMember {
+                    aci: us.aci,
+                    admin: false,
+                },
+            ],
+            our_status: MembershipStatus::Member { admin: false },
+            our_joined_at: Some(3),
+            ..Default::default()
+        };
+        let env = Rc::new(OneState(RefCell::new(Some(state))));
+        let groups = GroupRefresher::new(us.store.clone(), rx.clone(), env, us.aci, None);
+        let seen = rx.take_revisions_seen();
+        assert_eq!(seen, [(g.clone(), 3)]);
+        groups
+            .refresh(&g, RefreshReason::RevisionSeen(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            acceptance(&us, &g).await.unwrap().added_by,
+            Some(aci_of(&a))
+        );
+        assert!(rx.held_adders().is_empty());
+        assert!(group_accepted(&us).await);
+        assert_eq!(notification_text(&us, &g).await, "hello");
+    });
+}
