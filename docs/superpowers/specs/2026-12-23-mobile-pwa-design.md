@@ -35,7 +35,8 @@ gestures.
    - No chat id, name or content appears in the URL or in the history state. The state holds only
      the level and an opaque counter.
    - Reload or relaunch opens the chat list. A history entry after a lock never reopens a chat.
-3. **Touch interactions like Signal Android**, phone layout only:
+3. **Touch interactions like Signal Android**, in the phone and tablet layouts, and only with a
+   coarse pointer. A mouse user in a narrow desktop window keeps the "…" menu and gets no swipe.
    - A long press on a message opens the reaction row and the action sheet in place of the "…"
      menu. The actions are the existing ones: reply, copy, edit, delete, download, info if present.
    - Swiping a message to the right starts a reply.
@@ -47,7 +48,7 @@ gestures.
    - The manifest sets:
      - `name` "Signal Web" and `short_name` "Signal Web";
      - `start_url` "/" and `scope` "/";
-     - `display` "standalone" and `orientation` "portrait";
+     - `display` "standalone", with no `orientation` (portrait would lock tablets);
      - `background_color` and `theme_color` set to the app's dark background;
      - icons at 192 and 512 px, plus a maskable 512 px icon.
    - The icon is an original design, not Signal's logo or a look-alike.
@@ -103,11 +104,35 @@ gestures.
 - B: a separate mobile renderer bundle. It doubles the UI code and the review surface.
 - C: a native wrapper app (TWA). It is outside signal-web's model and needs a Play signing key.
 
+## Header controls (builder check)
+- **Chat list:** the top bar shows "Signal", search, the bell and Lock, plus a ⋮ overflow menu.
+  The menu holds the theme toggle, "Load media" (media picker settings) and Reset. It works like
+  Signal Android's ⋮ menu and sits at the existing sheet/menu level of the back chain.
+- **Notify status and history/media panels:** they stay as they are now, under the top bar, inside
+  the list screen.
+- **Footer** (build info): it stays at the bottom of the list screen.
+- **Conversation:** a ⋮ in its top bar holds "Keep media automatically".
+- A separate Settings screen, as on Signal Android, is left for later.
+
+## History in each layout (builder check)
+- History entries are used only in the phone and tablet layouts. Desktop keeps today's behaviour:
+  no entries, and back leaves the page.
+- When the layout changes:
+  - from desktop to phone or tablet with a chat open, the shell adds that chat's level;
+  - from phone or tablet to desktop, the shell steps back to the base entry and keeps the chat open
+    as on desktop.
+- Lock collapses the history to the base entry. A notification click adds the conversation level.
+  Back on a shell-owned dialog means Cancel.
+- Rotating a phone to landscape can switch it to the tablet layout (wider than 600 px, coarse
+  pointer). That is a live layout change under goal 5, and it is tested.
+
 ## Decided by me, open to the owner's correction
 - Layout choice: phone = width ≤ 600 px (any device); tablet = width > 600 px with a coarse
   pointer and no hover; desktop = everything else.
 - The app name is "Signal Web" with an original icon.
 - Swipe-to-reply and long-press menus are included; chat selection mode is not.
+- The header controls, history per layout, orientation and pointer gating, as set out in the two
+  sections above.
 
 ## Left to the builder
 The exact CSS, the animation timing, the icon artwork (simple, original, dark), message names, and
