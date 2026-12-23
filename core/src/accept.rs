@@ -199,6 +199,21 @@ pub(crate) async fn is_hidden<B: KvBackend + Clone>(
     }
 }
 
+/// Whether our phone deleted chat `conv_id` (a synced DELETE: `cleared`
+/// set by live data, R8) and no message came since: the history archive
+/// writes nothing of its old history (signal-facts 7.3). An unreadable
+/// record counts as no. Reads only.
+pub(crate) async fn deleted_on_phone<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<bool, CoreError> {
+    match get_acceptance(store, conv_id).await {
+        Ok(Some(a)) => Ok(a.cleared && a.live),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// A new message is stored in chat `conv_id` (buffered, in its commit;
 /// the caller holds the persist lock): the chat is no longer empty
 /// (`cleared` goes), and a hidden contact's first incoming message makes

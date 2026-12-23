@@ -346,6 +346,10 @@ pub(crate) struct TestVault {
     pub(crate) evict_at_persist_under_gate: RefCell<(usize, Vec<Vec<u8>>)>,
     /// Kept chunk keys the importer's tombstones deleted.
     pub(crate) deleted_chunks: RefCell<Vec<String>>,
+    /// At this pause (1-based), our phone deletes this chat (a synced
+    /// DELETE, under the commit gate and the persist lock): its acceptance
+    /// record becomes `cleared` and live.
+    pub(crate) cleared_at: RefCell<Option<(u64, String)>>,
 }
 
 impl TestVault {
@@ -367,6 +371,7 @@ impl TestVault {
             wiped: Cell::new(false),
             evict_at_persist_under_gate: RefCell::new((0, vec![])),
             deleted_chunks: RefCell::new(vec![]),
+            cleared_at: RefCell::new(None),
         }
     }
 
@@ -501,6 +506,15 @@ impl ImportVault for TestVault {
                 .unwrap();
             self.store.delete("msgidx", &m.id).await.unwrap();
             self.store.delete(&msg_ns(&m.conv_id), &m.id).await.unwrap();
+        }
+        let cleared = match &*self.cleared_at.borrow() {
+            Some((at, conv)) if *at == n => Some(conv.clone()),
+            _ => None,
+        };
+        if let Some(conv) = cleared {
+            let _g = self.gate.lock().await;
+            let _p = self.lock.lock().await;
+            deleted_on_phone(&self.store, &conv).await;
         }
         if self.wipe_at.get() == Some(n) {
             let _p = self.lock.lock().await;
@@ -3358,6 +3372,7 @@ fn group_entries_share_one_digest() {
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
         changed: BTreeSet::new(),
+        deleted: HashMap::new(),
     };
     let item = |f: Frame| match f {
         Frame::Item(f) => f.item.unwrap(),
@@ -3970,9 +3985,11 @@ fn batch_round_trips_are_prefetched_not_per_message() {
         0,
         "no relay round trip under the gate"
     );
-    // Outside the gate, as before: Bob's contact record (the name merge)
-    // and his conversation (`create_conversation`'s put-if-absent).
-    assert_eq!(b.rpcs.get(), 2);
+    // Outside the gate: Bob's contact record (the name merge), his
+    // conversation (`create_conversation`'s put-if-absent) and, once, his
+    // acceptance record (whether the phone deleted the chat; the cache
+    // answers it after that).
+    assert_eq!(b.rpcs.get(), 3);
     // Prefetched: msgidx + msg + the `quoteidx` entry of replies waiting for
     // the message, per message, and the account for the last batch. Bob's
     // conversation is not among them: created in this session, the cache
@@ -3984,9 +4001,9 @@ fn batch_round_trips_are_prefetched_not_per_message() {
     assert_eq!(b.prefetch_rounds.get(), 10 + 10 + 1);
     // One commit per batch: 2 full batches and the last.
     assert_eq!(vault.import_commits.get(), 3);
-    // Sequential round trips besides the commits: 799 before; now 2
+    // Sequential round trips besides the commits: 799 before; now 3
     // single calls and 21 prefetch rounds.
-    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 23);
+    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 24);
 
     // A re-import finds everything in the cache already (same session):
     // no prefetch round trip, nothing written.
@@ -5198,4 +5215,128 @@ fn imported_revisions_keep_their_ranges() {
         }]
     );
     assert_eq!(m.revisions[1].ranges.len(), crate::model::MAX_RANGES);
+}
+
+// --- A chat deleted on our phone (signal-facts 7.3) ---
+
+/// What a synced DELETE leaves of chat `conv`: a live, `cleared`
+/// acceptance record (the history is wiped by the receiver).
+async fn deleted_on_phone<B: KvBackend + Clone>(store: &EncryptedStore<B>, conv: &str) {
+    let mut a = crate::accept::get_acceptance(store, conv)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    a.response = Some(crate::accept::MrrType::Delete);
+    a.cleared = true;
+    a.live = true;
+    crate::accept::put_acceptance(store, conv, &a)
+        .await
+        .unwrap();
+}
+
+/// Fix I1: the archive's old messages of a chat deleted on the phone are
+/// skipped (counted with the expired ones: gone on the phone), so the
+/// history the user deleted never comes back; the chat stays hidden and
+/// empty.
+#[test]
+fn import_skips_the_history_of_a_chat_deleted_on_the_phone() {
+    let vault = TestVault::new(Staged::default());
+    block_on(deleted_on_phone(&vault.store, &sid(BOB)));
+    let mut f = header();
+    f.push(from_bob(NOW - 3000, "old one"));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_SELF,
+        NOW - 2000,
+        proto::chat_item::DirectionalDetails::Outgoing(Default::default()),
+        proto::chat_item::Item::StandardMessage(text("old mine")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 1000,
+        incoming(NOW - 900, false),
+        proto::chat_item::Item::RemoteDeletedMessage(Default::default()),
+    )));
+    // Another chat is imported as usual.
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_CAROL,
+        NOW - 500,
+        incoming(NOW - 400, false),
+        proto::chat_item::Item::StandardMessage(text("hello group")),
+    )));
+    let c = run(&vault, &f);
+    assert_eq!((c.messages, c.skipped_expired), (1, 3));
+    assert!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 3000)).is_none());
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!((conv.last_ts, conv.unread), (0, 0));
+    assert!(block_on(crate::accept::is_hidden(&vault.store, &sid(BOB))).unwrap());
+    assert_eq!(
+        block_on(crate::receive::sent_flag(&vault.store, &sid(BOB))).unwrap(),
+        None,
+        "no sentin flag from the archive"
+    );
+    // A `cleared` record the archive itself wrote (not live) does not
+    // count: only the phone's live data wins (R8).
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        deleted_on_phone(&vault.store, &sid(BOB)).await;
+        let mut a = crate::accept::get_acceptance(&vault.store, &sid(BOB))
+            .await
+            .unwrap()
+            .unwrap();
+        a.live = false;
+        crate::accept::put_acceptance(&vault.store, &sid(BOB), &a)
+            .await
+            .unwrap();
+    });
+    let mut f = header();
+    f.push(from_bob(NOW - 3000, "kept"));
+    assert_eq!(run(&vault, &f).messages, 1);
+}
+
+/// Fix I1: a DELETE from the phone that lands while the batch holding the
+/// chat's messages is staged (before its commit) still wins: the staged
+/// messages are not written.
+#[test]
+fn import_skips_staged_messages_of_a_chat_deleted_mid_batch() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let first = f.len();
+    for i in 0..3u64 {
+        f.push(from_bob(NOW - 10_000 + i, "archive copy"));
+    }
+    // After the three are staged, before the batch is written.
+    *vault.cleared_at.borrow_mut() = Some(((first + 3 + 1) as u64, sid(BOB)));
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_CAROL,
+        NOW - 500,
+        incoming(NOW - 400, false),
+        proto::chat_item::Item::StandardMessage(text("hello group")),
+    )));
+    run(&vault, &f);
+    assert!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 10_000)).is_none());
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!((conv.last_ts, conv.unread), (0, 0));
+    let group = crate::receive::group_conversation_id(&GROUP_KEY);
+    assert_eq!(
+        block_on(list_messages(&vault.store, &group)).unwrap().len(),
+        1
+    );
 }

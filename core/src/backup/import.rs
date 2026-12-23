@@ -351,6 +351,11 @@ struct Importer<'a, V: ImportVault> {
     touched: BTreeSet<String>,
     /// Ids of the stored messages the current batch changed in place.
     changed: BTreeSet<String>,
+    /// Whether our phone deleted each conversation the current batch's
+    /// chat items name ([`crate::accept::deleted_on_phone`]), as read
+    /// when its first item came; asked again under the lock when the
+    /// batch is written.
+    deleted: HashMap<String, bool>,
 }
 
 fn archive_err(e: BackupError) -> CoreError {
@@ -397,6 +402,7 @@ pub async fn import<V: ImportVault>(
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
         changed: BTreeSet::new(),
+        deleted: HashMap::new(),
     };
     let mut pending = 0usize;
     // Frames read (at or past `next_frame`) since the last commit.
@@ -800,6 +806,12 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 None => return Ok(Outcome::Unsupported),
             },
         };
+        // Deleted on our phone (a synced DELETE): its old history never
+        // comes back (signal-facts 7.3). Counted with the expired items:
+        // gone on the phone.
+        if self.deleted_chat(&conv_id).await? {
+            return Ok(Outcome::Expired);
+        }
         let (mut sm, deleted) = match ci.item {
             Some(Item::StandardMessage(sm)) => (Some(sm), false),
             // Deleted for everyone: a tombstone (below).
@@ -995,11 +1007,24 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     /// commit once before the gate is let go (module docs). Returns the
     /// conversations the batch touched and the messages it changed in place
     /// (both sorted) and starts the next batch.
+    /// Whether our phone deleted conversation `conv_id`, read once per
+    /// batch ([`Self::deleted`]).
+    async fn deleted_chat(&mut self, conv_id: &str) -> Result<bool, CoreError> {
+        if let Some(d) = self.deleted.get(conv_id) {
+            return Ok(*d);
+        }
+        let d = crate::accept::deleted_on_phone(self.store(), conv_id).await?;
+        self.deleted.insert(conv_id.to_owned(), d);
+        Ok(d)
+    }
+
     async fn commit_batch(
         &mut self,
         state: &ImportState,
         end: End,
     ) -> Result<(Vec<String>, Vec<String>), CoreError> {
+        // A DELETE from the phone may land before the next batch.
+        self.deleted.clear();
         let mut staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
         let (deletes, written) = self.write_batch(&mut staged, end, persist).await?;
@@ -1102,6 +1127,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         for id in self.last_ts.keys() {
             keys.insert((NS_CONV, id));
+            // Whether our phone deleted it, asked again under the lock.
+            keys.insert((crate::accept::NS_ACCEPT, id));
         }
         if end == End::Clear {
             keys.insert((NS_CLIENT, K_ACCOUNT));
@@ -1294,7 +1321,18 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         persist: MutexGuard<'a, ()>,
     ) -> Result<(Vec<StoredRef>, Vec<StoredRef>), CoreError> {
         let _p = persist;
-        // Reads.
+        // Reads. Chats our phone deleted while the batch was staged: none
+        // of their staged messages is written (the receiver's wipe holds
+        // this lock, so it either came before these reads or comes after
+        // the batch's commit, which a DELETE then wipes).
+        let mut deleted_chats: HashSet<String> = HashSet::new();
+        for id in staged.iter().map(|m| &m.conv_id).chain(self.last_ts.keys()) {
+            if !deleted_chats.contains(id)
+                && crate::accept::deleted_on_phone(self.store(), id).await?
+            {
+                deleted_chats.insert(id.clone());
+            }
+        }
         let mut plans = Vec::with_capacity(staged.len());
         for m in staged.iter() {
             self.store().get_with(NS_MSGIDX, &m.id, |_| Ok(())).await?;
@@ -1413,6 +1451,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 continue;
             }
             let conv_id = &message.conv_id;
+            if deleted_chats.contains(conv_id) {
+                continue;
+            }
             // The archive's tombstone of a message stored under another
             // timestamp (an edit's) or alive: nothing of it is written
             // (no second record, no index entry); the stored one is wiped.
@@ -1511,6 +1552,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         index.flush(self.store()).await?;
         quoted.flush(self.store()).await?;
         for (id, ts) in self.last_ts.drain() {
+            if deleted_chats.contains(&id) {
+                continue;
+            }
             if let Some(c) = convs.get_mut(&id)
                 && c.last_ts < ts
             {
