@@ -487,6 +487,8 @@ fn a_block_on_a_full_list_is_a_change() {
     });
 }
 
+/// Final review M2: when both are live the pending record wins: storage
+/// never writes `gid:`, so it came from a later MRR or Blocked sync.
 #[test]
 fn adopting_a_pending_record_keeps_the_live_one() {
     block_on(async {
@@ -499,7 +501,7 @@ fn adopting_a_pending_record_keeps_the_live_one() {
         for (pending, target, wins) in [
             (true, false, true),
             (false, true, false),
-            (true, true, false),
+            (true, true, true),
             (false, false, false),
         ] {
             let s = store();
@@ -526,7 +528,8 @@ fn adopting_keeps_a_pending_wipe() {
             response: Some(MrrType::Delete),
             cleared: true,
             wiped: true,
-            live: true,
+            // Not live (a live one wins whole since final review M2).
+            live: false,
             ..Default::default()
         };
         put_acceptance(&s, "gid:ab", &p).await.unwrap();
@@ -545,5 +548,34 @@ fn adopting_keeps_a_pending_wipe() {
         );
         assert!(got.wiped && !got.cleared);
         assert!(deleted_on_phone(&s, GROUP).await.unwrap());
+    });
+}
+
+/// Final review M2: a pending record that wins does not drop the group's
+/// own wipe (the OR rule holds both ways).
+#[test]
+fn a_winning_pending_record_keeps_the_groups_wipe() {
+    block_on(async {
+        let s = store();
+        let p = Acceptance {
+            response: Some(MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        put_acceptance(&s, "gid:ab", &p).await.unwrap();
+        let t = Acceptance {
+            response: Some(MrrType::Delete),
+            cleared: true,
+            wiped: true,
+            live: true,
+            ..Default::default()
+        };
+        put_acceptance(&s, GROUP, &t).await.unwrap();
+        adopt_pending(&s, "ab", GROUP).await.unwrap();
+        let got = get_acceptance(&s, GROUP).await.unwrap().unwrap();
+        assert_eq!(got.response, Some(MrrType::Accept), "the newer one wins");
+        assert!(got.wiped, "the wipe is kept");
+        assert!(deleted_on_phone(&s, GROUP).await.unwrap());
+        assert!(get_acceptance(&s, "gid:ab").await.unwrap().is_none());
     });
 }

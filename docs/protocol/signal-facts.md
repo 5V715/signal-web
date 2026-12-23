@@ -3573,8 +3573,11 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   group is left. signal-web: `accept::apply_response`; the history is deleted as in 7.3.
 - **A group not known yet:** Desktop drops the response (`MessageRequests.dom.ts` L62-67).
   **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
-  record when a message or the archive makes the group known (`accept::adopt_pending`; a
-  record already there is kept unless only the pending one is from the phone's live data).
+  record when a message, a refresh, the archive or the `groupidx` backfill makes the group known
+  (`accept::adopt_pending`). Of a record already there and the pending one, the one from the
+  phone's live data wins; when both are, the pending one (storage writes only the `g:` id, so
+  the pending one came from a later MRR or Blocked sync); when neither is, the one already
+  there. A `wiped` of either is kept.
 - **DIFFERS: a `groupId` of an unknown group does not fall back to `threadAci`** (Desktop does,
   `messageModifiers/MessageRequests.dom.ts` L50-60): the response is about the group and is kept
   for it as above, so it must not be applied to a contact's chat. The thread ACI counts only

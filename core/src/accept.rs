@@ -801,16 +801,18 @@ pub(crate) async fn prefetch_remotes<B: KvBackend + Clone>(
 
 /// Move what is known of a group by its identifier alone (`gid:<hex>`) to
 /// its conversation `conv_id`. Where that has a record already, the live
-/// one of the two wins (R8), the conversation's when both or neither are;
-/// the pending record goes either way. An unreadable pending record counts
-/// as none and is left.
+/// one of the two wins (R8); when both are, the pending one (storage never
+/// writes `gid:`, so it came from a later MRR or Blocked sync); when
+/// neither is, the conversation's. A `wiped` of either is kept. The pending
+/// record goes either way. An unreadable pending record counts as none and
+/// is left.
 pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     group_id_hex: &str,
     conv_id: &str,
 ) -> Result<(), CoreError> {
     let pending = format!("gid:{group_id_hex}");
-    let a = match get_acceptance(store, &pending).await {
+    let mut a = match get_acceptance(store, &pending).await {
         Ok(Some(a)) => a,
         Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
         Err(e) => return Err(e),
@@ -823,10 +825,11 @@ pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
     };
     let wins = match &target {
         Some(None) => true,
-        Some(Some(t)) => a.live && !t.live,
-        None => a.live,
+        Some(Some(_)) | None => a.live,
     };
     if wins {
+        // A wipe of the group's own record still keeps the archive out.
+        a.wiped |= matches!(&target, Some(Some(t)) if t.wiped);
         put_acceptance(store, conv_id, &a).await?;
     } else if a.wiped
         && let Some(Some(mut t)) = target
