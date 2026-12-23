@@ -251,7 +251,7 @@ The existing `a_group_we_never_posted_in_is_a_message_request` keeps its asserti
     - `fn unblock_group(&mut self, id: &[u8; 32]) -> bool`
   - `pub(crate) enum Thread { Direct(Aci), Group { group_id: [u8; 32], conv_id: Option<String> } }`: `conv_id` is set when the master key is known (storage, import); MRR and Blocked sync pass `None`.
   - `pub(crate) enum ResponseSource { Storage, MrrSync, BlockSync, Import }`
-  - `pub(crate) struct Applied { pub key: String, pub wipe: bool, pub list_changed: bool }`
+  - `pub(crate) struct Applied { pub key: String, pub wipe: bool, pub changed: bool }`
   - `pub(crate) async fn apply_response<B>(store, blocked: &mut Blocked, thread: &Thread, response: MrrType, source: ResponseSource, blocked_at: Option<u64>) -> Result<Applied, CoreError>`
     - Desktop conversations.preload.ts:2682-2821 for a non-local source:
       - always sets `response`;
