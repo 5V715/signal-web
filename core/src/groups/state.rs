@@ -10,7 +10,9 @@
 //!   role other than DEFAULT/ADMINISTRATOR (§2.6.4) rejects the whole state.
 //!   Invited members (`membersPendingProfileKey`) are decrypted the same way
 //!   (a failure rejects too) but only decide whether *we* (our ACI or PNI)
-//!   are pending.
+//!   are pending, and who invited us ([`GroupState::invited_by`]: our
+//!   entry's `addedByUserId` when it decrypts to an ACI, else `None`; it
+//!   never rejects the state).
 //! - Any member list (full, invited, requesting, banned) over
 //!   [`MAX_LIST_ENTRIES`] rejects the state before any decryption.
 //! - Title and disappearing timer are `decrypt_blob_with_padding` →
@@ -120,6 +122,10 @@ pub struct GroupState {
     /// `Group.avatarUrl` when [`valid_avatar_path`] accepts it under
     /// `groups/`; `None` when empty (no avatar) or malformed.
     pub avatar_path: Option<String>,
+    /// Who invited us: the `addedByUserId` of our own invite entry (our ACI
+    /// or PNI) when it decrypts to an ACI; `None` otherwise (never a state
+    /// error).
+    pub invited_by: Option<Aci>,
 }
 
 impl fmt::Debug for GroupState {
@@ -139,6 +145,10 @@ impl fmt::Debug for GroupState {
             .field(
                 "avatar_path",
                 &self.avatar_path.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "invited_by",
+                &self.invited_by.as_ref().map(|_| "<redacted>"),
             )
             .finish()
     }
@@ -248,11 +258,19 @@ pub(crate) fn decode(
     let ours = ServiceId::from(our_aci);
     let our_pni = our_pni.map(ServiceId::from);
     let mut pending = false;
+    let mut invited_by = None;
     for p in &group.members_pending_profile_key {
         let m = p.member.as_ref().ok_or_else(|| perr("malformed invite"))?;
         let id = decrypt_member(secret, &m.user_id)?;
         if id == ours || Some(id) == our_pni {
             pending = true;
+            // Desktop groups.preload.ts L3299-3304: our entry's adder. Not
+            // an ACI or not decryptable: unknown, never a state error.
+            if invited_by.is_none()
+                && let Ok(ServiceId::Aci(by)) = decrypt_member(secret, &p.added_by_user_id)
+            {
+                invited_by = Some(by);
+            }
         }
     }
 
@@ -298,6 +316,7 @@ pub(crate) fn decode(
         our_status,
         endorsements,
         avatar_path,
+        invited_by,
     })
 }
 

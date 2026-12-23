@@ -5,6 +5,7 @@
 //! auth credentials, and the group state fetch and decode.
 
 pub mod auth;
+pub(crate) mod change;
 pub mod fetch;
 pub mod params;
 pub mod refresh;

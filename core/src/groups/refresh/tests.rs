@@ -194,6 +194,7 @@ fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
             per_member: vec![(other, Zeroizing::new(vec![7; 33]))],
         }),
         avatar_path: None,
+        invited_by: None,
     }
 }
 
@@ -1379,5 +1380,149 @@ fn held_reaction_to_an_expired_message_is_dropped_by_the_refresh() {
             .unwrap()
             .unwrap();
         assert!(got.reactions.is_empty());
+    });
+}
+
+/// The acceptance record of the fixture's group.
+async fn acceptance_of(f: &Fixture) -> Option<crate::accept::Acceptance> {
+    crate::accept::get_acceptance(&f.store, &f.gid)
+        .await
+        .unwrap()
+}
+
+/// Whether the fixture's group counts as accepted (we sent nothing).
+async fn accepted(f: &Fixture) -> bool {
+    let me = Aci::from_uuid_bytes([0x01; 16]).service_id_string();
+    crate::accept::is_accepted(&f.store, &me, &f.gid, ConversationKind::Group, false)
+        .await
+        .unwrap()
+}
+
+/// A fetched invite (pending) state at `revision`, invited by `by`.
+fn invite(revision: u32, by: Option<Aci>) -> GroupState {
+    GroupState {
+        our_status: MembershipStatus::Pending,
+        endorsements: None,
+        invited_by: by,
+        ..fetched(revision, None)
+    }
+}
+
+#[test]
+fn invite_adder_kept_from_state() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        // Alice is trusted (we share our profile with her).
+        let trusted = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &alice.service_id_string(), &trusted)
+            .await
+            .unwrap();
+        assert!(!accepted(&f).await, "a request before");
+
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(invite(8, Some(alice))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        assert!(accepted(&f).await);
+        // Committed with the state.
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let a = crate::accept::get_acceptance(&reopened, &f.gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.added_by, Some(alice));
+
+        // An invite state without an adder, then a member state: kept.
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(invite(9, None)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        f.at(FETCHED + 3 * STALE_AFTER_SECS);
+        f.answer(Ok(fetched(10, None)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+
+        // Alice no longer trusted: a request again (asked, not stored).
+        crate::accept::put_acceptance(&f.store, &alice.service_id_string(), &Default::default())
+            .await
+            .unwrap();
+        assert!(!accepted(&f).await);
+    });
+}
+
+#[test]
+fn leaving_clears_adder() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        let before = crate::accept::Acceptance {
+            added_by: Some(alice),
+            response: Some(crate::accept::MrrType::Unknown),
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &f.gid, &before)
+            .await
+            .unwrap();
+        f.store.flush().await.unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        // 403: removed.
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        let a = acceptance_of(&f).await.unwrap();
+        assert_eq!(a.added_by, None);
+        assert_eq!(
+            a.response,
+            Some(crate::accept::MrrType::Unknown),
+            "rest kept"
+        );
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let a = crate::accept::get_acceptance(&reopened, &f.gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.added_by, None);
+
+        // Only an adder: the record goes (the default is no record). An
+        // unreadable record is left as it is.
+        let only = crate::accept::Acceptance {
+            added_by: Some(alice),
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &f.gid, &only)
+            .await
+            .unwrap();
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none());
+
+        f.store
+            .put_encoded(crate::accept::NS_ACCEPT, &f.gid, &[0xff, 0xff])
+            .await
+            .unwrap();
+        f.at(FETCHED + 3 * STALE_AFTER_SECS);
+        f.answer(Ok(invite(12, Some(alice))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(
+            crate::accept::get_acceptance(&f.store, &f.gid)
+                .await
+                .is_err()
+        );
+        f.at(FETCHED + 4 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(
+            crate::accept::get_acceptance(&f.store, &f.gid)
+                .await
+                .is_err()
+        );
     });
 }

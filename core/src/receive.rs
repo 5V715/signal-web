@@ -123,7 +123,11 @@
 //!   only); a message whose `GroupContextV2.revision` is above the stored
 //!   state's (or of a group without state) is noted in memory
 //!   (`Receiver::take_revisions_seen`) and refreshed by the client after
-//!   the envelope's commit, never inside `handle`.
+//!   the envelope's commit, never inside `handle`. Such a message's
+//!   embedded `groupChange`, once its server signature verifies, gives who
+//!   added us (`accept` `added_by`, [`crate::groups::change`],
+//!   signal-facts 7.6); a group update with no content is noted the same
+//!   way and shows nothing.
 
 use crate::CoreError;
 use crate::accept;
@@ -1373,6 +1377,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     group_index_ready: Cell<bool>,
     device: DeviceId,
     trust_roots: Vec<PublicKey>,
+    /// Test-only: the group server params embedded group changes are
+    /// checked against instead of the pinned production ones.
+    #[cfg(test)]
+    group_server: Option<zkgroup::ServerPublicParams>,
     aci_lock: Mutex<()>,
     pni_lock: Mutex<()>,
     persist_lock: Mutex<()>,
@@ -1514,6 +1522,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             group_index_ready: Cell::new(false),
             device,
             trust_roots: production_trust_roots()?,
+            #[cfg(test)]
+            group_server: None,
             aci_lock: Mutex::new(()),
             pni_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
@@ -1556,6 +1566,24 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
         self.trust_roots = roots;
         self
+    }
+
+    /// Test-only: check embedded group changes against `params` (a test
+    /// server's) instead of the pinned production params.
+    #[cfg(test)]
+    pub(crate) fn with_group_server(mut self, params: zkgroup::ServerPublicParams) -> Self {
+        self.group_server = Some(params);
+        self
+    }
+
+    /// The server params embedded group changes are verified against: the
+    /// pinned production ones ([`crate::groups::params::server_public_params`]).
+    fn group_server(&self) -> &zkgroup::ServerPublicParams {
+        #[cfg(test)]
+        if let Some(p) = &self.group_server {
+            return p;
+        }
+        crate::groups::params::server_public_params()
     }
 
     /// The sealed-sender trust roots: incoming certificates are validated
@@ -1759,6 +1787,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         if stored_revision.is_some_and(|r| revision <= r) {
             return Ok(());
+        }
+        // Who added us (signal-facts 7.6), only from a change the server
+        // signed for this group at this revision; a change at or below the
+        // stored revision (a replay) is never read.
+        if let Some(change) = ctx.group_change.as_deref().filter(|c| !c.is_empty()) {
+            use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+            let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*key));
+            if let Some(adder) = crate::groups::change::adder_from_change(
+                self.group_server(),
+                &secret,
+                change,
+                revision,
+                self.our_aci,
+            ) {
+                accept::set_added_by(&self.store, &id, Some(adder)).await?;
+            }
         }
         self.note_revision(id, revision);
         Ok(())
@@ -2704,6 +2748,33 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(events)
     }
 
+    /// A data message with nothing to store. A group update (a group
+    /// context with an embedded change, as the message that added us) is
+    /// only noted for its group ([`Self::note_group`]: who added us, the
+    /// revision to fetch) once it passes the receive checks (timestamp,
+    /// first delivery); nothing is shown. Anything else is dropped.
+    async fn on_group_update(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        dm: &sp::DataMessage,
+    ) -> Result<Vec<Event>, CoreError> {
+        let update = dm
+            .group_v2
+            .as_ref()
+            .is_some_and(|g| g.group_change.as_deref().is_some_and(|c| !c.is_empty()));
+        if !update
+            || client_ts == 0
+            || dm.timestamp != Some(client_ts)
+            || data_target(dm, || None).is_none()
+            || !self.first_delivery(d, client_ts).await?
+        {
+            return Ok(vec![]);
+        }
+        self.note_group_of(dm).await?;
+        Ok(vec![])
+    }
+
     /// [`Self::on_data_message`] once the profile key is taken.
     async fn on_data_payload(
         &self,
@@ -2737,7 +2808,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 .await;
         }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
-            return Ok(vec![]);
+            return self.on_group_update(d, client_ts, &dm).await;
         };
         let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None))) else {
             return Ok(vec![]);

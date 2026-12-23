@@ -276,6 +276,27 @@ pub(crate) async fn mark_wiped<B: KvBackend + Clone>(
     put_acceptance(store, key, &a).await
 }
 
+/// Group chat `key` was added to by `adder` (`None`: we left, signal-facts
+/// 7.6); the rest of its record stays. An unreadable record is left as it
+/// is (it counts as not accepted either way). Buffered; the caller holds
+/// the persist lock.
+pub(crate) async fn set_added_by<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+    adder: Option<Aci>,
+) -> Result<(), CoreError> {
+    let mut a = match get_acceptance(store, key).await {
+        Ok(a) => a.unwrap_or_default(),
+        Err(CoreError::Decode(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if a.added_by == adder {
+        return Ok(());
+    }
+    a.added_by = adder;
+    put_acceptance(store, key, &a).await
+}
+
 /// The client key of the [`Blocked`] record.
 pub(crate) const K_BLOCKED: &str = "blocked";
 

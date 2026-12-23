@@ -65,7 +65,10 @@
 //! kept. The timer goes
 //! first so that an interrupted refresh at worst applies it again later.
 //! An avatar path that changed (or went) also deletes the group's stored
-//! picture ([`crate::pictures::forget`]). One commit under the gate makes
+//! picture ([`crate::pictures::forget`]). The group's acceptance record
+//! gets who added us ([`crate::accept::set_added_by`]): an invite state's
+//! `invited_by` when known, none from a `NotMember` state (we left), a
+//! member state keeps it. One commit under the gate makes
 //! all of it durable; after it the conversation is reported as
 //! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
 //! was deleted.
@@ -470,6 +473,14 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
             if apply_timer && apply_group_timer(&self.store, conv_id, fetched.timer_secs).await? {
                 timer_revision = fetched.revision;
             }
+            // Who added us (signal-facts 7.6): our invite's adder; none
+            // once we are out (Desktop groups.preload.ts L6020-6023). A
+            // member state without a change keeps what is known.
+            let adder = match fetched.our_status {
+                MembershipStatus::Pending => fetched.invited_by.map(Some),
+                MembershipStatus::NotMember => Some(None),
+                MembershipStatus::Member { .. } => None,
+            };
             let mut state = stored(fetched, now_secs, timer_revision);
             if let Some((revision, server_title, avatar_path)) = kept {
                 state.revision = revision;
@@ -486,6 +497,11 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 state: Some(state),
             };
             put_group(&self.store, &record).await?;
+            // After `put_group`: a record kept by the group's identifier
+            // has been moved to the conversation by then.
+            if let Some(adder) = adder {
+                crate::accept::set_added_by(&self.store, conv_id, adder).await?;
+            }
             // Reactions that waited for this state (memory only; lost with
             // the commit if it fails, as every held modifier).
             let reacted = self

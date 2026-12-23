@@ -1,6 +1,9 @@
 // Vendored subset of Signal-Desktop protos/Groups.proto (v8.42.0-alpha.1, commit 2ad75a9d of
 // 2026-12-17): the messages below are copied unmodified, with their field numbers, from
-// L1-9, L21-100 and L294-297; all other messages are omitted.
+// L1-9, L21-100 and L294-297; `GroupChange` (L128-130, L279-284) keeps of its `Actions` only
+// L132-135 (`AddMemberAction`), L188-189 and L191 (`PromoteMemberPendingAdminApprovalAction`
+// without `role`), L247, L250-251, L253 and L270, its other fields and action types omitted
+// (prost skips them when decoding). All other messages are omitted.
 // Copyright 2020 Signal Messenger, LLC
 // SPDX-License-Identifier: AGPL-3.0-only
 syntax = "proto3";
@@ -90,6 +93,36 @@ message GroupAttributeBlob {
     uint32 disappearingMessagesDuration = 3;
     string descriptionText = 4;
   }
+}
+
+// Deltas (Desktop Groups.proto L128-284, subset)
+
+message GroupChange {
+
+  message Actions {
+
+    message AddMemberAction {
+      Member added = 1;
+      bool joinFromInviteLink = 2;
+    }
+
+    message PromoteMemberPendingAdminApprovalAction {
+      bytes user_id = 1;
+    }
+
+    bytes sourceUserId = 1;
+    // clients should not provide this value; the server will provide it in the response buffer to ensure the signature is binding to a particular group
+    // if clients set it during a request the server will respond with 400.
+    bytes group_id = 25;
+    uint32 version = 2;
+
+    repeated AddMemberAction addMembers = 3;
+    repeated PromoteMemberPendingAdminApprovalAction promoteMembersPendingAdminApproval = 18;  // change epoch = 1
+  }
+
+  bytes actions = 1;
+  bytes serverSignature = 2;
+  uint32 changeEpoch = 3;
 }
 
 // Responses (Desktop Groups.proto L294-297)

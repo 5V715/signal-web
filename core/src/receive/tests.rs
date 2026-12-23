@@ -11756,3 +11756,234 @@ fn a_wiped_chat_stays_marked_wiped() {
         assert!(got.wiped);
     });
 }
+
+// Who added us (Task 6, signal-facts 7.6).
+
+/// The test group of the "who added us" tests.
+const ADDED_MK: [u8; 32] = [0x5b; 32];
+
+/// A group message of [`ADDED_MK`] at `revision` with the embedded
+/// `change`; a group update (no body) unless `body` is given.
+fn group_update(
+    body: Option<&str>,
+    revision: u32,
+    change: Option<Vec<u8>>,
+    ts: u64,
+) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: body.map(Into::into),
+            timestamp: Some(ts),
+            group_v2: Some(sp::GroupContextV2 {
+                master_key: Some(ADDED_MK.to_vec()),
+                revision: Some(revision),
+                group_change: change,
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+/// Alice is a trusted contact (we share our profile with her).
+async fn trust(us: &Us, p: &Peer) {
+    let a = accept::Acceptance {
+        profile_sharing: true,
+        ..Default::default()
+    };
+    accept::put_acceptance(&us.store, &p.aci(), &a)
+        .await
+        .unwrap();
+}
+
+async fn group_accepted(us: &Us) -> bool {
+    let me = us.aci_str();
+    let g = group_conversation_id(&ADDED_MK);
+    accept::is_accepted(&us.store, &me, &g, ConversationKind::Group, false)
+        .await
+        .unwrap()
+}
+
+fn aci_of(p: &Peer) -> Aci {
+    Aci::parse_from_service_id_string(&p.aci()).unwrap()
+}
+
+#[test]
+fn signed_embedded_change_from_trusted_adder_accepts() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        // Alice adds us at revision 3: the update message carries no body.
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        let ev = take(&rx, &a, &us, group_update(None, 3, Some(change), T0), T0).await;
+        assert!(added(&ev).is_empty());
+        assert_eq!(
+            acceptance(&us, &g).await.unwrap().added_by,
+            Some(aci_of(&a))
+        );
+        assert!(group_accepted(&us).await);
+        // The group became known (to be fetched).
+        assert!(get_group(&us.store, &g).await.unwrap().is_some());
+        // Her next message lands in an accepted chat.
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hi"), 3, None, T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        let c = us.conversation(&g).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+        // Durable with the envelope's commit.
+        let reopened = EncryptedStore::unlock(us.backend.clone(), "pw")
+            .await
+            .unwrap();
+        let got = accept::get_acceptance(&reopened, &g)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.added_by, Some(aci_of(&a)));
+    });
+}
+
+#[test]
+fn unsigned_or_forged_group_change_sets_no_adder() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let actions = t.add(3, aci_of(&a), us.aci, false);
+        let good = t.signed(&actions);
+        let mut flipped = sp_group_change(&good);
+        let last = flipped.actions.len() - 1;
+        flipped.actions[last] ^= 1;
+        let mut unsigned = sp_group_change(&good);
+        unsigned.server_signature.clear();
+        let other = zkgroup::ServerSecretParams::generate([2; 32]);
+        let mut ts = T0;
+        // Checked against the test server: every forgery is refused.
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        for bad in [
+            unsigned.encode_to_vec(),
+            t.signed_by(&other, &actions),
+            flipped.encode_to_vec(),
+        ] {
+            take(
+                &rx,
+                &a,
+                &us,
+                group_update(None, 3, Some(bad.clone()), ts),
+                ts,
+            )
+            .await;
+            ts += 1;
+            take(&rx, &a, &us, group_update(Some("hi"), 3, Some(bad), ts), ts).await;
+            ts += 1;
+            assert!(
+                acceptance(&us, &g)
+                    .await
+                    .is_none_or(|a| a.added_by.is_none())
+            );
+            assert!(!group_accepted(&us).await);
+        }
+        // The production receiver checks the pinned params: a change signed
+        // by any other server sets nothing.
+        let rx = us.receiver();
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hi"), 3, Some(good), ts),
+            ts,
+        )
+        .await;
+        assert!(
+            acceptance(&us, &g)
+                .await
+                .is_none_or(|a| a.added_by.is_none())
+        );
+        assert!(!group_accepted(&us).await);
+        let c = us.conversation(&g).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+    });
+}
+
+/// A replayed change: at or below the stored state's revision it is not
+/// read (an old add after we left sets no adder again).
+#[test]
+fn embedded_change_at_or_below_stored_revision_is_ignored() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let mut state = crate::testutil::sample_group_state();
+        state.revision = 5;
+        state.our_status = crate::groups::state::MembershipStatus::NotMember;
+        put_group(
+            &us.store,
+            &GroupInfo {
+                title: None,
+                master_key: ADDED_MK,
+                state: Some(state),
+            },
+        )
+        .await
+        .unwrap();
+        for (i, rev) in [3, 5].into_iter().enumerate() {
+            let change = t.signed(&t.add(rev, aci_of(&a), us.aci, false));
+            let ts = T0 + i as u64;
+            take(&rx, &a, &us, group_update(None, rev, Some(change), ts), ts).await;
+            assert!(acceptance(&us, &g).await.is_none(), "revision {rev}");
+        }
+        // A real re-add above it counts.
+        let change = t.signed(&t.add(6, aci_of(&a), us.aci, false));
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(None, 6, Some(change), T0 + 5),
+            T0 + 5,
+        )
+        .await;
+        assert_eq!(
+            acceptance(&us, &g).await.unwrap().added_by,
+            Some(aci_of(&a))
+        );
+    });
+}
+
+fn sp_group_change(bytes: &[u8]) -> sp::GroupChange {
+    sp::GroupChange::decode(bytes).unwrap()
+}

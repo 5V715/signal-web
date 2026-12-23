@@ -3786,6 +3786,46 @@ the client's storage worker.
   no manifest created on 404, no re-key; the backoff is never reset by an upload (Desktop's
   `uploadManifest` L1346-1347), only by a sync without a key.
 
+### 7.6 Who added us to a group
+
+Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (`invited_by`),
+`groups::refresh`, `Receiver::note_group`. Stored as the group's `accept/<g:…>` `added_by`; its
+trust is asked when the rule runs (7.1).
+
+- **Invite, CONFIRMED** (`groups.preload.ts` L3299-3304): the `addedByUserId` of our own
+  `membersPendingProfileKey` entry (our ACI or PNI) in the state of `GET /v2/groups`, else the
+  adder already known. signal-web: decrypted with `decrypt_service_id`; a value that is not an
+  ACI or does not decrypt is unknown and never rejects the state. Written with the fetched state
+  in one commit; a pending state without an adder keeps the known one.
+- **Leaving clears it, CONFIRMED** (L6020-6023, `result.left → addedBy = undefined`).
+  signal-web: a `NotMember` state (403) clears `added_by` in the refresh's commit. A member
+  state (no change with it) keeps it.
+- **Embedded change, CONFIRMED** (L3746-3811): a change in the message (`GroupContextV2
+  .groupChange`, not trusted) is used only after `verifyNotarySignature(serverPublicParams,
+  actions, serverSignature)` (L3766-3791) and only when the signed `Actions.group_id` is this
+  group's (L3795-3811); a change epoch above 7 (`SUPPORTED_CHANGE_EPOCH`, L268) is not read
+  (L3757-3760). signal-web: checked against the pinned production `serverPublicParams`
+  (`groups::params`); a missing, short or wrong signature, another group, an unsupported epoch,
+  or an `Actions.version` other than the message's revision gives no adder. Nothing is sent to
+  the group server.
+- **The adder, CONFIRMED:** an `AddMemberAction` adding our ACI → the change's `sourceUserId`
+  (L5463-5467; decrypted at L6640-6657); a link join is signed with us as the source, so the
+  adder is ourselves. A `PromoteMemberPendingAdminApprovalAction` for our ACI (join request
+  approved) → ourselves (L5941-5943). signal-web: a source that is not an ACI gives no adder.
+- **DIFFERS: only a change above the stored revision is read.** Desktop processes a single
+  change when it is one version up, the creation, or while awaiting approval (L3743-3753), else
+  goes through the logs. signal-web reads a change whose revision is above the stored state's
+  (or with no state yet), so a replayed old add (after we left) sets no adder again.
+- **DIFFERS: no group change logs.** `GET /v2/groups/logs` and `joined_at_version` are not
+  fetched; without an invite or an embedded change, who added us stays unknown, as Desktop's
+  state-only path (research §3.1 item 3).
+- **DIFFERS: no auto-leave.** Desktop leaves a group a blocked contact added us to
+  (L3299-3361); signal-web never writes to the group server.
+- **signal-web: a group update with no content** (the message that added us: a group context
+  with a change, no body or attachments) is only noted for its group after the receive checks
+  (timestamp, first delivery, blocked drop): the group becomes known, its revision is fetched,
+  and the adder is read. Nothing is shown.
+
 ---
 
 ## Design deltas

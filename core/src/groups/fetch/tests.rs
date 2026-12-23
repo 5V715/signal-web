@@ -745,3 +745,62 @@ fn decrypt_group_avatar_vectors() {
     ]));
     assert!(decrypt_group_avatar(&over, &tg.secret).is_none());
 }
+
+/// `tg.pending(id)` added by the encrypted `by`.
+fn invited(
+    tg: &TestGroup,
+    id: impl Into<ServiceId>,
+    by: Vec<u8>,
+) -> proto::MemberPendingProfileKey {
+    let mut p = tg.pending(id);
+    p.added_by_user_id = by;
+    p
+}
+
+#[test]
+fn invite_adder_decoded_from_state() {
+    let tg = TestGroup::new();
+    let (me, alice, carol, dave) = (random_aci(), random_aci(), random_aci(), random_aci());
+    let pni = Pni::from_uuid_bytes(rand::random());
+    // Our invite (by ACI) names alice; another invite names carol.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![
+        invited(&tg, dave, tg.user_id(carol)),
+        invited(&tg, me, tg.user_id(alice)),
+    ];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_status, MembershipStatus::Pending);
+    assert_eq!(st.invited_by, Some(alice));
+    assert!(!format!("{st:?}").contains(&uuid::Uuid::from(alice).to_string()));
+    // Invited by our PNI.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![invited(&tg, pni, tg.user_id(alice))];
+    let st = run_as(&tg, me, Some(pni), response_bytes(group, Vec::new()))
+        .0
+        .unwrap();
+    assert_eq!(st.invited_by, Some(alice));
+    // Someone else's invite only: no adder of ours.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![invited(&tg, dave, tg.user_id(carol))];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.invited_by, None);
+}
+
+#[test]
+fn bad_invite_adder_does_not_reject_state() {
+    let tg = TestGroup::new();
+    let other = TestGroup::new();
+    let (me, alice) = (random_aci(), random_aci());
+    for by in [
+        Vec::new(),
+        vec![1, 2, 3],
+        other.user_id(alice),
+        tg.user_id(Pni::from_uuid_bytes(rand::random())),
+    ] {
+        let mut group = tg.group(&[(alice, true)]);
+        group.members_pending_profile_key = vec![invited(&tg, me, by)];
+        let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+        assert_eq!(st.our_status, MembershipStatus::Pending);
+        assert_eq!(st.invited_by, None);
+    }
+}
