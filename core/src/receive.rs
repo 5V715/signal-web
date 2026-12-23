@@ -338,10 +338,18 @@ pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
 
 /// Whether we sent in each chat without a `sentin` flag, as one listing
 /// found ([`conversation_accepted`]): memory only. Only a chat without the
-/// flag is looked up here, and the flag only ever turns `true`, which is
-/// read first.
+/// flag is looked up here, and the flag turns `true` with each message of
+/// ours, which is read first; it goes only with a wipe
+/// ([`Receiver::wipe_history`]), which forgets the chat here too.
 #[derive(Default)]
 pub(crate) struct SentListed(std::cell::RefCell<std::collections::HashMap<String, bool>>);
+
+impl SentListed {
+    /// Forget the answer for `conv_id` (its history was wiped).
+    pub(crate) fn forget(&self, conv_id: &str) {
+        self.0.borrow_mut().remove(conv_id);
+    }
+}
 
 async fn put_sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
@@ -1399,6 +1407,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// lock) and by [`Self::commit`]: a vault commit never lands between a
     /// ratchet advance and the `unprocessed` plaintext record of one envelope.
     commit_gate: Mutex<()>,
+    /// The session's listed "we sent" answers ([`SentListed`]), here so a
+    /// wipe forgets its chat's.
+    sent_listed: SentListed,
     wiped: Cell<bool>,
     /// A write of this session failed halfway ([`Self::end_uncommitted`]):
     /// every later commit is refused, so its buffered writes never become
@@ -1543,6 +1554,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             pni_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             commit_gate: Mutex::new(()),
+            sent_listed: SentListed::default(),
             wiped: Cell::new(false),
             uncommitted: Cell::new(false),
             last_prune_ms: Cell::new(None),
@@ -1641,6 +1653,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// holding it become durable together. Taken before the persist lock.
     pub(crate) fn commit_gate(&self) -> &Mutex<()> {
         &self.commit_gate
+    }
+
+    /// The session's listed "we sent" answers ([`conversation_accepted`]).
+    pub(crate) fn sent_listed(&self) -> &SentListed {
+        &self.sent_listed
     }
 
     /// Make sure every stored group has its `groupidx` entry (groups saved
@@ -3176,6 +3193,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             self.drop_held_reactions_of(&m);
         }
         self.store.delete(NS_SENTIN, conv_id).await?;
+        // The session's listed answer goes with the flag.
+        self.sent_listed.forget(conv_id);
         crate::send::queue::drop_conversation(&self.store, conv_id).await?;
         accept::mark_wiped(&self.store, conv_id).await?;
         let conv = match get_conversation(&self.store, conv_id).await? {

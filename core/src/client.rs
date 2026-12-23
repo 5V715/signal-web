@@ -1379,10 +1379,6 @@ struct Session<B: KvBackend + Clone> {
     /// (`actions::sweep_quarantine`): `None` not known yet (read the
     /// slots), `Some(None)` no slot is taken. Memory only.
     quarantine_due: Cell<Option<Option<u64>>>,
-    /// Chats without a stored `sentin` flag that a notification's text
-    /// listed once ([`crate::receive::SentListed`]): whether we sent in
-    /// each. Memory only, gone with the session.
-    sent_listed: crate::receive::SentListed,
     /// The storage sync of this session's first connection was asked for
     /// (once per session, not per reconnect).
     storage_ran: Cell<bool>,
@@ -1475,7 +1471,6 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             member_handles: RefCell::default(),
             actions_busy: RefCell::default(),
             quarantine_due: Cell::new(None),
-            sent_listed: crate::receive::SentListed::default(),
             storage_ran: Cell::new(false),
             storage_backoff: Cell::default(),
             storage_key_dropped: Cell::new(false),
@@ -3561,7 +3556,7 @@ where
                 &store,
                 me.as_deref(),
                 &conv,
-                listed.as_ref().map(|s| &s.sent_listed),
+                listed.as_ref().map(|s| s.receiver.sent_listed()),
             )
             .await?;
             let view = crate::receive::with_member_names(

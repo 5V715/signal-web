@@ -1077,3 +1077,79 @@ fn synced_delete_drops_queued_actions() {
     assert!(listed(&mut c).contains(&bob));
     c.pool.run_until(c.client.lock());
 }
+
+/// Final review M1: a chat whose "we sent" answer a notification listed
+/// (no stored `sentin` flag: the session keeps the answer) loses it with a
+/// synced DELETE, as the stored flag goes (Desktop's `sentMessageCount =
+/// 0`): the next incoming message's notification says "Message Request".
+#[test]
+fn synced_delete_forgets_the_listed_sent_answer() {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(synced_delete_forgets_the_listed_sent_answer_run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn synced_delete_forgets_the_listed_sent_answer_run() {
+    use crate::model::NotifyContent;
+    use sp::sync_message::message_request_response::Type;
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.pool
+        .run_until(c.client.set_notify_content(NotifyContent::NameAndMessage))
+        .unwrap();
+    let theirs = msg(&bob, &bob, T0 - 2000, "before", false);
+    c.unread(
+        ConversationKind::Direct,
+        &[msg(&bob, &me, T0 - 3000, "mine", true), theirs.clone()],
+    );
+    // A chat from before the stored flag: its answer is listed.
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store.delete(crate::receive::NS_SENTIN, &bob).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let body = |c: &mut Chat, m: &Message| {
+        c.pool
+            .run_until(c.client.notification_text(&m.conv_id, &m.id, false))
+            .unwrap()
+            .unwrap()
+            .body
+            .clone()
+    };
+    assert_eq!(body(&mut c, &theirs), "before", "we sent: accepted");
+    let tx = c.connect_with_push();
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let delete = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::MessageRequestResponse(
+                sp::sync_message::MessageRequestResponse {
+                    thread_aci_binary: Some(aci(&bob).service_id_binary()),
+                    r#type: Some(Type::Delete as i32),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &delete, T0 + 1));
+    push_envelope(&tx, 7003, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7003, 200)));
+    // A new message from Bob (as the receive path stores it).
+    let after = msg(&bob, &bob, T0 + 10, "after", false);
+    put_msg(&mut c.pool, &c.client, &after, ConversationKind::Direct);
+    c.pool
+        .run_until(crate::accept::note_new_message(&store, &bob, true))
+        .unwrap();
+    c.pool.run_until(store.flush()).unwrap();
+    assert_eq!(body(&mut c, &after), "Message Request");
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
