@@ -145,6 +145,8 @@ export class Notifier {
   /** The message the shown notification stands for, and its text (null: the fixed text). */
   private shownMsg: string | null = null;
   private shownText: NotifyText | null = null;
+  /** The chat of the shown notification (meaningful only while one is shown). */
+  private shownChat: string | null = null;
   /** What notifications show in this session ("count" until restrict() says more). */
   private content: NotifyLevel = "count";
   /** Bumped by clear(): a click on a notification of an earlier session does nothing. */
@@ -238,6 +240,24 @@ export class Notifier {
     if (this.shown === null && !this.pending) this.chat = null;
   }
 
+  /**
+   * Chat `convId` left the list (deleted on the phone): its pending notification is dropped
+   * and a shown one closes, as forget() does for one message.
+   */
+  forgetChat(convId: string): void {
+    if (this.chat === convId && this.pending) {
+      this.latest = { msgId: null, text: null };
+      this.pending = false;
+    }
+    if (this.shown !== null && this.shownChat === convId) {
+      this.shown.close();
+      this.shown = null;
+      this.shownMsg = null; // a click on the closed one does nothing (not the shown one)
+      this.shownText = null;
+    }
+    if (this.shown === null && !this.pending) this.chat = null;
+  }
+
   /** Close any shown notification, forget the chat and text, cancel the window and stop until re-enabled. */
   clear(): void {
     this.gen++;
@@ -264,6 +284,7 @@ export class Notifier {
     this.shown = mine;
     this.shownMsg = mine === null ? null : this.latest.msgId;
     this.shownText = mine === null ? null : text;
+    this.shownChat = mine === null ? null : this.chat;
     if (mine === null && !this.failReported) {
       this.failReported = true;
       this.onFailed();

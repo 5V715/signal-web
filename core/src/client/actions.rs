@@ -79,8 +79,8 @@ use super::*;
 use crate::model::{MAX_REVISIONS, Message, MessageStatus, Style};
 use crate::send::action::{ActionSent, EditInput, newest_ts};
 use crate::send::queue::{
-    ActionEntry, ActionKind, ActionQueue, MAX_ACTION_AGE_MS, MAX_RECEIPT_TIMESTAMPS, PrevReaction,
-    backoff_ms,
+    ActionEntry, ActionKind, ActionQueue, K_ACTION_QUEUE, MAX_ACTION_AGE_MS,
+    MAX_RECEIPT_TIMESTAMPS, PrevReaction, backoff_ms,
 };
 
 /// The target of an action is no message of this vault that it can name
@@ -196,8 +196,6 @@ pub fn action_error_text(e: &CoreError) -> &'static str {
     }
 }
 
-/// Key of the queue record in the `client` namespace.
-const K_ACTIONS: &str = "action-queue";
 /// Longest message id an action may name (ours are `<aci>.<ts>`).
 const MAX_TARGET_ID: usize = 128;
 /// Desktop's `DAY` (edit and delete windows).
@@ -216,13 +214,13 @@ const NEWER_QUEUE: &str = "action queue record: written by a newer version";
 
 /// Key of quarantine slot `i` in the `client` namespace.
 fn quarantine_key(i: usize) -> String {
-    format!("{K_ACTIONS}.quarantine.{i}")
+    format!("{K_ACTION_QUEUE}.quarantine.{i}")
 }
 
 /// Key of the time (local clock, ms) slot `i` was filled; the slot itself
 /// holds the record's bytes exactly as they were.
 fn quarantine_at_key(i: usize) -> String {
-    format!("{K_ACTIONS}.quarantine.{i}.at")
+    format!("{K_ACTION_QUEUE}.quarantine.{i}.at")
 }
 
 /// When the bytes in a quarantine slot filled at `at` go (local clock, as
@@ -247,7 +245,7 @@ async fn load_actions<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<ActionQueue, CoreError> {
     Ok(store
-        .get_with(NS, K_ACTIONS, ActionQueue::decode)
+        .get_with(NS, K_ACTION_QUEUE, ActionQueue::decode)
         .await?
         .unwrap_or_default())
 }
@@ -265,9 +263,11 @@ async fn change_actions<B: KvBackend + Clone, T>(
     let mut q = load_actions(&s.store).await?;
     let out = f(&mut q);
     if q.entries.is_empty() {
-        s.store.delete(NS, K_ACTIONS).await?;
+        s.store.delete(NS, K_ACTION_QUEUE).await?;
     } else {
-        s.store.put_encoded(NS, K_ACTIONS, &q.encode()?).await?;
+        s.store
+            .put_encoded(NS, K_ACTION_QUEUE, &q.encode()?)
+            .await?;
     }
     Ok(out)
 }
@@ -1322,7 +1322,9 @@ where
         }
         let Some(raw) = s
             .store
-            .get_with(NS, K_ACTIONS, |b| Ok(zeroize::Zeroizing::new(b.to_vec())))
+            .get_with(NS, K_ACTION_QUEUE, |b| {
+                Ok(zeroize::Zeroizing::new(b.to_vec()))
+            })
             .await?
         else {
             return Ok(());
@@ -1352,7 +1354,7 @@ where
         s.store.put_encoded(NS, &quarantine_key(i), &raw).await?;
         let moved = async {
             s.store.put(NS, &quarantine_at_key(i), &now).await?;
-            s.store.delete(NS, K_ACTIONS).await
+            s.store.delete(NS, K_ACTION_QUEUE).await
         }
         .await;
         self.or_end_uncommitted(s, moved)?;

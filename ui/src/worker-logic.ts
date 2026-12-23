@@ -361,6 +361,23 @@ export function toMessage(x: unknown): Message | null {
   return parseMessage(x);
 }
 
+/**
+ * A core conversation and whether it is hidden (facts 7.3): `hidden` is absent or exactly
+ * `true`, and is taken off before the conversation is parsed (its shape is unchanged; the
+ * renderer never sees the key). Anything else: null.
+ */
+function toCoreConversation(x: unknown): { c: Conversation; hidden: boolean } | null {
+  if (typeof x !== "object" || x === null || Array.isArray(x)) return null;
+  if (!Object.hasOwn(x, "hidden")) {
+    const c = toConversation(x);
+    return c ? { c, hidden: false } : null;
+  }
+  const { hidden, ...rest } = x as { hidden?: unknown };
+  if (hidden !== true) return null;
+  const c = toConversation(rest);
+  return c ? { c, hidden: true } : null;
+}
+
 function toConversation(x: unknown): Conversation | null {
   if (typeof x === "object" && x !== null && typeof (x as { title?: unknown }).title === "string") {
     const title = (x as { title: string }).title;
@@ -713,13 +730,37 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     });
   };
 
+  /**
+   * The core hid chat `id` (deleted on the phone, or a hidden contact; facts 7.3): its pending
+   * update goes, the others are posted first, then "conversationRemoved". Its queued
+   * notifications are dropped, and a held text send's messages of it count as removed (the
+   * wipe took them; never brought back by the send's answer).
+   */
+  const removeConversation = (gen: number, id: string): void => {
+    if (pendingGen === gen) pendingConvs.delete(id);
+    flushConversations();
+    groupsOf(gen);
+    groupConvs.delete(id);
+    refreshFailed.delete(id);
+    dropQueuedNotifyOf(id);
+    const hold = textHolds.get(id);
+    if (hold !== undefined && hold.gen === gen) {
+      for (const held of hold.held.keys()) hold.removed.add(held);
+      for (const passed of hold.passed) hold.removed.add(passed);
+      hold.held.clear();
+    }
+    post({ t: "conversationRemoved", convId: id });
+  };
+
   const onCoreEvent = (gen: number) => (json: string): void => {
     if (gen !== generation) return;
     const e = parseJson(json) as { type?: unknown; [k: string]: unknown } | null;
     if (!e || typeof e !== "object") return;
     if (e.type === "conversationUpdated") {
-      const c = toConversation(e.conversation);
-      if (c) queueConversation(gen, shown(gen, c));
+      const got = toCoreConversation(e.conversation);
+      if (!got) return;
+      if (got.hidden) removeConversation(gen, got.c.id);
+      else queueConversation(gen, shown(gen, got.c));
       return;
     }
     // Any other event (historyImported ends an import batch) posts the pending updates.
@@ -1115,6 +1156,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** A message was removed or deleted: its notification, if still queued, never goes out. */
   function dropQueuedNotify(convId: string, msgId: string): void {
     notifyQueue = notifyQueue.filter((q) => !(q.convId === convId && q.msgId === msgId));
+  }
+
+  /** A chat left the list: none of its queued notifications goes out. */
+  function dropQueuedNotifyOf(convId: string): void {
+    notifyQueue = notifyQueue.filter((q) => q.convId !== convId);
   }
 
   /** Whether a notification's text is asked of the core now (on, a setting with more than the count). */

@@ -2509,6 +2509,7 @@ fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
             expire_timer_s: timer,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         },
     ))
     .unwrap();
@@ -2857,6 +2858,7 @@ fn after_batch_reports_renamed_existing_conversation() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     block_on(put_conversation(&vault.store, &conv)).unwrap();
     block_on(vault.store.flush()).unwrap();

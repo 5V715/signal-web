@@ -87,6 +87,7 @@ async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
             expire_timer_s: Some(60),
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         },
     )
     .await
@@ -361,6 +362,7 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
                     expire_timer_s: Some(60),
                     expire_timer_version: 0,
                     send_state: None,
+                    hidden: None,
                 },
             )
             .await

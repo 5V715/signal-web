@@ -938,3 +938,142 @@ fn a_queued_receipt_to_a_since_blocked_sender_is_cancelled() {
     assert_eq!(c.puts_to(&bob).len(), 1, "not sent again");
     c.pool.run_until(c.client.lock());
 }
+
+/// The ids of the conversations [`Client::conversations`] lists.
+fn listed(c: &mut Chat) -> Vec<String> {
+    let v: Value =
+        serde_json::from_str(&c.pool.run_until(c.client.conversations()).unwrap()).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert!(c.get("hidden").is_none(), "a listed chat is never hidden");
+            c["id"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// A message request DELETE from our phone for the chat with `peer` (Review
+/// Focus 4, client): its history goes, the decrypted attachments of the
+/// open chat leave the cache, and nothing queued for it is sent. The chat
+/// leaves the list until a new message.
+#[test]
+fn synced_delete_drops_queued_actions_and_empties_open_chat() {
+    // The debug build's text send (the last step) needs more than the test
+    // thread's 2 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(synced_delete_drops_queued_actions)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn synced_delete_drops_queued_actions() {
+    use sp::sync_message::message_request_response::Type;
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.unread(
+        ConversationKind::Direct,
+        &[
+            msg(&bob, &me, T0 - 3000, "mine", true),
+            msg(&bob, &bob, T0 - 2000, "a", false),
+        ],
+    );
+    // A picture in the open chat, decrypted and cached.
+    let (blob, key, integrity) = crate::attachment::tests::encrypt(b"secret");
+    c.e.world
+        .cdn
+        .borrow_mut()
+        .insert("/attachments/kdel".into(), (200, blob));
+    let pic = crate::model::AttachmentRef {
+        cdn_number: 2,
+        cdn_id: None,
+        cdn_key: Some("kdel".into()),
+        key,
+        integrity,
+        size: 6,
+        content_type: "image/png".into(),
+        file_name: None,
+        width: 1,
+        height: 1,
+        blur_hash: None,
+        caption: None,
+        upload_ts: T0,
+        flags: 0,
+    };
+    let pic_id = format!("{bob}.{}", T0 - 1500);
+    c.pool.run_until(put_attachment_message(
+        &c.client,
+        &pic_id,
+        &bob,
+        T0 - 1500,
+        vec![pic],
+    ));
+    c.pool
+        .run_until(c.client.open_attachment(&pic_id, 0))
+        .unwrap();
+    assert!(c.client.open_cache_bytes() > 0);
+    c.read(&bob);
+    c.e.world.fail_not_urgent.set(Some(500));
+    let tx = c.connect_with_push();
+    assert_eq!(c.receipts().len(), 1, "waits for a retry");
+    let sent = c.puts_to(&bob).len();
+    assert!(listed(&mut c).contains(&bob));
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let delete = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::MessageRequestResponse(
+                sp::sync_message::MessageRequestResponse {
+                    thread_aci_binary: Some(aci(&bob).service_id_binary()),
+                    r#type: Some(Type::Delete as i32),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let before = c.events.borrow().len();
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &delete, T0 + 1));
+    push_envelope(&tx, 7002, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7002, 200)));
+    assert!(c.queue().entries.is_empty(), "dropped");
+    assert_eq!(
+        c.client.open_cache_bytes(),
+        0,
+        "the open chat's media left the cache"
+    );
+    let page: Value = serde_json::from_str(
+        &c.pool
+            .run_until(c.client.messages(&bob, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(page.as_array().unwrap().is_empty());
+    let hidden: Vec<Value> = c.events.borrow()[before..]
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .cloned()
+        .collect();
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert_eq!(hidden[0]["conversation"]["id"], json!(bob));
+    assert_eq!(hidden[0]["conversation"]["hidden"], json!(true));
+    c.e.world.fail_not_urgent.set(None);
+    c.e.clock.advance(60_000);
+    c.pool.run_until_stalled();
+    assert_eq!(c.puts_to(&bob).len(), sent, "nothing for it is sent");
+    assert!(!listed(&mut c).contains(&bob));
+
+    // A new message brings it back.
+    let _ = c
+        .pool
+        .run_until(c.client.send_text(&bob, "again", None, &[]));
+    c.pool.run_until_stalled();
+    assert!(listed(&mut c).contains(&bob));
+    c.pool.run_until(c.client.lock());
+}

@@ -3565,7 +3565,7 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   BLOCK blocks and turns profile sharing off; DELETE turns it off and deletes the local
   history; BLOCK_AND_DELETE does both; SPAM marks reported; BLOCK_AND_SPAM blocks, turns
   profile sharing off (every block does, L2707-2712) and marks reported. Nothing is sent and no
-  group is left. signal-web: `accept::apply_response`. Deleting the history is not implemented yet.
+  group is left. signal-web: `accept::apply_response`; the history is deleted as in 7.3.
 - **A group not known yet:** Desktop drops the response (`MessageRequests.dom.ts` L62-67).
   **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
   record when a message or the archive makes the group known (`accept::adopt_pending`; a
@@ -3599,6 +3599,35 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   `shouldSendToDirectConversation`), asked when the send job runs (L107-113): signal-web asks
   when it queues the receipt and again when it sends it, so one queued before the block is
   dropped.
+
+### 7.3 A chat deleted on the phone; hidden chats
+
+- **DELETE wipes the local history, CONFIRMED** (`models/conversations.preload.ts` L2709-2712,
+  `destroyMessages({ source: 'message-request' })` L5810-5876): every message goes, and the
+  conversation's `GENERIC_CLEANUP_FIELDS` are cleared (`util/cleanup.preload.ts` L358-400:
+  `messageCount`, `sentMessageCount`, `unreadCount`, `active_at` among them). A group's state is
+  kept (its own cleanup fields only for a group we left). signal-web
+  (`Receiver::wipe_history`, in the sync message's commit): each message with its media, kept
+  chunks, keep-queue, media, edit, quote and expiry entries (as the sweep removes one), its
+  `sentin` flag (`sentMessageCount`), its queued actions (reactions, edits, deletes, read
+  receipts); the conversation record stays with `unread` 0 and `last_ts` 0, and its acceptance
+  record gets `cleared` (counts as empty, 7.1 R5). The stored group is untouched.
+- **Nothing queued for the chat is sent afterwards, INFERRED** (Desktop's queued jobs find their
+  messages gone). **DIFFERS:** a send or retry already running is not cancelled; what it stores
+  afterwards is a new message (R7).
+- **The chat leaves the list until its next message, CONFIRMED** (`active_at` cleared above; the
+  left pane lists chats with `active_at`, `state/selectors/conversations.dom.ts` L485-489). A new
+  message, incoming or ours, brings it back (`cleared` goes). signal-web: the core marks it
+  `hidden` where the UI gets it, `conversations()` leaves it out, and the worker turns it into a
+  `conversationRemoved` for the renderer, which never sees the flag.
+- **The open chat stays open, CONFIRMED** (L2714-2721: only a local action closes it): the
+  renderer empties its timeline and keeps its header and composer.
+- **A hidden contact** (`removalStage` `justNotification`, from the storage service's `hidden`,
+  research §1.5-1.6) is not listed either; its first incoming message makes it
+  `messageRequest` and lists it again (L1634-1643, CONFIRMED). Our own message does not change
+  the stage (Desktop checks `isIncoming`).
+- **DIFFERS: a shown notification of the deleted chat is taken back** (Desktop leaves it until
+  read); the notifier closes it and drops a pending one.
 
 ---
 

@@ -3168,3 +3168,52 @@ for (const [name, write] of [["failed", async () => { throw new Error("x"); }], 
     assert.deepEqual(core.calls.slice(n).filter((c) => c[0] === "setNotify"), [["setNotify", true]]);
   });
 }
+
+test("hidden_conversation_update_posts_conversation_removed", async () => {
+  const core = fakeCore();
+  core.client.content = "message";
+  core.client.notify = true;
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  // A notification text is being built; the hidden chat's one waits behind it.
+  let finish;
+  core.client.text = () => new Promise((res) => { finish = res; });
+  core.emit({ type: "messageAdded", message: msg({ id: "a.40", convId: "aci:2" }) });
+  await settle(2);
+  core.emit({ type: "messageAdded", message: msg({ id: "a.41" }) });
+  const n = out.length;
+  // A pending update of the chat goes with it; another chat's stays.
+  const other = { ...conv, id: "aci:3" };
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, unread: 9 } });
+  core.emit({ type: "conversationUpdated", conversation: other });
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, lastTs: 0, unread: 0, hidden: true } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [
+    { t: "conversations", items: [other] },
+    { t: "conversationRemoved", convId: "aci:1" },
+  ]);
+  core.client.text = JSON.stringify({ title: "Bob", body: "x" });
+  finish(JSON.stringify({ title: "Bob", body: "first" }));
+  await settle();
+  assert.deepEqual(out.filter((e) => e.t === "incoming").map((e) => e.msgId), ["a.40"], "its queued notification is dropped");
+  // A new message brings it back as a plain conversation.
+  const m = out.length;
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, lastTs: 7 } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(m), [{ t: "conversations", items: [{ ...conv, lastTs: 7 }] }]);
+});
+
+test("hidden_with_non_true_value_is_rejected", async () => {
+  const { core, out } = await boot();
+  const n = out.length;
+  for (const hidden of [false, null, 1, "true", {}]) {
+    core.emit({ type: "conversationUpdated", conversation: { ...conv, hidden } });
+  }
+  // Not a conversation either: the parsed shape never carries the key.
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, hidden: true, extra: 1 } });
+  core.emit({ type: "conversationUpdated", conversation: { hidden: true } });
+  await Promise.resolve();
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(out.slice(n), []);
+});

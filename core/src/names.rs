@@ -264,6 +264,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert_eq!(conversation_title(&conv, None, None), "+4930123456");
         let mut c = ContactNames::default();
@@ -293,6 +294,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         let info = GroupInfo {
             title: Some("Team".into()),

@@ -600,8 +600,10 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
 /// `c` with the title the UI sees, from its already read name record, and
 /// for a group its [`SendState`](crate::model::SendState) from the stored
 /// group state ([`crate::model::send_state`]; no record or no state yet:
-/// loading). Every conversation the UI gets passes here.
-pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
+/// loading), and `hidden` ([`accept::is_hidden`]) as
+/// [`Conversation::hidden`]. Every conversation the UI gets passes here.
+pub(crate) fn titled_with(mut c: Conversation, names: &Names, hidden: bool) -> Conversation {
+    c.hidden = hidden.then_some(true);
     match names {
         Names::Contact(contact) => {
             c.title = names::conversation_title(&c, contact.as_ref(), None);
@@ -1138,16 +1140,19 @@ async fn quote_view<B: KvBackend + Clone>(
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
-/// name record). The stored conversation is not touched. Titles are display
-/// only: a name record that does not decode (damaged, unknown version)
-/// counts as absent, so it never blocks receiving or listing; a storage
-/// error reading it is returned.
+/// name record) and whether it is hidden ([`accept::is_hidden`]). The
+/// stored conversation is not touched. Titles are display only: a name
+/// record that does not decode (damaged, unknown version) counts as
+/// absent, so it never blocks receiving or listing (an unreadable
+/// acceptance record hides nothing); a storage error reading either is
+/// returned.
 pub(crate) async fn titled<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     c: Conversation,
 ) -> Result<Conversation, CoreError> {
     let names = names_of(store, c.kind, &c.id).await?;
-    Ok(titled_with(c, &names))
+    let hidden = accept::is_hidden(store, &c.id).await?;
+    Ok(titled_with(c, &names, hidden))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
@@ -2827,7 +2832,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 }
             }
             Some(sp::sync_message::Content::MessageRequestResponse(r)) => {
-                self.on_message_request_response(&r, client_ts).await?;
+                events.extend(self.on_message_request_response(&r, client_ts).await?);
             }
             Some(sp::sync_message::Content::Blocked(b)) => {
                 accept::apply_blocked_sync(&self.store, &self.our_aci, &b).await?;
@@ -2849,18 +2854,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// The phone's answer to a message request (Desktop
     /// `handleMessageRequestResponse`): applied to the acceptance record and
-    /// the block lists. A `groupId` that is set but not 32 bytes drops it,
-    /// as does a thread that is neither a group nor an ACI. Caller holds the
-    /// persist lock.
+    /// the block lists; a DELETE (or BLOCK_AND_DELETE) wipes the chat's
+    /// history ([`Self::wipe_history`]), its events returned. A `groupId`
+    /// that is set but not 32 bytes drops it, as does a thread that is
+    /// neither a group nor an ACI. Caller holds the persist lock.
     async fn on_message_request_response(
         &self,
         r: &sp::sync_message::MessageRequestResponse,
         sent_at: u64,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<Event>, CoreError> {
         let thread = match r.group_id.as_deref().filter(|g| !g.is_empty()) {
             Some(g) => {
                 let Ok(group_id) = <[u8; 32]>::try_from(g) else {
-                    return Ok(());
+                    return Ok(vec![]);
                 };
                 accept::Thread::Group {
                     group_id,
@@ -2870,15 +2876,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
             None => {
                 let id = parse_service_id(r.thread_aci_binary.as_deref(), r.thread_aci.as_deref());
                 let Some(ServiceId::Aci(aci)) = id else {
-                    return Ok(());
+                    return Ok(vec![]);
                 };
                 accept::Thread::Direct(aci)
             }
         };
         let mut blocked = accept::load_blocked(&self.store).await?;
         let before = blocked.clone();
-        // The history of a deleted chat is not wiped yet.
-        accept::apply_response(
+        let applied = accept::apply_response(
             &self.store,
             &mut blocked,
             &thread,
@@ -2892,7 +2897,71 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if blocked != before {
             accept::store_blocked(&self.store, &blocked).await?;
         }
-        Ok(())
+        if !applied.wipe {
+            return Ok(vec![]);
+        }
+        // Boxed: rare, kept off the stack of every envelope's future.
+        Box::pin(self.wipe_history(&applied.key)).await
+    }
+
+    /// Desktop `destroyMessages({ source: 'message-request' })` for a chat
+    /// deleted on our phone (signal-facts 7.3), in the envelope's commit;
+    /// the caller holds the persist lock. Every message of `conv_id` goes
+    /// with everything that hangs off it (as a removal by the sweep,
+    /// [`expiry::remove`], and its expiry entries); its kept chunks and
+    /// ids go to [`Self::take_deleted_media`] for the client's caches. Its
+    /// `sentin` flag goes, and so do its queued actions
+    /// ([`crate::send::queue::drop_conversation`]; a send that runs now is
+    /// not cancelled, R7). The conversation keeps its record, emptied
+    /// (`unread` 0, `last_ts` 0), and its acceptance record is `cleared`:
+    /// hidden until its next message. A group's stored state is left.
+    /// Replies in other chats whose copied quote of a wiped message went
+    /// get a `MessageUpdated`; the chat itself one `ConversationUpdated`
+    /// (hidden). A chat with no conversation record (a group known by its
+    /// identifier only, `gid:`) only gets `cleared`.
+    async fn wipe_history(&self, conv_id: &str) -> Result<Vec<Event>, CoreError> {
+        let chunk = self.kept_chunk.get().max(1);
+        let mut swept = expiry::Swept::default();
+        let mut removed: Vec<String> = vec![];
+        for m in list_messages(&self.store, conv_id).await? {
+            expiry::remove(&self.store, &m, chunk, &mut swept).await?;
+            expiry::untrack(&self.store, &m).await?;
+            self.drop_held_edits_of(&m);
+            self.drop_held_reactions_of(&m);
+            removed.push(m.id.clone());
+        }
+        self.store.delete(NS_SENTIN, conv_id).await?;
+        crate::send::queue::drop_conversation(&self.store, conv_id).await?;
+        accept::mark_cleared(&self.store, conv_id).await?;
+        let conv = match get_conversation(&self.store, conv_id).await? {
+            Some(mut c) => {
+                c.unread = 0;
+                c.last_ts = 0;
+                put_conversation(&self.store, &c).await?;
+                Some(c)
+            }
+            None => None,
+        };
+        {
+            let mut gone = self.deleted_media.borrow_mut();
+            gone.chunks.append(&mut swept.chunks);
+            gone.messages.append(&mut removed);
+        }
+        let own = self.our_aci_str();
+        let mut events = vec![];
+        for r in &swept.cleared {
+            if r.conv_id != conv_id {
+                events.push(Event::MessageUpdated {
+                    message: message_view(&self.store, Some(&own), r).await?,
+                });
+            }
+        }
+        if let Some(c) = conv {
+            events.push(Event::ConversationUpdated {
+                conversation: titled(&self.store, c).await?,
+            });
+        }
+        Ok(events)
     }
 
     async fn on_sent(
@@ -3085,6 +3154,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &message).await?;
         // The media index entries, in the same commit as the message.
         media::put_for_message(&self.store, &message).await?;
+        // A chat deleted on the phone or a hidden contact comes back with
+        // a new message (signal-facts 7.3).
+        accept::note_new_message(&self.store, &target.id, !message.outgoing).await?;
         match index_quote {
             quote::Settle::Missing => put_quote_index(&self.store, &message).await?,
             quote::Settle::Copied => quote::note_quoted_by(&self.store, &message).await?,
@@ -3120,7 +3192,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         names: Option<Names>,
     ) -> Result<Conversation, CoreError> {
         match names {
-            Some(n) => Ok(titled_with(conv, &n)),
+            Some(n) => {
+                let hidden = accept::is_hidden(&self.store, &conv.id).await?;
+                Ok(titled_with(conv, &n, hidden))
+            }
             None => titled(&self.store, conv).await,
         }
     }
@@ -3146,6 +3221,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         Ok((c, Some(names)))
     }

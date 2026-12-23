@@ -133,6 +133,12 @@ interface RendererState {
    * Desktop's Redux state): lost on chat switch and reload, reset when the message is edited.
    */
   revealed: Map<string, Set<number>>;
+  /**
+   * The open chat left the list ("conversationRemoved": deleted on the phone): it stays open,
+   * empty, with its header, but has no row until a "conversations" brings it back. Forgotten
+   * once another chat opens.
+   */
+  removedOpen: string | null;
   /** The message a quote jump just highlighted (until its timer ends), or null. */
   flash: string | null;
 }
@@ -300,7 +306,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     history: null, historyBusy: "none", historyNote: null, historyDismissed: false, historyHalted: false,
     media: null, mediaStopping: false, mediaNote: null, mediaStopped: false,
     retrying: new Set(), ndOpen: new Set(), removing: new Set(), laterNotes: new Map(), openNotes: [],
-    revealed: new Map(), flash: null,
+    revealed: new Map(), flash: null, removedOpen: null,
   };
   const root = el("div", "app", "", doc);
   // Until the shell reports the first screen (the worker is loading the core).
@@ -1514,7 +1520,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** The conversations in list order, without the search filter. */
   function orderedConvs(): Conversation[] {
-    return [...st.convs.values()].sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
+    return [...st.convs.values()].filter((c) => c.id !== st.removedOpen).sort((a, b) => b.lastTs - a.lastTs || (a.id < b.id ? -1 : 1));
   }
 
   function sortedConvs(): Conversation[] {
@@ -1524,6 +1530,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function openConversation(id: string): void {
     if (st.current === id) return;
+    // The removed chat that stayed open goes for good once it is left.
+    if (st.removedOpen !== null) {
+      st.convs.delete(st.removedOpen);
+      st.removedOpen = null;
+    }
     revokeAll();
     queue.dropCopies(st.current);
     if (st.current !== null) drafts.clear(st.current);
@@ -3405,6 +3416,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "conversations":
         for (const c of u.items) {
+          if (c.id === st.removedOpen) st.removedOpen = null; // a new message brought it back
           const prev = st.convs.get(c.id);
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
           if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
@@ -3474,6 +3486,32 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           flushViewerFocus();
         }
         refreshList();
+        return;
+      }
+      case "conversationRemoved": {
+        // Deleted on the phone (Desktop keeps a synced delete's open chat open, empty).
+        // Sends already running or waiting are not cancelled (R7); their notes stay.
+        if (u.convId !== st.current) {
+          st.convs.delete(u.convId);
+          refreshList();
+          return;
+        }
+        // Its failed messages are gone: so are their retry copies.
+        queue.dropCopies(u.convId);
+        st.removedOpen = u.convId;
+        const c = st.convs.get(u.convId);
+        if (c) st.convs.set(u.convId, { ...c, unread: 0, lastTs: 0 });
+        revokeAll();
+        st.msgs.clear();
+        st.retrying.clear();
+        st.removing.clear();
+        st.ndOpen.clear();
+        st.revealed.clear();
+        st.openNotes = [];
+        st.flash = null;
+        st.msgsLoading = false;
+        refreshList();
+        refreshPane();
         return;
       }
       case "historyProgress": {

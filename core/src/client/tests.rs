@@ -2661,6 +2661,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2747,6 +2748,7 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     pool.run_until(crate::receive::put_conversation(
         &client.store().unwrap(),
@@ -2799,6 +2801,7 @@ fn report_imported_counts_unreadable_titles_without_content() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         pool.run_until(crate::receive::put_conversation(&store, &c))
             .unwrap();
@@ -4419,6 +4422,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -4617,6 +4621,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -5139,6 +5144,7 @@ fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -5239,6 +5245,7 @@ fn import_batch_updates_reach_the_sink_together_before_history_imported() {
                         expire_timer_s: None,
                         expire_timer_version: 0,
                         send_state: None,
+                        hidden: None,
                     },
                 },
             );
@@ -6859,6 +6866,7 @@ async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, i
             expire_timer_s: Some(1),
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         },
     )
     .await
@@ -7582,6 +7590,7 @@ fn group_conv(id: &str) -> Conversation {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     }
 }
 

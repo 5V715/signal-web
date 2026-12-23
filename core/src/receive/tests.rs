@@ -368,6 +368,7 @@ fn text_message_creates_conversation_and_message() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1179,6 +1180,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             })
         );
     });
@@ -1202,6 +1204,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2170,6 +2173,7 @@ fn conversation_title_computed_from_contact_record() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2224,6 +2228,7 @@ fn conversation_title_computed_from_contact_record() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2304,6 +2309,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -2406,6 +2412,7 @@ fn name_lookup_io_errors_surface() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -2441,6 +2448,7 @@ fn name_lookup_io_errors_surface() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert!(matches!(
             titled(&store, g).await,
@@ -3595,6 +3603,7 @@ fn server_title_wins() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -11332,4 +11341,273 @@ fn blocked_sender_gets_no_read_receipt() {
         let got = rx.receipt_targets(&conv, false, &reads).await.unwrap();
         assert!(got.is_empty());
     });
+}
+
+// A synced DELETE wipes the chat's history; hidden chats (signal-facts
+// 7.3).
+
+/// A queued action of `conv` (`ts`: its own timestamp).
+fn queued_reaction(conv: &str, ts: u64) -> crate::send::queue::ActionEntry {
+    crate::send::queue::ActionEntry {
+        conv: conv.into(),
+        ts,
+        kind: crate::send::queue::ActionKind::Reaction {
+            target: "x.1".into(),
+            target_ts: 1,
+            emoji: "\u{1F44D}".into(),
+            remove: false,
+            prev: None,
+        },
+        created_ms: 1,
+        attempts: 0,
+        due_ms: 0,
+        pending: None,
+        reached: false,
+        sync_owed: false,
+        delivered: vec![],
+        synced: false,
+    }
+}
+
+async fn put_queue(us: &Us, entries: Vec<crate::send::queue::ActionEntry>) {
+    let q = crate::send::queue::ActionQueue { entries };
+    us.store
+        .put_encoded(
+            crate::client::NS,
+            crate::send::queue::K_ACTION_QUEUE,
+            &q.encode().unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn queued_convs(us: &Us) -> Vec<String> {
+    us.store
+        .get_with(
+            crate::client::NS,
+            crate::send::queue::K_ACTION_QUEUE,
+            crate::send::queue::ActionQueue::decode,
+        )
+        .await
+        .unwrap()
+        .map(|q| q.entries.iter().map(|e| e.conv.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn synced_delete_wipes_messages_media_actions_and_sentin_keeps_group_info() {
+    use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let g = group_conversation_id(&mk);
+        // Alice's message with an attachment, and ours.
+        let mut c = data(Some("pics"), T0, vec![pointer(1)]);
+        dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(mk.to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+        take(&rx, &a, &us, c, T0).await;
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0 + 1), T0 + 1).await;
+        // A direct chat of hers stays as it is.
+        take(&rx, &a, &us, text("direct", T0 + 2), T0 + 2).await;
+        let msgs = us.messages(&g).await;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(sent_flag(&us.store, &g).await.unwrap(), Some(true));
+        let theirs = stored(&us, &g, &a.aci(), T0).await;
+        let id0 = attachment_id(&theirs.id, 0);
+        us.store
+            .put(NS_KEPT, &chunk_key(&id0, 0), &vec![9u8; 16])
+            .await
+            .unwrap();
+        let rec = KeptRecord::V1 {
+            size: 16,
+            chunks: 1,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(NS_KEPT_INDEX, &id0, &rec.encode().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            media_entries(&us, &theirs)
+                .await
+                .iter()
+                .all(Option::is_some)
+        );
+        put_queue(
+            &us,
+            vec![queued_reaction(&g, 50), queued_reaction(&a.aci(), 51)],
+        )
+        .await;
+        let group_before = get_group(&us.store, &g).await.unwrap().unwrap();
+        let _ = rx.take_deleted_media();
+
+        let id = group_identifier(&mk);
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, None, Some(id.to_vec())),
+            T0 + 3,
+        )
+        .await;
+        assert!(us.messages(&g).await.is_empty());
+        for m in &msgs {
+            assert!(!has_key(&us, NS_MSGIDX, &m.id).await);
+        }
+        assert!(!has_key(&us, NS_KEPT_INDEX, &id0).await);
+        assert!(!has_key(&us, NS_KEPT, &chunk_key(&id0, 0)).await);
+        assert!(
+            media_entries(&us, &theirs)
+                .await
+                .iter()
+                .all(Option::is_none)
+        );
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.contains(&chunk_key(&id0, 0)));
+        for m in &msgs {
+            assert!(gone.messages.contains(&m.id));
+        }
+        assert_eq!(sent_flag(&us.store, &g).await.unwrap(), None);
+        assert_eq!(queued_convs(&us).await, vec![a.aci()]);
+        let group_after = get_group(&us.store, &g).await.unwrap().unwrap();
+        assert!(group_after == group_before, "group info untouched");
+        let conv = us.conversation(&g).await.expect("the record stays");
+        assert_eq!((conv.last_ts, conv.unread), (0, 0));
+        let got = acceptance(&us, &g).await.unwrap();
+        assert!(got.cleared && !got.profile_sharing);
+        assert_eq!(got.response, Some(accept::MrrType::Delete));
+        // One update, of a hidden chat; the direct chat is untouched.
+        let updates = conv_updates(&ev);
+        assert_eq!(updates.len(), 1, "{ev:?}");
+        assert_eq!(
+            (updates[0].id.as_str(), updates[0].hidden),
+            (g.as_str(), Some(true))
+        );
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn deleted_chat_hidden_until_new_message() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, Some(&a.aci()), None),
+            T0 + 1,
+        )
+        .await;
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, Some(true));
+        // Desktop: an empty direct chat counts as accepted.
+        let c = us.conversation(&a.aci()).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+
+        let ev = take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        let updates = conv_updates(&ev);
+        assert_eq!(updates.len(), 1, "{ev:?}");
+        assert_eq!(updates[0].hidden, None);
+        assert!(!acceptance(&us, &a.aci()).await.unwrap().cleared);
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn hidden_contact_hidden_until_incoming_then_message_request() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        let hidden = accept::Acceptance {
+            removal_stage: Some(accept::RemovalStage::JustNotification),
+            live: true,
+            ..Default::default()
+        };
+        accept::put_acceptance(&us.store, &a.aci(), &hidden)
+            .await
+            .unwrap();
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, Some(true));
+        // Our own message from the phone does not bring it back.
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            transcript(Some(&a.aci()), None, T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(conv_updates(&ev)[0].hidden, Some(true));
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(
+            got.removal_stage,
+            Some(accept::RemovalStage::JustNotification)
+        );
+
+        let ev = take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        assert_eq!(conv_updates(&ev)[0].hidden, None);
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(
+            got.removal_stage,
+            Some(accept::RemovalStage::MessageRequest)
+        );
+        assert!(got.live);
+        let c = us.conversation(&a.aci()).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+    });
+}
+
+#[test]
+fn stored_conversation_record_never_carries_hidden() {
+    let mut c = Conversation {
+        id: "c".into(),
+        kind: ConversationKind::Direct,
+        title: "t".into(),
+        last_ts: 1,
+        unread: 2,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+        hidden: None,
+    };
+    let plain = crate::model::encode_conversation(&c).unwrap();
+    c.hidden = Some(true);
+    assert_eq!(crate::model::encode_conversation(&c).unwrap(), plain);
+    // Shown to the UI, never read from it.
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["hidden"], serde_json::json!(true));
+    let mut back = json.clone();
+    back["hidden"] = serde_json::json!(true);
+    let read: Conversation = serde_json::from_value(back).unwrap();
+    assert_eq!(read.hidden, None);
 }

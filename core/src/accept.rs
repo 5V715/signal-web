@@ -66,7 +66,6 @@ impl MrrType {
 
 /// Desktop's `removalStage` of a removed or hidden contact; either value
 /// makes the chat not accepted. Stored as the variant index.
-#[cfg_attr(not(test), allow(dead_code))] // built by the storage sync
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RemovalStage {
     JustNotification,
@@ -183,6 +182,67 @@ pub(crate) async fn put_acceptance<B: KvBackend + Clone>(
     }
     let bytes = AcceptanceRecord::V1(a.clone()).encode()?;
     store.put_encoded(NS_ACCEPT, key, &bytes).await
+}
+
+/// Whether chat `conv_id` leaves the list (signal-facts 7.3): deleted on
+/// our phone (`cleared`) or a hidden contact no message came from since
+/// (`removal_stage` `JustNotification`, Desktop's `removeContact`). An
+/// unreadable record hides nothing. Reads only.
+pub(crate) async fn is_hidden<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+) -> Result<bool, CoreError> {
+    match get_acceptance(store, conv_id).await {
+        Ok(Some(a)) => Ok(a.cleared || a.removal_stage == Some(RemovalStage::JustNotification)),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A new message is stored in chat `conv_id` (buffered, in its commit;
+/// the caller holds the persist lock): the chat is no longer empty
+/// (`cleared` goes), and a hidden contact's first incoming message makes
+/// it a message request (Desktop `conversations.preload.ts` L1634-1643:
+/// `justNotification` → `messageRequest` for an incoming message only).
+/// An unreadable record is left as it is.
+pub(crate) async fn note_new_message<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv_id: &str,
+    incoming: bool,
+) -> Result<(), CoreError> {
+    let mut a = match get_acceptance(store, conv_id).await {
+        Ok(Some(a)) => a,
+        Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let old = a.clone();
+    a.cleared = false;
+    if incoming && a.removal_stage == Some(RemovalStage::JustNotification) {
+        a.removal_stage = Some(RemovalStage::MessageRequest);
+    }
+    if a == old {
+        return Ok(());
+    }
+    put_acceptance(store, conv_id, &a).await
+}
+
+/// After the history of chat `key` was wiped (a synced delete): it counts
+/// as empty until its next message ([`note_new_message`]). An unreadable
+/// record is replaced (as [`apply_response`] does). Buffered.
+pub(crate) async fn mark_cleared<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+) -> Result<(), CoreError> {
+    let mut a = match get_acceptance(store, key).await {
+        Ok(a) => a.unwrap_or_default(),
+        Err(CoreError::Decode(_)) => Acceptance::default(),
+        Err(e) => return Err(e),
+    };
+    if a.cleared {
+        return Ok(());
+    }
+    a.cleared = true;
+    put_acceptance(store, key, &a).await
 }
 
 /// The client key of the [`Blocked`] record.
@@ -420,7 +480,7 @@ pub(crate) enum ResponseSource {
 }
 
 /// What [`apply_response`] did.
-#[cfg_attr(not(test), allow(dead_code))] // read by the wipe and storage sync
+#[cfg_attr(not(test), allow(dead_code))] // `changed`: read by the storage sync
 pub(crate) struct Applied {
     /// The acceptance record's key.
     pub key: String,

@@ -101,6 +101,14 @@ pub struct Conversation {
     /// the stored record. Never persisted (no record layout carries it).
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub send_state: Option<SendState>,
+    /// `Some(true)` only for a chat that leaves the list: deleted on our
+    /// phone (`cleared`) or a hidden contact (`removal_stage`
+    /// `JustNotification`) until its next message (signal-facts 7.3). Set
+    /// where the UI gets the conversation ([`crate::receive::titled`]);
+    /// `None` otherwise and in the stored record. Never persisted (no
+    /// record layout carries it), never read from outside.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
 }
 
 /// Whether the composer of a group conversation may send (constraint C3,
@@ -1954,6 +1962,7 @@ mod persist {
                 expire_timer_s: c.expire_timer_s,
                 expire_timer_version: c.expire_timer_version,
                 send_state: None,
+                hidden: None,
             }
         }
     }
@@ -2468,6 +2477,7 @@ mod v1 {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             }
         }
     }
@@ -2955,6 +2965,7 @@ impl ConversationRecord {
                     expire_timer_s: None,
                     expire_timer_version: 0,
                     send_state: None,
+                    hidden: None,
                 })
             }),
         }
@@ -4239,6 +4250,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: Some(SendState::AdminsOnly),
+            hidden: None,
         };
         assert_eq!(jv(&c)["sendState"], json!("admins-only"));
         // Never read back from JSON (display only).
@@ -4418,6 +4430,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -6633,6 +6646,7 @@ mod tests {
                     expire_timer_s: None,
                     expire_timer_version: 0,
                     send_state: None,
+                    hidden: None,
                 }
             );
         }
@@ -6700,6 +6714,7 @@ mod tests {
             expire_timer_s: Some(86_400),
             expire_timer_version: 7,
             send_state: None,
+            hidden: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -6768,6 +6783,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -6860,6 +6876,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -6968,6 +6985,7 @@ mod tests {
             expire_timer_s: Some(60),
             expire_timer_version: 3,
             send_state: None,
+            hidden: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

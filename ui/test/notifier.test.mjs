@@ -416,3 +416,22 @@ test("switching_notifications_off_and_on_keeps_the_content_setting", () => {
   n.onIncoming("c1", null, false, "a.1", { title: "Bob", body: "hi" });
   assert.deepEqual(env.shown[0].text, { title: "Bob", body: "hi" }, "the setting is the session's, not the switch's");
 });
+
+test("a_removed_chat_takes_its_notifications_back", () => {
+  const { env, n } = setup();
+  n.onIncoming("c1", null, false, "a.1");
+  n.onIncoming("c2", null, false, "b.1"); // pending behind the window
+  n.forgetChat("c9"); // another chat: nothing
+  assert.equal(env.open().length, 1);
+  n.forgetChat("c1"); // the shown one closes; c2's still comes
+  assert.equal(env.open().length, 0);
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 2);
+  assert.equal(n.clickedChat(), "c2");
+  n.onIncoming("c2", null, false, "b.2"); // pending again
+  n.forgetChat("c2"); // both the shown and the pending one go
+  assert.equal(env.open().length, 0);
+  assert.equal(n.clickedChat(), null);
+  env.advance(NOTIFY_WINDOW_MS);
+  assert.equal(env.shown.length, 2, "nothing trails");
+});
