@@ -613,12 +613,19 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     }
 
     /// The stored block lists when the recipient is `blocked` (they may
-    /// change), else empty ones, which the import leaves alone.
+    /// change), else empty ones, which the import leaves alone. Lists that
+    /// do not decode (perhaps newer, perhaps the phone's) count as live
+    /// empty ones: the import adds no entry, so they are never stored over.
     async fn blocked_for(&self, blocked: bool) -> Result<Blocked, CoreError> {
-        if blocked {
-            accept::load_blocked(self.store()).await
-        } else {
-            Ok(Blocked::default())
+        if !blocked {
+            return Ok(Blocked::default());
+        }
+        match accept::read_blocked(self.store()).await {
+            Err(CoreError::Decode(_)) => Ok(Blocked {
+                live: true,
+                ..Blocked::default()
+            }),
+            r => r,
         }
     }
 

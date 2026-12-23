@@ -5638,6 +5638,19 @@ fn import_group_whitelisted_accepts_and_blocked_blocks() {
         vec![(crate::receive::group_identifier(&GROUP_B_KEY), Some(77))]
     );
     assert!(b.acis.is_empty() && !b.live);
+
+    // A newer archive with the group not whitelisted: no ACCEPT any more
+    // (Desktop L1350-1352); the adder stays.
+    let f = with_recipients(vec![flagged_group(
+        R_GROUP,
+        GROUP_KEY,
+        proto::Group::default(),
+    )]);
+    run(&vault, &f);
+    let a = acceptance(&vault, &a_id).unwrap();
+    assert_eq!(a.response, None);
+    assert!(!a.profile_sharing);
+    assert_eq!(a.added_by, Some(Aci::from_uuid_bytes(CAROL)));
 }
 
 /// A PNI- or phone-only contact (no ACI, no chat) that is blocked blocks
@@ -5887,4 +5900,135 @@ fn import_without_flags_writes_no_acceptance_record() {
             .any(|k| String::from_utf8_lossy(k).contains("blocked")),
         "no block list"
     );
+}
+
+/// The raw bytes stored under `ns`/`key`.
+fn raw(vault: &TestVault, ns: &str, key: &str) -> Option<Vec<u8>> {
+    block_on(vault.store.get_with(ns, key, |b| Ok(b.to_vec()))).unwrap()
+}
+
+/// A record of a version this code does not know.
+const UNREADABLE: &[u8] = &[9, 1, 2, 3];
+
+/// An acceptance record that does not decode (perhaps newer, perhaps
+/// live) is left alone, and its contact gets no block-list entry.
+#[test]
+fn import_leaves_an_unreadable_acceptance_record_and_its_blocks() {
+    let vault = TestVault::new(Staged::default());
+    block_on(
+        vault
+            .store
+            .put_encoded(crate::accept::NS_ACCEPT, &sid(BOB), UNREADABLE),
+    )
+    .unwrap();
+    let f = with_recipients(vec![contact(
+        R_BOB,
+        BOB,
+        proto::Contact {
+            e164: Some(4_930_123_456),
+            blocked: true,
+            profile_sharing: true,
+            ..Default::default()
+        },
+    )]);
+    run(&vault, &f);
+    assert_eq!(
+        raw(&vault, crate::accept::NS_ACCEPT, &sid(BOB)).as_deref(),
+        Some(UNREADABLE)
+    );
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.e164s.is_empty());
+}
+
+/// An unreadable block list (perhaps newer, perhaps live) is not replaced
+/// by the archive's entries; the acceptance flags still apply.
+#[test]
+fn import_never_overwrites_an_unreadable_block_list() {
+    let vault = TestVault::new(Staged::default());
+    block_on(
+        vault
+            .store
+            .put_encoded(crate::client::NS, crate::accept::K_BLOCKED, UNREADABLE),
+    )
+    .unwrap();
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                blocked: true,
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        recipient(
+            R_PHONE,
+            proto::recipient::Destination::Contact(proto::Contact {
+                e164: Some(491_701_234),
+                blocked: true,
+                ..Default::default()
+            }),
+        ),
+    ]);
+    run(&vault, &f);
+    assert_eq!(
+        raw(&vault, crate::client::NS, crate::accept::K_BLOCKED).as_deref(),
+        Some(UNREADABLE)
+    );
+    assert!(acceptance(&vault, &sid(BOB)).unwrap().profile_sharing);
+}
+
+/// A live MRR ACCEPT that named the group by its identifier alone (a
+/// `gid:` record) before the import: storing the group adopts it first, so
+/// the archive's `blocked` neither blocks the group nor changes its record.
+#[test]
+fn live_accept_by_group_identifier_wins_over_import() {
+    use crate::accept::{MrrType, ResponseSource, Thread};
+    let vault = TestVault::new(Staged::default());
+    let group_id = crate::receive::group_identifier(&GROUP_KEY);
+    block_on(async {
+        let mut b = crate::accept::Blocked::default();
+        let thread = Thread::Group {
+            group_id,
+            conv_id: None,
+        };
+        let got = crate::accept::apply_response(
+            &vault.store,
+            &mut b,
+            &thread,
+            MrrType::Accept,
+            ResponseSource::MrrSync,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(got.key.starts_with("gid:"));
+        assert!(!b.live);
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let f = with_recipients(vec![flagged_group(
+        R_GROUP,
+        GROUP_KEY,
+        proto::Group {
+            blocked: true,
+            ..Default::default()
+        },
+    )]);
+    run(&vault, &f);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    let a = acceptance(&vault, &g_id).unwrap();
+    assert_eq!(a.response, Some(MrrType::Accept));
+    assert!(a.live && a.profile_sharing);
+    assert_eq!(ns_keys(&vault, crate::accept::NS_ACCEPT), vec![g_id]);
+    assert!(!blocked(&vault).group_blocked(&group_id));
 }

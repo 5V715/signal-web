@@ -471,14 +471,21 @@ impl BlockedRecord {
 pub(crate) async fn load_blocked<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<Blocked, CoreError> {
+    match read_blocked(store).await {
+        Err(CoreError::Decode(_)) => Ok(Blocked::default()),
+        r => r,
+    }
+}
+
+/// The stored block lists (none: empty); one that does not decode is
+/// `CoreError::Decode`, for the archive import, which leaves it alone.
+pub(crate) async fn read_blocked<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Blocked, CoreError> {
     let r = store
         .get_with(crate::client::NS, K_BLOCKED, BlockedRecord::decode)
-        .await;
-    match r {
-        Ok(r) => Ok(r.map(|BlockedRecord::V1(b)| b).unwrap_or_default()),
-        Err(CoreError::Decode(_)) => Ok(Blocked::default()),
-        Err(e) => Err(e),
-    }
+        .await?;
+    Ok(r.map(|BlockedRecord::V1(b)| b).unwrap_or_default())
 }
 
 pub(crate) async fn store_blocked<B: KvBackend + Clone>(
@@ -535,8 +542,6 @@ pub(crate) enum ResponseSource {
     Storage,
     MrrSync,
     BlockSync,
-    #[cfg_attr(not(test), allow(dead_code))] // for the archive import
-    Import,
 }
 
 /// What [`apply_response`] did.
@@ -613,8 +618,7 @@ pub(crate) async fn apply_response<B: KvBackend + Clone>(
     let old = acceptance_or_default(store, &key).await?;
     let mut a = old.clone();
     a.response = Some(response);
-    let live = source != ResponseSource::Import;
-    a.live |= live;
+    a.live = true;
     let mut block_changed = false;
     if response == Accept {
         block_changed = unblock(store, blocked, thread, &key).await?;
@@ -640,7 +644,7 @@ pub(crate) async fn apply_response<B: KvBackend + Clone>(
         a.profile_sharing = false;
     }
     a.reported |= matches!(response, Spam | BlockAndSpam);
-    blocked.live |= live && block_changed;
+    blocked.live |= block_changed;
     let changed = block_changed || a != old;
     put_acceptance(store, &key, &a).await?;
     Ok(Applied {
@@ -848,7 +852,8 @@ async fn put_if_changed<B: KvBackend + Clone>(
 /// only its number can be blocked. The rest of the record stays.
 ///
 /// R8: a contact whose record is `live` (or unreadable) is skipped whole,
-/// its block-list entries too; no entry is added once `blocked.live`. The
+/// its block-list entries too; no entry is added once `blocked.live` (an
+/// unreadable list is handed over as a live one, and not stored). The
 /// caller holds the persist lock and stores `blocked` when it changed.
 /// Whether the acceptance record changed. Buffered.
 pub(crate) async fn apply_import_contact<B: KvBackend + Clone>(
@@ -879,7 +884,7 @@ pub(crate) async fn apply_import_contact<B: KvBackend + Clone>(
         if let Some(aci) = aci {
             blocked.block_aci(aci, at);
         }
-        if let Some(n) = e164.filter(|n| !n.is_empty()) {
+        if let Some(n) = e164 {
             blocked.block_e164(n, at);
         }
     }
@@ -904,9 +909,7 @@ pub(crate) async fn apply_import_group<B: KvBackend + Clone>(
     };
     let mut a = old.clone();
     a.profile_sharing = g.whitelisted;
-    if g.whitelisted {
-        a.response = Some(MrrType::Accept);
-    }
+    a.response = g.whitelisted.then_some(MrrType::Accept);
     let changed = put_if_changed(store, conv_id, &old, &a).await?;
     if g.blocked && !blocked.live {
         blocked.block_group(group_id, blocked_at(g.blocked_at_timestamp));

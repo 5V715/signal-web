@@ -3869,9 +3869,13 @@ frame's batch.
   Blocked syncs first: a record they set (`live`) is left whole, and so are the block lists for
   that contact or group (an MRR ACCEPT that changed no list leaves `Blocked.live` unset, so the
   record's own mark is what keeps the archive's `blocked` out); once a sync set the lists
-  (`Blocked.live`), the archive adds no entry at all. A record that does not decode is left too.
+  (`Blocked.live`), the archive adds no entry at all. An acceptance record that does not decode
+  is left too, with the block entries of its contact or group, and so are block lists that do not
+  decode: the archive adds no entry and never stores over them (R9: the next Blocked sync
+  replaces them).
   The storage sync after the import overrides what the archive set (7.5).
-- **INFERRED: only the archive's fields change.** The rest of a record that is not live (a
+- **INFERRED: only the archive's fields change.** A group not whitelisted has no response, as in
+  Desktop (also over an ACCEPT an earlier import set). The rest of a record that is not live (a
   group's adder, 7.6) stays; a recipient without flags writes no record, and a second import of
   the same archive writes nothing.
 

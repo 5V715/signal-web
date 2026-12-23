@@ -388,25 +388,25 @@ fn apply_response_by_type_and_source() {
             assert!(a.live && a.removal_stage.is_some());
         }
 
-        // Storage unblocks but does not restore a removed contact; the
-        // import is not live.
-        blocked.block_aci(aci(BOB), None);
-        for (source, removed, live) in [
-            (ResponseSource::Storage, true, true),
-            (ResponseSource::Import, false, false),
+        // Storage unblocks but does not restore a removed contact; a
+        // message request sync does. Both are live.
+        for (source, removed) in [
+            (ResponseSource::Storage, true),
+            (ResponseSource::MrrSync, false),
         ] {
+            blocked.block_aci(aci(BOB), None);
             put_acceptance(&s, BOB, &start).await.unwrap();
             apply_response(&s, &mut blocked, &bob, MrrType::Accept, source, None)
                 .await
                 .unwrap();
             let a = get_acceptance(&s, BOB).await.unwrap().unwrap();
             assert_eq!(a.removal_stage.is_some(), removed);
-            assert_eq!(a.live, live);
+            assert!(a.live);
             assert!(!blocked.sender_blocked(&aci(BOB), None));
         }
 
         // Nothing new: not a change.
-        let source = ResponseSource::Import;
+        let source = ResponseSource::MrrSync;
         let got = apply_response(&s, &mut blocked, &bob, MrrType::Accept, source, None)
             .await
             .unwrap();
