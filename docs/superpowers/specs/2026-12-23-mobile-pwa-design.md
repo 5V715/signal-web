@@ -42,7 +42,21 @@ gestures.
    - Swiping a message to the right starts a reply.
    - Tapping a chat opens it; a long press on a chat does nothing (Signal's selection mode is out
      of scope).
-4. **Installable app (PWA):** moved out of this work (owner 2026-12-24: "Can we have a mobile friendly layout for phone and tablet ... This can happen independently of the vault and scan flow"). It becomes its own later design, together with the same-phone vault unlock and link flows.
+4. **Installable app (PWA):**
+   - A web app manifest (`/manifest.webmanifest`) and icons go into the signed bundle, so they are
+     covered by the signed manifest and the service worker like every other file.
+   - The manifest sets:
+     - `name` "Signal Web" and `short_name` "Signal Web";
+     - `start_url` "/" and `scope` "/";
+     - `display` "standalone", with no `orientation` (portrait would lock tablets);
+     - `background_color` and `theme_color` set to the app's dark background;
+     - icons at 192 and 512 px, plus a maskable 512 px icon.
+   - The icon is an original design, not Signal's logo or a look-alike.
+   - `index.html` links the manifest and sets `theme-color` and `viewport-fit=cover`.
+   - The CSP gains `manifest-src 'self'`, and the content-type table gains `.webmanifest` and
+     `.png`.
+   - Install is offered through Chrome's own install menu; the app shows no install prompt of its
+     own.
 5. **Tablet layout** (owner: "do tablet and phone Layout"), modelled on Signal Android on tablets:
    - It applies to touch-first devices wider than a phone: frame width > 600 px and
      `(pointer: coarse)` and no `(hover: hover)`. Examples: the Chromebook Duet in tablet mode, or
@@ -71,8 +85,10 @@ gestures.
 ## Anti-goals
 - **The renderer gaining reach:** no access to `history`, the URL, `window.top`, or new message
   types carrying ids or content. The renderer stays untrusted.
-- **Leaking data:** a chat id, name or message text in the URL, the history state, the
+- **Leaking data:** a chat id, name or message text in the URL, the history state, the manifest, the
   page title or the app switcher.
+- **Breaking the signed-bundle model:** the manifest and icons must be signed bundle files, not
+  relay-served extras.
 - **A worse desktop:** no change to the desktop layout.
 
 ## Constraints
@@ -84,7 +100,7 @@ gestures.
 
 ## Approaches
 - **A (picked by the owner): a responsive phone mode in the same renderer**, with shell-owned
-  history. One code base, and desktop is untouched.
+  history and the PWA manifest in the signed bundle. One code base, and desktop is untouched.
 - B: a separate mobile renderer bundle. It doubles the UI code and the review surface.
 - C: a native wrapper app (TWA). It is outside signal-web's model and needs a Play signing key.
 
