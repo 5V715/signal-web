@@ -1,8 +1,7 @@
 # Phone layout, installable app, Signal-Android navigation (design)
 
 Owner request 2026-12-23: "Please add a mobile phone layout next which is also pwa and navigating
-like the mobile client". The owner approved the proposed design ("Go on"). He did not answer the
-tablet question, so it is decided below as a controller call.
+like the mobile client". The owner approved the proposed design ("Go on"), then added "Yeah do tablet and phone Layout".
 
 ## Intent
 The owner wants to use signal-web on his phone (a Pixel 9a, Chrome on Android) like an app: installed
@@ -57,8 +56,22 @@ gestures.
      `.png`.
    - Install is offered through Chrome's own install menu; the app shows no install prompt of its
      own.
-5. **Desktop:** the desktop layout and behaviour above 600 px stay exactly as they are, including
-   the stacked layout between 600 and 880 px.
+5. **Tablet layout** (owner: "do tablet and phone Layout"), modelled on Signal Android on tablets:
+   - It applies to touch-first devices wider than a phone: frame width > 600 px and
+     `(pointer: coarse)` and no `(hover: hover)`. Examples: the Chromebook Duet in tablet mode, or
+     an Android tablet.
+   - Two panes: the chat list on the left (about 360 px, or 40% below 900 px) and the open
+     conversation on the right. With no chat open, the right pane shows an empty placeholder.
+   - It uses the same top bars as the phone screens, in their own panes, with no ← back in the
+     conversation bar.
+   - It uses the phone's touch interactions (goal 3), its bottom sheets, and its safe-area and
+     keyboard handling.
+   - Back steps sheet → viewer → closes the conversation (the right pane returns to the
+     placeholder) → leaves the app.
+   - A rotation or resize between phone and tablet keeps the open chat and the history level.
+6. **Desktop:** devices with a fine pointer or hover keep the desktop layout and behaviour exactly as
+   today, at every width, including the stacked layout between 600 and 880 px. The phone layout
+   (≤ 600 px) applies to desktops too, when the window is that narrow.
 
 ## Non-goals
 - Notifications while the app is closed or in the background. Signal has no web push, so messages
@@ -91,8 +104,8 @@ gestures.
 - C: a native wrapper app (TWA). It is outside signal-web's model and needs a Play signing key.
 
 ## Decided by me, open to the owner's correction
-- The phone layout switches at ≤ 600 px frame width, not on touch support, so tablets keep the
-  two-pane view.
+- Layout choice: phone = width ≤ 600 px (any device); tablet = width > 600 px with a coarse
+  pointer and no hover; desktop = everything else.
 - The app name is "Signal Web" with an original icon.
 - Swipe-to-reply and long-press menus are included; chat selection mode is not.
 
