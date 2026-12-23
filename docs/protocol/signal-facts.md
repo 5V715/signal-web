@@ -391,6 +391,11 @@ Verified 2026-12-17 for the group-sending design
     not terminated** (L154-158); invited members get none;
   - **DIFFERS:** anyone else: **403**. This includes **members pending admin approval (requesting to
     join)**, not only removed members.
+- **`x-signal-timestamp` required, CONFIRMED** (Desktop `textsecure/WebAPI.preload.ts` L544-567,
+  every request to `storageUrl`, which serves the groups calls): an answer below 500 without it
+  is dropped, since the CDN in front has answered 403 by itself. signal-web: the fetch fails
+  with `Network("group state: no timestamp")`, so such a 403 is never read as "not a member"
+  (`net::storage_host::call`, shared with the storage reader, §7.4).
 - **DIFFERS:** requesting-to-join is visible only through `GET /v2/groups/join/` with an empty invite
   password: allowed for pending-admin-approval members (Storage GroupsController
   L166-200, returns `GroupJoinInfo`; 423 if terminated). Desktop on a 403 from the state
@@ -1885,7 +1890,8 @@ for this section.
   `!isDirectConversation(...)`, so direct chats have no member rule there. **INFERRED and adopted:** in a
   direct conversation the reactor is the peer (the conversation's id) or us; anyone else is ignored.
 - **CONFIRMED** (L191-196). Desktop ignores a reaction when the target's conversation or the
-  reactor's conversation is **blocked**. signal-web has no blocking: not applicable.
+  reactor's conversation is **blocked**. signal-web drops a blocked sender's or group's
+  messages, reactions with them, before this (7.2).
 - **CONFIRMED** (L215-236). **A reaction to an outgoing message** needs the reactor to be in the
   message's `sendStateByConversationId` (for the timestamp named) with a status at least `Sent`
   (`messages/MessageSendState.std.ts` L83-84: `Sent`, `Delivered`, `Read`, `Viewed`; not `Pending`,
@@ -2183,9 +2189,9 @@ signal-web follows it (controller ruling: mirror Desktop's precedence rules).
   - No mute and no notification profiles: signal-web stores neither, for messages either, so
     Desktop's `isAllowedByConversation` and profile checks (`maybeNotify.preload.ts` L144-164,
     L339-363) have nothing to apply to.
-  - No block list: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
+  - Blocked: Desktop drops a reaction from a blocked sender, or in a blocked conversation,
     before it is applied (`isMessageAMatchForReaction`, `Reactions.preload.ts` L191-196), so it never
-    notifies; signal-web stores no blocked state (5.13 "Blocked"), so every sender that passes 5.3 counts.
+    notifies; signal-web drops it on arrival (7.2).
   - A shown notification is never taken back: the shell has one fixed notification, not one per
     reactor or message. Within one receive batch (the envelopes committed together) the core does
     take it back before anything is emitted: a `reactionNotify` is dropped when a later envelope of
@@ -2238,7 +2244,7 @@ Not strings: the "+N" chip (a literal `+` and a number, `Message.dom.tsx` L589) 
 | Direct reactor | the peer, or us | INFERRED |
 | Reactor to our outgoing message | must have been sent it (group: member, not in `not_delivered`; direct: not `Failed`) | CONFIRMED / INFERRED mapping |
 | Outgoing message that failed | ignored | CONFIRMED / INFERRED mapping |
-| Blocked | ignored | CONFIRMED; not applicable (no blocking) |
+| Blocked | ignored | CONFIRMED; dropped on arrival (7.2) |
 | One reaction per reactor | by reactor ACI | CONFIRMED |
 | Which wins | someone else: the last arrival, whatever `sent_ts`, its `sent_ts` stored; our sync reaction: the greater `sent_ts` (tie: the new one) | CONFIRMED (`Reactions.preload.ts` L479-531, L517-522) |
 | Removal | someone else: removes the reactor's reaction unconditionally, emoji not compared, no-op with none stored; our sync removal: only when stored `sent_ts` <= the removal's | CONFIRMED (L498-508) |
@@ -2467,9 +2473,8 @@ what Desktop **sends** and when.
     so equal names keep the server's member order (as Desktop's stable sort; it reveals no ACI).
     **Blocked and unregistered members: DIFFERS.** Desktop leaves them out
     (`util/getConversationMembers.dom.ts` L35-40: `isUnregistered() || isBlocked()`); signal-web
-    keeps no block list (the blocked sync is requested at linking but not applied) and no
-    unregistered state, so nobody is left out on these grounds. When such state exists, the list
-    and the mention check must drop those members.
+    keeps a block list (7.2) but does not apply it here, and has no unregistered state, so nobody
+    is left out on these grounds. The list and the mention check should drop such members.
     DIFFERS in detail: Desktop's ICU collator (`sensitivity: 'base'`) also ignores accents and uses
     the locale's order; the core has no collator (no ICU in the wasm core), so "Émile" sorts after
     "Eve" here. Handles are never derived from ACIs. A direct
@@ -2775,9 +2780,8 @@ what Desktop **sends** and when.
   record's provisioning value (DIFFERS in place only: no read-modify-write of the account record, which
   the history job rewrites). Sent 1:1 sealed when possible, `urgent: false`, no transcript, no group
   state read (Desktop sends receipts in terminated groups too, `jobs/helpers/sendReceipts.preload.ts`).
-  "Accepted" (DIFFERS, stricter; no message request state): we sent a message in the conversation, or a
-  1:1 chat with a system contact; a group sender also needs an accepted or empty 1:1 chat
-  (`shouldSendToDirectConversation`). No block list (DIFFERS). No error state on incoming messages
+  "Accepted" is Desktop's rule (7.1); a group sender also needs an accepted 1:1 chat
+  (`shouldSendToDirectConversation`). Blocked senders get none (7.2). No error state on incoming messages
   (Desktop's `hasErrors` filter has nothing to filter). The renderer marks read while the page is visible
   (`visibilityState`), Desktop while the window is focused (DIFFERS, UI).
 - **signal-web (Task 3 fix round 1):** a receipt whose sender the server does not know (`recipient not
@@ -3224,17 +3228,11 @@ signal-web, as built:
   keeps no media type); a disappearing message's text (always `New Message`, DIFFERS: Desktop
   only on Windows and old macOS; a browser cannot tell, and the OS may keep it past the
   timer); a message request's text (`Message Request`; accepted as for read receipts, 6.7:
-  Note to Self, we sent in the chat, or a direct chat with a system contact,
-  `receive::conversation_accepted`); quotes; anything of our own messages.
-- **Acceptance, DIFFERS (stricter).** Desktop's `isConversationAccepted`
-  (`util/isConversationAccepted.dom.ts` L21-121) also accepts a stored message-request
-  "accept", profile sharing, a pending join request, messages from before message requests,
-  an empty direct chat or profile-shared empty group, and a group whose `addedBy` is a trusted
-  contact. signal-web stores none of these (no message-request response, profile-sharing flag
-  or `addedBy`), so it cannot tell such chats from requests; it errs toward not showing text.
-  In particular **a group we never posted in shows `Message Request`** as its body, even when
-  a friend added us. Kept on purpose: showing a stranger's text on the lock screen is the
-  worse error; owner sign-off.
+  Desktop's rule, 7.1, `receive::conversation_accepted`); quotes; anything of our own messages.
+- **Acceptance.** Desktop's rule (7.1), read from the acceptance record. Where nothing has
+  stored a chat's state (no message-request response, profile sharing or adder), it is decided by
+  what remains: a group we never posted in, with messages and no known trusted adder, shows
+  `Message Request` as its body.
 - **Not applicable:** stickers (signal-web stores no sticker-only message), gift badges,
   payments, polls, calls, group updates, story replies, end-session and incoming-error
   messages (none notify here); Desktop's all-attachments-too-big text
@@ -3525,10 +3523,370 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
 - **DIFFERS:** "No longer available" also for a sent attachment not kept once the CDN no
   longer holds our upload ("gone"); Desktop keeps its own copy on disk. Keep (or the kept media
   cap) is the way to hold it.
-- **DIFFERS:** no message-request state is modelled, so incoming messages of an unaccepted
-  request are saveable here.
+- **DIFFERS:** saving does not ask the message-request state (7.1), so incoming messages of an
+  unaccepted request are saveable here.
 - **Same as Desktop:** view-once media (the core stores no pointers), stickers (not stored),
   quote thumbnails (not stored, section 4), tombstones and expired messages have nothing to save.
+
+---
+
+## 7. Message acceptance (message requests)
+
+Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §4.
+
+### 7.1 When a chat counts as accepted
+
+- **The rule, CONFIRMED** (`util/isConversationAccepted.dom.ts` L21-122), in this order:
+  Note to Self: accepted. `removalStage` set: not accepted. Message request response ACCEPT:
+  accepted. Otherwise any of: a trusted direct contact (system contact or profile sharing); a
+  group whose `addedBy` is a trusted contact (ourselves, a system contact or profile sharing);
+  a message of ours in it; an empty direct chat; an empty group with profile sharing. For a group
+  that is not empty, profile sharing alone does not count. signal-web: `accept::desktop_rule`,
+  from the record `accept/<chat>` (`accept::Acceptance`).
+- **The adder's trust is checked when asked, CONFIRMED** (same file, L103-122): the adder is
+  stored, not the verdict, so it follows later changes.
+- **DIFFERS: no "requested to join" input** (`hasRequestedToJoin`, L49-55). A requesting member
+  gets 403 on `GET /v2/groups`, so the group state cannot show it.
+- **INFERRED: `messageCountBeforeMessageRequests` is 0** (L58-60): a legacy migration counter
+  that the checked-out Desktop only resets.
+- **DIFFERS (place only): "empty"** (`messageCount === 0`) is: no conversation record, no
+  message time (`last_ts == 0`), or deleted on the phone (`cleared`). No listing is done, so a
+  chat whose messages are all gone otherwise counts as not empty.
+- **signal-web:** an acceptance record that does not decode counts as not accepted.
+- **No read receipts held back for a later ACCEPT, CONFIRMED.** Desktop sends receipts on ACCEPT
+  only for a local action (`handleReadAndDownloadAttachments({ isLocalAction })`,
+  `models/conversations.preload.ts` L2499-2521, called at L2747; `isLocalAction = source ===
+  LOCAL`, L2611). A synced or storage ACCEPT sends none. signal-web has no local accept, so it
+  holds none; reads in a chat accepted later get receipts as usual.
+
+### 7.2 Message request responses, block lists and the blocked drop
+
+- **The response, CONFIRMED** (`textsecure/MessageReceiver.preload.ts` L3330-3375): the thread
+  is `threadAciBinary`, else `threadAci`, or `groupId` (the zkgroup group identifier). A
+  `groupId` that is set and not 32 bytes drops the message.
+- **What each type does, CONFIRMED** (`models/conversations.preload.ts` L2682-2821, for a
+  synced action): the type is always recorded. ACCEPT unblocks (the ACI and its stored number,
+  or the group), restores a removed contact (not from storage) and turns profile sharing on.
+  BLOCK blocks and turns profile sharing off; DELETE turns it off and deletes the local
+  history; BLOCK_AND_DELETE does both; SPAM marks reported; BLOCK_AND_SPAM blocks, turns
+  profile sharing off (every block does, L2707-2712) and marks reported. Nothing is sent and no
+  group is left. signal-web: `accept::apply_response`; the history is deleted as in 7.3.
+- **A group not known yet:** Desktop drops the response (`MessageRequests.dom.ts` L62-67).
+  **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
+  record when a message, a refresh, the archive or the `groupidx` backfill makes the group known
+  (`accept::adopt_pending`). Of a record already there and the pending one, the one from the
+  phone's live data wins; when both are, the pending one; when neither is, the one already
+  there. A `wiped` of either is kept. This keeps Desktop's order (the last writer wins): storage
+  writes only the `g:` id and deletes the group's pending record when it does (keeping its
+  `wiped`), so a pending record that is still there came after the last storage sync.
+- **DIFFERS: a `groupId` of an unknown group does not fall back to `threadAci`** (Desktop does,
+  `messageModifiers/MessageRequests.dom.ts` L50-60): the response is about the group and is kept
+  for it as above, so it must not be applied to a contact's chat. The thread ACI counts only
+  without a `groupId`.
+- **DIFFERS: a block by response adds the ACI or group only**, not the contact's phone number
+  (`block`, L1062-1066, adds it too). Numbers come from the Blocked sync.
+- **Blocked sync, CONFIRMED** (`MessageReceiver.preload.ts` L4091-4420): the timed fields when
+  any is set or no legacy one is; else `numbers`, `acisBinary` (else `acis`) and `groupIds`,
+  where kept entries keep their times and ACIs stay if neither ACI field is set. A new ACI or
+  group gets BLOCK, a removed one ACCEPT; then the lists are replaced. Group ids that are not
+  32 bytes are skipped. Note to Self is never blocked (`block`, L1019).
+- **DIFFERS (plan-mandated): a number added or removed gets no BLOCK or ACCEPT.** Desktop also
+  applies them to that number's chat (L4135-4163, legacy L4344-4349); signal-web only replaces
+  the number list, so a chat blocked and unblocked by number alone keeps its acceptance record.
+- **signal-web:** each list holds at most 4096 entries, the oldest (by `blockedAt`, none
+  counting as oldest) going first. Unreadable block lists count as empty, and the next Blocked
+  sync replaces them.
+- **The drop, CONFIRMED** (`MessageReceiver.preload.ts` L1653-1661, L2268-2271, L2446-2451,
+  L2572-2577): after decryption, everything from a blocked sender (by ACI or stored number),
+  and messages and edits of a blocked group, are dropped: no message, notification or receipt.
+  Our own transcripts are kept.
+- **A blocked sender's sender key distribution is still processed, CONFIRMED** (L1554-1570,
+  inside decryption, before the drop).
+- **A blocked sender's server delivery receipt is still applied, CONFIRMED** (L1475-1481,
+  dispatched before decryption; `background.preload.ts` L4170-4215 asks no block list).
+- **No read receipt to a blocked sender, CONFIRMED** (`util/sendReceipts.preload.ts`,
+  `shouldSendToDirectConversation`), asked when the send job runs (L107-113): signal-web asks
+  when it queues the receipt and again when it sends it, so one queued before the block is
+  dropped.
+
+### 7.3 A chat deleted on the phone; hidden chats
+
+- **DELETE wipes the local history, CONFIRMED** (`models/conversations.preload.ts` L2709-2712,
+  `destroyMessages({ source: 'message-request' })` L5810-5876): every message goes, and the
+  conversation's `GENERIC_CLEANUP_FIELDS` are cleared (`util/cleanup.preload.ts` L358-400:
+  `messageCount`, `sentMessageCount`, `unreadCount`, `active_at` among them). A group's state is
+  kept (its own cleanup fields only for a group we left). signal-web
+  (`Receiver::wipe_history`, in the sync message's commit): each message with its media, kept
+  chunks, keep-queue, media, edit, quote and expiry entries (as the sweep removes one), its
+  `sentin` flag (`sentMessageCount`) with the session's remembered "we sent" answer of a chat
+  that has none stored, its queued actions (reactions, edits, deletes, read receipts); the conversation record stays with `unread` 0 and `last_ts` 0, and its acceptance
+  record gets `cleared` (counts as empty, 7.1 R5) and `wiped` (for good; see the import below).
+  The stored group is untouched.
+- **Nothing queued for the chat is sent afterwards, INFERRED** (Desktop's queued jobs find their
+  messages gone). **DIFFERS:** a send or retry already running is not cancelled; what it stores
+  afterwards is a new message (R7).
+- **The chat leaves the list until its next message, CONFIRMED** (`active_at` cleared above; the
+  left pane lists chats with `active_at`, `state/selectors/conversations.dom.ts` L485-489). A new
+  message, incoming or ours, brings it back (`cleared` goes). signal-web: the core marks it
+  `hidden` where the UI gets it, `conversations()` leaves it out, and the worker turns it into a
+  `conversationRemoved` for the renderer (only for a chat posted to it this session; the shell
+  forwards it only for a known one), which never sees the flag.
+- **The open chat stays open, CONFIRMED** (L2714-2721: only a local action closes it): the
+  renderer empties its timeline and keeps its header and composer.
+- **A removed (hidden) contact stays listed, CONFIRMED.** `removeContact`
+  (`models/conversations.preload.ts` L1130-1188, from the storage service's `hidden`, research
+  §1.5-1.6) sets `removalStage` `justNotification` and turns profile sharing off; it deletes
+  nothing and leaves `active_at`. The left pane (`_getLeftPaneLists`,
+  `state/selectors/conversations.dom.ts` L448-500) asks only `activeAt`; `removalStage` filters
+  only the compose and search lists (L724, L739). So the stage affects acceptance only (7.1):
+  signal-web's `hidden` is `cleared` alone. The first incoming message makes it
+  `messageRequest` (L1634-1643, CONFIRMED); our own message does not change the stage (Desktop
+  checks `isIncoming`).
+- **DIFFERS: a shown notification of the deleted chat is taken back** (Desktop leaves it until
+  read); the notifier closes it and drops a pending one.
+- **DIFFERS: drafts are kept.** Desktop clears the draft fields (`GENERIC_CLEANUP_FIELDS`
+  `draft*`, `safeCleanupDraftFiles` L5846); the renderer keeps the open chat's composer text
+  (drafts of other chats are cleared on a chat switch anyway).
+- **The history archive never brings a deleted chat back, CONFIRMED** (Desktop imports the
+  link-and-sync backup before it processes any queued envelope, `background.preload.ts`
+  L2023-2031: step 4 `maybeDownloadAndImportBackup`, step 5 `startProcessingQueue`; so a DELETE
+  always wipes the imported history). signal-web: the wipe marks the acceptance record `wiped`,
+  which nothing clears (not a new message, not an ACCEPT; an adopted group identifier's wipe is
+  kept). Chat items of a `wiped` chat are skipped and counted with the expired items, also when
+  the DELETE lands while their batch is staged (asked again under the persist lock; the staged
+  items move from `messages` to `skipped_expired`).
+
+### 7.4 The storage service reader (read-only)
+
+Research §1.1-§1.5, §1.8; signal-web: `core/src/storage_service/` (`keys`, `http`, `records`),
+proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy).
+
+- **Credentials, CONFIRMED** (`textsecure/WebAPI.preload.ts` L857, L1468-1471, L2067-2075):
+  `GET /v1/storage/auth` on the chat service answers JSON `{username, password}`; the storage
+  calls use `Basic base64(username:password)` and never the chat credentials (L1833-1849).
+  Desktop fetches them every sync (`services/storage.preload.ts` L1630). signal-web: fresh per
+  sync, memory only, zeroized (`http::Credentials`). **INFERRED:** a username with `:` or an
+  empty field is rejected (Basic auth could not carry it).
+- **Host and headers, CONFIRMED** (`config/production.json` L3; WebAPI.preload.ts L2219-2262):
+  `storage.signal.org`, `application/x-protobuf` for all three calls. signal-web sends it as
+  `Content-Type` and `Accept`, one TLS connection per call with `Connection: close`, and the
+  timeouts of the group state fetch.
+- **`x-signal-timestamp` is required, CONFIRMED** (WebAPI.preload.ts L544-567): an answer from
+  the storage host with a status below 500 and without it is dropped (a CDN in front may answer
+  403 by itself). Desktop applies it to every `storageUrl` request, the group calls included.
+  signal-web: one shared call for the host (`net::storage_host::call`) used by the storage
+  reader and the group state fetch: `Network("storage: no timestamp")` /
+  `Network("group state: no timestamp")`.
+- **Manifest, CONFIRMED** (WebAPI.preload.ts L2219-2245; storage.preload.ts L1652-1666):
+  `GET /v1/storage/manifest` for the latest, `.../version/{v}` for one newer than `v`; 204 = no
+  newer one. **DIFFERS: 404** (no manifest): Desktop creates and uploads one; signal-web does
+  nothing (`ManifestAnswer::NoManifest`) and never writes to the storage service.
+- **Version check, CONFIRMED** (storage.preload.ts L2940-2953): a version `<=` the local one is
+  rejected, except 0/0 (`ManifestError::Stale`). **INFERRED:** a plaintext `ManifestRecord`
+  whose version differs from the answer's, or listing more than 50 000 identifiers, is
+  `Malformed`.
+- **Key chain, CONFIRMED** (`Crypto.node.ts` L224-271): storage key = HMAC-SHA256(master,
+  "Storage Service Encryption"); manifest key = HMAC(storage key, "Manifest_" ‖ decimal
+  version); item key = HKDF-SHA256(recordIkm, no salt, "20240801_SIGNAL_STORAGE_SERVICE_ITEM_"
+  ‖ raw id) when the manifest's `recordIkm` is not empty (storage.preload.ts L2056-2060), else
+  HMAC(storage key, "Item_" ‖ padded standard base64(raw id)). Master key from an AEP:
+  HKDF-SHA256(AEP, no salt, "20240801_SIGNAL_SVR_MASTER_KEY") (libsignal account-keys lib.rs
+  L45-51), only for exactly 64 of `[0-9a-z]` (L174-195). Checked against libsignal
+  (`SvrKey::derive_storage_service_key`, `AccountEntropyPool::derive_svr_key`, the
+  `[0x2a; 32]` known answer) and against an independent node:crypto generator
+  (`scripts/storage-vectors.mjs`).
+- **Opening, CONFIRMED** (`decryptProfile`, Crypto.node.ts L628-650): AES-256-GCM, value =
+  iv(12) ‖ ct ‖ tag(16), at least 29 bytes.
+- **Records read, CONFIRMED** (research §1.5): only CONTACT and GROUPV2 identifiers are read
+  (ACCOUNT holds the profile key and payment entropy). `PUT /v1/storage/read` takes at most
+  2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
+  (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
+  item without key or value, or that does not open, is `CannotDecryptError` (signal-web
+  `ItemsError::Undecryptable`, which asks the phone for keys, §1.8); one that opens but was not
+  requested is a plain `Error` (L2510-2518: the sync fails, no keys asked for; signal-web
+  `ItemsError::Unrequested`).
+- **Contacts, CONFIRMED** (`storageRecordOps.preload.ts` L1567-1606): `aciBinary` is preferred
+  to `aci`; a record with our own id or a reserved one (`types/ReservedConversations.std.ts`
+  L6-21) is dropped. So is one whose ACI fails `isAciString` (L1592-1594) = `isValidUuid`
+  (`util/isAciString.std.ts` L7-9, `util/isValidUuid.std.ts` L4-19): accepted are version 4
+  or 7 with variant 8-b, in any case, and the zero UUID; a binary ACI is turned into its string
+  first (`util/ServiceId.node.ts` L66-73), so the same holds for it. **DIFFERS (ruling R10):**
+  a contact without an ACI (PNI only) is skipped, as blocks and acceptance are by ACI. Groups
+  without a 32-byte master key are dropped (L1442-1444).
+- **DIFFERS: a record whose authenticated plaintext does not decode** is skipped; Desktop's
+  `StorageRecord.decode` throws and fails the sync, which would fail every later sync too.
+- **Trimmed proto, INFERRED:** fields not declared (profile and identity keys, names, notes)
+  are skipped by prost while decoding and never become fields in memory. Residual: prost
+  decodes a declared `bytes` field through a temporary `Bytes` that is freed unwiped, so one
+  copy of a group master key and of `recordIkm` per decode is left in freed memory.
+- **The keys of a `Keys` sync** are stored in `client/account-keys` (`KeysRecord::V1`,
+  ruling R4) and override the provisioned ones; a record with neither key means no key
+  (Desktop removes it). **INFERRED:** a record that does not decode also means no key (so the
+  phone is asked again), never the provisioned keys.
+
+### 7.5 The storage sync: when, how it applies, Keys and backoff
+
+Research §1.6-§1.8; signal-web: `core/src/storage_service/sync.rs`, `accept::apply_remote`,
+the client's storage worker.
+
+- **Triggers, CONFIRMED** (research §1.7): after the first authenticated connection
+  (`background.preload.ts` L2052, `afterFirstAuthSocketConnect`), on
+  `FetchLatest{STORAGE_MANIFEST}` from our phone (L3795-3797; other types do nothing here) and
+  after a `Keys` sync (L3876, `syncAfterNewKey`). No timer. signal-web: once per session (not
+  per reconnect), and after the commit of the envelope that asked; a sync cut off by the
+  connection's end runs on the next connection.
+- **Debounced and one at a time, CONFIRMED** (`services/storage.preload.ts` L3298-3338): 500 ms
+  without a new trigger, then one job; triggers during a job give one more job.
+- **Applying a record, CONFIRMED** (`storageRecordOps.preload.ts` L1134-1179, L1822-1832):
+  blocked → BLOCK at `blockedAtTimestamp` (0: unknown); else whitelisted → ACCEPT (which
+  unblocks; from storage it does not restore a removed contact); else only unblocked (the ACI
+  and its stored number, or the group, `unblock` `models/conversations.preload.ts`
+  L1084-1125); not whitelisted → profile sharing off. Then a contact's `hidden`: set and no
+  removal stage yet → `justNotification`, profile sharing off, response UNKNOWN
+  (`removeContact` L1131-1189); clear → no stage (`restoreContact` L1191-1222). signal-web
+  marks every record it writes `live` (R8). A chat not known yet keeps its flags under its id
+  (ACI, or the group's `g:` conversation id), used when it appears.
+- **INFERRED: a record the reader skipped is no information.** Only the records decoded are
+  applied; no chat's flags are reset because its record is missing or skipped.
+- **The manifest version, CONFIRMED** (`manifestVersion`, storage.preload.ts L2940-2953): kept in
+  `client/storage-state` (`StorageStateRecord::V1`, unreadable = 0); the next sync asks for a
+  newer one. It is written in the sync's commit with the records.
+- **Locks (signal-web):** credentials, manifest and records are fetched with no lock held; the
+  connection's end cancels that part. The records are applied under the commit gate and the
+  persist lock, nothing applied when the store was wiped or the effective key changed meanwhile
+  (a `Keys` sync; its own sync follows). What the apply reads (the block lists, each record's
+  acceptance record and, only while a number is blocked, each contact's stored number) is
+  asked of the vault in one prefetch before the gate, and the changed chats' records before
+  the emit's persist lock, so no vault round trip holds off receiving (a full refetch touches
+  every record). A failure after staging ends the session uncommitted.
+  The credentials and the storage key are dropped when the sync returns, never stored or
+  emitted. After the commit, each changed chat that has a conversation gets a
+  `ConversationUpdated`.
+- **Keys sync, CONFIRMED** (`onKeysSync`, `background.preload.ts` L3814-3876;
+  `MessageReceiver.preload.ts` L3394-3412): `master` (when not empty) is preferred to the
+  master key of `accountEntropyPool`; `mediaRootBackupKey` is not used here. signal-web: from our
+  own account only (as every sync message), stored as `KeysRecord::V1`. When the effective key
+  changed, the manifest version goes back to 0 (`syncAfterNewKey` erases the storage state,
+  storage.preload.ts L3114-3142), and a dropped key is restored.
+- **DIFFERS: the `Keys` fields are checked.** Desktop takes any non-empty `master` and throws
+  on a pool `deriveMasterKey` cannot read. signal-web counts `master` only with exactly 32 bytes
+  and the pool only when valid (64 of `[0-9a-z]`); a field that is not counts as absent.
+- **DIFFERS: a `Keys` sync that leaves no key starts no sync.** Desktop syncs anyway, which can
+  only end "missing key" and ask the phone for keys again.
+- **Decrypt failure, CONFIRMED** (`runStopStorageServiceSync`, storage.preload.ts L1366-1394;
+  `BackOff` L162-168, `util/BackOff.std.ts`): only a manifest or record that does not decrypt
+  (`CannotDecryptError`); a stale or malformed manifest or an unrequested record is a plain
+  failure (no Keys request). Wait 1 s, 5 s, 30 s, 2 min, then 5 min (each failure one step;
+  full after the fourth), then drop the storage key and, unless full, send `Request{KEYS}` to
+  our devices. Nothing is applied.
+- **The wait is not a sync, CONFIRMED** (the stop runs detached, `drop(stopStorageServiceSync)`
+  L3324, deduplicated by `TaskDeduplicator` L1355-1358): syncs wanted during the wait run at
+  once with the key; one that fails again joins the stop in progress (no second backoff step or
+  Keys request). signal-web: the same, from the storage worker, with no lock held; the stop
+  belongs to the session, so a reconnect during the wait keeps it (the request goes out on the
+  connection that is up when it is due).
+- **DIFFERS: a stop that has become moot is skipped.** Desktop drops `storageKey` and asks for
+  keys when the wait ends, whatever happened meanwhile. signal-web cancels the stop when a
+  `Keys` sync arrives during the failed sync or the wait (its own sync, with the new key, runs
+  after its debounce) or when a sync meanwhile applied a manifest (the key works).
+- **No key, CONFIRMED** (storage.preload.ts L2888-2897): a sync without a storage key resets the
+  backoff and sends one `Request{KEYS}`.
+- **Never written, CONFIRMED read-only (DIFFERS from Desktop's uploads):** no `PUT /v1/storage/`,
+  no manifest created on 404, no re-key; the backoff is never reset by an upload (Desktop's
+  `uploadManifest` L1346-1347), only by a sync without a key.
+
+### 7.6 Who added us to a group
+
+Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (`invited_by`,
+`our_joined_at`), `groups::refresh`, `Receiver::note_group` / `hold_adder`. Stored as the group's
+`accept/<g:…>` `added_by`; its trust is asked when the rule runs (7.1).
+
+- **DIFFERS (mechanism): invite.** In Desktop the `addedByUserId` of our own
+  `membersPendingProfileKey` entry (L3299-3304) only feeds the auto-leave and, for a trusted
+  inviter, `enableProfileSharing` (L3354-3359): trust is snapshotted into the group's profile
+  sharing at add time. Its state path does not keep `addedBy` for an invite: `result.left = true`
+  unless we are a full member (L6257-6258), and `left` clears `addedBy` (L6474-6476). signal-web
+  (plan): the inviter is stored as `added_by` and its trust is asked each time, so the net effect is
+  close (a pending group is empty; Desktop accepts it via `isEmptyWhitelistedGroup`), but an
+  inviter who stops being trusted later turns the group back into a request. INFERRED: that
+  difference is the only visible one. Decrypted with `decrypt_service_id`; not an ACI or not
+  decryptable is unknown and never rejects the state. Written with the fetched state in one
+  commit; a pending state without an adder keeps the known one.
+- **Leaving clears it, CONFIRMED:** change path L6020-6023, state path L6257-6258 with
+  L6474-6476. signal-web: a `NotMember` state (403) clears `added_by` in the refresh's commit.
+- **Embedded change, CONFIRMED** (L3746-3811): a change in the message (`GroupContextV2
+  .groupChange`, not trusted) is used only after `verifyNotarySignature(serverPublicParams,
+  actions, serverSignature)` (L3766-3791) and only when the signed `Actions.group_id` is this
+  group's (L3795-3811); a change epoch above 7 (`SUPPORTED_CHANGE_EPOCH`, L268) is not read
+  (L3757-3760). signal-web: checked against the pinned production `serverPublicParams`
+  (`groups::params`); a missing, short or wrong signature, another group, an unsupported epoch,
+  or an `Actions.version` other than the message's revision gives no adder. Nothing is sent to
+  the group server.
+- **The adder, CONFIRMED:** an `AddMemberAction` adding our ACI → the change's `sourceUserId`
+  (L5463-5467; decrypted at L6640-6657); a link join is signed with us as the source, so the
+  adder is ourselves. A `PromoteMemberPendingAdminApprovalAction` for our ACI (join request
+  approved) → ourselves (L5941-5943). signal-web: a source that is not an ACI gives no adder.
+- **DIFFERS: an embedded change's adder waits for the state.** Desktop applies a single change
+  only when it is one version up, the creation, or while awaiting approval (L3743-3753), else
+  reads the logs, and applies changes in order (a later `left` clears an earlier adder). Its
+  state path trusts a source only when our `member.joinedAtVersion === version` (L6266-6281).
+  signal-web has neither order nor logs, so it uses the state rule: the adder of a verified
+  change is held in memory (at most 64, the oldest dropped; cleared on lock and wipe) and
+  committed by the next successful refresh only when the fetched state shows us a full member
+  with `joinedAtVersion` equal to the change's version. A state at or above the change's version
+  decides it either way (a pending state drops it); a later one stays held. A `NotMember` state
+  (403, which carries no revision) drops every held adder of the group. So a
+  genuine but stale add (an earlier membership while offline, a replay with no state yet) never
+  stands, and an adder held when the session ends is lost (fail closed: the group stays a request
+  unless something else accepts it). A change at or below the stored revision is held too, and
+  decided by the next fetch (opening the chat, before a send, or the 24 h rule).
+- **INFERRED: a member state with no confirmed adder keeps the stored one**, except when the
+  stored state had us as a member and the fetched `joinedAtVersion` is above its revision (we were
+  removed and re-added meanwhile, as Desktop's `left` would show): then none. Known gap: after a
+  pending (invite) state, a re-add seen only through the state keeps the inviter, since accepting
+  the invite and a remove-and-re-add look the same without logs (StoredGroupState `V3`, shipped,
+  keeps no `joinedAtVersion`).
+- **DIFFERS: no group change logs.** `GET /v2/groups/logs` and `joined_at_version` are not
+  fetched; without an invite or an embedded change, who added us stays unknown, as Desktop's
+  state-only path (research §3.1 item 3).
+- **DIFFERS: no auto-leave.** Desktop leaves a group a blocked contact added us to
+  (L3299-3361); signal-web never writes to the group server.
+- **signal-web: a group update with no content** (a group context with a change, no body or
+  attachments) is only noted for its group after the receive checks (timestamp, first delivery,
+  blocked drop): the group becomes known, its revision is fetched, and the adder is held. Nothing
+  is shown and no chat is made. The same holds for our phone's sent transcript of one (a link join
+  or an approval done on the phone: the adder held is ourselves); a transcript with a body was
+  already noted.
+
+### 7.7 The history archive's flags
+
+signal-web: `accept::apply_import_contact` / `apply_import_group`, called by
+`backup::import` (`merge_contact`, `merge_group`, `block_number`) under the persist lock, in the
+frame's batch.
+
+- **Contact, CONFIRMED** (`services/backups/import.preload.ts` L1192-1285): `profileSharing` is
+  the profile sharing; `visibility` `HIDDEN` → `removalStage` `justNotification`,
+  `HIDDEN_MESSAGE_REQUEST` → `messageRequest`, `VISIBLE` → none; `blocked` adds the ACI (only an
+  ACI service id) and the `+<e164>` to the block lists, each at `blockedAtTimestamp` (0: unknown).
+  A PNI- or phone-only contact therefore blocks its number only; signal-web makes no chat and no
+  acceptance record for it.
+- **Group, CONFIRMED:** `profileSharing = whitelisted` and `messageRequestResponseType = ACCEPT`
+  when whitelisted (L1349-1352); `blocked` adds the group identifier at `blockedAtTimestamp`
+  (L1465-1471).
+- **DIFFERS: the archive never overrides the phone's live data (R8).** Desktop imports into an
+  empty database, before any sync. signal-web may get the storage service, message request and
+  Blocked syncs first: a record they set (`live`) is left whole, and so are the block lists for
+  that contact or group (an MRR ACCEPT that changed no list leaves `Blocked.live` unset, so the
+  record's own mark is what keeps the archive's `blocked` out); once a sync set the lists
+  (`Blocked.live`), the archive adds no entry at all. An acceptance record that does not decode
+  is left too, with the block entries of its contact or group, and so are block lists that do not
+  decode: the archive adds no entry and never stores over them (R9: the next Blocked sync
+  replaces them).
+  The storage sync after the import overrides what the archive set (7.5).
+- **INFERRED: only the archive's fields change.** A group not whitelisted has no response, as in
+  Desktop (also over an ACCEPT an earlier import set). The rest of a record that is not live (a
+  group's adder, 7.6) stays; a recipient without flags writes no record, and a second import of
+  the same archive writes nothing.
 
 ---
 

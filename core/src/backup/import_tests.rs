@@ -346,6 +346,10 @@ pub(crate) struct TestVault {
     pub(crate) evict_at_persist_under_gate: RefCell<(usize, Vec<Vec<u8>>)>,
     /// Kept chunk keys the importer's tombstones deleted.
     pub(crate) deleted_chunks: RefCell<Vec<String>>,
+    /// At this pause (1-based), our phone deletes this chat (a synced
+    /// DELETE, under the commit gate and the persist lock): its acceptance
+    /// record becomes `cleared` and live.
+    pub(crate) cleared_at: RefCell<Option<(u64, String)>>,
 }
 
 impl TestVault {
@@ -367,6 +371,7 @@ impl TestVault {
             wiped: Cell::new(false),
             evict_at_persist_under_gate: RefCell::new((0, vec![])),
             deleted_chunks: RefCell::new(vec![]),
+            cleared_at: RefCell::new(None),
         }
     }
 
@@ -501,6 +506,15 @@ impl ImportVault for TestVault {
                 .unwrap();
             self.store.delete("msgidx", &m.id).await.unwrap();
             self.store.delete(&msg_ns(&m.conv_id), &m.id).await.unwrap();
+        }
+        let cleared = match &*self.cleared_at.borrow() {
+            Some((at, conv)) if *at == n => Some(conv.clone()),
+            _ => None,
+        };
+        if let Some(conv) = cleared {
+            let _g = self.gate.lock().await;
+            let _p = self.lock.lock().await;
+            deleted_on_phone(&self.store, &conv).await;
         }
         if self.wipe_at.get() == Some(n) {
             let _p = self.lock.lock().await;
@@ -2509,6 +2523,7 @@ fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
             expire_timer_s: timer,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         },
     ))
     .unwrap();
@@ -2857,6 +2872,7 @@ fn after_batch_reports_renamed_existing_conversation() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     block_on(put_conversation(&vault.store, &conv)).unwrap();
     block_on(vault.store.flush()).unwrap();
@@ -3356,6 +3372,7 @@ fn group_entries_share_one_digest() {
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
         changed: BTreeSet::new(),
+        deleted: HashMap::new(),
     };
     let item = |f: Frame| match f {
         Frame::Item(f) => f.item.unwrap(),
@@ -3968,9 +3985,11 @@ fn batch_round_trips_are_prefetched_not_per_message() {
         0,
         "no relay round trip under the gate"
     );
-    // Outside the gate, as before: Bob's contact record (the name merge)
-    // and his conversation (`create_conversation`'s put-if-absent).
-    assert_eq!(b.rpcs.get(), 2);
+    // Outside the gate: Bob's contact record (the name merge), his
+    // conversation (`create_conversation`'s put-if-absent) and, once, his
+    // acceptance record (whether the phone deleted the chat; the cache
+    // answers it after that).
+    assert_eq!(b.rpcs.get(), 3);
     // Prefetched: msgidx + msg + the `quoteidx` entry of replies waiting for
     // the message, per message, and the account for the last batch. Bob's
     // conversation is not among them: created in this session, the cache
@@ -3982,9 +4001,9 @@ fn batch_round_trips_are_prefetched_not_per_message() {
     assert_eq!(b.prefetch_rounds.get(), 10 + 10 + 1);
     // One commit per batch: 2 full batches and the last.
     assert_eq!(vault.import_commits.get(), 3);
-    // Sequential round trips besides the commits: 799 before; now 2
+    // Sequential round trips besides the commits: 799 before; now 3
     // single calls and 21 prefetch rounds.
-    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 23);
+    assert_eq!(b.rpcs.get() + b.prefetch_rounds.get(), 24);
 
     // A re-import finds everything in the cache already (same session):
     // no prefetch round trip, nothing written.
@@ -5196,4 +5215,820 @@ fn imported_revisions_keep_their_ranges() {
         }]
     );
     assert_eq!(m.revisions[1].ranges.len(), crate::model::MAX_RANGES);
+}
+
+// --- A chat deleted on our phone (signal-facts 7.3) ---
+
+/// What a synced DELETE leaves of chat `conv`: a live, `cleared` and
+/// `wiped` acceptance record (the history is wiped by the receiver).
+async fn deleted_on_phone<B: KvBackend + Clone>(store: &EncryptedStore<B>, conv: &str) {
+    let mut a = crate::accept::get_acceptance(store, conv)
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    a.response = Some(crate::accept::MrrType::Delete);
+    a.cleared = true;
+    a.wiped = true;
+    a.live = true;
+    crate::accept::put_acceptance(store, conv, &a)
+        .await
+        .unwrap();
+}
+
+/// Fix I1: the archive's old messages of a chat deleted on the phone are
+/// skipped (counted with the expired ones: gone on the phone), so the
+/// history the user deleted never comes back; the chat stays hidden and
+/// empty.
+#[test]
+fn import_skips_the_history_of_a_chat_deleted_on_the_phone() {
+    let vault = TestVault::new(Staged::default());
+    block_on(deleted_on_phone(&vault.store, &sid(BOB)));
+    let mut f = header();
+    f.push(from_bob(NOW - 3000, "old one"));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_SELF,
+        NOW - 2000,
+        proto::chat_item::DirectionalDetails::Outgoing(Default::default()),
+        proto::chat_item::Item::StandardMessage(text("old mine")),
+    )));
+    f.push(item_frame(chat_item(
+        C_BOB,
+        R_BOB,
+        NOW - 1000,
+        incoming(NOW - 900, false),
+        proto::chat_item::Item::RemoteDeletedMessage(Default::default()),
+    )));
+    // Another chat is imported as usual.
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_CAROL,
+        NOW - 500,
+        incoming(NOW - 400, false),
+        proto::chat_item::Item::StandardMessage(text("hello group")),
+    )));
+    let c = run(&vault, &f);
+    assert_eq!((c.messages, c.skipped_expired), (1, 3));
+    assert!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 3000)).is_none());
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!((conv.last_ts, conv.unread), (0, 0));
+    assert!(block_on(crate::accept::is_hidden(&vault.store, &sid(BOB))).unwrap());
+    assert_eq!(
+        block_on(crate::receive::sent_flag(&vault.store, &sid(BOB))).unwrap(),
+        None,
+        "no sentin flag from the archive"
+    );
+    // Only the wipe's mark counts: a `cleared` record without it (not
+    // from a wipe in this vault) does not stop the import.
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        deleted_on_phone(&vault.store, &sid(BOB)).await;
+        let mut a = crate::accept::get_acceptance(&vault.store, &sid(BOB))
+            .await
+            .unwrap()
+            .unwrap();
+        a.live = false;
+        a.wiped = false;
+        crate::accept::put_acceptance(&vault.store, &sid(BOB), &a)
+            .await
+            .unwrap();
+    });
+    let mut f = header();
+    f.push(from_bob(NOW - 3000, "kept"));
+    assert_eq!(run(&vault, &f).messages, 1);
+}
+
+/// Fix I1: a DELETE from the phone that lands while the batch holding the
+/// chat's messages is staged (before its commit) still wins: the staged
+/// messages are not written.
+#[test]
+fn import_skips_staged_messages_of_a_chat_deleted_mid_batch() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    let first = f.len();
+    for i in 0..3u64 {
+        f.push(from_bob(NOW - 10_000 + i, "archive copy"));
+    }
+    // After the three are staged, before the batch is written.
+    *vault.cleared_at.borrow_mut() = Some(((first + 3 + 1) as u64, sid(BOB)));
+    f.push(item_frame(chat_item(
+        C_GROUP,
+        R_CAROL,
+        NOW - 500,
+        incoming(NOW - 400, false),
+        proto::chat_item::Item::StandardMessage(text("hello group")),
+    )));
+    let c = run(&vault, &f);
+    // The three staged ones count as skipped, not imported.
+    assert_eq!((c.messages, c.skipped_expired), (1, 3));
+    assert!(
+        block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(msgidx(&vault, &format!("{}.{}", sid(BOB), NOW - 10_000)).is_none());
+    let conv = block_on(get_conversation(&vault.store, &sid(BOB)))
+        .unwrap()
+        .unwrap();
+    assert_eq!((conv.last_ts, conv.unread), (0, 0));
+    let group = crate::receive::group_conversation_id(&GROUP_KEY);
+    assert_eq!(
+        block_on(list_messages(&vault.store, &group)).unwrap().len(),
+        1
+    );
+}
+
+/// Fix M3: listing the conversations asks the vault for their acceptance
+/// records (whether each is hidden) in one prefetch round, not one read
+/// after the other.
+#[test]
+fn listed_conversations_prefetch_their_acceptance_records() {
+    let first = TestVault::new(Staged::default());
+    let ids: Vec<String> = (0..20u8).map(|i| sid([0x40 + i; 16])).collect();
+    block_on(async {
+        for id in &ids {
+            put_conversation(
+                &first.store,
+                &Conversation {
+                    id: id.clone(),
+                    kind: ConversationKind::Direct,
+                    title: "t".into(),
+                    last_ts: 1,
+                    unread: 0,
+                    auto_keep: false,
+                    expire_timer_s: None,
+                    expire_timer_version: 0,
+                    send_state: None,
+                    hidden: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        deleted_on_phone(&first.store, &ids[3]).await;
+        first.store.flush().await.unwrap();
+    });
+    // A new session over the committed data: an empty cache.
+    let vault = TestVault::new(first.backend.reopen().with_cache());
+    let listed = block_on(crate::receive::list_titled_conversations(&vault.store)).unwrap();
+    assert_eq!(listed.len(), 20);
+    let hidden: Vec<&str> = listed
+        .iter()
+        .filter(|c| c.hidden == Some(true))
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(hidden, vec![ids[3].as_str()]);
+    // One read per contact record (names), the acceptance records in one
+    // round.
+    assert_eq!(vault.backend.rpcs.get(), 20);
+    assert_eq!(vault.backend.prefetch_rounds.get(), 1);
+}
+
+/// Fix round 2 (New-1): a chat deleted on the phone takes nothing from the
+/// archive even after a new message (no longer `cleared`) or an ACCEPT
+/// (another response): the archive is older than any live DELETE.
+#[test]
+fn import_skips_a_wiped_chat_after_a_new_message_or_an_accept() {
+    for accept in [false, true] {
+        let vault = TestVault::new(Staged::default());
+        let new_id = format!("{}.{}", sid(BOB), NOW - 100);
+        block_on(async {
+            deleted_on_phone(&vault.store, &sid(BOB)).await;
+            let mut a = crate::accept::get_acceptance(&vault.store, &sid(BOB))
+                .await
+                .unwrap()
+                .unwrap();
+            if accept {
+                a.response = Some(crate::accept::MrrType::Accept);
+            } else {
+                // A new message came: the chat is no longer empty.
+                a.cleared = false;
+            }
+            crate::accept::put_acceptance(&vault.store, &sid(BOB), &a)
+                .await
+                .unwrap();
+        });
+        let mut f = header();
+        f.push(from_bob(NOW - 3000, "old one"));
+        f.push(from_bob(NOW - 2000, "old two"));
+        if !accept {
+            // The new message lands live while the import runs (pauses
+            // are 1-based, one per frame).
+            *vault.live_at.borrow_mut() = Some((
+                f.len() as u64,
+                Message {
+                    id: new_id.clone(),
+                    conv_id: sid(BOB),
+                    sender: sid(BOB),
+                    ts: NOW - 100,
+                    body: "new".into(),
+                    outgoing: false,
+                    status: MessageStatus::Read,
+                    received_ts: NOW - 99,
+                    attachments: vec![],
+                    expires_in_ms: None,
+                    expires_at: None,
+                    not_delivered: vec![],
+                    not_kept: None,
+                    revisions: vec![],
+                    edited_at: None,
+                    index_ts: vec![],
+                    quote: None,
+                    ranges: vec![],
+                    reactions: vec![],
+                    deleted: false,
+                    delete_failed: None,
+                    delivered_some: None,
+                    edit_failed: None,
+                },
+            ));
+        }
+        let c = run(&vault, &f);
+        assert_eq!((c.messages, c.skipped_expired), (0, 2), "accept {accept}");
+        let ids: Vec<String> = block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        if accept {
+            assert!(ids.is_empty(), "{ids:?}");
+        } else {
+            assert_eq!(ids, vec![new_id.clone()], "only the new message");
+        }
+    }
+}
+
+// --- Block, profile sharing and visibility (signal-facts 7.7) ---
+
+const DAVE: [u8; 16] = [0x44; 16];
+const R_DAVE: u64 = 7;
+const R_PHONE: u64 = 8;
+const R_GROUP_B: u64 = 9;
+const GROUP_B_KEY: [u8; 32] = [0x56; 32];
+
+fn acceptance(vault: &TestVault, key: &str) -> Option<crate::accept::Acceptance> {
+    block_on(crate::accept::get_acceptance(&vault.store, key)).unwrap()
+}
+
+fn blocked(vault: &TestVault) -> crate::accept::Blocked {
+    block_on(crate::accept::load_blocked(&vault.store)).unwrap()
+}
+
+/// Our own recipient, then `rest`.
+fn with_recipients(rest: Vec<Frame>) -> Vec<Frame> {
+    use proto::recipient::Destination;
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+    ];
+    f.extend(rest);
+    f
+}
+
+fn flagged_group(id: u64, master_key: [u8; 32], g: proto::Group) -> Frame {
+    recipient(
+        id,
+        proto::recipient::Destination::Group(proto::Group {
+            master_key: master_key.to_vec(),
+            ..g
+        }),
+    )
+}
+
+/// Desktop import.preload.ts L1192-1285: `profileSharing`, `visibility`
+/// as the removal stage, `blocked` adds the ACI and the number with
+/// `blockedAtTimestamp` (0: unknown). Nothing is marked live, and a second
+/// import writes nothing.
+#[test]
+fn import_applies_contact_blocked_profile_sharing_visibility() {
+    use crate::accept::RemovalStage;
+    use proto::contact::Visibility;
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                e164: Some(4_930_123_456),
+                blocked: true,
+                blocked_at_timestamp: 1234,
+                profile_sharing: true,
+                visibility: Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_CAROL,
+            CAROL,
+            proto::Contact {
+                blocked: true,
+                visibility: Visibility::HiddenMessageRequest as i32,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_DAVE,
+            DAVE,
+            proto::Contact {
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+    ]);
+    run(&vault, &f);
+    let bob = acceptance(&vault, &sid(BOB)).unwrap();
+    assert!(bob.profile_sharing);
+    assert_eq!(bob.removal_stage, Some(RemovalStage::JustNotification));
+    assert_eq!(bob.response, None);
+    assert!(!bob.live);
+    let carol = acceptance(&vault, &sid(CAROL)).unwrap();
+    assert!(!carol.profile_sharing);
+    assert_eq!(carol.removal_stage, Some(RemovalStage::MessageRequest));
+    let dave = acceptance(&vault, &sid(DAVE)).unwrap();
+    assert!(dave.profile_sharing && dave.removal_stage.is_none() && !dave.live);
+    let b = blocked(&vault);
+    assert_eq!(
+        b.acis,
+        vec![
+            (Aci::from_uuid_bytes(BOB), Some(1234)),
+            (Aci::from_uuid_bytes(CAROL), None)
+        ]
+    );
+    assert_eq!(b.e164s, vec![("+4930123456".to_owned(), Some(1234))]);
+    assert!(b.groups.is_empty() && !b.live);
+    // A hidden contact is a message request.
+    assert!(
+        !block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &sid(BOB),
+            ConversationKind::Direct,
+            false
+        ))
+        .unwrap()
+    );
+
+    let before = vault.backend.committed.borrow().clone();
+    vault.backend.writes.borrow_mut().clear();
+    run(&vault, &f);
+    assert_eq!(vault.backend.data_writes(), Vec::<String>::new());
+    assert_eq!(*vault.backend.committed.borrow(), before);
+}
+
+/// Desktop import.preload.ts L1349-1352 and L1465-1471: a whitelisted
+/// group has profile sharing and an ACCEPT; a blocked one is blocked by
+/// its identifier. The adder the record already has stays.
+#[test]
+fn import_group_whitelisted_accepts_and_blocked_blocks() {
+    let vault = TestVault::new(Staged::default());
+    let a_id = group_conversation_id(&GROUP_KEY);
+    let b_id = group_conversation_id(&GROUP_B_KEY);
+    block_on(crate::accept::set_added_by(
+        &vault.store,
+        &a_id,
+        Some(Aci::from_uuid_bytes(CAROL)),
+    ))
+    .unwrap();
+    let f = with_recipients(vec![
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                whitelisted: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP_B,
+            GROUP_B_KEY,
+            proto::Group {
+                blocked: true,
+                blocked_at_timestamp: 77,
+                ..Default::default()
+            },
+        ),
+    ]);
+    run(&vault, &f);
+    let a = acceptance(&vault, &a_id).unwrap();
+    assert_eq!(a.response, Some(crate::accept::MrrType::Accept));
+    assert!(a.profile_sharing && !a.live);
+    assert_eq!(a.added_by, Some(Aci::from_uuid_bytes(CAROL)));
+    assert!(
+        block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &a_id,
+            ConversationKind::Group,
+            false
+        ))
+        .unwrap()
+    );
+    assert_eq!(acceptance(&vault, &b_id), None, "no flags but blocked");
+    let b = blocked(&vault);
+    assert_eq!(
+        b.groups,
+        vec![(crate::receive::group_identifier(&GROUP_B_KEY), Some(77))]
+    );
+    assert!(b.acis.is_empty() && !b.live);
+
+    // A newer archive with the group not whitelisted: no ACCEPT any more
+    // (Desktop L1350-1352); the adder stays.
+    let f = with_recipients(vec![flagged_group(
+        R_GROUP,
+        GROUP_KEY,
+        proto::Group::default(),
+    )]);
+    run(&vault, &f);
+    let a = acceptance(&vault, &a_id).unwrap();
+    assert_eq!(a.response, None);
+    assert!(!a.profile_sharing);
+    assert_eq!(a.added_by, Some(Aci::from_uuid_bytes(CAROL)));
+}
+
+/// A PNI- or phone-only contact (no ACI, no chat) that is blocked blocks
+/// its number only; no acceptance record.
+#[test]
+fn blocked_phone_only_contact_blocks_its_number() {
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        recipient(
+            R_PHONE,
+            proto::recipient::Destination::Contact(proto::Contact {
+                pni: Some(vec![0x66; 16]),
+                e164: Some(491_701_234),
+                blocked: true,
+                blocked_at_timestamp: 5,
+                profile_sharing: true,
+                ..Default::default()
+            }),
+        ),
+        // Blocked, without a number: nothing to block.
+        recipient(
+            R_PNI_ONLY,
+            proto::recipient::Destination::Contact(proto::Contact {
+                pni: Some(vec![0x67; 16]),
+                blocked: true,
+                ..Default::default()
+            }),
+        ),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.e164s, vec![("+491701234".to_owned(), Some(5))]);
+    assert!(b.acis.is_empty() && b.groups.is_empty() && !b.live);
+    assert_eq!(
+        ns_keys(&vault, crate::accept::NS_ACCEPT),
+        Vec::<String>::new()
+    );
+}
+
+/// R8: the phone's live data wins. An MRR ACCEPT (no list change, so
+/// `Blocked.live` stays false) keeps its record and keeps the contact off
+/// the block lists; once a Blocked sync set the lists, the archive adds no
+/// entry, but still sets a non-live record's flags.
+#[test]
+fn live_flags_win_over_import() {
+    use crate::accept::{MrrType, ResponseSource, Thread};
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        let mut b = crate::accept::load_blocked(&vault.store).await.unwrap();
+        let group = Thread::Group {
+            group_id: crate::receive::group_identifier(&GROUP_KEY),
+            conv_id: Some(group_conversation_id(&GROUP_KEY)),
+        };
+        for thread in [Thread::Direct(Aci::from_uuid_bytes(BOB)), group] {
+            crate::accept::apply_response(
+                &vault.store,
+                &mut b,
+                &thread,
+                MrrType::Accept,
+                ResponseSource::MrrSync,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!b.live);
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let accepted = acceptance(&vault, &sid(BOB)).unwrap();
+    assert!(accepted.live);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    let group_accepted = acceptance(&vault, &g_id).unwrap();
+    let f = with_recipients(vec![
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                e164: Some(4_930_123_456),
+                blocked: true,
+                visibility: proto::contact::Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+    ]);
+    run(&vault, &f);
+    assert_eq!(acceptance(&vault, &sid(BOB)).unwrap(), accepted);
+    assert_eq!(acceptance(&vault, &g_id).unwrap(), group_accepted);
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.e164s.is_empty(), "Bob not blocked");
+    assert!(b.groups.is_empty(), "the group not blocked");
+    assert!(
+        block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &sid(BOB),
+            ConversationKind::Direct,
+            false
+        ))
+        .unwrap()
+    );
+
+    // Live lists (a Blocked sync blocked Carol): no entry from the archive.
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        let mut b = crate::accept::Blocked::default();
+        b.block_aci(Aci::from_uuid_bytes(CAROL), None);
+        b.live = true;
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let f = with_recipients(vec![
+        contact(
+            R_DAVE,
+            DAVE,
+            proto::Contact {
+                e164: Some(4_930_999),
+                blocked: true,
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.acis, vec![(Aci::from_uuid_bytes(CAROL), None)]);
+    assert!(b.e164s.is_empty() && b.groups.is_empty() && b.live);
+    assert!(acceptance(&vault, &sid(DAVE)).unwrap().profile_sharing);
+}
+
+/// The storage service applied after the import replaces what the archive
+/// set: a blocked, hidden contact and a blocked group, whitelisted in
+/// storage, are accepted and unblocked.
+#[test]
+fn storage_after_import_overrides() {
+    use crate::storage_service::records::Remote;
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                blocked: true,
+                visibility: proto::contact::Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                whitelisted: false,
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+        chat(C_GROUP, R_GROUP),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.acis.len() + b.groups.len(), 2);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    block_on(async {
+        let mut b = crate::accept::load_blocked(&vault.store).await.unwrap();
+        for r in [
+            Remote::Contact {
+                aci: Aci::from_uuid_bytes(BOB),
+                blocked: false,
+                whitelisted: true,
+                hidden: false,
+                blocked_at: None,
+            },
+            Remote::Group {
+                master_key: Zeroizing::new(GROUP_KEY),
+                blocked: false,
+                whitelisted: true,
+                blocked_at: None,
+            },
+        ] {
+            crate::accept::apply_remote(&vault.store, &mut b, &r)
+                .await
+                .unwrap();
+        }
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.groups.is_empty());
+    for (key, kind) in [
+        (sid(BOB), ConversationKind::Direct),
+        (g_id, ConversationKind::Group),
+    ] {
+        let a = acceptance(&vault, &key).unwrap();
+        assert_eq!(a.response, Some(crate::accept::MrrType::Accept));
+        assert!(a.profile_sharing && a.live && a.removal_stage.is_none());
+        assert!(
+            block_on(crate::accept::is_accepted(
+                &vault.store,
+                &sid(ME),
+                &key,
+                kind,
+                false
+            ))
+            .unwrap()
+        );
+    }
+}
+
+/// Recipients without flags write no acceptance record and no block list.
+#[test]
+fn import_without_flags_writes_no_acceptance_record() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    f.push(from_bob(NOW - 1000, "hi"));
+    run(&vault, &f);
+    assert_eq!(
+        ns_keys(&vault, crate::accept::NS_ACCEPT),
+        Vec::<String>::new()
+    );
+    assert!(
+        !vault
+            .backend
+            .writes
+            .borrow()
+            .iter()
+            .any(|k| String::from_utf8_lossy(k).contains("blocked")),
+        "no block list"
+    );
+}
+
+/// The raw bytes stored under `ns`/`key`.
+fn raw(vault: &TestVault, ns: &str, key: &str) -> Option<Vec<u8>> {
+    block_on(vault.store.get_with(ns, key, |b| Ok(b.to_vec()))).unwrap()
+}
+
+/// A record of a version this code does not know.
+const UNREADABLE: &[u8] = &[9, 1, 2, 3];
+
+/// An acceptance record that does not decode (perhaps newer, perhaps
+/// live) is left alone, and its contact gets no block-list entry.
+#[test]
+fn import_leaves_an_unreadable_acceptance_record_and_its_blocks() {
+    let vault = TestVault::new(Staged::default());
+    block_on(
+        vault
+            .store
+            .put_encoded(crate::accept::NS_ACCEPT, &sid(BOB), UNREADABLE),
+    )
+    .unwrap();
+    let f = with_recipients(vec![contact(
+        R_BOB,
+        BOB,
+        proto::Contact {
+            e164: Some(4_930_123_456),
+            blocked: true,
+            profile_sharing: true,
+            ..Default::default()
+        },
+    )]);
+    run(&vault, &f);
+    assert_eq!(
+        raw(&vault, crate::accept::NS_ACCEPT, &sid(BOB)).as_deref(),
+        Some(UNREADABLE)
+    );
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.e164s.is_empty());
+}
+
+/// An unreadable block list (perhaps newer, perhaps live) is not replaced
+/// by the archive's entries; the acceptance flags still apply.
+#[test]
+fn import_never_overwrites_an_unreadable_block_list() {
+    let vault = TestVault::new(Staged::default());
+    block_on(
+        vault
+            .store
+            .put_encoded(crate::client::NS, crate::accept::K_BLOCKED, UNREADABLE),
+    )
+    .unwrap();
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                blocked: true,
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        recipient(
+            R_PHONE,
+            proto::recipient::Destination::Contact(proto::Contact {
+                e164: Some(491_701_234),
+                blocked: true,
+                ..Default::default()
+            }),
+        ),
+    ]);
+    run(&vault, &f);
+    assert_eq!(
+        raw(&vault, crate::client::NS, crate::accept::K_BLOCKED).as_deref(),
+        Some(UNREADABLE)
+    );
+    assert!(acceptance(&vault, &sid(BOB)).unwrap().profile_sharing);
+}
+
+/// A live MRR ACCEPT that named the group by its identifier alone (a
+/// `gid:` record) before the import: storing the group adopts it first, so
+/// the archive's `blocked` neither blocks the group nor changes its record.
+#[test]
+fn live_accept_by_group_identifier_wins_over_import() {
+    use crate::accept::{MrrType, ResponseSource, Thread};
+    let vault = TestVault::new(Staged::default());
+    let group_id = crate::receive::group_identifier(&GROUP_KEY);
+    block_on(async {
+        let mut b = crate::accept::Blocked::default();
+        let thread = Thread::Group {
+            group_id,
+            conv_id: None,
+        };
+        let got = crate::accept::apply_response(
+            &vault.store,
+            &mut b,
+            &thread,
+            MrrType::Accept,
+            ResponseSource::MrrSync,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(got.key.starts_with("gid:"));
+        assert!(!b.live);
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let f = with_recipients(vec![flagged_group(
+        R_GROUP,
+        GROUP_KEY,
+        proto::Group {
+            blocked: true,
+            ..Default::default()
+        },
+    )]);
+    run(&vault, &f);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    let a = acceptance(&vault, &g_id).unwrap();
+    assert_eq!(a.response, Some(MrrType::Accept));
+    assert!(a.live && a.profile_sharing);
+    assert_eq!(ns_keys(&vault, crate::accept::NS_ACCEPT), vec![g_id]);
+    assert!(!blocked(&vault).group_blocked(&group_id));
 }

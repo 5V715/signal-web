@@ -1,0 +1,1457 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The storage service sync through the client (signal-facts §7.5): at the
+//! first connection of a session, on `FetchLatest{STORAGE_MANIFEST}` and
+//! after a `Keys` sync, debounced and one at a time, against the fake
+//! `storage.signal.org` of [`storage_server`]; Desktop's backoff and Keys
+//! requests after a decrypt failure.
+
+use super::actions::{Chat, offline};
+use super::compose::{msg, put_msg};
+use super::*;
+use crate::accept::{Acceptance, Blocked, MrrType, NS_ACCEPT, RemovalStage};
+use crate::model::{ConversationKind, MessageStatus};
+use crate::storage_service::keys::{K_ACCOUNT_KEYS, KeysRecord, StorageKey, master_from_aep};
+use crate::storage_service::proto;
+use crate::storage_service::proto::manifest_record::Identifier;
+use crate::storage_service::proto::manifest_record::identifier::Type;
+use crate::storage_service::proto::storage_record::Record;
+use crate::storage_service::sync::K_STORAGE_STATE;
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+
+/// Run `f` on a thread with 8 MiB of stack: the debug build's receive
+/// and sync futures need more than the test thread's 2 MiB.
+fn on_big_stack(f: fn()) {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The master key the phone provisions ([`Phone::envelope_for`]).
+const MASTER: [u8; 32] = [9; 32];
+/// The account's key after the phone rotated it.
+const OTHER: [u8; 32] = [0x5a; 32];
+/// The manifests' `recordIkm`.
+const IKM: [u8; 32] = [0x33; 32];
+const AEP: &str = "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr";
+
+/// A random ACI that Desktop's `isAciString` accepts (version 4).
+fn v4_aci() -> Aci {
+    Aci::from(uuid::Builder::from_random_bytes(rand::random()).into_uuid())
+}
+
+fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+    let iv: [u8; 12] = rand::random();
+    let mut buf = plain.to_vec();
+    let tag = Aes256Gcm::new_from_slice(key)
+        .unwrap()
+        .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buf)
+        .unwrap();
+    let mut out = iv.to_vec();
+    out.extend_from_slice(&buf);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// One record of a published manifest.
+enum Rec {
+    Contact {
+        aci: Aci,
+        blocked: bool,
+        whitelisted: bool,
+        hidden: bool,
+        blocked_at: u64,
+    },
+    Group {
+        master_key: [u8; 32],
+        blocked: bool,
+        whitelisted: bool,
+    },
+    /// A record whose authenticated plaintext does not decode.
+    Garbage,
+}
+
+fn contact(aci: Aci, blocked: bool, whitelisted: bool, hidden: bool) -> Rec {
+    Rec::Contact {
+        aci,
+        blocked,
+        whitelisted,
+        hidden,
+        blocked_at: 0,
+    }
+}
+
+/// What [`publish`] put on the fake host, for the secrets test.
+struct Published {
+    plaintexts: Vec<Vec<u8>>,
+    sealed: Vec<Vec<u8>>,
+}
+
+/// Put the manifest `version` with `recs` on the fake storage host,
+/// encrypted under `master` (the records replace all earlier ones).
+fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Published {
+    let k = StorageKey::from_master(master);
+    let mut ids = vec![];
+    let mut items = HashMap::new();
+    let mut out = Published {
+        plaintexts: vec![],
+        sealed: vec![],
+    };
+    for r in recs {
+        let raw: [u8; 16] = rand::random();
+        let (ty, plain) = match r {
+            Rec::Contact {
+                aci,
+                blocked,
+                whitelisted,
+                hidden,
+                blocked_at,
+            } => (
+                Type::Contact,
+                proto::StorageRecord {
+                    record: Some(Record::Contact(proto::ContactRecord {
+                        aci_binary: uuid::Uuid::from(*aci).into_bytes().to_vec(),
+                        blocked: *blocked,
+                        whitelisted: *whitelisted,
+                        hidden: *hidden,
+                        blocked_at_timestamp: *blocked_at,
+                        ..Default::default()
+                    })),
+                }
+                .encode_to_vec(),
+            ),
+            Rec::Group {
+                master_key,
+                blocked,
+                whitelisted,
+            } => (
+                Type::Groupv2,
+                proto::StorageRecord {
+                    record: Some(Record::GroupV2(proto::GroupV2Record {
+                        master_key: master_key.to_vec(),
+                        blocked: *blocked,
+                        whitelisted: *whitelisted,
+                        ..Default::default()
+                    })),
+                }
+                .encode_to_vec(),
+            ),
+            Rec::Garbage => (Type::Contact, vec![0xff; 7]),
+        };
+        let value = seal(&k.item_key(&raw, Some(&IKM)), &plain);
+        out.plaintexts.push(plain);
+        out.sealed.push(value.clone());
+        ids.push(Identifier {
+            raw: raw.to_vec(),
+            r#type: ty as i32,
+        });
+        items.insert(
+            raw.to_vec(),
+            proto::StorageItem {
+                key: raw.to_vec(),
+                value,
+            },
+        );
+    }
+    let plain = proto::ManifestRecord {
+        version,
+        identifiers: ids,
+        record_ikm: IKM.to_vec(),
+    }
+    .encode_to_vec();
+    let value = seal(&k.manifest_key(version), &plain);
+    out.plaintexts.push(plain);
+    out.sealed.push(value.clone());
+    *w.storage.manifest.borrow_mut() = Some(proto::StorageManifest { version, value });
+    *w.storage.items.borrow_mut() = items;
+    out
+}
+
+/// A linked client with the fake storage service on.
+fn storage_chat() -> Chat {
+    let c = offline();
+    c.e.world.storage.on.set(true);
+    c
+}
+
+impl Chat {
+    /// Connect with a push channel kept open (for envelopes from the
+    /// phone); the sync it asks for waits for its debounce.
+    fn connect_pushing(&mut self) -> mpsc::UnboundedSender<WebSocketRequestMessage> {
+        let (push_tx, push_rx) = mpsc::unbounded();
+        *self.e.world.pushes.borrow_mut() = Some(push_rx);
+        let (sink, events) = events_sink();
+        self.events = events;
+        let _done = spawn_run(&self.pool, self.client.connect(sink).unwrap());
+        self.pool.run_until_stalled();
+        push_timestamp(&push_tx, SERVER_NOW);
+        self.pool.run_until_stalled();
+        push_tx
+    }
+
+    /// Let `ms` pass on the clock.
+    fn wait(&mut self, ms: u64) {
+        self.e.clock.advance(ms);
+        self.pool.run_until_stalled();
+    }
+
+    /// The debounce passes: a wanted sync runs.
+    fn sync(&mut self) {
+        self.wait(500);
+    }
+
+    fn acceptance(&self, key: &str) -> Option<Acceptance> {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(crate::accept::get_acceptance(&store, key)).unwrap()
+    }
+
+    fn blocked(&self) -> Blocked {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(crate::accept::load_blocked(&store)).unwrap()
+    }
+
+    fn version(&self) -> Option<u64> {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(store.get_with(
+            NS,
+            K_STORAGE_STATE,
+            crate::storage_service::sync::StorageStateRecord::decode,
+        ))
+        .unwrap()
+        .map(
+            |crate::storage_service::sync::StorageStateRecord::V1 { manifest_version }| {
+                manifest_version
+            },
+        )
+    }
+
+    fn keys_record(&self) -> Option<KeysRecord> {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(store.get_with(NS, K_ACCOUNT_KEYS, KeysRecord::decode)).unwrap()
+    }
+
+    /// `GET /v1/storage/auth` requests so far (one per sync that got past
+    /// its key).
+    fn syncs(&self) -> usize {
+        self.e.world.requests_to("GET", "/v1/storage/auth").len()
+    }
+
+    /// Sends to our own devices so far: the Keys requests, here. Each
+    /// fetches our own keys (no other device known yet: nothing is put) or,
+    /// once our phone wrote to us, goes to it with its session.
+    fn own_sends(&self) -> usize {
+        let me = self.me();
+        let w = &self.e.world;
+        w.requests_to("GET", &format!("/v2/keys/{me}/*")).len()
+            + w.requests_to("PUT", &format!("/v1/messages/{me}")).len()
+    }
+
+    /// Request lines the fake storage host saw.
+    fn storage_lines(&self) -> Vec<String> {
+        self.e
+            .world
+            .storage
+            .log
+            .borrow()
+            .iter()
+            .map(|(l, _, _)| l.clone())
+            .collect()
+    }
+
+    /// `content` as a sync message from our phone (`own`), handled and
+    /// committed.
+    fn phone_sends(
+        &mut self,
+        own: &Alice,
+        tx: &mpsc::UnboundedSender<WebSocketRequestMessage>,
+        id: u64,
+        content: sp::sync_message::Content,
+    ) {
+        let content = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(content),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let bytes =
+            self.pool
+                .run_until(own.content_to(&self.e.world, &self.phone, &content, T0 + id));
+        tx.unbounded_send(WebSocketRequestMessage {
+            verb: Some("PUT".into()),
+            path: Some("/api/v1/message".into()),
+            body: Some(bytes),
+            headers: vec![format!("X-Signal-Timestamp:{}", SERVER_NOW + id)],
+            id: Some(id),
+        })
+        .unwrap();
+        self.pool.run_until_stalled();
+        assert!(
+            self.e.world.acks.borrow().contains(&(id, 200)),
+            "acked {id}"
+        );
+    }
+
+    fn own_phone(&mut self) -> Alice {
+        self.pool.run_until(Alice::own_phone(&self.phone))
+    }
+}
+
+fn fetch_latest() -> sp::sync_message::Content {
+    use sp::sync_message::fetch_latest::Type;
+    sp::sync_message::Content::FetchLatest(sp::sync_message::FetchLatest {
+        r#type: Some(Type::StorageManifest as i32),
+    })
+}
+
+fn keys(master: Option<Vec<u8>>, aep: Option<&str>) -> sp::sync_message::Content {
+    sp::sync_message::Content::Keys(sp::sync_message::Keys {
+        master,
+        account_entropy_pool: aep.map(str::to_owned),
+        media_root_backup_key: Some(vec![0x77; 32]),
+    })
+}
+
+fn group_id(master_key: &[u8; 32]) -> String {
+    crate::receive::group_conversation_id(master_key)
+}
+
+#[test]
+fn first_sync_applies_blocked_whitelisted_hidden() {
+    on_big_stack(first_sync_applies_blocked_whitelisted_hidden_run);
+}
+
+fn first_sync_applies_blocked_whitelisted_hidden_run() {
+    let mut c = storage_chat();
+    let (a, b, h) = (v4_aci(), v4_aci(), v4_aci());
+    let g = [0x44; 32];
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, false, true, false),
+            Rec::Contact {
+                aci: b,
+                blocked: true,
+                whitelisted: false,
+                hidden: false,
+                blocked_at: 1234,
+            },
+            contact(h, false, false, true),
+            Rec::Group {
+                master_key: g,
+                blocked: false,
+                whitelisted: true,
+            },
+        ],
+    );
+    // A has a chat (it gets an update); the others are not known yet.
+    let (a_id, b_id, h_id) = (
+        a.service_id_string(),
+        b.service_id_string(),
+        h.service_id_string(),
+    );
+    put_msg(
+        &mut c.pool,
+        &c.client,
+        &msg(&a_id, &a_id, T0 - 1000, "hi", false),
+        ConversationKind::Direct,
+    );
+    let _tx = c.connect_pushing();
+    assert!(c.storage_lines().is_empty(), "debounced: nothing yet");
+    c.wait(499);
+    assert!(c.storage_lines().is_empty(), "debounced: nothing yet");
+    c.wait(1);
+    assert_eq!(
+        c.storage_lines(),
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ]
+    );
+    // The storage credentials, never the chat's.
+    let expected = format!(
+        "Basic {}",
+        STANDARD.encode(format!("{STORAGE_USER}:{STORAGE_PASSWORD}"))
+    );
+    for (_, head, _) in c.e.world.storage.log.borrow().iter() {
+        assert_eq!(header(head, "authorization"), Some(expected.clone()));
+    }
+
+    let ra = c.acceptance(&a_id).unwrap();
+    assert_eq!(ra.response, Some(MrrType::Accept));
+    assert!(ra.profile_sharing && ra.live);
+    let rb = c.acceptance(&b_id).unwrap();
+    assert_eq!(rb.response, Some(MrrType::Block));
+    assert!(!rb.profile_sharing && rb.live);
+    let blocked = c.blocked();
+    assert_eq!(blocked.acis, vec![(b, Some(1234))]);
+    assert!(blocked.live);
+    let rh = c.acceptance(&h_id).unwrap();
+    assert_eq!(rh.removal_stage, Some(RemovalStage::JustNotification));
+    assert_eq!(rh.response, Some(MrrType::Unknown));
+    assert!(!rh.profile_sharing && rh.live);
+    let rg = c.acceptance(&group_id(&g)).unwrap();
+    assert_eq!(rg.response, Some(MrrType::Accept));
+    assert!(rg.profile_sharing && rg.live);
+    assert_eq!(c.version(), Some(3));
+    // Only the chat that exists is reported.
+    let updated: Vec<Value> = c
+        .events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .cloned()
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(updated[0]["conversation"]["id"], json!(a_id));
+    assert_eq!(c.syncs(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn same_manifest_204_changes_nothing() {
+    on_big_stack(same_manifest_204_changes_nothing_run);
+}
+
+fn same_manifest_204_changes_nothing_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    let own = c.own_phone();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    let ops = c.e.backend.ops.borrow().len();
+    let events = c.events.borrow().len();
+    c.sync();
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
+    assert_eq!(c.syncs(), 2);
+    assert_eq!(c.e.backend.ops.borrow().len(), ops, "no write, no commit");
+    assert_eq!(c.events.borrow().len(), events);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn no_manifest_404_writes_nothing_and_uploads_nothing() {
+    on_big_stack(no_manifest_404_writes_nothing_and_uploads_nothing_run);
+}
+
+fn no_manifest_404_writes_nothing_and_uploads_nothing_run() {
+    let mut c = storage_chat();
+    let _tx = c.connect_pushing();
+    let ops = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    // Desktop creates and uploads a manifest here; nothing is written to
+    // the storage service, and nothing to the vault.
+    assert_eq!(c.storage_lines(), ["GET /v1/storage/manifest HTTP/1.1"]);
+    assert!(
+        c.e.world
+            .requests
+            .borrow()
+            .iter()
+            .all(|r| !r.1.starts_with("/v1/storage/") || r.0 == "GET"),
+        "no storage write through the chat service"
+    );
+    assert_eq!(c.e.backend.ops.borrow().len(), ops);
+    assert_eq!(c.version(), None);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn unknown_contact_flags_kept_by_aci_and_used_on_first_message() {
+    on_big_stack(unknown_contact_flags_kept_by_aci_and_used_on_first_message_run);
+}
+
+fn unknown_contact_flags_kept_by_aci_and_used_on_first_message_run() {
+    let mut c = storage_chat();
+    // Bob is whitelisted on the phone, Carol blocked; neither is known
+    // here yet. Dave is not in the storage service.
+    let bob = v4_aci();
+    let bob_id = bob.service_id_string();
+    let remote = c.pool.run_until(crate::send::tests::Remote::new(&[1]));
+    c.e.world
+        .recipients
+        .borrow_mut()
+        .insert(bob_id.clone(), remote.keys_json(None));
+    let carol = c.pool.run_until(Alice::with(
+        v4_aci(),
+        IdentityKeyPair::generate(&mut SystemRng),
+    ));
+    let carol_id = carol.aci.service_id_string();
+    let dave_id = v4_aci().service_id_string();
+    publish(
+        &c.e.world,
+        &MASTER,
+        1,
+        &[
+            contact(bob, false, true, false),
+            contact(carol.aci, true, false, false),
+        ],
+    );
+    let tx = c.connect_pushing();
+    c.sync();
+    assert!(
+        c.pool
+            .run_until(crate::receive::get_conversation(
+                &c.client.store().unwrap(),
+                &bob_id
+            ))
+            .unwrap()
+            .is_none()
+    );
+    assert!(c.acceptance(&bob_id).unwrap().profile_sharing);
+
+    // Their first messages: Bob's chat is accepted (profile sharing), so
+    // reading it sends a receipt; Dave's is a message request.
+    for who in [&bob_id, &dave_id] {
+        let mut m = msg(who, who, T0 - 1000, "hi", false);
+        m.status = MessageStatus::Received;
+        put_msg(&mut c.pool, &c.client, &m, ConversationKind::Direct);
+        let store = c.client.store().unwrap();
+        c.pool.run_until(async {
+            let mut conv = crate::receive::get_conversation(&store, who)
+                .await
+                .unwrap()
+                .unwrap();
+            conv.unread = 1;
+            crate::receive::put_conversation(&store, &conv)
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+        c.pool
+            .run_until(c.client.mark_conversation_read(who))
+            .unwrap();
+        c.pool.run_until_stalled();
+    }
+    let puts = |sid: &str| {
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{sid}"))
+            .len()
+    };
+    assert_eq!(puts(&bob_id), 1, "a receipt: accepted");
+    assert_eq!(puts(&dave_id), 0, "a message request: none");
+
+    // Carol's first message is dropped: she is blocked.
+    let bytes = c
+        .pool
+        .run_until(carol.message_to(&c.e.world, &c.phone, "hello", T0 + 5));
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(bytes),
+        headers: vec![format!("X-Signal-Timestamp:{}", SERVER_NOW + 5)],
+        id: Some(5),
+    })
+    .unwrap();
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(5, 200)));
+    assert!(
+        c.pool
+            .run_until(crate::receive::get_conversation(
+                &c.client.store().unwrap(),
+                &carol_id
+            ))
+            .unwrap()
+            .is_none(),
+        "dropped"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// Review Focus 1: the phone rotated the account key, so the manifest no
+/// longer decrypts. No flag changes; after Desktop's waits a Keys request
+/// goes out (none once the backoff is full); the `Keys` sync with the new
+/// key makes the next sync apply the flags.
+#[test]
+fn decrypt_failure_requests_keys_with_backoff_then_recovers() {
+    on_big_stack(decrypt_failure_requests_keys_with_backoff_then_recovers_run);
+}
+
+fn decrypt_failure_requests_keys_with_backoff_then_recovers_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let a_id = a.service_id_string();
+    publish(&c.e.world, &OTHER, 3, &[contact(a, false, true, false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    for (n, wait) in [(1, 1_000), (2, 5_000), (3, 30_000)] {
+        c.wait(wait - 1);
+        assert_eq!(c.own_sends(), base + n - 1, "step {n}: not yet");
+        c.wait(1);
+        assert_eq!(c.own_sends(), base + n, "step {n}: a Keys request");
+        // The phone answers with the key we already have.
+        c.phone_sends(&own, &tx, 10 + n as u64, keys(Some(MASTER.to_vec()), None));
+        c.sync();
+        assert_eq!(c.syncs(), n + 1, "step {n}: synced again");
+    }
+    // The fourth failure waits 2 min and asks no more (the backoff is full).
+    c.wait(120_000);
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 3);
+    assert_eq!(c.syncs(), 4);
+    assert_eq!(c.acceptance(&a_id), None, "no flag changed");
+    assert_eq!(c.version(), None);
+    assert_eq!(c.blocked(), Blocked::default());
+
+    // The new key arrives: the next sync succeeds.
+    c.phone_sends(&own, &tx, 20, keys(Some(OTHER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 5);
+    assert_eq!(c.acceptance(&a_id).unwrap().response, Some(MrrType::Accept));
+    assert_eq!(c.version(), Some(3));
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 3, "no request after success");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn no_key_resets_backoff_and_requests_keys_once() {
+    on_big_stack(no_key_resets_backoff_and_requests_keys_once_run);
+}
+
+fn no_key_resets_backoff_and_requests_keys_once_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &OTHER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    c.wait(1_000);
+    assert_eq!(c.own_sends(), base + 1, "after the first failure");
+    // Another trigger while the key is dropped: no storage call, one Keys
+    // request at once, and the backoff starts over.
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.syncs(), 1, "no key: no storage call");
+    assert_eq!(c.own_sends(), base + 2);
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 2, "once");
+    // The phone's answer (still the old key): the wait is 1 s again.
+    c.phone_sends(&own, &tx, 2, keys(Some(MASTER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 2);
+    c.wait(999);
+    assert_eq!(c.own_sends(), base + 2);
+    c.wait(1);
+    assert_eq!(c.own_sends(), base + 3, "the backoff was reset");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn fetch_latest_storage_manifest_triggers_one_debounced_sync() {
+    on_big_stack(fetch_latest_storage_manifest_triggers_one_debounced_sync_run);
+}
+
+fn fetch_latest_storage_manifest_triggers_one_debounced_sync_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    // Another FetchLatest type does nothing.
+    c.phone_sends(
+        &own,
+        &tx,
+        1,
+        sp::sync_message::Content::FetchLatest(sp::sync_message::FetchLatest {
+            r#type: Some(sp::sync_message::fetch_latest::Type::LocalProfile as i32),
+        }),
+    );
+    c.wait(10_000);
+    assert_eq!(c.syncs(), 1);
+    // Two within 500 ms: one sync, 500 ms after the second.
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.wait(300);
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.wait(499);
+    assert_eq!(c.syncs(), 1, "debounced");
+    c.wait(1);
+    assert_eq!(c.syncs(), 2);
+    c.wait(10_000);
+    assert_eq!(c.syncs(), 2, "one sync");
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn keys_sync_with_new_master_resets_version_and_resyncs() {
+    on_big_stack(keys_sync_with_new_master_resets_version_and_resyncs_run);
+}
+
+fn keys_sync_with_new_master_resets_version_and_resyncs_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    // The phone rotates the key and re-uploads everything as version 4.
+    publish(
+        &c.e.world,
+        &OTHER,
+        4,
+        &[
+            contact(a, false, true, false),
+            contact(b, true, false, false),
+        ],
+    );
+    c.phone_sends(&own, &tx, 1, keys(Some(OTHER.to_vec()), None));
+    // Stored with the envelope, and the version starts over.
+    let rec = c.keys_record().unwrap();
+    assert_eq!(
+        rec,
+        KeysRecord::V1 {
+            master_key: Some(OTHER),
+            aep: None
+        }
+    );
+    assert_eq!(c.version(), Some(0));
+    c.sync();
+    assert_eq!(
+        c.storage_lines()[2..],
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ],
+        "the latest manifest, not one after version 3"
+    );
+    assert_eq!(c.version(), Some(4));
+    assert!(c.blocked().sender_blocked(&b, None));
+
+    // The same key again: the version is kept, a sync runs anyway.
+    c.phone_sends(&own, &tx, 2, keys(Some(OTHER.to_vec()), None));
+    assert_eq!(c.version(), Some(4));
+    c.sync();
+    assert_eq!(c.syncs(), 3);
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/4 HTTP/1.1"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn bad_keys_sync_fields_are_ignored() {
+    on_big_stack(bad_keys_sync_fields_are_ignored_run);
+}
+
+fn bad_keys_sync_fields_are_ignored_run() {
+    let mut c = storage_chat();
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    let syncs = c.syncs();
+    // A master key that is not 32 bytes: the entropy pool is used.
+    c.phone_sends(&own, &tx, 1, keys(Some(vec![1; 31]), Some(AEP)));
+    assert_eq!(
+        c.keys_record().unwrap(),
+        KeysRecord::V1 {
+            master_key: None,
+            aep: Some(AEP.into())
+        }
+    );
+    c.sync();
+    assert_eq!(c.syncs(), syncs + 1);
+    // An entropy pool that is not one: the master key is used.
+    c.phone_sends(&own, &tx, 2, keys(Some(OTHER.to_vec()), Some("NOT-AN-AEP")));
+    assert_eq!(
+        c.keys_record().unwrap(),
+        KeysRecord::V1 {
+            master_key: Some(OTHER),
+            aep: None
+        }
+    );
+    c.sync();
+    assert_eq!(c.syncs(), syncs + 2);
+    // Neither: no key is left (Desktop removes it), and no sync runs (it
+    // could only ask the phone again).
+    c.phone_sends(&own, &tx, 3, keys(Some(vec![2; 33]), Some(&AEP[1..])));
+    assert_eq!(
+        c.keys_record().unwrap(),
+        KeysRecord::V1 {
+            master_key: None,
+            aep: None
+        }
+    );
+    c.sync();
+    assert_eq!(c.syncs(), syncs + 2);
+    assert!(master_from_aep(AEP).is_some());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn sync_runs_once_per_session_not_per_reconnect() {
+    on_big_stack(sync_runs_once_per_session_not_per_reconnect_run);
+}
+
+fn sync_runs_once_per_session_not_per_reconnect_run() {
+    let mut c = storage_chat();
+    c.e.world.close_on_push_end.set(true);
+    let tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    // The server drops the connection; the client reconnects.
+    let (tx2, rx2) = mpsc::unbounded();
+    *c.e.world.pushes.borrow_mut() = Some(rx2);
+    let opens = c.e.world.opens.borrow().len();
+    drop(tx);
+    c.pool.run_until_stalled();
+    c.wait(1_000);
+    assert!(c.e.world.opens.borrow().len() > opens, "reconnected");
+    c.wait(10_000);
+    assert_eq!(c.syncs(), 1, "not per reconnect");
+    drop(tx2);
+    // A new session syncs again.
+    c.e.world.close_on_push_end.set(false);
+    c.relock_and_connect();
+    let _tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.syncs(), 2);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn credentials_and_keys_never_reach_the_vault_or_events() {
+    on_big_stack(credentials_and_keys_never_reach_the_vault_or_events_run);
+}
+
+fn credentials_and_keys_never_reach_the_vault_or_events_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    let a_id = a.service_id_string();
+    put_msg(
+        &mut c.pool,
+        &c.client,
+        &msg(&a_id, &a_id, T0 - 1000, "hi", false),
+        ConversationKind::Direct,
+    );
+    let published = publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, false, true, false),
+            contact(b, true, false, false),
+        ],
+    );
+    let _tx = c.connect_pushing();
+    let from = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+
+    // What the sync wrote: the two acceptance records, the block lists and
+    // the version, nothing else.
+    let store = c.client.store().unwrap();
+    let allowed = [
+        store.physical_key_for_test(NS_ACCEPT, &a_id),
+        store.physical_key_for_test(NS_ACCEPT, &b.service_id_string()),
+        store.physical_key_for_test(NS, crate::accept::K_BLOCKED),
+        store.physical_key_for_test(NS, K_STORAGE_STATE),
+    ];
+    let written: Vec<Vec<u8>> = c.e.backend.ops.borrow()[from..]
+        .iter()
+        .filter(|(op, _)| *op == "put")
+        .map(|(_, k)| k.clone())
+        .collect();
+    assert_eq!(written.len(), 4, "{written:?}");
+    assert!(written.iter().all(|k| allowed.contains(k)));
+
+    let k = StorageKey::from_master(&MASTER);
+    let mut secrets: Vec<Vec<u8>> = vec![
+        STORAGE_USER.as_bytes().to_vec(),
+        STORAGE_PASSWORD.as_bytes().to_vec(),
+        MASTER.to_vec(),
+        k.bytes().to_vec(),
+        k.manifest_key(3).to_vec(),
+        IKM.to_vec(),
+    ];
+    secrets.extend(published.plaintexts.iter().cloned());
+    secrets.extend(published.sealed.iter().cloned());
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let plain = |ns: &str, key: &str| {
+        futures::executor::block_on(store.get_with(ns, key, |v| Ok(v.to_vec())))
+            .unwrap()
+            .unwrap()
+    };
+    for (ns, key) in [
+        (NS_ACCEPT, a_id.as_str()),
+        (NS_ACCEPT, b.service_id_string().as_str()),
+        (NS, crate::accept::K_BLOCKED),
+        (NS, K_STORAGE_STATE),
+    ] {
+        let v = plain(ns, key);
+        for s in &secrets {
+            assert!(!contains(&v, s), "{ns}/{key}");
+        }
+    }
+    // The events: no credential, key or record, in any spelling.
+    let ev = serde_json::to_string(&*c.events.borrow()).unwrap();
+    assert!(ev.contains("conversationUpdated"), "{ev}");
+    for s in [&MASTER[..], &k.bytes()[..]] {
+        for text in [STANDARD.encode(s), crate::receive::hex(s)] {
+            assert!(!ev.contains(&text));
+        }
+    }
+    for s in [STORAGE_USER, STORAGE_PASSWORD] {
+        assert!(!ev.contains(s));
+    }
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn lock_during_sync_applies_nothing() {
+    on_big_stack(lock_during_sync_applies_nothing_run);
+}
+
+fn lock_during_sync_applies_nothing_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    let _tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.storage_lines(), ["GET /v1/storage/manifest HTTP/1.1"]);
+    // Locked while the manifest is on its way.
+    c.pool.run_until(c.client.lock());
+    gate.release();
+    c.pool.run_until_stalled();
+    c.wait(10_000);
+    assert_eq!(c.storage_lines().len(), 1, "no record read after the lock");
+    let again = c
+        .pool
+        .run_until(Client::unlock(
+            c.e.backend.clone(),
+            c.e.factory.clone(),
+            c.e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    c.client = again;
+    assert_eq!(c.acceptance(&a.service_id_string()), None);
+    assert_eq!(c.version(), None);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A record the sync skips (its plaintext does not decode) is no
+/// information: the flags it had stay.
+#[test]
+fn skipped_record_keeps_its_flags() {
+    on_big_stack(skipped_record_keeps_its_flags_run);
+}
+
+fn skipped_record_keeps_its_flags_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    publish(&c.e.world, &MASTER, 3, &[contact(b, true, false, false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert!(c.blocked().sender_blocked(&b, None));
+    let before = c.acceptance(&b.service_id_string());
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[contact(a, false, true, false), Rec::Garbage],
+    );
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert!(
+        c.acceptance(&a.service_id_string())
+            .unwrap()
+            .profile_sharing
+    );
+    assert!(c.blocked().sender_blocked(&b, None), "still blocked");
+    assert_eq!(c.acceptance(&b.service_id_string()), before);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A later manifest: a contact neither blocked nor whitelisted is only
+/// unblocked (profile sharing off); a contact no longer hidden is
+/// restored.
+#[test]
+fn later_manifest_unblocks_and_restores() {
+    on_big_stack(later_manifest_unblocks_and_restores_run);
+}
+
+fn later_manifest_unblocks_and_restores_run() {
+    let mut c = storage_chat();
+    let (b, h) = (v4_aci(), v4_aci());
+    let g = [0x45; 32];
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(b, true, false, false),
+            contact(h, false, false, true),
+            Rec::Group {
+                master_key: g,
+                blocked: true,
+                whitelisted: false,
+            },
+        ],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert!(c.blocked().sender_blocked(&b, None));
+    let gid = crate::receive::group_identifier(&g);
+    assert!(c.blocked().group_blocked(&gid));
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[
+            contact(b, false, false, false),
+            contact(h, false, true, false),
+            Rec::Group {
+                master_key: g,
+                blocked: false,
+                whitelisted: false,
+            },
+        ],
+    );
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert!(!c.blocked().sender_blocked(&b, None));
+    assert!(!c.blocked().group_blocked(&gid));
+    let rb = c.acceptance(&b.service_id_string()).unwrap();
+    assert_eq!(rb.response, Some(MrrType::Block), "only unblocked");
+    assert!(!rb.profile_sharing);
+    let rh = c.acceptance(&h.service_id_string()).unwrap();
+    assert_eq!(rh.removal_stage, None);
+    assert_eq!(rh.response, Some(MrrType::Accept));
+    assert!(rh.profile_sharing);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M1): a `Keys` sync during the backoff's wait recovers at
+/// once: the sync with the new key runs after its debounce, not after the
+/// wait, and the wait then drops no key and asks for none.
+#[test]
+fn keys_sync_during_the_wait_recovers_at_once() {
+    on_big_stack(keys_sync_during_the_wait_recovers_at_once_run);
+}
+
+fn keys_sync_during_the_wait_recovers_at_once_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &OTHER, 3, &[contact(a, false, true, false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    c.wait(1_000);
+    assert_eq!(c.own_sends(), base + 1);
+    // The answer with the old key: the second failure waits 5 s.
+    c.phone_sends(&own, &tx, 1, keys(Some(MASTER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 2);
+    // 100 ms into the wait the new key arrives: synced 500 ms later.
+    c.wait(100);
+    c.phone_sends(&own, &tx, 2, keys(Some(OTHER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 3, "not after the 5 s wait");
+    assert_eq!(c.version(), Some(3));
+    assert!(
+        c.acceptance(&a.service_id_string())
+            .unwrap()
+            .profile_sharing
+    );
+    // The wait is over without a drop or a request: the key still works.
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 1);
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert_eq!(c.syncs(), 4, "a sync with the key, not NoKey");
+    assert_eq!(c.own_sends(), base + 1);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M1): a `FetchLatest` during the wait runs its sync with the
+/// key (Desktop: the wait is not a sync). A failure again joins the wait
+/// in progress: one Keys request, and the backoff advances one step.
+#[test]
+fn fetch_latest_during_the_wait_sends_no_second_keys_request() {
+    on_big_stack(fetch_latest_during_the_wait_sends_no_second_keys_request_run);
+}
+
+fn fetch_latest_during_the_wait_sends_no_second_keys_request_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &OTHER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    // 100 ms into the 1 s wait.
+    c.wait(100);
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.syncs(), 2, "ran during the wait, with the key");
+    assert_eq!(c.own_sends(), base, "no request yet");
+    c.wait(400);
+    assert_eq!(c.own_sends(), base + 1, "the first wait's end: one request");
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 1, "no second request");
+    // The backoff took one step: the next failure waits 5 s.
+    c.phone_sends(&own, &tx, 2, keys(Some(MASTER.to_vec()), None));
+    c.sync();
+    c.wait(4_999);
+    assert_eq!(c.own_sends(), base + 1);
+    c.wait(1);
+    assert_eq!(c.own_sends(), base + 2);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a sync cut off by the connection's end stays wanted
+/// and runs on the next connection.
+#[test]
+fn sync_cut_off_by_connection_end_runs_on_the_next_connection() {
+    on_big_stack(sync_cut_off_by_connection_end_runs_on_the_next_connection_run);
+}
+
+fn sync_cut_off_by_connection_end_runs_on_the_next_connection_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    c.e.world.close_on_push_end.set(true);
+    let tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.storage_lines(), ["GET /v1/storage/manifest HTTP/1.1"]);
+    // The connection ends while the manifest is held.
+    let (tx2, rx2) = mpsc::unbounded();
+    *c.e.world.pushes.borrow_mut() = Some(rx2);
+    drop(tx);
+    c.pool.run_until_stalled();
+    c.e.world.storage.gate.borrow_mut().take();
+    gate.release();
+    c.pool.run_until_stalled();
+    assert_eq!(c.version(), None, "nothing applied");
+    c.wait(1_000);
+    c.sync();
+    assert_eq!(c.syncs(), 2, "again on the next connection");
+    assert_eq!(c.version(), Some(3));
+    assert!(
+        c.acceptance(&a.service_id_string())
+            .unwrap()
+            .profile_sharing
+    );
+    drop(tx2);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a `Keys` sync that changes the effective key while
+/// the records are on their way: nothing of the old key's sync is applied.
+#[test]
+fn nothing_applied_when_the_key_changes_mid_sync() {
+    on_big_stack(nothing_applied_when_the_key_changes_mid_sync_run);
+}
+
+fn nothing_applied_when_the_key_changes_mid_sync_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    c.e.world.storage.gate_reads_only.set(true);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(
+        c.storage_lines(),
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ]
+    );
+    c.phone_sends(&own, &tx, 1, keys(Some(OTHER.to_vec()), None));
+    assert_eq!(c.version(), Some(0), "reset by the new key");
+    c.e.world.storage.gate.borrow_mut().take();
+    gate.release();
+    c.pool.run_until_stalled();
+    assert_eq!(c.acceptance(&a.service_id_string()), None);
+    assert_eq!(c.version(), Some(0));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a failure after the sync staged a write ends the
+/// session uncommitted: nothing of it is durable.
+#[test]
+fn failure_after_staging_ends_the_session_uncommitted() {
+    on_big_stack(failure_after_staging_ends_the_session_uncommitted_run);
+}
+
+fn failure_after_staging_ends_the_session_uncommitted_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    let (a_id, b_id) = (a.service_id_string(), b.service_id_string());
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, false, true, false),
+            contact(b, false, true, false),
+        ],
+    );
+    // B's acceptance record cannot be read: A's is staged by then.
+    let store = c.client.store().unwrap();
+    *c.e.backend.fail_get.borrow_mut() = Some(store.physical_key_for_test(NS_ACCEPT, &b_id));
+    drop(store);
+    let _tx = c.connect_pushing();
+    let flushes = c.e.backend.flushes.get();
+    let from = c.e.backend.ops.borrow().len();
+    // The committed state (the test backend writes through; the vault keeps
+    // staged writes until a commit and drops them when the session ends).
+    let committed = c.e.backend.inner.raw_entries();
+    let a_key = c
+        .client
+        .store()
+        .unwrap()
+        .physical_key_for_test(NS_ACCEPT, &a_id);
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    assert!(
+        c.e.backend.ops.borrow()[from..].contains(&("put", a_key)),
+        "A was staged"
+    );
+    assert_eq!(c.e.backend.flushes.get(), flushes, "no commit");
+    assert!(c.client.session().is_err(), "the session ended");
+    c.e.backend.fail_get.borrow_mut().take();
+    // What the vault keeps of an uncommitted session: its last commit.
+    c.pool.run_until(async {
+        c.e.backend.inner.clear().await.unwrap();
+        for (k, v) in committed {
+            c.e.backend.inner.put(&k, &v).await.unwrap();
+        }
+    });
+    let again = c
+        .pool
+        .run_until(Client::unlock(
+            c.e.backend.clone(),
+            c.e.factory.clone(),
+            c.e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    c.client = again;
+    assert_eq!(c.acceptance(&a_id), None, "nothing half-applied");
+    assert_eq!(c.acceptance(&b_id), None);
+    assert_eq!(c.version(), None);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Final review I1: with the vault client's cache cold (a new vault, a
+/// first sync), applying a manifest makes no relay round trip while the
+/// commit gate or the persist lock is held: the records' acceptance keys
+/// and, only while a number is blocked, their contact records are asked
+/// for in one round before the gate; the changed chats' records before
+/// the persist lock of the emit. With no number blocked no contact record
+/// is asked for at all.
+#[test]
+fn storage_apply_makes_no_round_trip_under_the_gate() {
+    on_big_stack(storage_apply_makes_no_round_trip_under_the_gate_run);
+}
+
+fn storage_apply_makes_no_round_trip_under_the_gate_run() {
+    for number_blocked in [false, true] {
+        let mut c = storage_chat();
+        let acis: Vec<Aci> = (0..90).map(|_| v4_aci()).collect();
+        let g = [0x46; 32];
+        // A third whitelisted, a third plain (only unblocked), a third
+        // hidden; one group.
+        let mut recs: Vec<Rec> = acis
+            .iter()
+            .enumerate()
+            .map(|(n, a)| contact(*a, false, n % 3 == 0, n % 3 == 2))
+            .collect();
+        recs.push(Rec::Group {
+            master_key: g,
+            blocked: false,
+            whitelisted: true,
+        });
+        publish(&c.e.world, &MASTER, 3, &recs);
+        // Every fifth contact has a chat (it gets an update).
+        for a in acis.iter().step_by(5) {
+            let id = a.service_id_string();
+            put_msg(
+                &mut c.pool,
+                &c.client,
+                &msg(&id, &id, T0 - 1000, "hi", false),
+                ConversationKind::Direct,
+            );
+        }
+        let store = c.client.store().unwrap();
+        if number_blocked {
+            let mut b = Blocked::default();
+            b.block_e164("+4915199999999", None);
+            c.pool
+                .run_until(crate::accept::store_blocked(&store, &b))
+                .unwrap();
+            c.pool.run_until(store.flush()).unwrap();
+        }
+        let _tx = c.connect_pushing();
+        let session = Rc::downgrade(&c.client.session().unwrap());
+        c.e.backend.cold_cache(Box::new(move || {
+            session.upgrade().is_some_and(|s| {
+                s.receiver.commit_gate().try_lock().is_none()
+                    || s.receiver.persist_lock().try_lock().is_none()
+            })
+        }));
+        c.sync();
+        assert_eq!(c.syncs(), 1);
+        assert_eq!(c.version(), Some(3), "applied");
+        let updated = c
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| e["type"] == "conversationUpdated")
+            .count();
+        assert_eq!(updated, 18);
+        let b = &c.e.backend;
+        assert_eq!(
+            b.rpcs_locked.borrow().len(),
+            0,
+            "number blocked {number_blocked}: no round trip under the gate or the persist lock"
+        );
+        // The contacts without a chat: their records are asked for only
+        // while a number is blocked.
+        let asked = |k: &Vec<u8>| b.gets.borrow().contains(k) || b.prefetched.borrow().contains(k);
+        let unseen = acis
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| n % 5 != 0)
+            .map(|(_, a)| {
+                store.physical_key_for_test(crate::receive::NS_CONTACT, &a.service_id_string())
+            })
+            .filter(|k| asked(k))
+            .count();
+        assert_eq!(unseen, if number_blocked { 72 } else { 0 });
+        // A few prefetch rounds (64 keys each) in place of 273 single
+        // round trips under the locks before (measured on 2de21ab).
+        assert!(b.prefetch_rounds.get() <= 6, "{}", b.prefetch_rounds.get());
+        drop(store);
+        c.pool.run_until(c.client.lock());
+    }
+}
+
+/// Final re-review N1: Desktop's order is the last writer. A response from
+/// our phone by group id for a group not known yet (`gid:`), then a storage
+/// sync with other flags for it (`g:`, newer): when the group becomes
+/// known, the storage flags stand (the older pending record went with the
+/// storage write).
+#[test]
+fn storage_after_a_pending_group_response_wins_at_adoption() {
+    on_big_stack(storage_after_a_pending_group_response_wins_at_adoption_run);
+}
+
+fn storage_after_a_pending_group_response_wins_at_adoption_run() {
+    use sp::sync_message::message_request_response::Type;
+    let mut c = storage_chat();
+    let g = [0x47; 32];
+    let gid = crate::receive::group_identifier(&g);
+    let pending = format!("gid:{}", crate::receive::hex(&gid));
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync(); // the first sync: no manifest yet
+    c.phone_sends(
+        &own,
+        &tx,
+        1,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                group_id: Some(gid.to_vec()),
+                r#type: Some(Type::Accept as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    assert_eq!(
+        c.acceptance(&pending).unwrap().response,
+        Some(MrrType::Accept)
+    );
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Group {
+            master_key: g,
+            blocked: true,
+            whitelisted: false,
+        }],
+    );
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    // The group becomes known (a message, a refresh).
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: g,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    drop(store);
+    let got = c.acceptance(&group_id(&g)).unwrap();
+    assert_eq!(
+        got.response,
+        Some(MrrType::Block),
+        "the newer storage flags"
+    );
+    assert!(!got.profile_sharing);
+    assert_eq!(c.acceptance(&pending), None);
+    c.pool.run_until(c.client.lock());
+}

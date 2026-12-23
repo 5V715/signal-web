@@ -6865,3 +6865,48 @@ test("picker_bar_matches_chrome_scroll_into_view_nearest_when_narrow", () => {
     } finally { t.done(); }
   }
 });
+
+const convRows = (document) => [...document.querySelectorAll("button.conv")].map((b) => b.textContent);
+
+test("conversation_removed_drops_row", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  assert.equal(convRows(r.document).length, 2);
+  r.h.apply({ t: "conversationRemoved", convId: "aci:none" }); // unknown: nothing
+  assert.equal(convRows(r.document).length, 2);
+  r.h.apply({ t: "conversationRemoved", convId: CONV2.id });
+  const rows = convRows(r.document);
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].includes("Lena") && !r.document.body.textContent.includes("Max"));
+  // A new message brings it back.
+  r.h.apply({ t: "conversations", items: [{ ...CONV2, lastTs: 9 }] });
+  assert.equal(convRows(r.document).length, 2);
+});
+
+test("conversation_removed_empties_open_chat", () => {
+  // Review Focus 4 (renderer): the open chat stays open, empty, with its header.
+  const omar = { id: "aci:3", kind: "direct", title: "Omar", lastTs: 3, unread: 0, autoKeep: false };
+  const r = chatWith([], [CONV, CONV2, omar]);
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m2"), body: "second" }] });
+  assert.equal(r.document.querySelectorAll(".msg").length, 2);
+  r.h.apply({ t: "conversationRemoved", convId: omar.id }); // another chat: the open one keeps its messages
+  assert.equal(r.document.querySelectorAll(".msg").length, 2);
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.equal(r.document.querySelectorAll(".msg").length, 0, "no message rows");
+  assert.ok(!r.document.body.textContent.includes("second"));
+  assert.equal(r.document.querySelector(".pane-head .title")?.textContent, "Lena", "header kept");
+  assert.ok(!r.document.querySelector(".more"), "nothing older to load");
+  assert.deepEqual(convRows(r.document).filter((t) => t.includes("Lena")), [], "its row goes");
+  assert.ok(r.document.querySelector("textarea"), "the composer stays");
+  // A late message of it shows (the chat is open), and its update brings the row back.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...msgWith([], "m3"), ts: 5, body: "new one" }] });
+  assert.equal(r.document.querySelectorAll(".msg").length, 1);
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 5 }] });
+  assert.equal(convRows(r.document).filter((t) => t.includes("Lena")).length, 1);
+  // Removed again, then another chat opened: it does not come back.
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+  assert.deepEqual(convRows(r.document).filter((t) => t.includes("Lena")), []);
+  assert.equal(convRows(r.document).length, 1);
+});

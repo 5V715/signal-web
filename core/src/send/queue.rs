@@ -71,10 +71,15 @@ use crate::model::{
     Layout, MAX_EMOJI_BYTES, V1, V2, V3, V4, encode_tagged, exact, record_err, record_layout,
     unknown_version,
 };
+use crate::store::{EncryptedStore, KvBackend};
 use libsignal_core::Aci;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Key of the queue record in the `client` namespace
+/// ([`crate::client::NS`]).
+pub(crate) const K_ACTION_QUEUE: &str = "action-queue";
 
 /// Most entries the queue holds (module docs, "Bounds").
 pub const MAX_ACTIONS: usize = 512;
@@ -497,6 +502,39 @@ impl ActionQueue {
         let i = self.entries.iter().position(|e| e.ts == ts)?;
         Some(self.entries.remove(i))
     }
+}
+
+/// Remove every entry of conversation `conv` from the queue (buffered;
+/// the caller holds the persist lock and commits): a chat deleted on our
+/// phone sends nothing more (signal-facts 7.3). An entry whose send runs
+/// now is not cancelled; what it writes back afterwards finds no entry
+/// (R7). An unreadable queue (damaged, or a newer build's) is left as it
+/// is: the quarantine handles it. Returns how many entries went.
+pub(crate) async fn drop_conversation<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    conv: &str,
+) -> Result<usize, CoreError> {
+    let ns = crate::client::NS;
+    let mut q = match store
+        .get_with(ns, K_ACTION_QUEUE, ActionQueue::decode)
+        .await
+    {
+        Ok(Some(q)) => q,
+        Ok(None) | Err(CoreError::Decode(_)) => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let before = q.entries.len();
+    q.entries.retain(|e| e.conv != conv);
+    let dropped = before - q.entries.len();
+    if dropped == 0 {
+        return Ok(0);
+    }
+    if q.entries.is_empty() {
+        store.delete(ns, K_ACTION_QUEUE).await?;
+    } else {
+        store.put_encoded(ns, K_ACTION_QUEUE, &q.encode()?).await?;
+    }
+    Ok(dropped)
 }
 
 /// How long to wait before attempt `attempt` (1-based) of an entry:
@@ -1054,5 +1092,52 @@ mod tests {
         assert_eq!(backoff_ms(4), 685);
         assert_eq!(backoff_ms(40), MAX_BACKOFF_MS);
         assert_eq!(backoff_ms(u32::MAX), MAX_BACKOFF_MS);
+    }
+
+    #[test]
+    fn drop_conversation_removes_only_its_entries_and_leaves_unreadable_queue() {
+        use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
+        futures::executor::block_on(async {
+            let store = EncryptedStore::create_with(MemoryBackend::new(), "pw", TEST_PARAMS)
+                .await
+                .unwrap();
+            let ns = crate::client::NS;
+            assert_eq!(drop_conversation(&store, "g:ab").await.unwrap(), 0);
+            let mut other = reaction(11);
+            other.conv = "d".into();
+            let q = ActionQueue {
+                entries: vec![reaction(10), other.clone(), reaction(12)],
+            };
+            store
+                .put_encoded(ns, K_ACTION_QUEUE, &q.encode().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(drop_conversation(&store, "g:ab").await.unwrap(), 2);
+            let left = store
+                .get_with(ns, K_ACTION_QUEUE, ActionQueue::decode)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(left.entries, vec![other]);
+            assert_eq!(drop_conversation(&store, "d").await.unwrap(), 1);
+            assert!(
+                store
+                    .get_with(ns, K_ACTION_QUEUE, ActionQueue::decode)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "an emptied queue goes"
+            );
+            // Unreadable (a newer build's): left exactly as it is.
+            let newer = [9u8, 1, 2, 3];
+            store.put_encoded(ns, K_ACTION_QUEUE, &newer).await.unwrap();
+            assert_eq!(drop_conversation(&store, "g:ab").await.unwrap(), 0);
+            let raw = store
+                .get_with(ns, K_ACTION_QUEUE, |b| Ok(b.to_vec()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(raw, newer);
+        });
     }
 }

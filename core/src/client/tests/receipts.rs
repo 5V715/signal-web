@@ -422,6 +422,79 @@ fn group_message_receipt_goes_to_sender_only() {
 }
 
 #[test]
+fn group_receipt_needs_accepted_group_and_sender() {
+    use crate::accept::{Acceptance, RemovalStage, put_acceptance};
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let carol = random_aci().service_id_string();
+    let gid = put_group_with(
+        &mut c.pool,
+        &c.client,
+        [7; 32],
+        aci(&me),
+        &[aci(&bob), aci(&carol)],
+        &[None, None],
+    );
+    let put = |c: &mut Chat, key: &str, a: Acceptance| {
+        let store = c.client.store().unwrap();
+        c.pool.run_until(async {
+            put_acceptance(&store, key, &a).await.unwrap();
+            store.flush().await.unwrap();
+        });
+    };
+    // Added by Carol, whom we share our profile with: the group counts as
+    // accepted though we never wrote there.
+    put(
+        &mut c,
+        &gid,
+        Acceptance {
+            added_by: Some(aci(&carol)),
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 3000, "a", false)],
+    );
+    c.read(&gid);
+    assert!(c.receipts().is_empty(), "the adder is not trusted");
+    put(
+        &mut c,
+        &carol,
+        Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 2000, "b", false)],
+    );
+    c.read(&gid);
+    let r = c.receipts();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].2, vec![T0 - 2000]);
+    // The sender removed on the phone: their 1:1 chat is not accepted, so
+    // no further receipt.
+    put(
+        &mut c,
+        &bob,
+        Acceptance {
+            removal_stage: Some(RemovalStage::MessageRequest),
+            ..Default::default()
+        },
+    );
+    c.unread(
+        ConversationKind::Group,
+        &[msg(&gid, &bob, T0 - 1000, "c", false)],
+    );
+    c.read(&gid);
+    assert_eq!(c.receipts().len(), 1);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
 fn receipts_survive_lock_in_queue() {
     let mut c = offline();
     let me = c.me();
@@ -813,5 +886,270 @@ fn a_receipt_whose_timestamp_is_taken_is_skipped_alone() {
     assert_eq!((r[0].1, r[0].2.clone()), (aci(&b), vec![T0 - 4000]));
     assert_eq!(c.client.receipts_dropped_full(), 1, "counted");
     assert_eq!(c.queue().get(taken), Some(&held), "left as it was");
+    c.pool.run_until(c.client.lock());
+}
+
+/// Desktop asks "blocked?" when the receipt job runs (`util/
+/// sendReceipts.preload.ts` L107-113): a receipt waiting in the queue when
+/// the phone blocks its sender is dropped, not sent.
+#[test]
+fn a_queued_receipt_to_a_since_blocked_sender_is_cancelled() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.unread(
+        ConversationKind::Direct,
+        &[
+            msg(&bob, &me, T0 - 3000, "mine", true),
+            msg(&bob, &bob, T0 - 2000, "a", false),
+        ],
+    );
+    c.read(&bob);
+    c.e.world.fail_not_urgent.set(Some(500));
+    let tx = c.connect_with_push();
+    assert_eq!(c.receipts().len(), 1, "waits for a retry");
+    assert_eq!(c.puts_to(&bob).len(), 1);
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let block = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Blocked(
+                sp::sync_message::Blocked {
+                    blocked_acis: vec![sp::sync_message::blocked::BlockedAci {
+                        aci_binary: Some(aci(&bob).service_id_binary()),
+                        timestamp: Some(T0),
+                    }],
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &block, T0 + 1));
+    push_envelope(&tx, 7001, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7001, 200)));
+    c.e.world.fail_not_urgent.set(None);
+    c.e.clock.advance(60_000);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty(), "cancelled");
+    assert_eq!(c.puts_to(&bob).len(), 1, "not sent again");
+    c.pool.run_until(c.client.lock());
+}
+
+/// The ids of the conversations [`Client::conversations`] lists.
+fn listed(c: &mut Chat) -> Vec<String> {
+    let v: Value =
+        serde_json::from_str(&c.pool.run_until(c.client.conversations()).unwrap()).unwrap();
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            assert!(c.get("hidden").is_none(), "a listed chat is never hidden");
+            c["id"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// A message request DELETE from our phone for the chat with `peer` (Review
+/// Focus 4, client): its history goes, the decrypted attachments of the
+/// open chat leave the cache, and nothing queued for it is sent. The chat
+/// leaves the list until a new message.
+#[test]
+fn synced_delete_drops_queued_actions_and_empties_open_chat() {
+    // The debug build's text send (the last step) needs more than the test
+    // thread's 2 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(synced_delete_drops_queued_actions)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn synced_delete_drops_queued_actions() {
+    use sp::sync_message::message_request_response::Type;
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.unread(
+        ConversationKind::Direct,
+        &[
+            msg(&bob, &me, T0 - 3000, "mine", true),
+            msg(&bob, &bob, T0 - 2000, "a", false),
+        ],
+    );
+    // A picture in the open chat, decrypted and cached.
+    let (blob, key, integrity) = crate::attachment::tests::encrypt(b"secret");
+    c.e.world
+        .cdn
+        .borrow_mut()
+        .insert("/attachments/kdel".into(), (200, blob));
+    let pic = crate::model::AttachmentRef {
+        cdn_number: 2,
+        cdn_id: None,
+        cdn_key: Some("kdel".into()),
+        key,
+        integrity,
+        size: 6,
+        content_type: "image/png".into(),
+        file_name: None,
+        width: 1,
+        height: 1,
+        blur_hash: None,
+        caption: None,
+        upload_ts: T0,
+        flags: 0,
+    };
+    let pic_id = format!("{bob}.{}", T0 - 1500);
+    c.pool.run_until(put_attachment_message(
+        &c.client,
+        &pic_id,
+        &bob,
+        T0 - 1500,
+        vec![pic],
+    ));
+    c.pool
+        .run_until(c.client.open_attachment(&pic_id, 0))
+        .unwrap();
+    assert!(c.client.open_cache_bytes() > 0);
+    c.read(&bob);
+    c.e.world.fail_not_urgent.set(Some(500));
+    let tx = c.connect_with_push();
+    assert_eq!(c.receipts().len(), 1, "waits for a retry");
+    let sent = c.puts_to(&bob).len();
+    assert!(listed(&mut c).contains(&bob));
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let delete = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::MessageRequestResponse(
+                sp::sync_message::MessageRequestResponse {
+                    thread_aci_binary: Some(aci(&bob).service_id_binary()),
+                    r#type: Some(Type::Delete as i32),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let before = c.events.borrow().len();
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &delete, T0 + 1));
+    push_envelope(&tx, 7002, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7002, 200)));
+    assert!(c.queue().entries.is_empty(), "dropped");
+    assert_eq!(
+        c.client.open_cache_bytes(),
+        0,
+        "the open chat's media left the cache"
+    );
+    let page: Value = serde_json::from_str(
+        &c.pool
+            .run_until(c.client.messages(&bob, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(page.as_array().unwrap().is_empty());
+    let hidden: Vec<Value> = c.events.borrow()[before..]
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .cloned()
+        .collect();
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert_eq!(hidden[0]["conversation"]["id"], json!(bob));
+    assert_eq!(hidden[0]["conversation"]["hidden"], json!(true));
+    c.e.world.fail_not_urgent.set(None);
+    c.e.clock.advance(60_000);
+    c.pool.run_until_stalled();
+    assert_eq!(c.puts_to(&bob).len(), sent, "nothing for it is sent");
+    assert!(!listed(&mut c).contains(&bob));
+
+    // A new message brings it back.
+    let _ = c
+        .pool
+        .run_until(c.client.send_text(&bob, "again", None, &[]));
+    c.pool.run_until_stalled();
+    assert!(listed(&mut c).contains(&bob));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Final review M1: a chat whose "we sent" answer a notification listed
+/// (no stored `sentin` flag: the session keeps the answer) loses it with a
+/// synced DELETE, as the stored flag goes (Desktop's `sentMessageCount =
+/// 0`): the next incoming message's notification says "Message Request".
+#[test]
+fn synced_delete_forgets_the_listed_sent_answer() {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(synced_delete_forgets_the_listed_sent_answer_run)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn synced_delete_forgets_the_listed_sent_answer_run() {
+    use crate::model::NotifyContent;
+    use sp::sync_message::message_request_response::Type;
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.pool
+        .run_until(c.client.set_notify_content(NotifyContent::NameAndMessage))
+        .unwrap();
+    let theirs = msg(&bob, &bob, T0 - 2000, "before", false);
+    c.unread(
+        ConversationKind::Direct,
+        &[msg(&bob, &me, T0 - 3000, "mine", true), theirs.clone()],
+    );
+    // A chat from before the stored flag: its answer is listed.
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store.delete(crate::receive::NS_SENTIN, &bob).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    let body = |c: &mut Chat, m: &Message| {
+        c.pool
+            .run_until(c.client.notification_text(&m.conv_id, &m.id, false))
+            .unwrap()
+            .unwrap()
+            .body
+            .clone()
+    };
+    assert_eq!(body(&mut c, &theirs), "before", "we sent: accepted");
+    let tx = c.connect_with_push();
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let delete = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::MessageRequestResponse(
+                sp::sync_message::MessageRequestResponse {
+                    thread_aci_binary: Some(aci(&bob).service_id_binary()),
+                    r#type: Some(Type::Delete as i32),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &delete, T0 + 1));
+    push_envelope(&tx, 7003, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7003, 200)));
+    // A new message from Bob (as the receive path stores it).
+    let after = msg(&bob, &bob, T0 + 10, "after", false);
+    put_msg(&mut c.pool, &c.client, &after, ConversationKind::Direct);
+    c.pool
+        .run_until(crate::accept::note_new_message(&store, &bob, true))
+        .unwrap();
+    c.pool.run_until(store.flush()).unwrap();
+    assert_eq!(body(&mut c, &after), "Message Request");
+    drop(store);
     c.pool.run_until(c.client.lock());
 }

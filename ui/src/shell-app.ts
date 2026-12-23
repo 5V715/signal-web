@@ -1473,6 +1473,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         replyIds.get(e.convId)?.delete(e.messageId);
         renderer?.post(e);
         return;
+      case "conversationRemoved":
+        // Deleted on the phone (facts 7.3): its notification is taken back, and
+        // nothing of its messages may be named any more. Still known: it may stay open.
+        notifier.forgetChat(e.convId);
+        if (e.convId === openConv) { shownMsgs.clear(); shownFailed.clear(); }
+        replyIds.delete(e.convId);
+        // Ids the renderer was given only (the worker sends no others either).
+        if (known.has(e.convId)) renderer?.post(e);
+        return;
       case "actionDone":
       case "actionFailed":
         // Ids the renderer was given and fixed codes only; for any known chat (open or not).

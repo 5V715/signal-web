@@ -363,7 +363,8 @@ pub(crate) fn header(head: &str, name: &str) -> Option<String> {
 pub(crate) struct FailKey {
     pub(crate) inner: MemoryBackend,
     capture: Rc<Cell<bool>>,
-    key: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
+    /// The physical key whose `get`s fail (see [`Self::capture_next_put`]).
+    pub(crate) key: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
     pub(crate) fail: Rc<Cell<bool>>,
     pub(crate) key_gets: Rc<Cell<usize>>,
     /// The next `put` of this physical key fails (once).

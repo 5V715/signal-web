@@ -153,7 +153,7 @@ fn response_bytes(group: proto::Group, endorsements: Vec<u8>) -> Vec<u8> {
 
 fn http(status: u16, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 {status} X\r\nX-Signal-Timestamp: 1800000000000\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -362,6 +362,29 @@ fn forbidden_is_not_member() {
     assert!(st.endorsements.is_none());
 }
 
+/// A 403 (or any answer below 500) without `x-signal-timestamp` did not
+/// come from a Signal server (a CDN in front answered by itself,
+/// WebAPI.preload.ts L544-567): a network error, never "not a member".
+#[test]
+fn answer_without_timestamp_is_network_error() {
+    for status in [200, 403, 404, 499] {
+        let tg = TestGroup::new();
+        let me = random_aci();
+        let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+        match run(&tg, me, resp.into_bytes()).0 {
+            Err(CoreError::Network(m)) => assert_eq!(m, "group state: no timestamp", "{status}"),
+            other => panic!("{status}: {other:?}"),
+        }
+    }
+    // 500 and up need none: the status is the error.
+    let tg = TestGroup::new();
+    let resp = b"HTTP/1.1 503 X\r\nContent-Length: 0\r\n\r\n".to_vec();
+    match run(&tg, random_aci(), resp).0 {
+        Err(CoreError::Network(m)) => assert_eq!(m, "group state: HTTP 503"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn other_statuses_are_network_errors() {
     for status in [401, 404, 500, 204, 302] {
@@ -472,12 +495,13 @@ fn oversized_body_rejected() {
     let tg = TestGroup::new();
     let me = random_aci();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Signal-Timestamp: 1\r\nContent-Length: {}\r\n\r\n",
         MAX_GROUP_RESPONSE_BYTES + 1
     );
     assert!(run(&tg, me, head.into_bytes()).0.is_err());
     // Chunked past the cap.
-    let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let mut resp =
+        b"HTTP/1.1 200 OK\r\nX-Signal-Timestamp: 1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
     resp.extend_from_slice(format!("{:x}\r\n", MAX_GROUP_RESPONSE_BYTES + 1).as_bytes());
     assert!(run(&tg, me, resp).0.is_err());
 }
@@ -720,4 +744,84 @@ fn decrypt_group_avatar_vectors() {
             + 1
     ]));
     assert!(decrypt_group_avatar(&over, &tg.secret).is_none());
+}
+
+/// `tg.pending(id)` added by the encrypted `by`.
+fn invited(
+    tg: &TestGroup,
+    id: impl Into<ServiceId>,
+    by: Vec<u8>,
+) -> proto::MemberPendingProfileKey {
+    let mut p = tg.pending(id);
+    p.added_by_user_id = by;
+    p
+}
+
+#[test]
+fn invite_adder_decoded_from_state() {
+    let tg = TestGroup::new();
+    let (me, alice, carol, dave) = (random_aci(), random_aci(), random_aci(), random_aci());
+    let pni = Pni::from_uuid_bytes(rand::random());
+    // Our invite (by ACI) names alice; another invite names carol.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![
+        invited(&tg, dave, tg.user_id(carol)),
+        invited(&tg, me, tg.user_id(alice)),
+    ];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_status, MembershipStatus::Pending);
+    assert_eq!(st.invited_by, Some(alice));
+    assert!(!format!("{st:?}").contains(&uuid::Uuid::from(alice).to_string()));
+    // Invited by our PNI.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![invited(&tg, pni, tg.user_id(alice))];
+    let st = run_as(&tg, me, Some(pni), response_bytes(group, Vec::new()))
+        .0
+        .unwrap();
+    assert_eq!(st.invited_by, Some(alice));
+    // Someone else's invite only: no adder of ours.
+    let mut group = tg.group(&[(alice, true)]);
+    group.members_pending_profile_key = vec![invited(&tg, dave, tg.user_id(carol))];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.invited_by, None);
+}
+
+#[test]
+fn bad_invite_adder_does_not_reject_state() {
+    let tg = TestGroup::new();
+    let other = TestGroup::new();
+    let (me, alice) = (random_aci(), random_aci());
+    for by in [
+        Vec::new(),
+        vec![1, 2, 3],
+        other.user_id(alice),
+        tg.user_id(Pni::from_uuid_bytes(rand::random())),
+    ] {
+        let mut group = tg.group(&[(alice, true)]);
+        group.members_pending_profile_key = vec![invited(&tg, me, by)];
+        let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+        assert_eq!(st.our_status, MembershipStatus::Pending);
+        assert_eq!(st.invited_by, None);
+    }
+}
+
+#[test]
+fn our_joined_at_version_decoded() {
+    let tg = TestGroup::new();
+    let (me, a) = (random_aci(), random_aci());
+    let mut group = tg.group(&[(a, true), (me, false)]);
+    group.members[0].joined_at_version = 2;
+    group.members[1].joined_at_version = 4;
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, Some(4));
+    // Joined at the creation (0) is a version too.
+    let mut group = tg.group(&[(me, false)]);
+    group.members[0].joined_at_version = 0;
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, Some(0));
+    // Invited only: none.
+    let mut group = tg.group(&[(a, true)]);
+    group.members_pending_profile_key = vec![tg.pending(me)];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, None);
 }

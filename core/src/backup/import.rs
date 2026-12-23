@@ -157,6 +157,14 @@
 //! frames that are not chat items (settings, sticker packs, call log,
 //! notification profiles, chat folders) are skipped without a count.
 //!
+//! A recipient's acceptance flags (profile sharing, a contact's visibility,
+//! a group's `whitelisted`) and its `blocked` go into the acceptance record
+//! and the block lists in the recipient's lock and batch
+//! ([`accept::apply_import_contact`], [`accept::apply_import_group`]; a
+//! blocked contact without an ACI blocks its number). The phone's live data
+//! wins (R8, signal-facts 7.7): a record it set is left whole, with its
+//! block-list entries, and no entry is added once a sync set the lists.
+//!
 //! Every string from the archive is bounded before it is stored (names by
 //! [`names::bound`] in `put_contact` / `put_group`, bodies and attachment
 //! fields as on the live receive path). Nothing here logs, and no error
@@ -174,6 +182,7 @@ use super::proto;
 use super::state::{ImportCounters, ImportState, clear_state, save_state};
 use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
+use crate::accept::{self, Blocked};
 use crate::cdn::cdn_location;
 use crate::client::{K_ACCOUNT, NS as NS_CLIENT};
 use crate::expiry;
@@ -188,11 +197,11 @@ use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, Located, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
     MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, MAX_QUOTE_REPLIES, NS_CONV, NS_EDITIDX, NS_MSGIDX,
     NS_QUOTEDBY, NS_QUOTEIDX, Names, QuotedBy, Settle, TimerOrder, edit_index_keys, get_contact,
-    get_conversation, get_group, get_message, group_conversation_id_of, import_quote,
-    import_ranges, import_reactions, index_key_of, locate_target, msg_ns, names_of, put_contact,
-    put_conversation, put_edit_index, put_group, put_message, quote_key, quoted_by_key_of,
-    quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote, shorten, timer_order,
-    wipe_reactions, write_quoted_by,
+    get_conversation, get_group, get_message, group_conversation_id_of, group_identifier,
+    import_quote, import_ranges, import_reactions, index_key_of, locate_target, msg_ns, names_of,
+    put_contact, put_conversation, put_edit_index, put_group, put_message, quote_key,
+    quoted_by_key_of, quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote,
+    shorten, timer_order, wipe_reactions, write_quoted_by,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -351,6 +360,11 @@ struct Importer<'a, V: ImportVault> {
     touched: BTreeSet<String>,
     /// Ids of the stored messages the current batch changed in place.
     changed: BTreeSet<String>,
+    /// Whether our phone deleted each conversation the current batch's
+    /// chat items name ([`crate::accept::deleted_on_phone`]), as read
+    /// when its first item came; asked again under the lock when the
+    /// batch is written.
+    deleted: HashMap<String, bool>,
 }
 
 fn archive_err(e: BackupError) -> CoreError {
@@ -397,6 +411,7 @@ pub async fn import<V: ImportVault>(
         last_ts: HashMap::new(),
         touched: BTreeSet::new(),
         changed: BTreeSet::new(),
+        deleted: HashMap::new(),
     };
     let mut pending = 0usize;
     // Frames read (at or past `next_frame`) since the last commit.
@@ -522,17 +537,21 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             Some(Destination::ReleaseNotes(_)) => (Peer::ReleaseNotes, Outcome::Silent),
             Some(Destination::Contact(c)) => match aci_of(&c) {
                 Some(uuid) => {
-                    if write {
-                        let aci = aci_string(uuid);
-                        if self.merge_contact(&aci, &c).await? {
-                            self.touched.insert(aci);
-                        }
+                    if write && self.merge_contact(uuid, &c).await? {
+                        self.touched.insert(aci_string(uuid));
                     }
                     (Peer::Contact(uuid), Outcome::Name)
                 }
                 // PNI- or phone-number-only contacts: no conversation id
-                // the live path would use.
-                None => (Peer::Unsupported, Outcome::Silent),
+                // the live path would use; only a block of the number.
+                None => {
+                    let outcome = if write && c.blocked && self.block_number(&c).await? {
+                        Outcome::Name
+                    } else {
+                        Outcome::Silent
+                    };
+                    (Peer::Unsupported, outcome)
+                }
             },
             Some(Destination::Group(g)) => {
                 let Ok(master_key) = <[u8; 32]>::try_from(g.master_key.as_slice()) else {
@@ -542,7 +561,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 let digest: [u8; 32] = Sha256::digest(master_key).into();
                 if write {
                     let id = group_conversation_id_of(&digest);
-                    if self.merge_group(&id, master_key, group_title(&g)).await? {
+                    if self.merge_group(&id, master_key, &g).await? {
                         self.touched.insert(id);
                     }
                 }
@@ -556,9 +575,76 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         Ok(outcome)
     }
 
-    /// Merge the archive's names into `contact/<aci>`; `true` if written.
-    async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
+    /// Merge the archive's names into `contact/<aci>` and its flags into
+    /// the acceptance record and the block lists
+    /// ([`accept::apply_import_contact`]); `true` if the names or the
+    /// acceptance record were written.
+    async fn merge_contact(&self, uuid: [u8; 16], c: &proto::Contact) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
+        let aci = Aci::from_uuid_bytes(uuid);
+        let names = self.merge_names(&aci.service_id_string(), c).await?;
+        let (flags, _) = self.contact_flags(Some(aci), c).await?;
+        Ok(names || flags)
+    }
+
+    /// A blocked contact without an ACI: its number is blocked
+    /// ([`accept::apply_import_contact`]); `true` if the lists changed.
+    async fn block_number(&self, c: &proto::Contact) -> Result<bool, CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        Ok(self.contact_flags(None, c).await?.1)
+    }
+
+    /// [`accept::apply_import_contact`] over the stored block lists, which
+    /// are read only for a blocked contact (else the lists stay untouched)
+    /// and written only when changed: whether the acceptance record and
+    /// whether the lists changed. The caller holds the persist lock.
+    async fn contact_flags(
+        &self,
+        aci: Option<Aci>,
+        c: &proto::Contact,
+    ) -> Result<(bool, bool), CoreError> {
+        let mut blocked = self.blocked_for(c.blocked).await?;
+        let before = blocked.clone();
+        let e164 = e164_of(c);
+        let record =
+            accept::apply_import_contact(self.store(), &mut blocked, aci, e164.as_deref(), c)
+                .await?;
+        Ok((record, self.store_if_changed(&before, &blocked).await?))
+    }
+
+    /// The stored block lists when the recipient is `blocked` (they may
+    /// change), else empty ones, which the import leaves alone. Lists that
+    /// do not decode (perhaps newer, perhaps the phone's) count as live
+    /// empty ones: the import adds no entry, so they are never stored over.
+    async fn blocked_for(&self, blocked: bool) -> Result<Blocked, CoreError> {
+        if !blocked {
+            return Ok(Blocked::default());
+        }
+        match accept::read_blocked(self.store()).await {
+            Err(CoreError::Decode(_)) => Ok(Blocked {
+                live: true,
+                ..Blocked::default()
+            }),
+            r => r,
+        }
+    }
+
+    /// Store `blocked` if it is not `before`; whether it was stored.
+    async fn store_if_changed(
+        &self,
+        before: &Blocked,
+        blocked: &Blocked,
+    ) -> Result<bool, CoreError> {
+        if blocked == before {
+            return Ok(false);
+        }
+        accept::store_blocked(self.store(), blocked).await?;
+        Ok(true)
+    }
+
+    /// Merge the archive's names into `contact/<aci>`; `true` if written.
+    /// The caller holds the persist lock.
+    async fn merge_names(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
         // A record that does not decode (newer version, damaged) is left
         // alone, as titles treat it: names never block the import. A
         // storage error is an error.
@@ -581,9 +667,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         fill(&mut merged.profile_given, c.profile_given_name.as_deref());
         fill(&mut merged.profile_family, c.profile_family_name.as_deref());
         if merged.e164.as_deref().is_none_or(str::is_empty)
-            && let Some(n) = c.e164.filter(|n| *n != 0)
+            && let Some(n) = e164_of(c)
         {
-            merged.e164 = Some(format!("+{n}"));
+            merged.e164 = Some(n);
         }
         if merged.profile_key.is_none()
             && let Some(k) = c
@@ -602,15 +688,37 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         Ok(false)
     }
 
-    /// Merge the archive's title and key into `group/<id>`; `true` if
-    /// written.
+    /// Merge the archive's title and key into `group/<id>` and its flags
+    /// into the acceptance record and the block lists
+    /// ([`accept::apply_import_group`]); `true` if the group or the
+    /// acceptance record were written.
     async fn merge_group(
+        &self,
+        id: &str,
+        master_key: [u8; 32],
+        g: &proto::Group,
+    ) -> Result<bool, CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        // First the group: storing it adopts what was known by its
+        // identifier alone.
+        let names = self.merge_title(id, master_key, group_title(g)).await?;
+        let mut blocked = self.blocked_for(g.blocked).await?;
+        let before = blocked.clone();
+        let group_id = group_identifier(&master_key);
+        let record =
+            accept::apply_import_group(self.store(), &mut blocked, id, group_id, g).await?;
+        self.store_if_changed(&before, &blocked).await?;
+        Ok(names || record)
+    }
+
+    /// Merge the archive's title and key into `group/<id>`; `true` if
+    /// written. The caller holds the persist lock.
+    async fn merge_title(
         &self,
         id: &str,
         master_key: [u8; 32],
         title: Option<&str>,
     ) -> Result<bool, CoreError> {
-        let _p = self.vault.persist_lock().lock().await;
         let existing = match get_group(self.store(), id).await {
             Err(CoreError::Decode(_)) => return Ok(false),
             r => r?,
@@ -733,6 +841,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             expire_timer_s,
             expire_timer_version: version,
             send_state: None,
+            hidden: None,
         };
         let written = self
             .store()
@@ -799,6 +908,12 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 None => return Ok(Outcome::Unsupported),
             },
         };
+        // Deleted on our phone (a synced DELETE): its old history never
+        // comes back (signal-facts 7.3). Counted with the expired items:
+        // gone on the phone.
+        if self.deleted_chat(&conv_id).await? {
+            return Ok(Outcome::Expired);
+        }
         let (mut sm, deleted) = match ci.item {
             Some(Item::StandardMessage(sm)) => (Some(sm), false),
             // Deleted for everyone: a tombstone (below).
@@ -994,14 +1109,33 @@ impl<'a, V: ImportVault> Importer<'a, V> {
     /// commit once before the gate is let go (module docs). Returns the
     /// conversations the batch touched and the messages it changed in place
     /// (both sorted) and starts the next batch.
+    /// Whether our phone deleted conversation `conv_id`, read once per
+    /// batch ([`Self::deleted`]).
+    async fn deleted_chat(&mut self, conv_id: &str) -> Result<bool, CoreError> {
+        if let Some(d) = self.deleted.get(conv_id) {
+            return Ok(*d);
+        }
+        let d = crate::accept::deleted_on_phone(self.store(), conv_id).await?;
+        self.deleted.insert(conv_id.to_owned(), d);
+        Ok(d)
+    }
+
     async fn commit_batch(
         &mut self,
-        state: &ImportState,
+        state: &mut ImportState,
         end: End,
     ) -> Result<(Vec<String>, Vec<String>), CoreError> {
+        // A DELETE from the phone may land before the next batch.
+        self.deleted.clear();
         let mut staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
-        let (deletes, written) = self.write_batch(&mut staged, end, persist).await?;
+        let (deletes, written, gone) = self.write_batch(&mut staged, end, persist).await?;
+        // Staged messages of a chat our phone deleted meanwhile were not
+        // written: counted as skipped (gone on the phone), not imported,
+        // in the state this commit saves.
+        let c = &mut state.counters;
+        c.messages = c.messages.saturating_sub(gone);
+        c.skipped_expired = c.skipped_expired.saturating_add(gone);
         // What was skipped, replaced or written is no longer needed here.
         staged
             .iter_mut()
@@ -1101,6 +1235,8 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         }
         for id in self.last_ts.keys() {
             keys.insert((NS_CONV, id));
+            // Whether our phone deleted it, asked again under the lock.
+            keys.insert((crate::accept::NS_ACCEPT, id));
         }
         if end == End::Clear {
             keys.insert((NS_CLIENT, K_ACCOUNT));
@@ -1291,9 +1427,20 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         staged: &mut [Message],
         end: End,
         persist: MutexGuard<'a, ()>,
-    ) -> Result<(Vec<StoredRef>, Vec<StoredRef>), CoreError> {
+    ) -> Result<(Vec<StoredRef>, Vec<StoredRef>, u64), CoreError> {
         let _p = persist;
-        // Reads.
+        // Reads. Chats our phone deleted while the batch was staged: none
+        // of their staged messages is written (the receiver's wipe holds
+        // this lock, so it either came before these reads or comes after
+        // the batch's commit, which a DELETE then wipes).
+        let mut deleted_chats: HashSet<String> = HashSet::new();
+        for id in staged.iter().map(|m| &m.conv_id).chain(self.last_ts.keys()) {
+            if !deleted_chats.contains(id)
+                && crate::accept::deleted_on_phone(self.store(), id).await?
+            {
+                deleted_chats.insert(id.clone());
+            }
+        }
         let mut plans = Vec::with_capacity(staged.len());
         for m in staged.iter() {
             self.store().get_with(NS_MSGIDX, &m.id, |_| Ok(())).await?;
@@ -1407,11 +1554,17 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // written, the repeat is skipped (no second expiry entry, no
         // second count), as a repeat in a later batch finds it stored.
         let mut handled: HashSet<&str> = HashSet::new();
+        // Staged messages not written because our phone deleted their chat.
+        let mut gone: u64 = 0;
         for (i, (message, plan)) in staged.iter().zip(plans).enumerate() {
+            let conv_id = &message.conv_id;
+            if deleted_chats.contains(conv_id) {
+                gone += 1;
+                continue;
+            }
             if !handled.insert(&message.id) {
                 continue;
             }
-            let conv_id = &message.conv_id;
             // The archive's tombstone of a message stored under another
             // timestamp (an edit's) or alive: nothing of it is written
             // (no second record, no index entry); the stored one is wiped.
@@ -1510,6 +1663,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         index.flush(self.store()).await?;
         quoted.flush(self.store()).await?;
         for (id, ts) in self.last_ts.drain() {
+            if deleted_chats.contains(&id) {
+                continue;
+            }
             if let Some(c) = convs.get_mut(&id)
                 && c.last_ts < ts
             {
@@ -1521,7 +1677,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         for id in changed {
             put_conversation(self.store(), &convs[&id]).await?;
         }
-        Ok((deletes, written_refs))
+        Ok((deletes, written_refs, gone))
     }
 
     /// What to do with the archive's tombstone `m`, given the copy stored
@@ -1734,6 +1890,11 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
 /// The UUID bytes of the contact's ACI, if it has a valid one.
 fn aci_of(c: &proto::Contact) -> Option<[u8; 16]> {
     c.aci.as_deref()?.try_into().ok()
+}
+
+/// A contact's phone number as stored (`+<digits>`); 0 is none.
+fn e164_of(c: &proto::Contact) -> Option<String> {
+    c.e164.filter(|n| *n != 0).map(|n| format!("+{n}"))
 }
 
 /// `dateReceived` of an incoming or outgoing item (0: unset).

@@ -45,6 +45,7 @@ mod emoji;
 mod notify;
 mod pictures;
 mod receipts;
+mod storage;
 mod text_send;
 mod vault;
 pub(crate) mod vaultkit;
@@ -131,7 +132,30 @@ struct World {
     /// `GET /v1/profile/{aci}/…` answers by ACI service id: (status, body).
     /// Unknown ACIs answer 404.
     profiles: RefCell<HashMap<String, (u16, Value)>>,
+    /// The fake `storage.signal.org` ([`storage_server`]).
+    storage: StorageWorld,
 }
+
+/// The fake storage service: off (credentials answer 404) unless `on`.
+#[derive(Default)]
+struct StorageWorld {
+    /// `GET /v1/storage/auth` answers [`STORAGE_USER`] / [`STORAGE_PASSWORD`].
+    on: Cell<bool>,
+    /// The account's manifest (`None`: 404).
+    manifest: RefCell<Option<crate::storage_service::proto::StorageManifest>>,
+    /// Records by storage id.
+    items: RefCell<HashMap<Vec<u8>, crate::storage_service::proto::StorageItem>>,
+    /// Every request: (request line, head, body).
+    log: RefCell<Vec<(String, String, Vec<u8>)>>,
+    /// While set, answers wait for this gate.
+    gate: RefCell<Option<Rc<Gate>>>,
+    /// The gate holds only `PUT /v1/storage/read`.
+    gate_reads_only: Cell<bool>,
+}
+
+/// The fake storage credentials.
+const STORAGE_USER: &str = "storage-user-1";
+const STORAGE_PASSWORD: &str = "storage-secret-pw-77";
 
 impl World {
     fn requests_to(&self, verb: &str, path: &str) -> Vec<(Vec<String>, Vec<u8>)> {
@@ -264,6 +288,10 @@ fn answer(w: &World, s: &mut FakeServer, r: WebSocketRequestMessage) {
         return;
     }
     let (status, out): (u16, Value) = match (verb.as_str(), path.as_str()) {
+        ("GET", "/v1/storage/auth") if w.storage.on.get() => (
+            200,
+            json!({"username": STORAGE_USER, "password": STORAGE_PASSWORD}),
+        ),
         ("PUT", "/v1/devices/link") => w.link_answer.borrow().clone().unwrap_or((500, json!({}))),
         ("GET", p) if p.starts_with("/v1/profile/") => {
             let aci = p["/v1/profile/".len()..]
@@ -472,6 +500,68 @@ async fn cdn_server(w: Rc<World>, mut s: FakeServer) {
     s.write_plain(&resp);
 }
 
+/// One `storage.signal.org` request, answered from [`World::storage`]
+/// (with `X-Signal-Timestamp`, as the server does).
+async fn storage_server(w: Rc<World>, mut s: FakeServer) {
+    use crate::storage_service::proto;
+    let head = s.read_http_head().await;
+    let len: usize = header(&head, "content-length").map_or(0, |v| v.parse().unwrap());
+    let body = s.read_exact(len).await.unwrap_or_default();
+    let line = head.lines().next().unwrap_or_default().to_owned();
+    w.storage
+        .log
+        .borrow_mut()
+        .push((line.clone(), head.clone(), body.clone()));
+    let held = !w.storage.gate_reads_only.get() || line.starts_with("PUT /v1/storage/read ");
+    let gate = w.storage.gate.borrow().clone().filter(|_| held);
+    if let Some(g) = gate {
+        futures::future::poll_fn(|cx| {
+            if g.open.get() {
+                std::task::Poll::Ready(())
+            } else {
+                g.wakers.borrow_mut().push(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+    let mut parts = line.split(' ');
+    let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+    let manifest = w.storage.manifest.borrow().clone();
+    let (status, out) = match (method, path) {
+        ("GET", "/v1/storage/manifest") => match manifest {
+            Some(m) => (200, m.encode_to_vec()),
+            None => (404, vec![]),
+        },
+        ("GET", p) if p.starts_with("/v1/storage/manifest/version/") => {
+            let after: u64 = p.rsplit('/').next().unwrap().parse().unwrap();
+            match manifest {
+                Some(m) if m.version > after => (200, m.encode_to_vec()),
+                Some(_) => (204, vec![]),
+                None => (404, vec![]),
+            }
+        }
+        ("PUT", "/v1/storage/read") => {
+            let op = proto::ReadOperation::decode(&body[..]).unwrap();
+            let items = w.storage.items.borrow();
+            let found = op
+                .read_key
+                .iter()
+                .filter_map(|k| items.get(k).cloned())
+                .collect();
+            (200, proto::StorageItems { items: found }.encode_to_vec())
+        }
+        _ => (405, vec![]),
+    };
+    let mut resp = format!(
+        "HTTP/1.1 {status} X\r\nX-Signal-Timestamp: {SERVER_NOW}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+        out.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(&out);
+    s.write_plain(&resp);
+}
+
 #[derive(Clone)]
 struct Factory {
     world: Rc<World>,
@@ -481,6 +571,8 @@ struct Factory {
     cdn_pki: Rc<Pki>,
     /// Certificate for [`CDN0_HOST`].
     cdn0_pki: Rc<Pki>,
+    /// Certificate for `storage.signal.org`.
+    storage_pki: Rc<Pki>,
     spawner: LocalSpawner,
 }
 
@@ -509,6 +601,13 @@ impl TransportFactory for Factory {
             let srv = FakeServer::new(pki, s);
             self.spawner
                 .spawn_local(cdn_server(self.world.clone(), srv))
+                .unwrap();
+            return Ok(c);
+        }
+        if host == crate::net::storage_host::STORAGE_HOST {
+            let srv = FakeServer::new(&self.storage_pki, s);
+            self.spawner
+                .spawn_local(storage_server(self.world.clone(), srv))
                 .unwrap();
             return Ok(c);
         }
@@ -554,7 +653,26 @@ struct TestBackend {
     fail_flush: Rc<Cell<bool>>,
     /// The next `delete` of this physical key fails (once).
     fail_delete: Rc<RefCell<Option<Vec<u8>>>>,
+    /// The vault client's RAM cache, modelled (see [`TestBackend::cold_cache`]):
+    /// the physical keys whose value (or absence) the client knows. A `get`
+    /// or `put_if_absent` of another key, and every scan, is a relay round
+    /// trip. `None`: no model.
+    cache: Rc<RefCell<Option<std::collections::BTreeSet<Vec<u8>>>>>,
+    /// Whether a lock that no round trip may be made under is held now.
+    locked: Rc<RefCell<Option<LockProbe>>>,
+    /// The round trips made while `locked` said yes: the physical key (a
+    /// scan: its prefix).
+    rpcs_locked: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Single round trips (`get`, `put_if_absent`, scans), cache model only.
+    rpcs: Rc<Cell<usize>>,
+    /// `prefetch` round trips (at most `PREFETCH_IN_FLIGHT` keys each).
+    prefetch_rounds: Rc<Cell<usize>>,
+    /// The keys `prefetch` asked the relay for, in order.
+    prefetched: Rc<RefCell<Vec<Vec<u8>>>>,
 }
+
+/// See [`TestBackend::locked`].
+type LockProbe = Box<dyn Fn() -> bool>;
 
 #[derive(Default)]
 struct Gate {
@@ -563,6 +681,40 @@ struct Gate {
     held: Cell<bool>,
     open: Cell<bool>,
     wakers: RefCell<Vec<std::task::Waker>>,
+}
+
+impl TestBackend {
+    /// Start modelling the vault client's RAM cache, empty (a cold cache),
+    /// with round trips under a lock told by `locked`.
+    fn cold_cache(&self, locked: LockProbe) {
+        *self.cache.borrow_mut() = Some(Default::default());
+        *self.locked.borrow_mut() = Some(locked);
+        self.rpcs_locked.borrow_mut().clear();
+        self.rpcs.set(0);
+        self.prefetch_rounds.set(0);
+        self.prefetched.borrow_mut().clear();
+    }
+
+    /// A single read of `k` (`known`: one the cache may answer).
+    fn read_point(&self, k: &[u8], known: bool) {
+        let mut cache = self.cache.borrow_mut();
+        let Some(cache) = cache.as_mut() else {
+            return;
+        };
+        if cache.insert(k.to_vec()) || !known {
+            self.rpcs.set(self.rpcs.get() + 1);
+            if self.locked.borrow().as_ref().is_some_and(|f| f()) {
+                self.rpcs_locked.borrow_mut().push(k.to_vec());
+            }
+        }
+    }
+
+    /// A write of `k`: the client knows it from now on.
+    fn write_point(&self, k: &[u8]) {
+        if let Some(cache) = self.cache.borrow_mut().as_mut() {
+            cache.insert(k.to_vec());
+        }
+    }
 }
 
 impl Gate {
@@ -625,6 +777,7 @@ impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
         self.gets.borrow_mut().push(k.to_vec());
+        self.read_point(k, true);
         if self.fail_get.borrow().as_deref() == Some(k) {
             return Err(CoreError::Storage("injected outage".into()));
         }
@@ -641,10 +794,12 @@ impl KvBackend for TestBackend {
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("put", k.to_vec()));
+        self.write_point(k);
         self.inner.put(k, v).await
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
         self.before(k).await;
+        self.read_point(k, true);
         self.inner.put_if_absent(k, v).await
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
@@ -654,11 +809,13 @@ impl KvBackend for TestBackend {
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("delete", k.to_vec()));
+        self.write_point(k);
         self.inner.delete(k).await
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
         self.before(p).await;
         self.scans.borrow_mut().push(p.to_vec());
+        self.read_point(p, false);
         let forbidden = self
             .forbid_scan
             .borrow()
@@ -680,6 +837,20 @@ impl KvBackend for TestBackend {
         }
         self.flushes.set(self.flushes.get() + 1);
         self.ops.borrow_mut().push(("flush", vec![]));
+        Ok(())
+    }
+    async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        if let Some(cache) = self.cache.borrow_mut().as_mut() {
+            let asked: Vec<Vec<u8>> = keys
+                .iter()
+                .filter(|k| cache.insert(k.to_vec()))
+                .cloned()
+                .collect();
+            let rounds = asked.len().div_ceil(crate::store::PREFETCH_IN_FLIGHT);
+            self.prefetched.borrow_mut().extend(asked);
+            self.prefetch_rounds
+                .set(self.prefetch_rounds.get() + rounds);
+        }
         Ok(())
     }
 }
@@ -704,6 +875,7 @@ fn env() -> (LocalPool, Env) {
         pki: Rc::new(make_pki(CHAT_HOST)),
         cdn_pki: Rc::new(make_pki(CDN_HOST)),
         cdn0_pki: Rc::new(make_pki(CDN0_HOST)),
+        storage_pki: Rc::new(make_pki(crate::net::storage_host::STORAGE_HOST)),
         spawner: pool.spawner(),
     };
     let e = Env {
@@ -721,6 +893,7 @@ impl Env {
             self.factory.pki.ca_der.clone(),
             self.factory.cdn_pki.ca_der.clone(),
             self.factory.cdn0_pki.ca_der.clone(),
+            self.factory.storage_pki.ca_der.clone(),
         ])
     }
 
@@ -1084,6 +1257,18 @@ fn spawn_run(
 
 #[test]
 fn link_flow_end_to_end_with_fake_server() {
+    // A first contact's receive (ML-KEM decapsulation in the debug build)
+    // under the connection's workers needs more than the test thread's
+    // 2 MiB of stack.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(link_flow_end_to_end)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn link_flow_end_to_end() {
     let (mut pool, e) = env();
     let w = e.world.clone();
     let (client, phone) = pool.run_until(link(&e));
@@ -2661,6 +2846,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2747,6 +2933,7 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     };
     pool.run_until(crate::receive::put_conversation(
         &client.store().unwrap(),
@@ -2799,6 +2986,7 @@ fn report_imported_counts_unreadable_titles_without_content() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         pool.run_until(crate::receive::put_conversation(&store, &c))
             .unwrap();
@@ -4419,6 +4607,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -4617,6 +4806,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 expire_timer_s: Some(60),
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -5139,6 +5329,7 @@ fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -5239,6 +5430,7 @@ fn import_batch_updates_reach_the_sink_together_before_history_imported() {
                         expire_timer_s: None,
                         expire_timer_version: 0,
                         send_state: None,
+                        hidden: None,
                     },
                 },
             );
@@ -6859,6 +7051,7 @@ async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, i
             expire_timer_s: Some(1),
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         },
     )
     .await
@@ -7582,6 +7775,7 @@ fn group_conv(id: &str) -> Conversation {
         expire_timer_s: None,
         expire_timer_version: 0,
         send_state: None,
+        hidden: None,
     }
 }
 

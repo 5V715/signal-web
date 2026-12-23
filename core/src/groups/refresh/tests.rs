@@ -122,6 +122,7 @@ struct Fixture<B: KvBackend + Clone + 'static = MemoryBackend> {
     env: Rc<Env<B>>,
     groups: GroupRefresher<B>,
     gid: String,
+    rx: Rc<Receiver<B>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Fixture<B> {
@@ -194,6 +195,8 @@ fn fetched(revision: u32, timer: Option<u32>) -> GroupState {
             per_member: vec![(other, Zeroizing::new(vec![7; 33]))],
         }),
         avatar_path: None,
+        invited_by: None,
+        our_joined_at: None,
     }
 }
 
@@ -244,17 +247,19 @@ async fn fixture_on<B: KvBackend + Clone + 'static>(
             expire_timer_s: Some(600),
             expire_timer_version: 5,
             send_state: None,
+            hidden: None,
         },
     )
     .await
     .unwrap();
     store.flush().await.unwrap();
-    let groups = GroupRefresher::new(store.clone(), receiver, env.clone(), aci, pni);
+    let groups = GroupRefresher::new(store.clone(), receiver.clone(), env.clone(), aci, pni);
     Fixture {
         store,
         env,
         groups,
         gid,
+        rx: receiver,
     }
 }
 
@@ -1378,5 +1383,283 @@ fn held_reaction_to_an_expired_message_is_dropped_by_the_refresh() {
             .unwrap()
             .unwrap();
         assert!(got.reactions.is_empty());
+    });
+}
+
+/// The acceptance record of the fixture's group.
+async fn acceptance_of(f: &Fixture) -> Option<crate::accept::Acceptance> {
+    crate::accept::get_acceptance(&f.store, &f.gid)
+        .await
+        .unwrap()
+}
+
+/// Whether the fixture's group counts as accepted (we sent nothing).
+async fn accepted(f: &Fixture) -> bool {
+    let me = Aci::from_uuid_bytes([0x01; 16]).service_id_string();
+    crate::accept::is_accepted(&f.store, &me, &f.gid, ConversationKind::Group, false)
+        .await
+        .unwrap()
+}
+
+/// A fetched invite (pending) state at `revision`, invited by `by`.
+fn invite(revision: u32, by: Option<Aci>) -> GroupState {
+    GroupState {
+        our_status: MembershipStatus::Pending,
+        endorsements: None,
+        invited_by: by,
+        ..fetched(revision, None)
+    }
+}
+
+#[test]
+fn invite_adder_kept_from_state() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        // Alice is trusted (we share our profile with her).
+        let trusted = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &alice.service_id_string(), &trusted)
+            .await
+            .unwrap();
+        assert!(!accepted(&f).await, "a request before");
+
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(invite(8, Some(alice))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        assert!(accepted(&f).await);
+        // Committed with the state.
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let a = crate::accept::get_acceptance(&reopened, &f.gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.added_by, Some(alice));
+
+        // An invite state without an adder, then a member state: kept.
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(invite(9, None)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        f.at(FETCHED + 3 * STALE_AFTER_SECS);
+        f.answer(Ok(fetched(10, None)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+
+        // Alice no longer trusted: a request again (asked, not stored).
+        crate::accept::put_acceptance(&f.store, &alice.service_id_string(), &Default::default())
+            .await
+            .unwrap();
+        assert!(!accepted(&f).await);
+    });
+}
+
+#[test]
+fn leaving_clears_adder() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        let before = crate::accept::Acceptance {
+            added_by: Some(alice),
+            response: Some(crate::accept::MrrType::Unknown),
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &f.gid, &before)
+            .await
+            .unwrap();
+        f.store.flush().await.unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        // 403: removed.
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        let a = acceptance_of(&f).await.unwrap();
+        assert_eq!(a.added_by, None);
+        assert_eq!(
+            a.response,
+            Some(crate::accept::MrrType::Unknown),
+            "rest kept"
+        );
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let a = crate::accept::get_acceptance(&reopened, &f.gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.added_by, None);
+
+        // Only an adder: the record goes (the default is no record). An
+        // unreadable record is left as it is.
+        let only = crate::accept::Acceptance {
+            added_by: Some(alice),
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&f.store, &f.gid, &only)
+            .await
+            .unwrap();
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none());
+
+        f.store
+            .put_encoded(crate::accept::NS_ACCEPT, &f.gid, &[0xff, 0xff])
+            .await
+            .unwrap();
+        f.at(FETCHED + 3 * STALE_AFTER_SECS);
+        f.answer(Ok(invite(12, Some(alice))));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(
+            crate::accept::get_acceptance(&f.store, &f.gid)
+                .await
+                .is_err()
+        );
+        f.at(FETCHED + 4 * STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(
+            crate::accept::get_acceptance(&f.store, &f.gid)
+                .await
+                .is_err()
+        );
+    });
+}
+
+/// A fetched member state at `revision`, we joined at `joined`.
+fn joined(revision: u32, joined: u32) -> GroupState {
+    GroupState {
+        our_joined_at: Some(joined),
+        ..fetched(revision, None)
+    }
+}
+
+async fn trust_aci(f: &Fixture, aci: Aci) {
+    let trusted = crate::accept::Acceptance {
+        profile_sharing: true,
+        ..Default::default()
+    };
+    crate::accept::put_acceptance(&f.store, &aci.service_id_string(), &trusted)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn held_adder_confirmed_by_joined_at_version() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        trust_aci(&f, alice).await;
+        f.rx.hold_adder(&f.gid, alice, 8);
+        assert!(acceptance_of(&f).await.is_none(), "not before the state");
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(joined(9, 8)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        assert!(accepted(&f).await);
+        assert!(f.rx.held_adders().is_empty());
+        let reopened = EncryptedStore::unlock(f.store.backend_for_test(), "pw")
+            .await
+            .unwrap();
+        let a = crate::accept::get_acceptance(&reopened, &f.gid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.added_by, Some(alice));
+    });
+}
+
+/// Review I1: Alice added us (N), we were removed, Mallory re-added us
+/// (N+2), all while offline. Alice's genuine change does not stand.
+#[test]
+fn removed_then_readded_ends_with_the_last_adder() {
+    block_on(async {
+        let f = fixture(Some(state())).await; // revision 7
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        let mallory = Aci::from_uuid_bytes([0x0b; 16]);
+        trust_aci(&f, alice).await;
+        f.rx.hold_adder(&f.gid, alice, 8);
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(joined(10, 10)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none_or(|a| a.added_by.is_none()));
+        assert!(!accepted(&f).await);
+        assert!(f.rx.held_adders().is_empty(), "decided by the state");
+        // Mallory's update arrives after (at or below the stored revision).
+        f.rx.hold_adder(&f.gid, mallory, 10);
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(joined(10, 10)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(mallory));
+        assert!(!accepted(&f).await, "Mallory is not trusted");
+    });
+}
+
+/// Review I1: no state yet, an old genuine add of ours replayed.
+#[test]
+fn replayed_old_add_without_state_sets_nothing() {
+    block_on(async {
+        let f = fixture(None).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        trust_aci(&f, alice).await;
+        f.rx.hold_adder(&f.gid, alice, 3);
+        // A later change is held past a fetch of an older state.
+        f.rx.hold_adder(&f.gid, alice, 12);
+        f.at(FETCHED);
+        f.answer(Ok(joined(9, 7)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none_or(|a| a.added_by.is_none()));
+        assert!(!accepted(&f).await);
+        assert_eq!(f.rx.held_adders(), [(f.gid.clone(), alice, 12)]);
+        // Not a member, or invited: a held adder is dropped, not used.
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(invite(12, None)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none_or(|a| a.added_by.is_none()));
+        assert!(f.rx.held_adders().is_empty());
+    });
+}
+
+/// A member before and after, but joined after the stored state: a new
+/// membership whose adder we did not see. The earlier adder goes; the
+/// same membership keeps it.
+#[test]
+fn rejoin_seen_only_in_state_drops_earlier_adder() {
+    block_on(async {
+        let f = fixture(Some(state())).await; // member at revision 7
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        trust_aci(&f, alice).await;
+        crate::accept::set_added_by(&f.store, &f.gid, Some(alice))
+            .await
+            .unwrap();
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(joined(9, 5)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(acceptance_of(&f).await.unwrap().added_by, Some(alice));
+        f.at(FETCHED + 2 * STALE_AFTER_SECS);
+        f.answer(Ok(joined(12, 11)));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert!(acceptance_of(&f).await.is_none_or(|a| a.added_by.is_none()));
+        assert!(!accepted(&f).await);
+    });
+}
+
+/// A `NotMember` state (403, revision 0) drops every held adder of the
+/// group: none of them can stand for a membership we no longer have.
+#[test]
+fn not_member_drops_held_adders() {
+    block_on(async {
+        let f = fixture(Some(state())).await;
+        let alice = Aci::from_uuid_bytes([0x0a; 16]);
+        f.rx.hold_adder(&f.gid, alice, 8);
+        f.rx.hold_adder("g:other", alice, 8);
+        f.at(FETCHED + STALE_AFTER_SECS);
+        f.answer(Ok(GroupState::default()));
+        f.refresh(RefreshReason::Opened).await.unwrap();
+        assert_eq!(f.rx.held_adders(), [("g:other".to_owned(), alice, 8)]);
     });
 }

@@ -2004,3 +2004,18 @@ test("a_late_reset_answer_is_strict", () => {
   for (const late of [false, 1, "true", null]) assert.equal(parseWorkerEvent({ t: "reset", ok: true, late }), null, String(late));
   assert.equal(parseWorkerEvent({ t: "reset", ok: true, late: true, x: 1 }), null);
 });
+
+test("conversationRemoved_parses_only_known_shape", () => {
+  for (const parse of [parseWorkerEvent, parseViewUpdate]) {
+    const cr = { t: "conversationRemoved", convId: "aci:1" };
+    assert.deepEqual(parse(cr), cr);
+    for (const bad of [{ ...cr, extra: 1 }, { ...cr, hidden: true }, { t: "conversationRemoved" }, { ...cr, convId: "" },
+      { ...cr, convId: 5 }, { ...cr, convId: "x".repeat(LIMITS.id + 1) }]) {
+      assert.equal(parse(bad), null, JSON.stringify(bad));
+    }
+  }
+  // A conversation never carries `hidden` to the renderer.
+  for (const hidden of [true, false, null, undefined]) {
+    assert.equal(parseViewUpdate({ t: "conversations", items: [{ ...conv, hidden }] }), null, String(hidden));
+  }
+});

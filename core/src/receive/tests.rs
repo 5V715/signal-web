@@ -368,6 +368,7 @@ fn text_message_creates_conversation_and_message() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1179,6 +1180,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             })
         );
     });
@@ -1202,6 +1204,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2170,6 +2173,7 @@ fn conversation_title_computed_from_contact_record() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2224,6 +2228,7 @@ fn conversation_title_computed_from_contact_record() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2304,6 +2309,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -2406,6 +2412,7 @@ fn name_lookup_io_errors_surface() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -2441,6 +2448,7 @@ fn name_lookup_io_errors_surface() {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert!(matches!(
             titled(&store, g).await,
@@ -3595,6 +3603,7 @@ fn server_title_wins() {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             },
         )
         .await
@@ -4756,6 +4765,92 @@ fn ensure_group_index_backfills_once_under_the_locks() {
         rx.ensure_group_index().await.unwrap();
         let stored: Option<String> = us.store.get(crate::receive::NS_GROUPIDX, &k).await.unwrap();
         assert_eq!(stored, None);
+    });
+}
+
+/// Final review M3: a response recorded under a stored legacy group's
+/// identifier (`gid:`, no `groupidx` entry yet) moves to the group when the
+/// backfill writes the entry.
+#[test]
+fn the_group_index_backfill_adopts_a_pending_record() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let master = [0x5bu8; 32];
+        put_titled_group(&us.store, master, "Old").await;
+        let gid = index_key(&group_identifier_of(&master));
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &gid)
+            .await
+            .unwrap();
+        let pending = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&us.store, &format!("gid:{gid}"), &pending)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let conv = crate::receive::group_conversation_id(&master);
+        let got = crate::accept::get_acceptance(&us.store, &conv)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(pending), "adopted");
+        assert!(
+            crate::accept::get_acceptance(&us.store, &format!("gid:{gid}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+/// Final re-review N2: on a cold vault cache the backfill's adoption reads
+/// nothing one by one (under the persist lock): the pending records, then
+/// the groups' own records of those that have one, in one round each.
+#[test]
+fn the_group_index_backfill_adopts_without_single_round_trips() {
+    use crate::backup::import::tests::Staged;
+    block_on(async {
+        let backend = Staged::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let live = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        for n in 0..5u8 {
+            let master = [0x60 + n; 32];
+            put_titled_group(&store, master, "Old").await;
+            let gid = index_key(&group_identifier_of(&master));
+            store
+                .delete(crate::receive::NS_GROUPIDX, &gid)
+                .await
+                .unwrap();
+            let conv = crate::receive::group_conversation_id(&master);
+            // Every group has its own record; the odd ones a pending one too.
+            crate::accept::put_acceptance(&store, &conv, &Default::default())
+                .await
+                .unwrap();
+            if n % 2 == 1 {
+                crate::accept::put_acceptance(&store, &format!("gid:{gid}"), &live)
+                    .await
+                    .unwrap();
+            }
+        }
+        store.flush().await.unwrap();
+        *backend.cache.borrow_mut() = Some(Default::default());
+        backfill_group_index(&store).await.unwrap();
+        assert_eq!(backend.rpcs.get(), 0, "no single round trip");
+        assert_eq!(backend.prefetch_rounds.get(), 2);
+        for n in [1u8, 3] {
+            let conv = crate::receive::group_conversation_id(&[0x60 + n; 32]);
+            let got = crate::accept::get_acceptance(&store, &conv).await.unwrap();
+            assert_eq!(got.as_ref(), Some(&live), "adopted");
+        }
     });
 }
 
@@ -10901,4 +10996,1252 @@ fn drop_taken_back_follows_the_batch_order() {
         "y still counts"
     );
     assert_eq!(only(vec![two, back("a.1", "x"), back("a.1", "y")]), 0);
+}
+
+// Message request responses, the block lists and the blocked drop
+// (signal-facts 7.2).
+
+fn sid_bytes(sid: &str) -> Vec<u8> {
+    Aci::parse_from_service_id_string(sid)
+        .unwrap()
+        .service_id_binary()
+}
+
+fn mrr(
+    ty: sp::sync_message::message_request_response::Type,
+    aci: Option<&str>,
+    group_id: Option<Vec<u8>>,
+) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: None,
+                group_id,
+                r#type: Some(ty as i32),
+                thread_aci_binary: aci.map(aci_bytes),
+            },
+        )),
+        ..Default::default()
+    })
+}
+
+fn blocked_sync(b: sp::sync_message::Blocked) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Blocked(b)),
+        ..Default::default()
+    })
+}
+
+fn blocked_aci(sid: &str) -> sp::sync_message::blocked::BlockedAci {
+    sp::sync_message::blocked::BlockedAci {
+        aci_binary: Some(sid_bytes(sid)),
+        timestamp: Some(T0),
+    }
+}
+
+fn group_data(body: &str, ts: u64, mk: [u8; 32]) -> sp::Content {
+    let mut c = text(body, ts);
+    dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+        master_key: Some(mk.to_vec()),
+        revision: Some(1),
+        group_change: None,
+    });
+    c
+}
+
+/// A transcript from our phone of a text to `dest` (`group`: its master key).
+fn transcript(dest: Option<&str>, group: Option<[u8; 32]>, ts: u64) -> sp::Content {
+    let message = match group {
+        Some(mk) => group_data("own", ts, mk),
+        None => text("own", ts),
+    };
+    let Some(sp::content::Content::DataMessage(dm)) = message.content else {
+        unreachable!()
+    };
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            destination_service_id: dest.map(str::to_owned),
+            timestamp: Some(ts),
+            message: Some(dm),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+/// Alice and our phone, both with a session to us.
+async fn alice_and_phone(us: &Us) -> (Peer, Peer) {
+    let a = alice().await;
+    establish(&a, us, 0).await;
+    let ph = phone(us).await;
+    establish(&ph, us, 1).await;
+    (a, ph)
+}
+
+async fn take(
+    rx: &Receiver<MemoryBackend>,
+    p: &Peer,
+    us: &Us,
+    c: sp::Content,
+    ts: u64,
+) -> Vec<Event> {
+    rx.handle(&send(p, us, &c, ts).await, ts).await.unwrap()
+}
+
+async fn acceptance(us: &Us, key: &str) -> Option<accept::Acceptance> {
+    accept::get_acceptance(&us.store, key).await.unwrap()
+}
+
+async fn blocks(us: &Us) -> accept::Blocked {
+    accept::load_blocked(&us.store).await.unwrap()
+}
+
+fn parsed(sid: &str) -> Aci {
+    Aci::parse_from_service_id_string(sid).unwrap()
+}
+
+#[test]
+fn mrr_accept_makes_direct_chat_accepted_and_unblocks() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mut names = ContactNames::default();
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        // Blocked by ACI and by number; with a removal stage.
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            blocked_e164s: vec![sp::sync_message::blocked::BlockedE164 {
+                e164: Some("+4930111".into()),
+                timestamp: Some(T0),
+            }],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        let mut before = acceptance(&us, &a.aci()).await.unwrap();
+        before.removal_stage = Some(accept::RemovalStage::MessageRequest);
+        accept::put_acceptance(&us.store, &a.aci(), &before)
+            .await
+            .unwrap();
+        assert!(blocks(&us).await.sender_blocked(&parsed(&a.aci()), None));
+        let c = mrr(Type::Accept, Some(&a.aci()), None);
+        take(&rx, &ph, &us, c, T0 + 1).await;
+        let b = blocks(&us).await;
+        assert!(!b.sender_blocked(&parsed(&a.aci()), Some("+4930111")));
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(got.profile_sharing && got.live);
+        assert!(got.removal_stage.is_none());
+    });
+}
+
+#[test]
+fn mrr_block_drops_later_messages_receipts_and_notifications() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &ph, &us, mrr(Type::Block, Some(&a.aci()), None), T0).await;
+        let b = blocks(&us).await;
+        assert!(b.live && b.sender_blocked(&parsed(&a.aci()), None));
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Block));
+        assert!(!got.profile_sharing && got.live);
+
+        let ev = take(&rx, &a, &us, text("hi", T0 + 1), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversation(&a.aci()).await.is_none());
+        assert!(
+            us.store
+                .list::<Vec<u8>>(NS_UNPROCESSED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Our own message to her is stored; her receipt changes nothing.
+        take(
+            &rx,
+            &ph,
+            &us,
+            transcript(Some(&a.aci()), None, T0 + 2),
+            T0 + 2,
+        )
+        .await;
+        let r = receipt(sp::receipt_message::Type::Delivery, &[T0 + 2]);
+        let ev = take(&rx, &a, &us, r, T0 + 3).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(us.messages(&a.aci()).await[0].status, MessageStatus::Sent);
+    });
+}
+
+#[test]
+fn mrr_group_id_must_be_32_bytes() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        // Even with a thread ACI beside it, the message is dropped.
+        let c = mrr(Type::Block, Some(&a.aci()), Some(vec![7; 31]));
+        take(&rx, &ph, &us, c, T0).await;
+        assert!(acceptance(&us, &a.aci()).await.is_none());
+        let none = us.store.list::<Vec<u8>>(accept::NS_ACCEPT).await.unwrap();
+        assert!(none.is_empty());
+        assert!(blocks(&us).await == accept::Blocked::default());
+    });
+}
+
+#[test]
+fn spam_sets_reported_only() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &ph, &us, mrr(Type::Spam, Some(&a.aci()), None), T0).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(got.reported);
+        assert_eq!(got.response, Some(accept::MrrType::Spam));
+        assert!(!blocks(&us).await.sender_blocked(&parsed(&a.aci()), None));
+    });
+}
+
+#[test]
+fn group_response_before_group_known_applies_on_first_message() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let id = group_identifier(&mk);
+        let c = mrr(Type::Accept, None, Some(id.to_vec()));
+        take(&rx, &ph, &us, c, T0).await;
+        let pending = format!("gid:{}", hex(&id));
+        assert!(acceptance(&us, &pending).await.is_some());
+
+        take(&rx, &a, &us, group_data("hi", T0 + 1, mk), T0 + 1).await;
+        let conv = group_conversation_id(&mk);
+        let got = acceptance(&us, &conv).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(acceptance(&us, &pending).await.is_none());
+
+        // A response for a group already known goes to its record.
+        let c = mrr(Type::Spam, None, Some(id.to_vec()));
+        take(&rx, &ph, &us, c, T0 + 2).await;
+        assert!(acceptance(&us, &conv).await.unwrap().reported);
+        assert!(acceptance(&us, &pending).await.is_none());
+    });
+}
+
+#[test]
+fn unblock_by_blocked_sync_accepts_and_receives_again() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        assert_eq!(blocks(&us).await.acis, vec![(parsed(&a.aci()), Some(T0))]);
+        assert!(blocks(&us).await.live);
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Block));
+        take(&rx, &a, &us, text("dropped", T0 + 1), T0 + 1).await;
+        assert!(us.messages(&a.aci()).await.is_empty());
+
+        take(&rx, &ph, &us, blocked_sync(Default::default()), T0 + 2).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        take(&rx, &a, &us, text("back", T0 + 3), T0 + 3).await;
+        assert_eq!(us.messages(&a.aci()).await[0].body, "back");
+    });
+}
+
+#[test]
+fn blocked_e164_drops_sender_with_that_stored_number() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let b = sp::sync_message::Blocked {
+            blocked_e164s: vec![sp::sync_message::blocked::BlockedE164 {
+                e164: Some("+4930111".into()),
+                timestamp: None,
+            }],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        // No stored number: not blocked.
+        take(&rx, &a, &us, text("one", T0 + 1), T0 + 1).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        let mut names = ContactNames::default();
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn blocked_group_drops_incoming_but_keeps_own_transcripts() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let conv = group_conversation_id(&mk);
+        let b = sp::sync_message::Blocked {
+            blocked_groups: vec![
+                sp::sync_message::blocked::BlockedGroup {
+                    group_id: Some(group_identifier(&mk).to_vec()),
+                    timestamp: Some(T0),
+                },
+                // Wrong length: skipped.
+                sp::sync_message::blocked::BlockedGroup {
+                    group_id: Some(vec![1; 31]),
+                    timestamp: Some(T0),
+                },
+            ],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        assert_eq!(blocks(&us).await.groups.len(), 1);
+        let ev = take(&rx, &a, &us, group_data("hi", T0 + 1, mk), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        // An edit of a message of the group is dropped too.
+        let em = edit_content(sp::EditMessage {
+            target_sent_timestamp: Some(T0 + 1),
+            data_message: match group_data("edited", T0 + 2, mk).content {
+                Some(sp::content::Content::DataMessage(dm)) => Some(dm),
+                _ => None,
+            },
+        });
+        let ev = take(&rx, &a, &us, em, T0 + 2).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(us.conversation(&conv).await.is_none());
+        // The sender's direct messages still arrive.
+        take(&rx, &a, &us, text("direct", T0 + 3), T0 + 3).await;
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0 + 4), T0 + 4).await;
+        assert_eq!(us.messages(&conv).await.len(), 1);
+    });
+}
+
+#[test]
+fn legacy_blocked_fields_used_only_without_modern_ones() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let bob = random_aci().service_id_string();
+        let gid = [3u8; 32];
+        // Modern fields present: the legacy ones are ignored.
+        let b = sp::sync_message::Blocked {
+            blocked_acis: vec![blocked_aci(&a.aci())],
+            acis: vec![bob.clone()],
+            numbers: vec!["+1".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0).await;
+        let got = blocks(&us).await;
+        assert_eq!(got.acis, vec![(parsed(&a.aci()), Some(T0))]);
+        assert!(got.e164s.is_empty() && got.groups.is_empty());
+
+        // Legacy only: binary ACIs are preferred; a kept entry keeps its
+        // time.
+        let b = sp::sync_message::Blocked {
+            acis_binary: vec![sid_bytes(&a.aci()), sid_bytes(&bob)],
+            numbers: vec!["+1".into()],
+            group_ids: vec![gid.to_vec(), vec![1; 31]],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 1).await;
+        let got = blocks(&us).await;
+        assert_eq!(
+            got.acis,
+            vec![(parsed(&a.aci()), Some(T0)), (parsed(&bob), None)]
+        );
+        assert_eq!(got.e164s, vec![("+1".to_string(), None)]);
+        assert_eq!(got.groups, vec![(gid, None)]);
+        let r = acceptance(&us, &bob).await.unwrap().response;
+        assert_eq!(r, Some(accept::MrrType::Block));
+
+        // Legacy without ACI fields leaves the ACIs (Desktop), and replaces
+        // the numbers and groups.
+        let b = sp::sync_message::Blocked {
+            numbers: vec!["+2".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 2).await;
+        let got = blocks(&us).await;
+        assert_eq!(got.acis.len(), 2);
+        assert_eq!(got.e164s, vec![("+2".to_string(), None)]);
+        assert!(got.groups.is_empty());
+
+        // The string ACIs, without binary ones.
+        let b = sp::sync_message::Blocked {
+            acis: vec![bob.clone()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 3).await;
+        assert_eq!(blocks(&us).await.acis, vec![(parsed(&bob), None)]);
+        let r = acceptance(&us, &a.aci()).await.unwrap().response;
+        assert_eq!(r, Some(accept::MrrType::Accept));
+    });
+}
+
+#[test]
+fn blocked_sender_gets_no_read_receipt() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        rx.store_read_receipts(true).await.unwrap();
+        // A system contact stays accepted when blocked by number.
+        let mut names = ContactNames::default();
+        names.system_given = Some("Alice".into());
+        names.e164 = Some("+4930111".into());
+        put_contact(&us.store, &a.aci(), &names).await.unwrap();
+        take(&rx, &a, &us, text("hi", T0), T0).await;
+        let conv = us.conversation(&a.aci()).await.unwrap();
+        let reads = [(a.aci(), T0)];
+        let got = rx.receipt_targets(&conv, false, &reads).await.unwrap();
+        assert_eq!(got, vec![(parsed(&a.aci()), T0)]);
+        let b = sp::sync_message::Blocked {
+            numbers: vec!["+4930111".into()],
+            ..Default::default()
+        };
+        take(&rx, &ph, &us, blocked_sync(b), T0 + 1).await;
+        let mut a_record = acceptance(&us, &a.aci()).await.unwrap_or_default();
+        a_record.response = Some(accept::MrrType::Accept);
+        accept::put_acceptance(&us.store, &a.aci(), &a_record)
+            .await
+            .unwrap();
+        let got = rx.receipt_targets(&conv, false, &reads).await.unwrap();
+        assert!(got.is_empty());
+    });
+}
+
+// A synced DELETE wipes the chat's history; hidden chats (signal-facts
+// 7.3).
+
+/// A queued action of `conv` (`ts`: its own timestamp).
+fn queued_reaction(conv: &str, ts: u64) -> crate::send::queue::ActionEntry {
+    crate::send::queue::ActionEntry {
+        conv: conv.into(),
+        ts,
+        kind: crate::send::queue::ActionKind::Reaction {
+            target: "x.1".into(),
+            target_ts: 1,
+            emoji: "\u{1F44D}".into(),
+            remove: false,
+            prev: None,
+        },
+        created_ms: 1,
+        attempts: 0,
+        due_ms: 0,
+        pending: None,
+        reached: false,
+        sync_owed: false,
+        delivered: vec![],
+        synced: false,
+    }
+}
+
+async fn put_queue(us: &Us, entries: Vec<crate::send::queue::ActionEntry>) {
+    let q = crate::send::queue::ActionQueue { entries };
+    us.store
+        .put_encoded(
+            crate::client::NS,
+            crate::send::queue::K_ACTION_QUEUE,
+            &q.encode().unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn queued_convs(us: &Us) -> Vec<String> {
+    us.store
+        .get_with(
+            crate::client::NS,
+            crate::send::queue::K_ACTION_QUEUE,
+            crate::send::queue::ActionQueue::decode,
+        )
+        .await
+        .unwrap()
+        .map(|q| q.entries.iter().map(|e| e.conv.clone()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn synced_delete_wipes_messages_media_actions_and_sentin_keeps_group_info() {
+    use crate::kept::{KeptRecord, NS_KEPT, NS_KEPT_INDEX, chunk_key};
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let g = group_conversation_id(&mk);
+        // Alice's message with an attachment, and ours.
+        let mut c = data(Some("pics"), T0, vec![pointer(1)]);
+        dm_mut(&mut c).group_v2 = Some(sp::GroupContextV2 {
+            master_key: Some(mk.to_vec()),
+            revision: Some(1),
+            group_change: None,
+        });
+        take(&rx, &a, &us, c, T0).await;
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0 + 1), T0 + 1).await;
+        // A direct chat of hers stays as it is.
+        take(&rx, &a, &us, text("direct", T0 + 2), T0 + 2).await;
+        let msgs = us.messages(&g).await;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(sent_flag(&us.store, &g).await.unwrap(), Some(true));
+        let theirs = stored(&us, &g, &a.aci(), T0).await;
+        let id0 = attachment_id(&theirs.id, 0);
+        us.store
+            .put(NS_KEPT, &chunk_key(&id0, 0), &vec![9u8; 16])
+            .await
+            .unwrap();
+        let rec = KeptRecord::V1 {
+            size: 16,
+            chunks: 1,
+            sha256: [0; 32],
+            content_type: "image/png".into(),
+        };
+        us.store
+            .put_encoded(NS_KEPT_INDEX, &id0, &rec.encode().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            media_entries(&us, &theirs)
+                .await
+                .iter()
+                .all(Option::is_some)
+        );
+        put_queue(
+            &us,
+            vec![queued_reaction(&g, 50), queued_reaction(&a.aci(), 51)],
+        )
+        .await;
+        let group_before = get_group(&us.store, &g).await.unwrap().unwrap();
+        let _ = rx.take_deleted_media();
+
+        let id = group_identifier(&mk);
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, None, Some(id.to_vec())),
+            T0 + 3,
+        )
+        .await;
+        assert!(us.messages(&g).await.is_empty());
+        for m in &msgs {
+            assert!(!has_key(&us, NS_MSGIDX, &m.id).await);
+        }
+        assert!(!has_key(&us, NS_KEPT_INDEX, &id0).await);
+        assert!(!has_key(&us, NS_KEPT, &chunk_key(&id0, 0)).await);
+        assert!(
+            media_entries(&us, &theirs)
+                .await
+                .iter()
+                .all(Option::is_none)
+        );
+        let gone = rx.take_deleted_media();
+        assert!(gone.chunks.contains(&chunk_key(&id0, 0)));
+        for m in &msgs {
+            assert!(gone.messages.contains(&m.id));
+        }
+        assert_eq!(sent_flag(&us.store, &g).await.unwrap(), None);
+        assert_eq!(queued_convs(&us).await, vec![a.aci()]);
+        let group_after = get_group(&us.store, &g).await.unwrap().unwrap();
+        assert!(group_after == group_before, "group info untouched");
+        let conv = us.conversation(&g).await.expect("the record stays");
+        assert_eq!((conv.last_ts, conv.unread), (0, 0));
+        let got = acceptance(&us, &g).await.unwrap();
+        assert!(got.cleared && !got.profile_sharing);
+        assert_eq!(got.response, Some(accept::MrrType::Delete));
+        // One update, of a hidden chat; the direct chat is untouched.
+        let updates = conv_updates(&ev);
+        assert_eq!(updates.len(), 1, "{ev:?}");
+        assert_eq!(
+            (updates[0].id.as_str(), updates[0].hidden),
+            (g.as_str(), Some(true))
+        );
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+#[test]
+fn deleted_chat_hidden_until_new_message() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, Some(&a.aci()), None),
+            T0 + 1,
+        )
+        .await;
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, Some(true));
+        // Desktop: an empty direct chat counts as accepted.
+        let c = us.conversation(&a.aci()).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+
+        let ev = take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        let updates = conv_updates(&ev);
+        assert_eq!(updates.len(), 1, "{ev:?}");
+        assert_eq!(updates[0].hidden, None);
+        assert!(!acceptance(&us, &a.aci()).await.unwrap().cleared);
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+        assert_eq!(us.messages(&a.aci()).await.len(), 1);
+    });
+}
+
+/// Fix I2 (Desktop wins): a removed contact (`removalStage`
+/// `justNotification`, Desktop `removeContact`) stays listed, as Desktop's
+/// left pane asks only `activeAt` (`state/selectors/conversations.dom.ts`
+/// L448-500); the stage only makes it not accepted, and its first incoming
+/// message (not ours) makes it `messageRequest`.
+#[test]
+fn removed_contact_stays_listed_and_incoming_makes_it_a_message_request() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        let removed = accept::Acceptance {
+            removal_stage: Some(accept::RemovalStage::JustNotification),
+            live: true,
+            ..Default::default()
+        };
+        accept::put_acceptance(&us.store, &a.aci(), &removed)
+            .await
+            .unwrap();
+        let me = us.aci_str();
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None, "listed");
+        // Our own message from the phone leaves the stage.
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            transcript(Some(&a.aci()), None, T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(conv_updates(&ev)[0].hidden, None);
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(
+            got.removal_stage,
+            Some(accept::RemovalStage::JustNotification)
+        );
+
+        let ev = take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        assert_eq!(conv_updates(&ev)[0].hidden, None);
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(
+            got.removal_stage,
+            Some(accept::RemovalStage::MessageRequest)
+        );
+        assert!(got.live);
+        let c = us.conversation(&a.aci()).await.unwrap();
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(titled(&us.store, c).await.unwrap().hidden, None);
+    });
+}
+
+#[test]
+fn stored_conversation_record_never_carries_hidden() {
+    let mut c = Conversation {
+        id: "c".into(),
+        kind: ConversationKind::Direct,
+        title: "t".into(),
+        last_ts: 1,
+        unread: 2,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+        hidden: None,
+    };
+    let plain = crate::model::encode_conversation(&c).unwrap();
+    c.hidden = Some(true);
+    assert_eq!(crate::model::encode_conversation(&c).unwrap(), plain);
+    // Shown to the UI, never read from it.
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["hidden"], serde_json::json!(true));
+    let mut back = json.clone();
+    back["hidden"] = serde_json::json!(true);
+    let read: Conversation = serde_json::from_value(back).unwrap();
+    assert_eq!(read.hidden, None);
+}
+
+/// Fix M2: a wiped message's copied quote goes from a private reply in
+/// another chat (its `MessageUpdated` is emitted), and a reply inside the
+/// wiped chat that quotes a wiped message goes with the chat (no event,
+/// no record, no index entry).
+#[test]
+fn synced_delete_clears_quotes_in_other_chats_and_wipes_replies_inside() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let mk = [9u8; 32];
+        let g = group_conversation_id(&mk);
+        let gid = group_identifier(&mk);
+        let me = us.aci_str();
+        // Our message in the group (its text: "own").
+        take(&rx, &ph, &us, transcript(None, Some(mk), T0), T0).await;
+        // Her reply inside the group, quoting it.
+        let mut inside = group_data("inside reply", T0 + 1, mk);
+        dm_mut(&mut inside).quote = Some(quote_proto(T0, &me, "own"));
+        take(&rx, &a, &us, inside, T0 + 1).await;
+        let inside_id = format!("{}.{}", a.aci(), T0 + 1);
+        assert!(stored_quote(&us, &g, &a.aci(), T0 + 1).await.is_some());
+        // Her private reply in the direct chat.
+        let mut q = quote_proto(T0, &me, "forged");
+        q.group_id = Some(gid.to_vec());
+        take(&rx, &a, &us, reply_content("private", T0 + 2, q), T0 + 2).await;
+        let before = stored_quote(&us, &a.aci(), &a.aci(), T0 + 2).await.unwrap();
+        assert_eq!(before.text, "own");
+
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, None, Some(gid.to_vec())),
+            T0 + 3,
+        )
+        .await;
+        let reply_id = format!("{}.{}", a.aci(), T0 + 2);
+        let views = updated(&ev);
+        assert_eq!(views.len(), 1, "{ev:?}");
+        assert_eq!(views[0].id, reply_id);
+        let after = stored_quote(&us, &a.aci(), &a.aci(), T0 + 2).await.unwrap();
+        assert!(after.text.is_empty(), "the copied text went");
+        assert_eq!(
+            stored(&us, &a.aci(), &a.aci(), T0 + 2).await.body,
+            "private"
+        );
+        assert!(us.messages(&g).await.is_empty());
+        assert!(!has_key(&us, NS_MSGIDX, &inside_id).await);
+        assert!(
+            get_message(&us.store, &g, &inside_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+/// Fix M1: a wipe that fails halfway still hands the messages it already
+/// removed to the client's caches (their removals stand with the batch,
+/// and the replay lists only the rest).
+#[test]
+fn a_wipe_failing_halfway_still_reports_what_it_removed() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let (fk, store, rx) = fail_key_receiver(&us).await;
+        let (a, ph) = alice_and_phone(&us).await;
+        for (body, ts) in [("first", T0), ("second", T0 + 1)] {
+            rx.handle(&send(&a, &us, &text(body, ts), ts).await, ts)
+                .await
+                .unwrap();
+        }
+        // The wipe removes them in listing order: the second one's read
+        // fails (a vault outage).
+        let listed = list_messages(&store, &a.aci()).await.unwrap();
+        let (first, second) = (listed[0].id.clone(), listed[1].id.clone());
+        *fk.key.borrow_mut() =
+            Some(store.physical_key_for_test(super::quote::NS_QUOTEDBY, &second));
+        let _ = rx.take_deleted_media();
+        let c = mrr(Type::Delete, Some(&a.aci()), None);
+        let r = rx.handle(&send(&ph, &us, &c, T0 + 3).await, T0 + 3).await;
+        assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
+        let gone = rx.take_deleted_media();
+        // The one removed before the failure; the failing one too (its
+        // removal may have gone partway, so its cached bytes go as well).
+        assert!(gone.messages.contains(&first), "{:?}", gone.messages);
+        assert!(
+            get_message(&store, &a.aci(), &first)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+/// Fix round 2 (New-1): the wipe marks the chat `wiped` for good; neither a
+/// new message nor an ACCEPT clears it (the history import reads it).
+#[test]
+fn a_wiped_chat_stays_marked_wiped() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        assert!(!acceptance(&us, &a.aci()).await.unwrap_or_default().wiped);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, Some(&a.aci()), None),
+            T0 + 1,
+        )
+        .await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(got.cleared && got.wiped && got.live);
+        take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(!got.cleared && got.wiped);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Accept, Some(&a.aci()), None),
+            T0 + 3,
+        )
+        .await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(got.wiped);
+    });
+}
+
+// Who added us (Task 6, signal-facts 7.6).
+
+/// The test group of the "who added us" tests.
+const ADDED_MK: [u8; 32] = [0x5b; 32];
+
+/// A group message of [`ADDED_MK`] at `revision` with the embedded
+/// `change`; a group update (no body) unless `body` is given.
+fn group_update(
+    body: Option<&str>,
+    revision: u32,
+    change: Option<Vec<u8>>,
+    ts: u64,
+) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(update_dm(
+            body, revision, change, ts,
+        ))),
+        ..Default::default()
+    }
+}
+
+fn update_dm(
+    body: Option<&str>,
+    revision: u32,
+    change: Option<Vec<u8>>,
+    ts: u64,
+) -> sp::DataMessage {
+    sp::DataMessage {
+        body: body.map(Into::into),
+        timestamp: Some(ts),
+        group_v2: Some(sp::GroupContextV2 {
+            master_key: Some(ADDED_MK.to_vec()),
+            revision: Some(revision),
+            group_change: change,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Our phone's transcript of a group update (no body) it sent.
+fn sent_update(revision: u32, change: Vec<u8>, ts: u64) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
+            timestamp: Some(ts),
+            message: Some(update_dm(None, revision, Some(change), ts)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+}
+
+/// Alice is a trusted contact (we share our profile with her).
+async fn trust(us: &Us, p: &Peer) {
+    let a = accept::Acceptance {
+        profile_sharing: true,
+        ..Default::default()
+    };
+    accept::put_acceptance(&us.store, &p.aci(), &a)
+        .await
+        .unwrap();
+}
+
+async fn group_accepted(us: &Us) -> bool {
+    let me = us.aci_str();
+    let g = group_conversation_id(&ADDED_MK);
+    accept::is_accepted(&us.store, &me, &g, ConversationKind::Group, false)
+        .await
+        .unwrap()
+}
+
+fn aci_of(p: &Peer) -> Aci {
+    Aci::parse_from_service_id_string(&p.aci()).unwrap()
+}
+
+/// A verified change is held for the state (review I1), never stored at
+/// once; the update shows nothing (review M4).
+#[test]
+fn signed_embedded_change_is_held_for_the_state() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        // Alice adds us at revision 3: the update message carries no body.
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        let ev = take(&rx, &a, &us, group_update(None, 3, Some(change), T0), T0).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_adders(), [(g.clone(), aci_of(&a), 3)]);
+        assert!(
+            acceptance(&us, &g).await.is_none(),
+            "not stored before the state"
+        );
+        assert!(!group_accepted(&us).await);
+        // The group became known (to be fetched), but no chat was made.
+        assert!(get_group(&us.store, &g).await.unwrap().is_some());
+        assert!(us.conversation(&g).await.is_none());
+        assert!(us.conversations().await.is_empty());
+        assert_eq!(rx.take_revisions_seen(), [(g.clone(), 3)]);
+        // A change at or below a stored revision is held too (the state
+        // decides it), and a duplicate is held once.
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hi"), 3, Some(change), T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(rx.held_adders(), [(g.clone(), aci_of(&a), 3)]);
+        // Cleared with the rest of the held state.
+        rx.clear_held_state();
+        assert!(rx.held_adders().is_empty());
+    });
+}
+
+#[test]
+fn held_adders_are_bounded() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        for v in 0..(MAX_HELD_ADDERS as u32 + 5) {
+            rx.hold_adder("g:x", a, v);
+        }
+        let held = rx.held_adders();
+        assert_eq!(held.len(), MAX_HELD_ADDERS);
+        assert_eq!(held[0].2, 5, "the oldest went");
+    });
+}
+
+#[test]
+fn unsigned_or_forged_group_change_sets_no_adder() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let actions = t.add(3, aci_of(&a), us.aci, false);
+        let good = t.signed(&actions);
+        let mut flipped = sp_group_change(&good);
+        let last = flipped.actions.len() - 1;
+        flipped.actions[last] ^= 1;
+        let mut unsigned = sp_group_change(&good);
+        unsigned.server_signature.clear();
+        let other = zkgroup::ServerSecretParams::generate([2; 32]);
+        let mut ts = T0;
+        // Checked against the test server: every forgery is refused.
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        for bad in [
+            unsigned.encode_to_vec(),
+            t.signed_by(&other, &actions),
+            flipped.encode_to_vec(),
+        ] {
+            take(
+                &rx,
+                &a,
+                &us,
+                group_update(None, 3, Some(bad.clone()), ts),
+                ts,
+            )
+            .await;
+            ts += 1;
+            take(&rx, &a, &us, group_update(Some("hi"), 3, Some(bad), ts), ts).await;
+            ts += 1;
+            assert!(rx.held_adders().is_empty());
+            assert!(
+                acceptance(&us, &g)
+                    .await
+                    .is_none_or(|a| a.added_by.is_none())
+            );
+            assert!(!group_accepted(&us).await);
+        }
+        // The production receiver checks the pinned params: a change signed
+        // by any other server sets nothing.
+        let rx = us.receiver();
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hi"), 3, Some(good), ts),
+            ts,
+        )
+        .await;
+        assert!(rx.held_adders().is_empty());
+        assert!(!group_accepted(&us).await);
+        let c = us.conversation(&g).await.unwrap();
+        let me = us.aci_str();
+        assert!(
+            !conversation_accepted(&us.store, Some(&me), &c, None)
+                .await
+                .unwrap()
+        );
+    });
+}
+
+/// Review M2: a link join or approval done on our phone reaches us as a
+/// bodyless transcript; its verified change holds ourselves as the adder.
+#[test]
+fn phone_transcript_of_link_join_holds_us() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let mut forged = sp_group_change(&t.signed(&t.add(4, us.aci, us.aci, true)));
+        forged.server_signature[0] ^= 1;
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            sent_update(4, forged.encode_to_vec(), T0),
+            T0,
+        )
+        .await;
+        assert!(ev.is_empty());
+        assert!(rx.held_adders().is_empty());
+        let join = t.signed(&t.add(4, us.aci, us.aci, true));
+        let ev = take(&rx, &ph, &us, sent_update(4, join, T0 + 1), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_adders(), [(g.clone(), us.aci, 4)]);
+        assert!(us.conversation(&g).await.is_none());
+    });
+}
+
+/// Review M4: a bodyless update from a blocked sender or of a blocked
+/// group does nothing.
+#[test]
+fn bodyless_update_blocked_does_nothing() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let mut blocked = accept::Blocked::default();
+        blocked.block_aci(aci_of(&a), None);
+        accept::store_blocked(&us.store, &blocked).await.unwrap();
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(None, 3, Some(change.clone()), T0),
+            T0,
+        )
+        .await;
+        assert!(rx.held_adders().is_empty());
+        assert!(get_group(&us.store, &g).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+
+        let mut blocked = accept::Blocked::default();
+        blocked.block_group(group_identifier(&ADDED_MK), None);
+        accept::store_blocked(&us.store, &blocked).await.unwrap();
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(None, 3, Some(change), T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert!(rx.held_adders().is_empty());
+        assert!(get_group(&us.store, &g).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        assert!(us.conversations().await.is_empty());
+    });
+}
+
+fn sp_group_change(bytes: &[u8]) -> sp::GroupChange {
+    sp::GroupChange::decode(bytes).unwrap()
+}
+
+/// The storage service of [`added_end_to_end`]: one canned state.
+struct OneState(RefCell<Option<crate::groups::state::GroupState>>);
+
+#[async_trait::async_trait(?Send)]
+impl crate::groups::refresh::GroupEnv<MemoryBackend> for OneState {
+    fn server_now_ms(&self) -> Option<u64> {
+        Some(T0)
+    }
+
+    async fn fetch(
+        &self,
+        _: &EncryptedStore<MemoryBackend>,
+        _: Aci,
+        _: Option<Pni>,
+        _: &[u8; 32],
+        _: u64,
+    ) -> Result<crate::groups::state::GroupState, CoreError> {
+        Ok(self.0.borrow_mut().take().expect("one fetch"))
+    }
+
+    fn emit(&self, _: &Event) {}
+
+    fn title_failed(&self) {}
+}
+
+/// The notification text of the newest message of chat `conv_id`.
+async fn notification_text(us: &Us, conv_id: &str) -> String {
+    let me = us.aci_str();
+    let c = us.conversation(conv_id).await.unwrap();
+    let accepted = conversation_accepted(&us.store, Some(&me), &c, None)
+        .await
+        .unwrap();
+    let m = us.messages(conv_id).await.pop().unwrap();
+    crate::notify::message_text(&crate::notify::Source {
+        accepted,
+        body: &m.body,
+        ranges: &[],
+        attachments: &m.attachments,
+        view_once: false,
+    })
+}
+
+/// One receiver end to end: a bodyless signed update from trusted Alice
+/// is held, the refresh's state (we joined at its version) confirms it,
+/// and the group is accepted: its notification shows the text.
+#[test]
+fn added_end_to_end() {
+    use crate::groups::change::tests::TestChange;
+    use crate::groups::refresh::{GroupRefresher, RefreshReason};
+    use crate::groups::state::{GroupMember, GroupState, MembershipStatus};
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = Rc::new(
+            us.receiver()
+                .with_group_server(t.server.get_public_params()),
+        );
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        trust(&us, &a).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
+        take(&rx, &a, &us, group_update(None, 3, Some(change), T0), T0).await;
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(Some("hello"), 3, None, T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(
+            notification_text(&us, &g).await,
+            crate::notify::MESSAGE_REQUEST
+        );
+
+        let state = GroupState {
+            revision: 3,
+            members: vec![
+                GroupMember {
+                    aci: aci_of(&a),
+                    admin: true,
+                },
+                GroupMember {
+                    aci: us.aci,
+                    admin: false,
+                },
+            ],
+            our_status: MembershipStatus::Member { admin: false },
+            our_joined_at: Some(3),
+            ..Default::default()
+        };
+        let env = Rc::new(OneState(RefCell::new(Some(state))));
+        let groups = GroupRefresher::new(us.store.clone(), rx.clone(), env, us.aci, None);
+        let seen = rx.take_revisions_seen();
+        assert_eq!(seen, [(g.clone(), 3)]);
+        groups
+            .refresh(&g, RefreshReason::RevisionSeen(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            acceptance(&us, &g).await.unwrap().added_by,
+            Some(aci_of(&a))
+        );
+        assert!(rx.held_adders().is_empty());
+        assert!(group_accepted(&us).await);
+        assert_eq!(notification_text(&us, &g).await, "hello");
+    });
 }

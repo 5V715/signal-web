@@ -3982,3 +3982,22 @@ test("content_count_reaches_the_worker_before_the_switch_on", async () => {
   assert.deepEqual(x.w.sent.filter((c) => c.t === "setNotify" || c.t === "setNotifyContent"),
     [{ t: "setNotifyContent", content: "count" }, { t: "setNotify", on: true }]);
 });
+
+test("conversation_removed_is_forwarded_and_its_messages_are_no_longer_addressable", async () => {
+  const { w, r } = await chatWithAttachments("a.png");
+  // "m1" is a shown message of the open conversation "c".
+  const n = r.got.length;
+  w.emit({ t: "conversationRemoved", convId: "c" });
+  w.emit({ t: "conversationRemoved", convId: "c", hidden: true }); // malformed: dropped
+  assert.deepEqual(r.got.slice(n), [{ t: "conversationRemoved", convId: "c" }]);
+  r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
+  assert.deepEqual(w.sent, [], "the wiped message cannot be named");
+});
+
+test("conversation_removed_of_an_unknown_chat_is_not_forwarded", async () => {
+  // Final review M4: only ids the renderer was given (as actionDone/actionFailed).
+  const { w, r } = await chatWithAttachments("a.png");
+  const n = r.got.length;
+  w.emit({ t: "conversationRemoved", convId: "aci:never-listed" });
+  assert.deepEqual(r.got.slice(n), []);
+});

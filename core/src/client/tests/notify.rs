@@ -326,6 +326,36 @@ fn name_and_content_shows_text_per_desktop_rules() {
 }
 
 #[test]
+fn a_whitelisted_contact_gets_message_text() {
+    // Profile sharing (the phone's whitelist) accepts a 1:1 chat we never
+    // wrote in.
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    set(&mut pool, &client, NotifyContent::NameAndMessage);
+    let bob = random_aci().service_id_string();
+    name(&mut pool, &client, &bob, "Bob");
+    let m = msg(&bob, &bob, T0 - 100, "hi", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    assert_eq!(
+        text(&mut pool, &client, &m, false).unwrap().body,
+        "Message Request"
+    );
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        let a = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &bob, &a)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    assert_eq!(text(&mut pool, &client, &m, false).unwrap().body, "hi");
+    pool.run_until(client.lock());
+}
+
+#[test]
 fn spoiler_and_view_once_never_shown() {
     let (mut pool, e) = env();
     let (client, phone) = pool.run_until(link(&e));
@@ -772,8 +802,8 @@ fn a_spoiler_partly_over_a_mention_shows_the_name_not_the_spoiler() {
 
 #[test]
 fn a_group_we_never_posted_in_is_a_message_request() {
-    // Stricter than Desktop (facts 6.13 DIFFERS): signal-web stores no
-    // `addedBy`, profile sharing or message-request response.
+    // Desktop's rule (facts 7.1): no trusted adder is known, we sent
+    // nothing there, and the group is not empty.
     let (mut pool, e) = env();
     let (client, phone) = pool.run_until(link(&e));
     let me = phone.aci.service_id_string();

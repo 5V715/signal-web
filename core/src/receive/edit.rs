@@ -179,6 +179,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.held_edits.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
         self.held_reactions.borrow_mut().clear();
+        self.held_adders.borrow_mut().clear();
         self.clear_held_reads();
         self.deleted_media.take();
     }

@@ -625,6 +625,11 @@ export type ViewUpdate =
   | HistoryProgress
   /** A message was deleted (its disappearing timer ran out). */
   | { t: "messageRemoved"; convId: string; messageId: string }
+  /**
+   * The chat leaves the list (deleted on the phone; facts 7.3) until a new message
+   * brings it back in a "conversations". If it is open, its messages go and it stays open, empty.
+   */
+  | { t: "conversationRemoved"; convId: string }
   /** The answer to skipHistory / stopHistory: `ok` false means it did not happen. */
   | { t: "historyAction"; action: "skip" | "stop"; ok: boolean }
   /**
@@ -741,8 +746,8 @@ export type Channel = "release" | "ci-ephemeral";
 
 type Forwarded = Extract<ViewUpdate, {
   t: "qr" | "pairOffer" | "pairSas" | "pairState" | "conversations" | "messages" | "linkStatus" | "error" | "identityChanged" | "connection" |
-    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "historyAction" | "historyHalted" |
-    "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
+    "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "conversationRemoved" | "historyAction" |
+    "historyHalted" | "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
     "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed";
 }>;
@@ -2003,6 +2008,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const convId = str(o, "convId", LIMITS.id);
       const messageId = str(o, "messageId", LIMITS.id);
       return convId && messageId ? { t, convId, messageId } : null;
+    }
+    case "conversationRemoved": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
     }
     case "historyAction": {
       if (!exactKeys(o, ["action", "ok"])) return null;

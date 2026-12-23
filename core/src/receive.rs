@@ -123,9 +123,15 @@
 //!   only); a message whose `GroupContextV2.revision` is above the stored
 //!   state's (or of a group without state) is noted in memory
 //!   (`Receiver::take_revisions_seen`) and refreshed by the client after
-//!   the envelope's commit, never inside `handle`.
+//!   the envelope's commit, never inside `handle`. Such a message's
+//!   embedded `groupChange`, once its server signature verifies, gives who
+//!   added us (`accept` `added_by`, [`crate::groups::change`],
+//!   signal-facts 7.6), held in memory until the group's fetched state
+//!   confirms it; a group update with no content (also our phone's
+//!   transcript of one) is noted the same way and shows nothing.
 
 use crate::CoreError;
+use crate::accept;
 use crate::account::Account;
 use crate::cdn::cdn_location;
 use crate::expiry;
@@ -298,26 +304,9 @@ thread_local! {
     pub(crate) static SENT_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
-/// name. An unreadable record counts as no.
-async fn is_system_contact<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    sid: &str,
-) -> Result<bool, CoreError> {
-    let named = |n: &Option<String>| n.as_deref().is_some_and(|s| !s.is_empty());
-    match get_contact(store, sid).await {
-        Ok(Some(c)) => Ok(named(&c.system_given) || named(&c.system_family)),
-        Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Whether `conv` counts as accepted (not a message request), by the rule
-/// read receipts use (facts 6.7, [`Receiver::receipt_targets`]): Note to
-/// Self, a chat we sent a message in, or a direct chat with a system
-/// contact. Stricter than Desktop's `isConversationAccepted` (no profile
-/// sharing or message-request response is stored): a group we never posted
-/// in counts as not accepted. Reads the store only; a chat it had to list
+/// Whether `conv` counts as accepted (not a message request): Desktop's
+/// rule ([`accept::is_accepted`], signal-facts 7.1), as read receipts and
+/// notification text ask it. Reads the store only; a chat it had to list
 /// (no `sentin` flag) has its answer kept in `listed`, so it is listed at
 /// most once while `listed` lives (the stored flag, written `true` with
 /// each message of ours, is read first and wins).
@@ -344,18 +333,23 @@ pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
             }
         },
     };
-    if sent {
-        return Ok(true);
-    }
-    Ok(conv.kind != ConversationKind::Group && is_system_contact(store, &conv.id).await?)
+    accept::is_accepted(store, me.unwrap_or_default(), &conv.id, conv.kind, sent).await
 }
 
 /// Whether we sent in each chat without a `sentin` flag, as one listing
 /// found ([`conversation_accepted`]): memory only. Only a chat without the
-/// flag is looked up here, and the flag only ever turns `true`, which is
-/// read first.
+/// flag is looked up here, and the flag turns `true` with each message of
+/// ours, which is read first; it goes only with a wipe
+/// ([`Receiver::wipe_history`]), which forgets the chat here too.
 #[derive(Default)]
 pub(crate) struct SentListed(std::cell::RefCell<std::collections::HashMap<String, bool>>);
+
+impl SentListed {
+    /// Forget the answer for `conv_id` (its history was wiped).
+    pub(crate) fn forget(&self, conv_id: &str) {
+        self.0.borrow_mut().remove(conv_id);
+    }
+}
 
 async fn put_sent_flag<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
@@ -485,18 +479,23 @@ pub async fn put_group<B: KvBackend + Clone>(
         *t = names::bound(t);
     }
     store.put_encoded(NS_GROUP, &id, &encode_group(&b)?).await?;
-    store
-        .put(NS_GROUPIDX, &group_index_key(&b.master_key), &id)
-        .await
+    let gid = hex(&group_identifier(&b.master_key));
+    let known = store.get::<String>(NS_GROUPIDX, &gid).await;
+    let new = absent_if_undecodable(known)?.is_none();
+    store.put(NS_GROUPIDX, &gid, &id).await?;
+    if new {
+        // A response or block that named the group before it was known.
+        accept::adopt_pending(store, &gid, &id).await?;
+    }
+    Ok(())
 }
 
-/// The `groupidx` key of the group with `master_key`: its zkgroup
-/// identifier in hex (one derivation).
-fn group_index_key(master_key: &[u8; 32]) -> String {
+/// The zkgroup identifier of the group with `master_key` (one
+/// derivation); its hex is the `groupidx` key.
+pub(crate) fn group_identifier(master_key: &[u8; 32]) -> [u8; 32] {
     use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
-    let id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
-        .get_group_identifier();
-    hex(&id)
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
+        .get_group_identifier()
 }
 
 /// Remove group conversation `conv_id`'s record and its `groupidx` entries
@@ -525,16 +524,45 @@ pub async fn delete_group<B: KvBackend + Clone>(
 /// Write the `groupidx` entry of every stored group (once per vault, see
 /// [`Receiver::ensure_group_index`]): one scan of the group records, those
 /// that cannot be read skipped, so one damaged record never hides the
-/// others. Buffered; the caller holds the persist lock and commits.
+/// others. Each group adopts its pending `gid:` record
+/// ([`accept::adopt_pending`]), as [`put_group`] does; what that reads is
+/// asked for in two rounds first (the pending records, then the groups'
+/// own records of those that have one). Buffered; the caller holds the
+/// persist lock and commits.
 pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<(), CoreError> {
     let groups = store.list_with_lenient(NS_GROUP, decode_group).await?;
-    for (_, g) in groups {
-        let id = group_conversation_id(&g.master_key);
-        store
-            .put(NS_GROUPIDX, &group_index_key(&g.master_key), &id)
-            .await?;
+    let entries: Vec<(String, String)> = groups
+        .iter()
+        .map(|(_, g)| {
+            (
+                hex(&group_identifier(&g.master_key)),
+                group_conversation_id(&g.master_key),
+            )
+        })
+        .collect();
+    let pending: Vec<String> = entries
+        .iter()
+        .map(|(gid, _)| format!("gid:{gid}"))
+        .collect();
+    let keys: Vec<(&str, &str)> = pending
+        .iter()
+        .map(|k| (accept::NS_ACCEPT, k.as_str()))
+        .collect();
+    store.prefetch(&keys).await?;
+    // Answered from the cache now: which groups have a pending record.
+    let mut targets: Vec<(&str, &str)> = vec![];
+    for (p, (_, id)) in pending.iter().zip(&entries) {
+        if let Ok(Some(_)) = accept::get_acceptance(store, p).await {
+            targets.push((accept::NS_ACCEPT, id.as_str()));
+        }
+    }
+    store.prefetch(&targets).await?;
+    for (gid, id) in &entries {
+        store.put(NS_GROUPIDX, gid, id).await?;
+        // A response or block that named the group before it was indexed.
+        accept::adopt_pending(store, gid, id).await?;
     }
     Ok(())
 }
@@ -614,8 +642,10 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
 /// `c` with the title the UI sees, from its already read name record, and
 /// for a group its [`SendState`](crate::model::SendState) from the stored
 /// group state ([`crate::model::send_state`]; no record or no state yet:
-/// loading). Every conversation the UI gets passes here.
-pub(crate) fn titled_with(mut c: Conversation, names: &Names) -> Conversation {
+/// loading), and `hidden` ([`accept::is_hidden`]) as
+/// [`Conversation::hidden`]. Every conversation the UI gets passes here.
+pub(crate) fn titled_with(mut c: Conversation, names: &Names, hidden: bool) -> Conversation {
+    c.hidden = hidden.then_some(true);
     match names {
         Names::Contact(contact) => {
             c.title = names::conversation_title(&c, contact.as_ref(), None);
@@ -1152,25 +1182,35 @@ async fn quote_view<B: KvBackend + Clone>(
 }
 
 /// `c` with the title the UI sees ([`names::conversation_title`] from its
-/// name record). The stored conversation is not touched. Titles are display
-/// only: a name record that does not decode (damaged, unknown version)
-/// counts as absent, so it never blocks receiving or listing; a storage
-/// error reading it is returned.
+/// name record) and whether it is hidden ([`accept::is_hidden`]). The
+/// stored conversation is not touched. Titles are display only: a name
+/// record that does not decode (damaged, unknown version) counts as
+/// absent, so it never blocks receiving or listing (an unreadable
+/// acceptance record hides nothing); a storage error reading either is
+/// returned.
 pub(crate) async fn titled<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     c: Conversation,
 ) -> Result<Conversation, CoreError> {
     let names = names_of(store, c.kind, &c.id).await?;
-    Ok(titled_with(c, &names))
+    let hidden = accept::is_hidden(store, &c.id).await?;
+    Ok(titled_with(c, &names, hidden))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
-/// ([`titled`]).
+/// ([`titled`]). Their acceptance records (whether each is hidden) are
+/// asked of the vault in one round first.
 pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<Vec<Conversation>, CoreError> {
+    let convs = list_conversations(store).await?;
+    let keys: Vec<(&str, &str)> = convs
+        .iter()
+        .map(|c| (accept::NS_ACCEPT, c.id.as_str()))
+        .collect();
+    store.prefetch(&keys).await?;
     let mut out = vec![];
-    for c in list_conversations(store).await? {
+    for c in convs {
         out.push(titled(store, c).await?);
     }
     Ok(out)
@@ -1201,7 +1241,7 @@ pub(crate) fn production_trust_roots() -> Result<Vec<PublicKey>, CoreError> {
         .collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1365,6 +1405,16 @@ impl Target {
     }
 }
 
+/// Most adders held at once ([`Receiver::hold_adder`]); the oldest goes.
+pub(crate) const MAX_HELD_ADDERS: usize = 64;
+
+/// An adder from a verified embedded change, not yet confirmed.
+struct HeldAdder {
+    conv_id: String,
+    adder: Aci,
+    version: u32,
+}
+
 pub struct Receiver<B: KvBackend + Clone> {
     store: Rc<EncryptedStore<B>>,
     aci: ProtocolStores<B>,
@@ -1375,6 +1425,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     group_index_ready: Cell<bool>,
     device: DeviceId,
     trust_roots: Vec<PublicKey>,
+    /// Test-only: the group server params embedded group changes are
+    /// checked against instead of the pinned production ones.
+    #[cfg(test)]
+    group_server: Option<zkgroup::ServerPublicParams>,
     aci_lock: Mutex<()>,
     pni_lock: Mutex<()>,
     persist_lock: Mutex<()>,
@@ -1382,6 +1436,9 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// lock) and by [`Self::commit`]: a vault commit never lands between a
     /// ratchet advance and the `unprocessed` plaintext record of one envelope.
     commit_gate: Mutex<()>,
+    /// The session's listed "we sent" answers ([`SentListed`]), here so a
+    /// wipe forgets its chat's.
+    sent_listed: SentListed,
     wiped: Cell<bool>,
     /// A write of this session failed halfway ([`Self::end_uncommitted`]):
     /// every later commit is refused, so its buffered writes never become
@@ -1397,6 +1454,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// revision, since the last [`Self::take_revisions_seen`]. In memory
     /// only; the client refreshes them after the envelopes' commit.
     revisions_seen: RefCell<Vec<(String, u32)>>,
+    /// Adders read from verified embedded group changes, waiting for the
+    /// group's state to confirm them ([`Self::hold_adder`]); in memory
+    /// only, cleared on lock and wipe.
+    held_adders: RefCell<Vec<HeldAdder>>,
     /// Early edits waiting for their target; in memory only, cleared on
     /// lock and wipe (`edit` module docs).
     held_edits: RefCell<Vec<edit::HeldEdit>>,
@@ -1423,6 +1484,22 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// [`Self::read_receipts`] answers until a configuration sync stored
     /// its own (`client/read-receipts`).
     read_receipts: Cell<bool>,
+    /// The account's provisioned master key
+    /// ([`crate::storage_service::keys::provisioned_master`]): what a
+    /// `Keys` sync compares the new effective key with. Memory only.
+    provisioned_master: Option<Zeroizing<[u8; 32]>>,
+    /// A storage sync was asked for since the last
+    /// [`Self::take_storage_wanted`] (a `FetchLatest` or a `Keys` sync).
+    storage_wanted: Cell<Option<StorageWanted>>,
+}
+
+/// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageWanted {
+    /// `FetchLatest{STORAGE_MANIFEST}`.
+    Manifest,
+    /// A `Keys` sync was stored: the client clears its dropped key.
+    NewKeys,
 }
 
 /// Key of the read receipt setting set by the configuration sync, in the
@@ -1500,15 +1577,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
             group_index_ready: Cell::new(false),
             device,
             trust_roots: production_trust_roots()?,
+            #[cfg(test)]
+            group_server: None,
             aci_lock: Mutex::new(()),
             pni_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             commit_gate: Mutex::new(()),
+            sent_listed: SentListed::default(),
             wiped: Cell::new(false),
             uncommitted: Cell::new(false),
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
+            held_adders: RefCell::new(vec![]),
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
             held_reactions: RefCell::new(vec![]),
@@ -1517,6 +1598,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             kept_chunk: Cell::new(crate::kept::KEPT_CHUNK_BYTES),
             server_now: Cell::new(None),
             read_receipts: Cell::new(false),
+            provisioned_master: None,
+            storage_wanted: Cell::new(None),
         })
     }
 
@@ -1527,7 +1610,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         pni_stores: Option<ProtocolStores<B>>,
     ) -> Result<Self, CoreError> {
         let pni = account.pni.zip(pni_stores);
-        let r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        let mut r = Self::new(store, account.aci, account.device_id, aci_stores, pni)?;
+        r.provisioned_master = crate::storage_service::keys::provisioned_master(account);
         // The stored account's setting (provisioning, then each
         // configuration sync).
         r.read_receipts.set(account.read_receipts);
@@ -1539,6 +1623,24 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) fn with_trust_roots(mut self, roots: Vec<PublicKey>) -> Self {
         self.trust_roots = roots;
         self
+    }
+
+    /// Test-only: check embedded group changes against `params` (a test
+    /// server's) instead of the pinned production params.
+    #[cfg(test)]
+    pub(crate) fn with_group_server(mut self, params: zkgroup::ServerPublicParams) -> Self {
+        self.group_server = Some(params);
+        self
+    }
+
+    /// The server params embedded group changes are verified against: the
+    /// pinned production ones ([`crate::groups::params::server_public_params`]).
+    fn group_server(&self) -> &zkgroup::ServerPublicParams {
+        #[cfg(test)]
+        if let Some(p) = &self.group_server {
+            return p;
+        }
+        crate::groups::params::server_public_params()
     }
 
     /// The sealed-sender trust roots: incoming certificates are validated
@@ -1580,6 +1682,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// holding it become durable together. Taken before the persist lock.
     pub(crate) fn commit_gate(&self) -> &Mutex<()> {
         &self.commit_gate
+    }
+
+    /// The session's listed "we sent" answers ([`conversation_accepted`]).
+    pub(crate) fn sent_listed(&self) -> &SentListed {
+        &self.sent_listed
     }
 
     /// Make sure every stored group has its `groupidx` entry (groups saved
@@ -1680,6 +1787,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
         std::mem::take(&mut *self.revisions_seen.borrow_mut())
     }
 
+    /// Whether a storage sync was asked for since the last call (by a
+    /// `FetchLatest{STORAGE_MANIFEST}` or a `Keys` sync; the latter wins),
+    /// cleared. Call after the envelopes' commit: the sync is network work.
+    pub(crate) fn take_storage_wanted(&self) -> Option<StorageWanted> {
+        self.storage_wanted.take()
+    }
+
+    fn want_storage(&self, why: StorageWanted) {
+        if self.storage_wanted.get() != Some(StorageWanted::NewKeys) {
+            self.storage_wanted.set(Some(why));
+        }
+    }
+
     /// [`Self::note_group`] for `dm`'s group, if it has one. Called only
     /// once the message passed the receive checks (timestamp, target, first
     /// delivery): a dropped message notes nothing.
@@ -1727,11 +1847,73 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(revision) = ctx.revision else {
             return Ok(());
         };
+        // Who added us (signal-facts 7.6): only from a change the server
+        // signed for this group at this revision, and only held until a
+        // fetched state shows we joined at that version (the refresh
+        // commits it then). Held at any revision: the state decides.
+        if let Some(change) = ctx.group_change.as_deref().filter(|c| !c.is_empty()) {
+            use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+            let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*key));
+            if let Some(adder) = crate::groups::change::adder_from_change(
+                self.group_server(),
+                &secret,
+                change,
+                revision,
+                self.our_aci,
+            ) {
+                self.hold_adder(&id, adder, revision);
+            }
+        }
         if stored_revision.is_some_and(|r| revision <= r) {
             return Ok(());
         }
         self.note_revision(id, revision);
         Ok(())
+    }
+
+    /// Hold `adder`, read from a verified change at `version`, for group
+    /// conversation `conv_id` until a fetched state confirms it
+    /// ([`Self::take_held_adders`]).
+    pub(crate) fn hold_adder(&self, conv_id: &str, adder: Aci, version: u32) {
+        let mut held = self.held_adders.borrow_mut();
+        if held
+            .iter()
+            .any(|h| h.conv_id == conv_id && h.adder == adder && h.version == version)
+        {
+            return;
+        }
+        if held.len() >= MAX_HELD_ADDERS {
+            held.remove(0);
+        }
+        held.push(HeldAdder {
+            conv_id: conv_id.to_owned(),
+            adder,
+            version,
+        });
+    }
+
+    /// The held adders of `conv_id` at or below `revision`, removed (a state
+    /// at `revision` decides them); later ones stay held.
+    pub(crate) fn take_held_adders(&self, conv_id: &str, revision: u32) -> Vec<(Aci, u32)> {
+        let mut taken = vec![];
+        self.held_adders.borrow_mut().retain(|h| {
+            let decided = h.conv_id == conv_id && h.version <= revision;
+            if decided {
+                taken.push((h.adder, h.version));
+            }
+            !decided
+        });
+        taken
+    }
+
+    /// Test hook: the held adders.
+    #[cfg(test)]
+    pub(crate) fn held_adders(&self) -> Vec<(String, Aci, u32)> {
+        self.held_adders
+            .borrow()
+            .iter()
+            .map(|h| (h.conv_id.clone(), h.adder, h.version))
+            .collect()
     }
 
     /// Note group `id` for a refresh up to `revision` (the highest wins).
@@ -2509,6 +2691,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         content: sp::Content,
     ) -> Result<Vec<Event>, CoreError> {
         use sp::content::Content as C;
+        if self.is_blocked_content(d, &content).await? {
+            return Ok(vec![]);
+        }
         match content.content {
             Some(C::DataMessage(dm)) => self.on_data_message(d, client_ts, dm).await,
             Some(C::SyncMessage(sm)) => self.on_sync_message(d, client_ts, sm).await,
@@ -2527,6 +2712,40 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // ignored in M1 (acked, no events).
             _ => Ok(vec![]),
         }
+    }
+
+    /// Whether `content` is to be dropped as blocked (Desktop drops it after
+    /// decryption: no message, notification or receipt): anything from a
+    /// blocked sender, and a message or edit of a blocked group. Never our
+    /// own account's (sync transcripts are kept).
+    async fn is_blocked_content(
+        &self,
+        d: &Decrypted,
+        content: &sp::Content,
+    ) -> Result<bool, CoreError> {
+        use sp::content::Content as C;
+        if d.sender == self.our_aci_str() {
+            return Ok(false);
+        }
+        let blocked = accept::load_blocked(&self.store).await?;
+        if let Some(aci) = Aci::parse_from_service_id_string(&d.sender)
+            && accept::is_sender_blocked(&self.store, &blocked, &aci).await?
+        {
+            return Ok(true);
+        }
+        let dm = match &content.content {
+            Some(C::DataMessage(dm)) => Some(dm),
+            Some(C::EditMessage(em)) => em.data_message.as_ref(),
+            _ => None,
+        };
+        let key = dm
+            .and_then(|dm| dm.group_v2.as_ref())
+            .and_then(|g| g.master_key.as_deref())
+            .and_then(|k| <&[u8; 32]>::try_from(k).ok());
+        Ok(match key {
+            Some(k) if !blocked.groups.is_empty() => blocked.group_blocked(&group_identifier(k)),
+            _ => false,
+        })
     }
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
@@ -2637,6 +2856,37 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(events)
     }
 
+    /// A data message with nothing to store. A group update (a group
+    /// context with an embedded change, as the message that added us) is
+    /// only noted for its group ([`Self::note_group`]: who added us, the
+    /// revision to fetch) once it passes the receive checks (timestamp,
+    /// first delivery); nothing is shown. Anything else is dropped.
+    ///
+    /// `ts` is the timestamp the message must carry (the envelope's, or a
+    /// transcript's `timestamp`), `client_ts` the envelope's (dedupe).
+    async fn on_group_update(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        ts: u64,
+        dm: &sp::DataMessage,
+    ) -> Result<Vec<Event>, CoreError> {
+        let update = dm
+            .group_v2
+            .as_ref()
+            .is_some_and(|g| g.group_change.as_deref().is_some_and(|c| !c.is_empty()));
+        if !update
+            || ts == 0
+            || dm.timestamp != Some(ts)
+            || data_target(dm, || None).is_none()
+            || !self.first_delivery(d, client_ts).await?
+        {
+            return Ok(vec![]);
+        }
+        self.note_group_of(dm).await?;
+        Ok(vec![])
+    }
+
     /// [`Self::on_data_message`] once the profile key is taken.
     async fn on_data_payload(
         &self,
@@ -2670,7 +2920,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 .await;
         }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
-            return Ok(vec![]);
+            return self.on_group_update(d, client_ts, client_ts, &dm).await;
         };
         let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None))) else {
             return Ok(vec![]);
@@ -2803,6 +3053,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
                         .await?;
                 }
             }
+            Some(sp::sync_message::Content::MessageRequestResponse(r)) => {
+                events.extend(self.on_message_request_response(&r, client_ts).await?);
+            }
+            Some(sp::sync_message::Content::Blocked(b)) => {
+                accept::apply_blocked_sync(&self.store, &self.our_aci, &b).await?;
+            }
+            // Desktop `onFetchLatestSync` (`background.preload.ts`
+            // L3795-3797): only the storage manifest is acted on.
+            Some(sp::sync_message::Content::FetchLatest(f)) => {
+                use sp::sync_message::fetch_latest::Type;
+                if f.r#type == Some(Type::StorageManifest as i32) {
+                    self.want_storage(StorageWanted::Manifest);
+                }
+            }
+            // Boxed: rare, kept off the stack of every envelope's future.
+            Some(sp::sync_message::Content::Keys(k)) => Box::pin(self.on_keys(k)).await?,
             _ => {}
         }
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {
@@ -2814,6 +3080,174 @@ impl<B: KvBackend + Clone> Receiver<B> {
                         .await?,
                 );
             }
+        }
+        Ok(events)
+    }
+
+    /// Our phone's keys (Desktop `onKeysSync`, `background.preload.ts`
+    /// L3815-3876; ruling R4): stored as the [`KeysRecord`] that overrides
+    /// the provisioned keys, in this envelope's commit (the caller holds
+    /// the persist lock). `master` counts only with exactly 32 bytes, the
+    /// entropy pool only when it is one (`master_from_aep`); a field that
+    /// is not is treated as absent. When the effective master key changes,
+    /// the stored manifest version goes back to 0 (Desktop
+    /// `syncAfterNewKey` erases the storage state, `storage.preload.ts`
+    /// L3114-3142). A sync is then wanted ([`Self::take_storage_wanted`]),
+    /// unless no key is left (DIFFERS: Desktop syncs anyway, which only
+    /// asks the phone for keys again). `mediaRootBackupKey` is ignored.
+    /// The decoded keys are zeroized.
+    ///
+    /// [`KeysRecord`]: crate::storage_service::keys::KeysRecord
+    async fn on_keys(&self, k: sp::sync_message::Keys) -> Result<(), CoreError> {
+        use crate::storage_service::keys::{
+            K_ACCOUNT_KEYS, KeysRecord, effective_master_or, master_from_aep,
+        };
+        let sp::sync_message::Keys {
+            master,
+            account_entropy_pool,
+            media_root_backup_key,
+        } = k;
+        let master = Zeroizing::new(master);
+        let aep = Zeroizing::new(account_entropy_pool);
+        drop(Zeroizing::new(media_root_backup_key));
+        let provisioned = self.provisioned_master.as_deref();
+        let old = effective_master_or(&self.store, provisioned).await?;
+        let rec = KeysRecord::V1 {
+            master_key: master.as_deref().and_then(|m| <[u8; 32]>::try_from(m).ok()),
+            aep: aep
+                .as_deref()
+                .filter(|a| master_from_aep(a).is_some())
+                .map(str::to_owned),
+        };
+        let new = rec.master();
+        self.store
+            .put_encoded(crate::client::NS, K_ACCOUNT_KEYS, &rec.encode()?)
+            .await?;
+        drop(rec);
+        if old.as_deref() != new.as_deref() {
+            crate::storage_service::sync::store_version(&self.store, 0).await?;
+        }
+        if new.is_some() {
+            self.want_storage(StorageWanted::NewKeys);
+        }
+        Ok(())
+    }
+
+    /// The phone's answer to a message request (Desktop
+    /// `handleMessageRequestResponse`): applied to the acceptance record and
+    /// the block lists; a DELETE (or BLOCK_AND_DELETE) wipes the chat's
+    /// history ([`Self::wipe_history`]), its events returned. A `groupId`
+    /// that is set but not 32 bytes drops it, as does a thread that is
+    /// neither a group nor an ACI. Caller holds the persist lock.
+    async fn on_message_request_response(
+        &self,
+        r: &sp::sync_message::MessageRequestResponse,
+        sent_at: u64,
+    ) -> Result<Vec<Event>, CoreError> {
+        let thread = match r.group_id.as_deref().filter(|g| !g.is_empty()) {
+            Some(g) => {
+                let Ok(group_id) = <[u8; 32]>::try_from(g) else {
+                    return Ok(vec![]);
+                };
+                accept::Thread::Group {
+                    group_id,
+                    conv_id: None,
+                }
+            }
+            None => {
+                let id = parse_service_id(r.thread_aci_binary.as_deref(), r.thread_aci.as_deref());
+                let Some(ServiceId::Aci(aci)) = id else {
+                    return Ok(vec![]);
+                };
+                accept::Thread::Direct(aci)
+            }
+        };
+        let mut blocked = accept::load_blocked(&self.store).await?;
+        let before = blocked.clone();
+        let applied = accept::apply_response(
+            &self.store,
+            &mut blocked,
+            &thread,
+            accept::MrrType::from_proto(r.r#type),
+            accept::ResponseSource::MrrSync,
+            Some(sent_at).filter(|t| *t > 0),
+        )
+        .await?;
+        // Desktop refuses to block Note to Self.
+        blocked.unblock_aci(&self.our_aci);
+        if blocked != before {
+            accept::store_blocked(&self.store, &blocked).await?;
+        }
+        if !applied.wipe {
+            return Ok(vec![]);
+        }
+        // Boxed: rare, kept off the stack of every envelope's future.
+        Box::pin(self.wipe_history(&applied.key)).await
+    }
+
+    /// Desktop `destroyMessages({ source: 'message-request' })` for a chat
+    /// deleted on our phone (signal-facts 7.3), in the envelope's commit;
+    /// the caller holds the persist lock. Every message of `conv_id` goes
+    /// with everything that hangs off it (as a removal by the sweep,
+    /// [`expiry::remove`], and its expiry entries); its kept chunks and
+    /// ids go to [`Self::take_deleted_media`] for the client's caches as
+    /// each one goes (also when a later one fails). Its
+    /// `sentin` flag goes, and so do its queued actions
+    /// ([`crate::send::queue::drop_conversation`]; a send that runs now is
+    /// not cancelled, R7). The conversation keeps its record, emptied
+    /// (`unread` 0, `last_ts` 0), and its acceptance record is `cleared`
+    /// (hidden until its next message) and `wiped` (for good: the history
+    /// import skips it). A group's stored state is left.
+    /// Replies in other chats whose copied quote of a wiped message went
+    /// get a `MessageUpdated`; the chat itself one `ConversationUpdated`
+    /// (hidden). A chat with no conversation record (a group known by its
+    /// identifier only, `gid:`) only gets `cleared`.
+    async fn wipe_history(&self, conv_id: &str) -> Result<Vec<Event>, CoreError> {
+        let chunk = self.kept_chunk.get().max(1);
+        let mut swept = expiry::Swept::default();
+        for m in list_messages(&self.store, conv_id).await? {
+            let removed = expiry::remove(&self.store, &m, chunk, &mut swept).await;
+            // What went so far reaches the client's caches even if a later
+            // step fails: the removals stand with the batch, and a replay
+            // lists only the rest. A message whose removal failed partway
+            // is forgotten too (only a cache miss if it is still there).
+            {
+                let mut gone = self.deleted_media.borrow_mut();
+                gone.chunks.append(&mut swept.chunks);
+                gone.messages.push(m.id.clone());
+            }
+            removed?;
+            expiry::untrack(&self.store, &m).await?;
+            self.drop_held_edits_of(&m);
+            self.drop_held_reactions_of(&m);
+        }
+        self.store.delete(NS_SENTIN, conv_id).await?;
+        // The session's listed answer goes with the flag.
+        self.sent_listed.forget(conv_id);
+        crate::send::queue::drop_conversation(&self.store, conv_id).await?;
+        accept::mark_wiped(&self.store, conv_id).await?;
+        let conv = match get_conversation(&self.store, conv_id).await? {
+            Some(mut c) => {
+                c.unread = 0;
+                c.last_ts = 0;
+                put_conversation(&self.store, &c).await?;
+                Some(c)
+            }
+            None => None,
+        };
+        let own = self.our_aci_str();
+        let mut events = vec![];
+        for r in &swept.cleared {
+            if r.conv_id != conv_id {
+                events.push(Event::MessageUpdated {
+                    message: message_view(&self.store, Some(&own), r).await?,
+                });
+            }
+        }
+        if let Some(c) = conv {
+            events.push(Event::ConversationUpdated {
+                conversation: titled(&self.store, c).await?,
+            });
         }
         Ok(events)
     }
@@ -2844,7 +3278,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let Some((body, attachments)) = payload.or(timer_update.then(Default::default)) else {
-            return Ok(vec![]);
+            // Our phone's group update (a link join, an approval).
+            return self.on_group_update(d, client_ts, ts, dm).await;
         };
         let dest = || {
             parse_service_id(
@@ -3008,6 +3443,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         expiry::track(&self.store, &message).await?;
         // The media index entries, in the same commit as the message.
         media::put_for_message(&self.store, &message).await?;
+        // A chat deleted on the phone comes back with a new message; a
+        // removed contact's first incoming one makes it a message request
+        // (signal-facts 7.3).
+        accept::note_new_message(&self.store, &target.id, !message.outgoing).await?;
         match index_quote {
             quote::Settle::Missing => put_quote_index(&self.store, &message).await?,
             quote::Settle::Copied => quote::note_quoted_by(&self.store, &message).await?,
@@ -3043,7 +3482,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         names: Option<Names>,
     ) -> Result<Conversation, CoreError> {
         match names {
-            Some(n) => Ok(titled_with(conv, &n)),
+            Some(n) => {
+                let hidden = accept::is_hidden(&self.store, &conv.id).await?;
+                Ok(titled_with(conv, &n, hidden))
+            }
             None => titled(&self.store, conv).await,
         }
     }
@@ -3069,6 +3511,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         Ok((c, Some(names)))
     }
@@ -3327,18 +3770,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// to read, oldest first), those owed a read receipt, as Desktop's
     /// `markConversationRead` and `sendReceipts` choose them (signal-facts
     /// 6.7): never in Note to Self, never ours, only from an ACI (for a
-    /// direct chat: its peer), only in an accepted conversation, and for a
-    /// group's message only when the sender's own 1:1 chat is accepted
-    /// too (`shouldSendToDirectConversation`). signal-web keeps no message
-    /// request state, so "accepted" is the part of Desktop's
-    /// `isConversationAccepted` it can know (stricter, DIFFERS): a
-    /// conversation we sent a message in (`hasSentMessages`), a system
-    /// contact's 1:1 chat (`isInSystemContacts`), and for a sender's 1:1
-    /// chat also an empty one (`isEmptyPrivateConvo`). Profile sharing, an
-    /// accepted message request and "added by a trusted contact" are not
-    /// known here, so such chats get no receipt. No block list exists
-    /// (DIFFERS: Desktop skips blocked senders). Reads only; caller holds
-    /// the persist lock.
+    /// direct chat: its peer), only in an accepted conversation
+    /// ([`accept::is_accepted`], `sent_any`: we sent a message in it), and
+    /// for a group's message only when the sender's own 1:1 chat is
+    /// accepted too, and never to a blocked sender
+    /// (`shouldSendToDirectConversation`). Caller holds the persist lock.
     async fn receipt_targets(
         &self,
         conv: &Conversation,
@@ -3350,9 +3786,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let group = conv.kind == ConversationKind::Group;
-        if !(sent_any || (!group && self.system_contact(&conv.id).await?)) {
+        if !accept::is_accepted(&self.store, &me, &conv.id, conv.kind, sent_any).await? {
             return Ok(vec![]);
         }
+        let blocked = accept::load_blocked(&self.store).await?;
         let mut senders: std::collections::HashMap<&str, bool> = Default::default();
         let mut out = vec![];
         for (sender, ts) in reads {
@@ -3362,12 +3799,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
             if *sender == me || (!group && *sender != conv.id) {
                 continue;
             }
-            let allowed = if !group {
-                true
-            } else if let Some(v) = senders.get(sender.as_str()) {
+            let allowed = if let Some(v) = senders.get(sender.as_str()) {
                 *v
             } else {
-                let v = self.direct_accepted(sender).await?;
+                let v = !accept::is_sender_blocked(&self.store, &blocked, &aci).await?
+                    && (!group || self.direct_accepted(sender).await?);
                 senders.insert(sender, v);
                 v
             };
@@ -3379,20 +3815,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Whether our 1:1 chat with `sid` counts as accepted
-    /// ([`Self::receipt_targets`]): a system contact, no chat, or one we
-    /// sent a message in. A chat record whose messages are all gone counts
-    /// as not empty (stricter than Desktop's `messageCount === 0`: no
-    /// listing). An unreadable record counts as not accepted.
+    /// ([`accept::is_accepted`]; what counts as an empty chat: ruling R5,
+    /// signal-facts 7.1).
     async fn direct_accepted(&self, sid: &str) -> Result<bool, CoreError> {
-        if self.system_contact(sid).await? {
-            return Ok(true);
-        }
-        match get_conversation(&self.store, sid).await {
-            Ok(None) => Ok(true),
-            Ok(Some(_)) => self.sent_in(sid).await,
-            Err(CoreError::Decode(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let sent = self.sent_in(sid).await?;
+        let me = self.our_aci_str();
+        accept::is_accepted(&self.store, &me, sid, ConversationKind::Direct, sent).await
+    }
+
+    /// Whether the contact `aci` is blocked, by ACI or stored number. Reads
+    /// the store only.
+    pub(crate) async fn is_blocked(&self, aci: &Aci) -> Result<bool, CoreError> {
+        let blocked = accept::load_blocked(&self.store).await?;
+        accept::is_sender_blocked(&self.store, &blocked, aci).await
     }
 
     /// Whether we sent a message in `conv` ([`NS_SENTIN`]); a chat without
@@ -3408,12 +3843,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         put_sent_flag(&self.store, conv, sent).await?;
         Ok(sent)
-    }
-
-    /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
-    /// name. An unreadable record counts as no.
-    async fn system_contact(&self, sid: &str) -> Result<bool, CoreError> {
-        is_system_contact(&self.store, sid).await
     }
 
     /// Mark incoming message `id` read and start its disappearing timer at

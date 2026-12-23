@@ -36,6 +36,8 @@
 //! | [`NotifyContentRecord`] (`settings/notify-content`) | `V1` (one [`NotifyContent`] byte: 0 no name or content, 1 name only, 2 name, content, and actions) | none |
 //! | [`EmojiRecord`] (`settings/emoji`) | `V1` (`Option<`[`SkinTone`]`>`: the default skin tone, 0..=5, or none chosen; then the recent emoji: parents of the table, most recent first, each once, each 1..=[`MAX_EMOJI_BYTES`] bytes, at most [`MAX_EMOJI_RECENTS`]; one no longer in the table is left out on read) | none |
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
+//! | `BlockedRecord` (`client/blocked`, `accept` module) | `V1` (ACI, number and group block entries with their times, `live`) | none |
+//! | `KeysRecord` (`client/account-keys`, `storage_service::keys`) | `V1` (`Option<[u8; 32]>` master key, `Option<String>` account entropy pool of exactly 64 `[0-9a-z]`; the keys of the latest `Keys` sync) | none (unknown versions, an invalid pool and trailing bytes are errors) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
@@ -100,6 +102,13 @@ pub struct Conversation {
     /// the stored record. Never persisted (no record layout carries it).
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub send_state: Option<SendState>,
+    /// `Some(true)` only for a chat that leaves the list: deleted on our
+    /// phone (`cleared`) until its next message (signal-facts 7.3). Set
+    /// where the UI gets the conversation ([`crate::receive::titled`]);
+    /// `None` otherwise and in the stored record. Never persisted (no
+    /// record layout carries it), never read from outside.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
 }
 
 /// Whether the composer of a group conversation may send (constraint C3,
@@ -1953,6 +1962,7 @@ mod persist {
                 expire_timer_s: c.expire_timer_s,
                 expire_timer_version: c.expire_timer_version,
                 send_state: None,
+                hidden: None,
             }
         }
     }
@@ -2467,6 +2477,7 @@ mod v1 {
                 expire_timer_s: None,
                 expire_timer_version: 0,
                 send_state: None,
+                hidden: None,
             }
         }
     }
@@ -2954,6 +2965,7 @@ impl ConversationRecord {
                     expire_timer_s: None,
                     expire_timer_version: 0,
                     send_state: None,
+                    hidden: None,
                 })
             }),
         }
@@ -4238,6 +4250,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: Some(SendState::AdminsOnly),
+            hidden: None,
         };
         assert_eq!(jv(&c)["sendState"], json!("admins-only"));
         // Never read back from JSON (display only).
@@ -4417,6 +4430,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -6632,6 +6646,7 @@ mod tests {
                     expire_timer_s: None,
                     expire_timer_version: 0,
                     send_state: None,
+                    hidden: None,
                 }
             );
         }
@@ -6699,6 +6714,7 @@ mod tests {
             expire_timer_s: Some(86_400),
             expire_timer_version: 7,
             send_state: None,
+            hidden: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -6767,6 +6783,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -6859,6 +6876,7 @@ mod tests {
             expire_timer_s: None,
             expire_timer_version: 0,
             send_state: None,
+            hidden: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -6967,6 +6985,7 @@ mod tests {
             expire_timer_s: Some(60),
             expire_timer_version: 3,
             send_state: None,
+            hidden: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

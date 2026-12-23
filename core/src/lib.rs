@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod accept;
 pub mod account;
 pub mod attachment;
 pub mod backup;
@@ -22,6 +23,7 @@ pub mod receive;
 pub mod sealed;
 pub mod send;
 pub mod sniff;
+pub(crate) mod storage_service;
 pub mod store;
 pub mod stores;
 #[cfg(test)]
