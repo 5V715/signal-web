@@ -3628,7 +3628,8 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   left pane lists chats with `active_at`, `state/selectors/conversations.dom.ts` L485-489). A new
   message, incoming or ours, brings it back (`cleared` goes). signal-web: the core marks it
   `hidden` where the UI gets it, `conversations()` leaves it out, and the worker turns it into a
-  `conversationRemoved` for the renderer, which never sees the flag.
+  `conversationRemoved` for the renderer (only for a chat posted to it this session; the shell
+  forwards it only for a known one), which never sees the flag.
 - **The open chat stays open, CONFIRMED** (L2714-2721: only a local action closes it): the
   renderer empties its timeline and keeps its header and composer.
 - **A removed (hidden) contact stays listed, CONFIRMED.** `removeContact`

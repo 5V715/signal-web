@@ -3993,3 +3993,11 @@ test("conversation_removed_is_forwarded_and_its_messages_are_no_longer_addressab
   r.act({ t: "removeFailedMessage", convId: "c", messageId: "m1" });
   assert.deepEqual(w.sent, [], "the wiped message cannot be named");
 });
+
+test("conversation_removed_of_an_unknown_chat_is_not_forwarded", async () => {
+  // Final review M4: only ids the renderer was given (as actionDone/actionFailed).
+  const { w, r } = await chatWithAttachments("a.png");
+  const n = r.got.length;
+  w.emit({ t: "conversationRemoved", convId: "aci:never-listed" });
+  assert.deepEqual(r.got.slice(n), []);
+});

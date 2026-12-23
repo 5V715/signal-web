@@ -1479,7 +1479,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         notifier.forgetChat(e.convId);
         if (e.convId === openConv) { shownMsgs.clear(); shownFailed.clear(); }
         replyIds.delete(e.convId);
-        renderer?.post(e);
+        // Ids the renderer was given only (the worker sends no others either).
+        if (known.has(e.convId)) renderer?.post(e);
         return;
       case "actionDone":
       case "actionFailed":

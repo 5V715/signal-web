@@ -3204,6 +3204,33 @@ test("hidden_conversation_update_posts_conversation_removed", async () => {
   assert.deepEqual(out.slice(m), [{ t: "conversations", items: [{ ...conv, lastTs: 7 }] }]);
 });
 
+test("conversation_removed_only_for_chats_posted_this_session", async () => {
+  // Final review M4: a chat the list left out (hidden at load) is not the renderer's; a
+  // later hidden update of it posts nothing (no id beyond those it was given).
+  const { core, out } = await boot();
+  const n = out.length;
+  const never = { ...conv, id: "aci:7", lastTs: 0, unread: 0, hidden: true };
+  core.emit({ type: "conversationUpdated", conversation: never });
+  core.emit({ type: "conversationUpdated", conversation: { ...never, id: "g:00" } });
+  await Promise.resolve();
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(out.slice(n), []);
+  // Once posted (a new message lists it), its removal is posted.
+  core.emit({ type: "conversationUpdated", conversation: { ...never, hidden: undefined, lastTs: 5 } });
+  await Promise.resolve();
+  core.emit({ type: "conversationUpdated", conversation: never });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [
+    { t: "conversations", items: [{ ...conv, id: "aci:7", unread: 0, lastTs: 5 }] },
+    { t: "conversationRemoved", convId: "aci:7" },
+  ]);
+  // The listed chat of this session ("aci:1", from the load) is removed as before.
+  const m = out.length;
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, lastTs: 0, unread: 0, hidden: true } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(m), [{ t: "conversationRemoved", convId: "aci:1" }]);
+});
+
 test("hidden_with_non_true_value_is_rejected", async () => {
   const { core, out } = await boot();
   const n = out.length;

@@ -683,6 +683,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (removedGen !== gen) { removedGen = gen; removedConvs = new Set(); }
     return removedConvs;
   };
+  /**
+   * Chats posted to the renderer in generation `postedGen` (a "conversations" event): only
+   * these get a "conversationRemoved" (no ids beyond those it was given; one hidden at load
+   * was never listed). Bounded by the conversations the core has.
+   */
+  let postedConvs = new Set<string>();
+  let postedGen = 0;
+  const postedOf = (gen: number): Set<string> => {
+    if (postedGen !== gen) { postedGen = gen; postedConvs = new Set(); }
+    return postedConvs;
+  };
   let flushQueued = false;
 
   /**
@@ -724,6 +735,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     const gen = pendingGen;
     pendingConvs = new Map();
     if (gen !== generation) return; // a locked session's updates are dropped
+    const posted = postedOf(gen);
+    for (const c of items) posted.add(c.id);
     for (let i = 0; i < items.length; i += LIMITS.conversations) {
       post({ t: "conversations", items: items.slice(i, i + LIMITS.conversations) });
     }
@@ -743,7 +756,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
 
   /**
    * The core hid chat `id` (deleted on the phone; facts 7.3): its pending
-   * update goes, the others are posted first, then "conversationRemoved". Its queued
+   * update goes, the others are posted first, then "conversationRemoved" (only for a chat
+   * posted in this generation). Its queued
    * notifications are dropped, and a held text send's messages of it count as removed (the
    * wipe took them; never brought back by the send's answer).
    */
@@ -763,7 +777,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       for (const passed of hold.passed) hold.removed.add(passed);
       hold.held.clear();
     }
-    post({ t: "conversationRemoved", convId: id });
+    if (postedOf(gen).has(id)) post({ t: "conversationRemoved", convId: id });
   };
 
   const onCoreEvent = (gen: number) => (json: string): void => {
@@ -1029,7 +1043,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (gen !== generation) return;
     // Not a list (never, from the core): an empty one, so the load still ends.
     const items = (Array.isArray(raw) ? raw : []).map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
-    for (const c of items) removedOf(gen).delete(c.id); // listed
+    for (const c of items) { removedOf(gen).delete(c.id); postedOf(gen).add(c.id); } // listed
     // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
     for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {
       const chunk = items.slice(i, i + LIMITS.conversations);
