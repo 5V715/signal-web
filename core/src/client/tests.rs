@@ -653,7 +653,26 @@ struct TestBackend {
     fail_flush: Rc<Cell<bool>>,
     /// The next `delete` of this physical key fails (once).
     fail_delete: Rc<RefCell<Option<Vec<u8>>>>,
+    /// The vault client's RAM cache, modelled (see [`TestBackend::cold_cache`]):
+    /// the physical keys whose value (or absence) the client knows. A `get`
+    /// or `put_if_absent` of another key, and every scan, is a relay round
+    /// trip. `None`: no model.
+    cache: Rc<RefCell<Option<std::collections::BTreeSet<Vec<u8>>>>>,
+    /// Whether a lock that no round trip may be made under is held now.
+    locked: Rc<RefCell<Option<LockProbe>>>,
+    /// The round trips made while `locked` said yes: the physical key (a
+    /// scan: its prefix).
+    rpcs_locked: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Single round trips (`get`, `put_if_absent`, scans), cache model only.
+    rpcs: Rc<Cell<usize>>,
+    /// `prefetch` round trips (at most `PREFETCH_IN_FLIGHT` keys each).
+    prefetch_rounds: Rc<Cell<usize>>,
+    /// The keys `prefetch` asked the relay for, in order.
+    prefetched: Rc<RefCell<Vec<Vec<u8>>>>,
 }
+
+/// See [`TestBackend::locked`].
+type LockProbe = Box<dyn Fn() -> bool>;
 
 #[derive(Default)]
 struct Gate {
@@ -662,6 +681,40 @@ struct Gate {
     held: Cell<bool>,
     open: Cell<bool>,
     wakers: RefCell<Vec<std::task::Waker>>,
+}
+
+impl TestBackend {
+    /// Start modelling the vault client's RAM cache, empty (a cold cache),
+    /// with round trips under a lock told by `locked`.
+    fn cold_cache(&self, locked: LockProbe) {
+        *self.cache.borrow_mut() = Some(Default::default());
+        *self.locked.borrow_mut() = Some(locked);
+        self.rpcs_locked.borrow_mut().clear();
+        self.rpcs.set(0);
+        self.prefetch_rounds.set(0);
+        self.prefetched.borrow_mut().clear();
+    }
+
+    /// A single read of `k` (`known`: one the cache may answer).
+    fn read_point(&self, k: &[u8], known: bool) {
+        let mut cache = self.cache.borrow_mut();
+        let Some(cache) = cache.as_mut() else {
+            return;
+        };
+        if cache.insert(k.to_vec()) || !known {
+            self.rpcs.set(self.rpcs.get() + 1);
+            if self.locked.borrow().as_ref().is_some_and(|f| f()) {
+                self.rpcs_locked.borrow_mut().push(k.to_vec());
+            }
+        }
+    }
+
+    /// A write of `k`: the client knows it from now on.
+    fn write_point(&self, k: &[u8]) {
+        if let Some(cache) = self.cache.borrow_mut().as_mut() {
+            cache.insert(k.to_vec());
+        }
+    }
 }
 
 impl Gate {
@@ -724,6 +777,7 @@ impl KvBackend for TestBackend {
     async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         self.before(k).await;
         self.gets.borrow_mut().push(k.to_vec());
+        self.read_point(k, true);
         if self.fail_get.borrow().as_deref() == Some(k) {
             return Err(CoreError::Storage("injected outage".into()));
         }
@@ -740,10 +794,12 @@ impl KvBackend for TestBackend {
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("put", k.to_vec()));
+        self.write_point(k);
         self.inner.put(k, v).await
     }
     async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
         self.before(k).await;
+        self.read_point(k, true);
         self.inner.put_if_absent(k, v).await
     }
     async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
@@ -753,11 +809,13 @@ impl KvBackend for TestBackend {
             return Err(CoreError::Storage("injected failure".into()));
         }
         self.ops.borrow_mut().push(("delete", k.to_vec()));
+        self.write_point(k);
         self.inner.delete(k).await
     }
     async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
         self.before(p).await;
         self.scans.borrow_mut().push(p.to_vec());
+        self.read_point(p, false);
         let forbidden = self
             .forbid_scan
             .borrow()
@@ -779,6 +837,20 @@ impl KvBackend for TestBackend {
         }
         self.flushes.set(self.flushes.get() + 1);
         self.ops.borrow_mut().push(("flush", vec![]));
+        Ok(())
+    }
+    async fn prefetch(&self, keys: &[Vec<u8>]) -> Result<(), CoreError> {
+        if let Some(cache) = self.cache.borrow_mut().as_mut() {
+            let asked: Vec<Vec<u8>> = keys
+                .iter()
+                .filter(|k| cache.insert(k.to_vec()))
+                .cloned()
+                .collect();
+            let rounds = asked.len().div_ceil(crate::store::PREFETCH_IN_FLIGHT);
+            self.prefetched.borrow_mut().extend(asked);
+            self.prefetch_rounds
+                .set(self.prefetch_rounds.get() + rounds);
+        }
         Ok(())
     }
 }

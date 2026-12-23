@@ -1286,3 +1286,97 @@ fn failure_after_staging_ends_the_session_uncommitted_run() {
     assert_eq!(c.version(), None);
     c.pool.run_until(c.client.lock());
 }
+
+/// Final review I1: with the vault client's cache cold (a new vault, a
+/// first sync), applying a manifest makes no relay round trip while the
+/// commit gate or the persist lock is held: the records' acceptance keys
+/// and, only while a number is blocked, their contact records are asked
+/// for in one round before the gate; the changed chats' records before
+/// the persist lock of the emit. With no number blocked no contact record
+/// is asked for at all.
+#[test]
+fn storage_apply_makes_no_round_trip_under_the_gate() {
+    on_big_stack(storage_apply_makes_no_round_trip_under_the_gate_run);
+}
+
+fn storage_apply_makes_no_round_trip_under_the_gate_run() {
+    for number_blocked in [false, true] {
+        let mut c = storage_chat();
+        let acis: Vec<Aci> = (0..90).map(|_| v4_aci()).collect();
+        let g = [0x46; 32];
+        // A third whitelisted, a third plain (only unblocked), a third
+        // hidden; one group.
+        let mut recs: Vec<Rec> = acis
+            .iter()
+            .enumerate()
+            .map(|(n, a)| contact(*a, false, n % 3 == 0, n % 3 == 2))
+            .collect();
+        recs.push(Rec::Group {
+            master_key: g,
+            blocked: false,
+            whitelisted: true,
+        });
+        publish(&c.e.world, &MASTER, 3, &recs);
+        // Every fifth contact has a chat (it gets an update).
+        for a in acis.iter().step_by(5) {
+            let id = a.service_id_string();
+            put_msg(
+                &mut c.pool,
+                &c.client,
+                &msg(&id, &id, T0 - 1000, "hi", false),
+                ConversationKind::Direct,
+            );
+        }
+        let store = c.client.store().unwrap();
+        if number_blocked {
+            let mut b = Blocked::default();
+            b.block_e164("+4915199999999", None);
+            c.pool
+                .run_until(crate::accept::store_blocked(&store, &b))
+                .unwrap();
+            c.pool.run_until(store.flush()).unwrap();
+        }
+        let _tx = c.connect_pushing();
+        let session = Rc::downgrade(&c.client.session().unwrap());
+        c.e.backend.cold_cache(Box::new(move || {
+            session.upgrade().is_some_and(|s| {
+                s.receiver.commit_gate().try_lock().is_none()
+                    || s.receiver.persist_lock().try_lock().is_none()
+            })
+        }));
+        c.sync();
+        assert_eq!(c.syncs(), 1);
+        assert_eq!(c.version(), Some(3), "applied");
+        let updated = c
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| e["type"] == "conversationUpdated")
+            .count();
+        assert_eq!(updated, 18);
+        let b = &c.e.backend;
+        assert_eq!(
+            b.rpcs_locked.borrow().len(),
+            0,
+            "number blocked {number_blocked}: no round trip under the gate or the persist lock"
+        );
+        // The contacts without a chat: their records are asked for only
+        // while a number is blocked.
+        let asked = |k: &Vec<u8>| b.gets.borrow().contains(k) || b.prefetched.borrow().contains(k);
+        let unseen = acis
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| n % 5 != 0)
+            .map(|(_, a)| {
+                store.physical_key_for_test(crate::receive::NS_CONTACT, &a.service_id_string())
+            })
+            .filter(|k| asked(k))
+            .count();
+        assert_eq!(unseen, if number_blocked { 72 } else { 0 });
+        // A few prefetch rounds (64 keys each) in place of 273 single
+        // round trips under the locks before (measured on 2de21ab).
+        assert!(b.prefetch_rounds.get() <= 6, "{}", b.prefetch_rounds.get());
+        drop(store);
+        c.pool.run_until(c.client.lock());
+    }
+}

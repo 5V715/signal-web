@@ -584,7 +584,13 @@ async fn unblock<B: KvBackend + Clone>(
     Ok(match thread {
         Thread::Direct(aci) => {
             let by_aci = blocked.unblock_aci(aci);
-            let by_number = match stored_e164(store, key).await? {
+            // No number blocked: no number to read (as `is_sender_blocked`).
+            let e164 = if blocked.e164s.is_empty() {
+                None
+            } else {
+                stored_e164(store, key).await?
+            };
+            let by_number = match e164 {
                 Some(n) => blocked.unblock_e164(&n),
                 None => false,
             };
@@ -719,12 +725,7 @@ pub(crate) async fn apply_remote<B: KvBackend + Clone>(
             None,
         ),
     };
-    let key = match &thread {
-        Thread::Direct(aci) => aci.service_id_string(),
-        Thread::Group { group_id, conv_id } => {
-            group_key(store, group_id, conv_id.as_deref()).await?
-        }
-    };
+    let key = remote_key(r);
     let mut changed = if is_blocked || whitelisted {
         let response = if is_blocked {
             MrrType::Block
@@ -767,6 +768,35 @@ pub(crate) async fn apply_remote<B: KvBackend + Clone>(
         changed = true;
     }
     Ok(changed.then_some(key))
+}
+
+/// The acceptance key [`apply_remote`] writes for `r`: a contact's ACI, a
+/// group's conversation id (no lookup: storage gives the master key).
+pub(crate) fn remote_key(r: &Remote) -> String {
+    match r {
+        Remote::Contact { aci, .. } => aci.service_id_string(),
+        Remote::Group { master_key, .. } => group_conversation_id(master_key),
+    }
+}
+
+/// Load into the vault client's cache, in one round, what [`apply_remote`]
+/// reads for `remotes` (the caller then takes its locks): the block lists,
+/// each record's acceptance record and, only while a number is blocked
+/// (`unblock` reads none otherwise), each contact's stored record.
+pub(crate) async fn prefetch_remotes<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    remotes: &[Remote],
+) -> Result<(), CoreError> {
+    let numbers = !load_blocked(store).await?.e164s.is_empty();
+    let keys: Vec<String> = remotes.iter().map(remote_key).collect();
+    let mut wanted: Vec<(&str, &str)> = vec![(crate::client::NS, K_BLOCKED)];
+    for (r, k) in remotes.iter().zip(&keys) {
+        wanted.push((NS_ACCEPT, k));
+        if numbers && matches!(r, Remote::Contact { .. }) {
+            wanted.push((crate::receive::NS_CONTACT, k));
+        }
+    }
+    store.prefetch(&wanted).await
 }
 
 /// Move what is known of a group by its identifier alone (`gid:<hex>`) to

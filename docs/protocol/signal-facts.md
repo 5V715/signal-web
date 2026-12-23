@@ -3749,7 +3749,11 @@ the client's storage worker.
 - **Locks (signal-web):** credentials, manifest and records are fetched with no lock held; the
   connection's end cancels that part. The records are applied under the commit gate and the
   persist lock, nothing applied when the store was wiped or the effective key changed meanwhile
-  (a `Keys` sync; its own sync follows). A failure after staging ends the session uncommitted.
+  (a `Keys` sync; its own sync follows). What the apply reads (the block lists, each record's
+  acceptance record and, only while a number is blocked, each contact's stored number) is
+  asked of the vault in one prefetch before the gate, and the changed chats' records before
+  the emit's persist lock, so no vault round trip holds off receiving (a full refetch touches
+  every record). A failure after staging ends the session uncommitted.
   The credentials and the storage key are dropped when the sync returns, never stored or
   emitted. After the commit, each changed chat that has a conversation gets a
   `ConversationUpdated`.

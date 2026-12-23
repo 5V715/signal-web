@@ -35,7 +35,7 @@ use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
 use crate::net::tls::Roots;
-use crate::receive::{Receiver, get_conversation, titled};
+use crate::receive::{NS_CONTACT, NS_CONV, NS_GROUP, Receiver, get_conversation, titled};
 use crate::send::Requester;
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -188,7 +188,8 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 /// 3. The CONTACT and GROUPV2 records, in sequential batches of
 ///    [`MAX_READ_KEYS`]. The connection's end (`SyncEnv::ended`) cancels
 ///    steps 2-3: [`SyncOutcome::Failed`].
-/// 4. Under the commit gate and the persist lock: each record applied, the
+/// 4. What the apply reads prefetched in one round, then under the commit
+///    gate and the persist lock: each record applied, the
 ///    block lists and the version staged, then committed. Nothing is
 ///    applied when the effective key changed meanwhile (a `Keys` sync; its
 ///    own sync follows) or the store was wiped.
@@ -311,6 +312,12 @@ async fn apply<B, F, C, R>(
 where
     B: KvBackend + Clone,
 {
+    // One round for the reads under the locks, before the gate: a read
+    // there would hold off receiving for a round trip each. Nothing is
+    // staged yet.
+    crate::accept::prefetch_remotes(s.store, remotes)
+        .await
+        .ok()?;
     let gate = s.receiver.commit_gate().lock().await;
     let staged = {
         let _p = s.receiver.persist_lock().lock().await;
@@ -361,6 +368,31 @@ async fn emit_changed<B: KvBackend + Clone, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
     ids: &BTreeSet<String>,
 ) {
+    // What is read under the lock, asked for before it: each chat's
+    // conversation (one round), then for those that exist their name and
+    // acceptance records (`titled`; one more). Most changed chats of a
+    // first sync have none. A failure only means slower reads.
+    let convs: Vec<(&str, &str)> = ids.iter().map(|id| (NS_CONV, id.as_str())).collect();
+    if s.store.prefetch(&convs).await.is_ok() {
+        let mut known = vec![];
+        for id in ids {
+            if let Ok(Some(_)) = get_conversation(s.store, id).await {
+                known.push(id.as_str());
+            }
+        }
+        let names = |id: &str| {
+            if id.starts_with("g:") {
+                NS_GROUP
+            } else {
+                NS_CONTACT
+            }
+        };
+        let keys: Vec<(&str, &str)> = known
+            .iter()
+            .flat_map(|id| [(names(id), *id), (crate::accept::NS_ACCEPT, *id)])
+            .collect();
+        let _ = s.store.prefetch(&keys).await;
+    }
     let _p = s.receiver.persist_lock().lock().await;
     for id in ids {
         let c = match get_conversation(s.store, id).await {
