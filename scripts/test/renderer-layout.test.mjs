@@ -65,12 +65,31 @@ document.body.appendChild(f);
 async function browser(chrome) {
   const prof = mkdtempSync(join(tmpdir(), "layout-e2e-"));
   // --no-sandbox: CI runners (and root) may not allow Chrome's user-namespace sandbox; the
-  // browser only ever loads this repo's own build from 127.0.0.1.
-  const args = ["--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--user-data-dir=" + prof, "about:blank"];
+  // browser only ever loads this repo's own build from 127.0.0.1. No network beyond that: no
+  // component updater, sync, first-run or reporting traffic from the fresh profile.
+  const args = ["--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-component-update",
+    "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-domain-reliability",
+    "--metrics-recording-only", "--remote-debugging-port=0", "--user-data-dir=" + prof, "about:blank"];
   const proc = spawn(chrome, args, { stdio: ["ignore", "ignore", "pipe"] });
+  const kill = () => {
+    proc.kill("SIGKILL");
+    proc.stderr.destroy();
+    try { rmSync(prof, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* a temp dir */ }
+  };
+  try {
+    return await connect(proc, prof);
+  } catch (e) {
+    kill();
+    throw e;
+  }
+}
+
+async function connect(proc, prof) {
   const ws = await new Promise((res, rej) => {
     let s = "";
     const t = setTimeout(() => rej(new Error("Chrome did not start: " + s.slice(-500))), 30000);
+    proc.once("error", (e) => { clearTimeout(t); rej(e); });
+    proc.once("exit", (c) => { clearTimeout(t); rej(new Error(`Chrome exited (${c}): ` + s.slice(-500))); });
     proc.stderr.on("data", (d) => { s += d; const m = s.match(/ws:\/\/\S+/); if (m) { clearTimeout(t); res(m[0]); } });
   });
   const sock = new WebSocket(ws);
@@ -133,11 +152,12 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 240
   const html = page(srcdoc, css);
   const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  trace("build read");
-  const b = await browser(chrome);
-  trace("browser up");
+  let b = null;
   const failures = [];
   try {
+    trace("build read");
+    b = await browser(chrome);
+    trace("browser up");
     for (const channel of ["ci-ephemeral", "release"]) {
       for (const width of [1600, 800, 380]) {
         const label = `${channel} ${width}x775`;
@@ -145,7 +165,8 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 240
         b.resetChild();
         await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
         for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
-        trace(label, "loaded", b.hasChild());
+        assert.ok(b.hasChild(), `${label}: renderer frame not attached (out-of-process sandboxed iframe expected)`);
+        trace(label, "loaded");
         const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
         await post({ t: "release", version: 0, channel, signer: "ab".repeat(32) });
         await post({ t: "screen", screen: "chats" });
@@ -166,7 +187,7 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 240
       }
     }
   } finally {
-    await b.close();
+    await b?.close();
     srv.close();
   }
   assert.deepEqual(failures, []);

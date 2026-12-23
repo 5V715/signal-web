@@ -77,3 +77,8 @@ test("link_screen_qr_column_shrinks_on_narrow_frames", () => {
   assert.match(prop(".card.wide", "padding") ?? "", /^clamp\(12px, /);
   assert.match(prop(".app:has(> .card)", "padding") ?? "", /^clamp\(8px, /);
 });
+
+test("pair_card_padding_narrows_so_the_qr_fits_at_320px", () => {
+  // At 320 px the .app padding left the narrow card 235 px of content for a 238 px QR box.
+  assert.match(prop(".card.narrow", "padding") ?? "", /^clamp\(20px, /);
+});

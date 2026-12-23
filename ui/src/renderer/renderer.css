@@ -38,7 +38,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   margin: auto; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
   box-sizing: border-box; display: flex;
 }
-.card.narrow { max-width: 420px; padding: 32px; flex-direction: column; gap: 20px; }
+.card.narrow { max-width: 420px; padding: clamp(20px, 6vw, 32px); flex-direction: column; gap: 20px; }
 .card.wide { max-width: 880px; padding: clamp(12px, 4vw, 40px); flex-wrap: wrap; gap: 40px; align-items: center; }
 .card.wide > .stack { flex: 1 1 320px; gap: 20px; }
 /* Shrinks below its one-line note's width (the note wraps), so the link screen fits a narrow frame. */
