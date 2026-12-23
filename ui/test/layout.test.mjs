@@ -40,7 +40,7 @@ test("renderer_body_is_a_column_banner_on_top_screen_takes_the_rest", () => {
 
 test("renderer_sizes_nothing_by_the_viewport", () => {
   // 100vh is the frame's height: with the banner above it the page is taller than the frame.
-  const vh = RULES.filter(([, d]) => [...d.values()].some((v) => /\d(\.\d+)?d?vh\b/.test(v)))
+  const vh = RULES.filter(([, d]) => [...d.values()].some((v) => /\d(\.\d+)?[sld]?vh\b/.test(v)))
     .map(([s, d]) => `${s.join(",")} { ${[...d].filter(([, v]) => /vh\b/.test(v)).map(([k, v]) => `${k}: ${v}`).join("; ")} }`);
   assert.deepEqual(vh, []);
 });
@@ -65,4 +65,15 @@ test("scroll_containers_are_containing_blocks_for_their_absolute_descendants", (
   assert.ok(scrollers.has(".messages") && scrollers.has(".list"), "the main scroll areas are found");
   const loose = [...scrollers].filter((s) => !/^(relative|absolute|fixed|sticky)$/.test(prop(s, "position") ?? ""));
   assert.deepEqual(loose, [], "scroll containers without a position");
+});
+
+test("link_screen_qr_column_shrinks_on_narrow_frames", () => {
+  // flex: 0 0 auto kept the QR column at its max-content width (its one-line note): wider than a
+  // 380 px frame, so the link screen overflowed sideways.
+  const flex = (prop(".card.wide > .stack.center", "flex") ?? "").split(/\s+/);
+  assert.notEqual(flex[1], "0", "the QR column may shrink");
+  assert.equal(prop(".card.wide > .stack.center", "min-width"), "0");
+  // The 264 px QR box does not shrink (fixed module size): the paddings around it do.
+  assert.match(prop(".card.wide", "padding") ?? "", /^clamp\(12px, /);
+  assert.match(prop(".app:has(> .card)", "padding") ?? "", /^clamp\(8px, /);
 });

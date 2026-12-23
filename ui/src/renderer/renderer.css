@@ -16,10 +16,11 @@ button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.6; }
 h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .app { flex: 1 1 auto; min-height: 0; overflow-y: auto; position: relative; display: flex; }
-/* A card screen keeps 24 px around the card; auto margins centre it and, taller than .app, never
+/* A card screen keeps up to 24 px around the card (less on a narrow frame, where the link
+   screen's 264 px QR box needs the room); auto margins centre it and, taller than .app, never
    push its top out of reach (align-self: center would). */
-.app:has(> .card) { padding: 24px; box-sizing: border-box; }
-/* Above .note.err (align-self: center): the core-failed bar is full width. */
+.app:has(> .card) { padding: clamp(8px, 3vw, 24px); box-sizing: border-box; }
+/* Overrides .note.err's align-self: center by specificity (three classes): the core-failed bar is full width. */
 .note.err.core-failed { flex: none; align-self: stretch; }
 .muted { margin: 0; font-size: 14px; line-height: 1.5; color: var(--muted); }
 .small { font-size: 12px; }
@@ -38,9 +39,10 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   box-sizing: border-box; display: flex;
 }
 .card.narrow { max-width: 420px; padding: 32px; flex-direction: column; gap: 20px; }
-.card.wide { max-width: 880px; padding: 40px; flex-wrap: wrap; gap: 40px; align-items: center; }
+.card.wide { max-width: 880px; padding: clamp(12px, 4vw, 40px); flex-wrap: wrap; gap: 40px; align-items: center; }
 .card.wide > .stack { flex: 1 1 320px; gap: 20px; }
-.card.wide > .stack.center { flex: 0 0 auto; gap: 12px; }
+/* Shrinks below its one-line note's width (the note wraps), so the link screen fits a narrow frame. */
+.card.wide > .stack.center { flex: 0 1 auto; min-width: 0; gap: 12px; }
 .card.danger { border-color: var(--danger-border); background: var(--danger-bg); }
 .card.danger h1 { color: var(--danger); }
 .card.warn { border-color: var(--warn-border); background: var(--warn-bg); }
