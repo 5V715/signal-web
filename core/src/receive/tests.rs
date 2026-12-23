@@ -4768,6 +4768,44 @@ fn ensure_group_index_backfills_once_under_the_locks() {
     });
 }
 
+/// Final review M3: a response recorded under a stored legacy group's
+/// identifier (`gid:`, no `groupidx` entry yet) moves to the group when the
+/// backfill writes the entry.
+#[test]
+fn the_group_index_backfill_adopts_a_pending_record() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let master = [0x5bu8; 32];
+        put_titled_group(&us.store, master, "Old").await;
+        let gid = index_key(&group_identifier_of(&master));
+        us.store
+            .delete(crate::receive::NS_GROUPIDX, &gid)
+            .await
+            .unwrap();
+        let pending = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&us.store, &format!("gid:{gid}"), &pending)
+            .await
+            .unwrap();
+        rx.ensure_group_index().await.unwrap();
+        let conv = crate::receive::group_conversation_id(&master);
+        let got = crate::accept::get_acceptance(&us.store, &conv)
+            .await
+            .unwrap();
+        assert_eq!(got, Some(pending), "adopted");
+        assert!(
+            crate::accept::get_acceptance(&us.store, &format!("gid:{gid}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
 #[test]
 fn the_group_index_marker_prevents_a_second_scan_in_a_new_session() {
     block_on(async {
