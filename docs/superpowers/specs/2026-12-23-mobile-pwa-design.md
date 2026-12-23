@@ -1,0 +1,101 @@
+# Phone layout, installable app, Signal-Android navigation (design)
+
+Owner request 2026-12-23: "Please add a mobile phone layout next which is also pwa and navigating
+like the mobile client". The owner approved the proposed design ("Go on"). He did not answer the
+tablet question, so it is decided below as a controller call.
+
+## Intent
+The owner wants to use signal-web on his phone (a Pixel 9a, Chrome on Android) like an app: installed
+on the home screen, opening full screen, one screen at a time, with the Android back gesture moving
+between screens as Signal Android does. Today there is one desktop layout. Below about 880 px the
+chat list stacks above the chat. There is no web app manifest, no history handling, and no touch
+gestures.
+
+## Goals
+1. **Phone layout**, only when the frame is phone-narrow: width ≤ 600 px (controller call; the
+   Chromebook Duet in tablet mode keeps the two-pane layout).
+   - **Chat list screen**, full screen:
+     - top bar with "Signal" (no Signal logo), search, the notification bell and Lock;
+     - the list fills the rest;
+     - the CI build banner and the core-failed bar stay at the top, as today.
+   - **Conversation screen**, full screen:
+     - top bar with ← back, the avatar and the chat name;
+     - the timeline;
+     - the composer fixed at the bottom. It stays above the on-screen keyboard (the visual
+       viewport), and every screen respects the safe areas (notch and gesture bar).
+   - Opening a chat slides the conversation in from the right; back slides it out. Reduced motion
+     means no slide.
+   - The viewer, dialogs, pickers and the emoji picker open full screen or as bottom sheets.
+2. **Navigation like Signal Android:**
+   - Back, whether the system gesture, the button or the app's ← arrow, steps one level:
+     open sheet/menu/picker → viewer → conversation → chat list → leave the app.
+   - The browser history is used for this. The shell page owns `history` and `popstate`: the
+     renderer is a sandboxed srcdoc frame with no history of its own. The shell tells the renderer
+     the current level with fixed messages, and the renderer asks the shell to push or pop with
+     fixed messages, as the existing navigation messages already do.
+   - No chat id, name or content appears in the URL or in the history state. The state holds only
+     the level and an opaque counter.
+   - Reload or relaunch opens the chat list. A history entry after a lock never reopens a chat.
+3. **Touch interactions like Signal Android**, phone layout only:
+   - A long press on a message opens the reaction row and the action sheet in place of the "…"
+     menu. The actions are the existing ones: reply, copy, edit, delete, download, info if present.
+   - Swiping a message to the right starts a reply.
+   - Tapping a chat opens it; a long press on a chat does nothing (Signal's selection mode is out
+     of scope).
+4. **Installable app (PWA):**
+   - A web app manifest (`/manifest.webmanifest`) and icons go into the signed bundle, so they are
+     covered by the signed manifest and the service worker like every other file.
+   - The manifest sets:
+     - `name` "Signal Web" and `short_name` "Signal Web";
+     - `start_url` "/" and `scope` "/";
+     - `display` "standalone" and `orientation` "portrait";
+     - `background_color` and `theme_color` set to the app's dark background;
+     - icons at 192 and 512 px, plus a maskable 512 px icon.
+   - The icon is an original design, not Signal's logo or a look-alike.
+   - `index.html` links the manifest and sets `theme-color` and `viewport-fit=cover`.
+   - The CSP gains `manifest-src 'self'`, and the content-type table gains `.webmanifest` and
+     `.png`.
+   - Install is offered through Chrome's own install menu; the app shows no install prompt of its
+     own.
+5. **Desktop:** the desktop layout and behaviour above 600 px stay exactly as they are, including
+   the stacked layout between 600 and 880 px.
+
+## Non-goals
+- Notifications while the app is closed or in the background. Signal has no web push, so messages
+  arrive only while the app is open. This limit is stated in the facts doc.
+- The tabs of Signal Android (calls, stories), the new-chat button and chat selection mode, unless
+  the features behind them already exist in signal-web.
+- iOS-specific behaviour.
+- Offline use beyond what the service worker already does.
+
+## Anti-goals
+- **The renderer gaining reach:** no access to `history`, the URL, `window.top`, or new message
+  types carrying ids or content. The renderer stays untrusted.
+- **Leaking data:** a chat id, name or message text in the URL, the history state, the manifest, the
+  page title or the app switcher.
+- **Breaking the signed-bundle model:** the manifest and icons must be signed bundle files, not
+  relay-served extras.
+- **A worse desktop:** no change to the desktop layout.
+
+## Constraints
+- Owner: maximum security; mirror Signal (Android here, Desktop wins elsewhere); no keys in CI;
+  persistent data only in the vault.
+- CSP otherwise unchanged; Trusted Types stay; the renderer gets textContent only.
+- Existing tests stay green, including the renderer-layout e2e. Extend it to the phone layout at
+  380 px, with no page taller than the window.
+
+## Approaches
+- **A (picked by the owner): a responsive phone mode in the same renderer**, with shell-owned
+  history and the PWA manifest in the signed bundle. One code base, and desktop is untouched.
+- B: a separate mobile renderer bundle. It doubles the UI code and the review surface.
+- C: a native wrapper app (TWA). It is outside signal-web's model and needs a Play signing key.
+
+## Decided by me, open to the owner's correction
+- The phone layout switches at ≤ 600 px frame width, not on touch support, so tablets keep the
+  two-pane view.
+- The app name is "Signal Web" with an original icon.
+- Swipe-to-reply and long-press menus are included; chat selection mode is not.
+
+## Left to the builder
+The exact CSS, the animation timing, the icon artwork (simple, original, dark), message names, and
+how the keyboard inset is measured (`visualViewport` vs `interactive-widget`).
