@@ -3217,3 +3217,23 @@ test("hidden_with_non_true_value_is_rejected", async () => {
   for (let i = 0; i < 3; i++) await tick();
   assert.deepEqual(out.slice(n), []);
 });
+
+test("conversation_removed_is_posted_once_until_listed_again", async () => {
+  const { core, out } = await boot();
+  const n = out.length;
+  const gone = { ...conv, lastTs: 0, unread: 0, hidden: true };
+  // A hidden chat's later updates (auto-keep, a read) post nothing more.
+  core.emit({ type: "conversationUpdated", conversation: gone });
+  core.emit({ type: "conversationUpdated", conversation: { ...gone, autoKeep: true } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [{ t: "conversationRemoved", convId: "aci:1" }]);
+  // Listed again by a new message, then deleted again: posted again.
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, lastTs: 9 } });
+  await Promise.resolve();
+  core.emit({ type: "conversationUpdated", conversation: gone });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n + 1), [
+    { t: "conversations", items: [{ ...conv, lastTs: 9 }] },
+    { t: "conversationRemoved", convId: "aci:1" },
+  ]);
+});

@@ -672,6 +672,17 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    */
   let pendingConvs = new Map<string, Conversation>();
   let pendingGen = 0;
+  /**
+   * Chats whose "conversationRemoved" was posted in generation `removedGen` and that were not
+   * listed since: a hidden chat's later updates (auto-keep, a read) post nothing more. Bounded
+   * by the conversations the core has.
+   */
+  let removedConvs = new Set<string>();
+  let removedGen = 0;
+  const removedOf = (gen: number): Set<string> => {
+    if (removedGen !== gen) { removedGen = gen; removedConvs = new Set(); }
+    return removedConvs;
+  };
   let flushQueued = false;
 
   /**
@@ -737,6 +748,9 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * wipe took them; never brought back by the send's answer).
    */
   const removeConversation = (gen: number, id: string): void => {
+    const removed = removedOf(gen);
+    if (removed.has(id)) return; // posted already, not listed since
+    removed.add(id);
     if (pendingGen === gen) pendingConvs.delete(id);
     flushConversations();
     groupsOf(gen);
@@ -760,7 +774,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       const got = toCoreConversation(e.conversation);
       if (!got) return;
       if (got.hidden) removeConversation(gen, got.c.id);
-      else queueConversation(gen, shown(gen, got.c));
+      else {
+        removedOf(gen).delete(got.c.id); // listed again
+        queueConversation(gen, shown(gen, got.c));
+      }
       return;
     }
     // Any other event (historyImported ends an import batch) posts the pending updates.
@@ -1012,6 +1029,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (gen !== generation) return;
     // Not a list (never, from the core): an empty one, so the load still ends.
     const items = (Array.isArray(raw) ? raw : []).map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
+    for (const c of items) removedOf(gen).delete(c.id); // listed
     // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
     for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {
       const chunk = items.slice(i, i + LIMITS.conversations);
