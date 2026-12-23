@@ -2921,8 +2921,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// `sentin` flag goes, and so do its queued actions
     /// ([`crate::send::queue::drop_conversation`]; a send that runs now is
     /// not cancelled, R7). The conversation keeps its record, emptied
-    /// (`unread` 0, `last_ts` 0), and its acceptance record is `cleared`:
-    /// hidden until its next message. A group's stored state is left.
+    /// (`unread` 0, `last_ts` 0), and its acceptance record is `cleared`
+    /// (hidden until its next message) and `wiped` (for good: the history
+    /// import skips it). A group's stored state is left.
     /// Replies in other chats whose copied quote of a wiped message went
     /// get a `MessageUpdated`; the chat itself one `ConversationUpdated`
     /// (hidden). A chat with no conversation record (a group known by its
@@ -2948,7 +2949,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         self.store.delete(NS_SENTIN, conv_id).await?;
         crate::send::queue::drop_conversation(&self.store, conv_id).await?;
-        accept::mark_cleared(&self.store, conv_id).await?;
+        accept::mark_wiped(&self.store, conv_id).await?;
         let conv = match get_conversation(&self.store, conv_id).await? {
             Some(mut c) => {
                 c.unread = 0;

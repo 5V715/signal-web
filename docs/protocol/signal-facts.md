@@ -3611,7 +3611,8 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   chunks, keep-queue, media, edit, quote and expiry entries (as the sweep removes one), its
   `sentin` flag (`sentMessageCount`), its queued actions (reactions, edits, deletes, read
   receipts); the conversation record stays with `unread` 0 and `last_ts` 0, and its acceptance
-  record gets `cleared` (counts as empty, 7.1 R5). The stored group is untouched.
+  record gets `cleared` (counts as empty, 7.1 R5) and `wiped` (for good; see the import below).
+  The stored group is untouched.
 - **Nothing queued for the chat is sent afterwards, INFERRED** (Desktop's queued jobs find their
   messages gone). **DIFFERS:** a send or retry already running is not cancelled; what it stores
   afterwards is a new message (R7).
@@ -3636,10 +3637,14 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
 - **DIFFERS: drafts are kept.** Desktop clears the draft fields (`GENERIC_CLEANUP_FIELDS`
   `draft*`, `safeCleanupDraftFiles` L5846); the renderer keeps the open chat's composer text
   (drafts of other chats are cleared on a chat switch anyway).
-- **The history archive never brings a deleted chat back** (signal-web; Desktop applies the
-  queued sync after its backup import, INFERRED): chat items of a chat whose acceptance record
-  is `cleared` by live data are skipped and counted with the expired items, also when the
-  DELETE lands while their batch is staged (checked again under the persist lock).
+- **The history archive never brings a deleted chat back, CONFIRMED** (Desktop imports the
+  link-and-sync backup before it processes any queued envelope, `background.preload.ts`
+  L2023-2031: step 4 `maybeDownloadAndImportBackup`, step 5 `startProcessingQueue`; so a DELETE
+  always wipes the imported history). signal-web: the wipe marks the acceptance record `wiped`,
+  which nothing clears (not a new message, not an ACCEPT; an adopted group identifier's wipe is
+  kept). Chat items of a `wiped` chat are skipped and counted with the expired items, also when
+  the DELETE lands while their batch is staged (asked again under the persist lock; the staged
+  items move from `messages` to `skipped_expired`).
 
 ---
 

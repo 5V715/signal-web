@@ -11718,3 +11718,41 @@ fn a_wipe_failing_halfway_still_reports_what_it_removed() {
         );
     });
 }
+
+/// Fix round 2 (New-1): the wipe marks the chat `wiped` for good; neither a
+/// new message nor an ACCEPT clears it (the history import reads it).
+#[test]
+fn a_wiped_chat_stays_marked_wiped() {
+    use sp::sync_message::message_request_response::Type;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        take(&rx, &a, &us, text("one", T0), T0).await;
+        assert!(!acceptance(&us, &a.aci()).await.unwrap_or_default().wiped);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Delete, Some(&a.aci()), None),
+            T0 + 1,
+        )
+        .await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(got.cleared && got.wiped && got.live);
+        take(&rx, &a, &us, text("two", T0 + 2), T0 + 2).await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert!(!got.cleared && got.wiped);
+        take(
+            &rx,
+            &ph,
+            &us,
+            mrr(Type::Accept, Some(&a.aci()), None),
+            T0 + 3,
+        )
+        .await;
+        let got = acceptance(&us, &a.aci()).await.unwrap();
+        assert_eq!(got.response, Some(accept::MrrType::Accept));
+        assert!(got.wiped);
+    });
+}

@@ -5219,8 +5219,8 @@ fn imported_revisions_keep_their_ranges() {
 
 // --- A chat deleted on our phone (signal-facts 7.3) ---
 
-/// What a synced DELETE leaves of chat `conv`: a live, `cleared`
-/// acceptance record (the history is wiped by the receiver).
+/// What a synced DELETE leaves of chat `conv`: a live, `cleared` and
+/// `wiped` acceptance record (the history is wiped by the receiver).
 async fn deleted_on_phone<B: KvBackend + Clone>(store: &EncryptedStore<B>, conv: &str) {
     let mut a = crate::accept::get_acceptance(store, conv)
         .await
@@ -5228,6 +5228,7 @@ async fn deleted_on_phone<B: KvBackend + Clone>(store: &EncryptedStore<B>, conv:
         .unwrap_or_default();
     a.response = Some(crate::accept::MrrType::Delete);
     a.cleared = true;
+    a.wiped = true;
     a.live = true;
     crate::accept::put_acceptance(store, conv, &a)
         .await
@@ -5284,8 +5285,8 @@ fn import_skips_the_history_of_a_chat_deleted_on_the_phone() {
         None,
         "no sentin flag from the archive"
     );
-    // A `cleared` record the archive itself wrote (not live) does not
-    // count: only the phone's live data wins (R8).
+    // Only the wipe's mark counts: a `cleared` record without it (not
+    // from a wipe in this vault) does not stop the import.
     let vault = TestVault::new(Staged::default());
     block_on(async {
         deleted_on_phone(&vault.store, &sid(BOB)).await;
@@ -5294,6 +5295,7 @@ fn import_skips_the_history_of_a_chat_deleted_on_the_phone() {
             .unwrap()
             .unwrap();
         a.live = false;
+        a.wiped = false;
         crate::accept::put_acceptance(&vault.store, &sid(BOB), &a)
             .await
             .unwrap();
@@ -5323,7 +5325,9 @@ fn import_skips_staged_messages_of_a_chat_deleted_mid_batch() {
         incoming(NOW - 400, false),
         proto::chat_item::Item::StandardMessage(text("hello group")),
     )));
-    run(&vault, &f);
+    let c = run(&vault, &f);
+    // The three staged ones count as skipped, not imported.
+    assert_eq!((c.messages, c.skipped_expired), (1, 3));
     assert!(
         block_on(list_messages(&vault.store, &sid(BOB)))
             .unwrap()
@@ -5385,4 +5389,78 @@ fn listed_conversations_prefetch_their_acceptance_records() {
     // round.
     assert_eq!(vault.backend.rpcs.get(), 20);
     assert_eq!(vault.backend.prefetch_rounds.get(), 1);
+}
+
+/// Fix round 2 (New-1): a chat deleted on the phone takes nothing from the
+/// archive even after a new message (no longer `cleared`) or an ACCEPT
+/// (another response): the archive is older than any live DELETE.
+#[test]
+fn import_skips_a_wiped_chat_after_a_new_message_or_an_accept() {
+    for accept in [false, true] {
+        let vault = TestVault::new(Staged::default());
+        let new_id = format!("{}.{}", sid(BOB), NOW - 100);
+        block_on(async {
+            deleted_on_phone(&vault.store, &sid(BOB)).await;
+            let mut a = crate::accept::get_acceptance(&vault.store, &sid(BOB))
+                .await
+                .unwrap()
+                .unwrap();
+            if accept {
+                a.response = Some(crate::accept::MrrType::Accept);
+            } else {
+                // A new message came: the chat is no longer empty.
+                a.cleared = false;
+            }
+            crate::accept::put_acceptance(&vault.store, &sid(BOB), &a)
+                .await
+                .unwrap();
+        });
+        let mut f = header();
+        f.push(from_bob(NOW - 3000, "old one"));
+        f.push(from_bob(NOW - 2000, "old two"));
+        if !accept {
+            // The new message lands live while the import runs (pauses
+            // are 1-based, one per frame).
+            *vault.live_at.borrow_mut() = Some((
+                f.len() as u64,
+                Message {
+                    id: new_id.clone(),
+                    conv_id: sid(BOB),
+                    sender: sid(BOB),
+                    ts: NOW - 100,
+                    body: "new".into(),
+                    outgoing: false,
+                    status: MessageStatus::Read,
+                    received_ts: NOW - 99,
+                    attachments: vec![],
+                    expires_in_ms: None,
+                    expires_at: None,
+                    not_delivered: vec![],
+                    not_kept: None,
+                    revisions: vec![],
+                    edited_at: None,
+                    index_ts: vec![],
+                    quote: None,
+                    ranges: vec![],
+                    reactions: vec![],
+                    deleted: false,
+                    delete_failed: None,
+                    delivered_some: None,
+                    edit_failed: None,
+                },
+            ));
+        }
+        let c = run(&vault, &f);
+        assert_eq!((c.messages, c.skipped_expired), (0, 2), "accept {accept}");
+        let ids: Vec<String> = block_on(list_messages(&vault.store, &sid(BOB)))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        if accept {
+            assert!(ids.is_empty(), "{ids:?}");
+        } else {
+            assert_eq!(ids, vec![new_id.clone()], "only the new message");
+        }
+    }
 }

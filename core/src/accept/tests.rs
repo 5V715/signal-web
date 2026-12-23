@@ -126,6 +126,7 @@ fn acceptance_record_round_trips_strictly() {
         reported: false,
         added_by: Some(aci(BOB)),
         cleared: false,
+        wiped: true,
         live: true,
     };
     let r = AcceptanceRecord::V1(a.clone());
@@ -133,7 +134,8 @@ fn acceptance_record_round_trips_strictly() {
     // Tag 1, then the fields in declaration order.
     let mut want = vec![1, 1, 1, 1, 1, 1, 0, 1];
     want.extend_from_slice(&aci(BOB).service_id_binary());
-    want.extend_from_slice(&[0, 1]);
+    // cleared, wiped, live.
+    want.extend_from_slice(&[0, 1, 1]);
     assert_eq!(*bytes, want);
     assert_eq!(AcceptanceRecord::decode(&bytes).unwrap(), r);
     let mut v2 = bytes.to_vec();
@@ -510,5 +512,38 @@ fn adopting_a_pending_record_keeps_the_live_one() {
             assert!(got == if wins { p } else { t }, "{pending} {target}");
             assert!(get_acceptance(&s, "gid:ab").await.unwrap().is_none());
         }
+    });
+}
+
+/// Fix round 2: a wipe recorded under a group's identifier keeps the
+/// history import out of the group even when the group's own record wins
+/// the adoption.
+#[test]
+fn adopting_keeps_a_pending_wipe() {
+    block_on(async {
+        let s = store();
+        let p = Acceptance {
+            response: Some(MrrType::Delete),
+            cleared: true,
+            wiped: true,
+            live: true,
+            ..Default::default()
+        };
+        put_acceptance(&s, "gid:ab", &p).await.unwrap();
+        let t = Acceptance {
+            response: Some(MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        put_acceptance(&s, GROUP, &t).await.unwrap();
+        adopt_pending(&s, "ab", GROUP).await.unwrap();
+        let got = get_acceptance(&s, GROUP).await.unwrap().unwrap();
+        assert_eq!(
+            got.response,
+            Some(MrrType::Accept),
+            "the group's own record wins"
+        );
+        assert!(got.wiped && !got.cleared);
+        assert!(deleted_on_phone(&s, GROUP).await.unwrap());
     });
 }

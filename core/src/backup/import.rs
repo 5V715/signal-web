@@ -1020,14 +1020,20 @@ impl<'a, V: ImportVault> Importer<'a, V> {
 
     async fn commit_batch(
         &mut self,
-        state: &ImportState,
+        state: &mut ImportState,
         end: End,
     ) -> Result<(Vec<String>, Vec<String>), CoreError> {
         // A DELETE from the phone may land before the next batch.
         self.deleted.clear();
         let mut staged = std::mem::take(&mut self.staged);
         let (gate, persist) = self.prefetch_then_lock(&staged, end).await?;
-        let (deletes, written) = self.write_batch(&mut staged, end, persist).await?;
+        let (deletes, written, gone) = self.write_batch(&mut staged, end, persist).await?;
+        // Staged messages of a chat our phone deleted meanwhile were not
+        // written: counted as skipped (gone on the phone), not imported,
+        // in the state this commit saves.
+        let c = &mut state.counters;
+        c.messages = c.messages.saturating_sub(gone);
+        c.skipped_expired = c.skipped_expired.saturating_add(gone);
         // What was skipped, replaced or written is no longer needed here.
         staged
             .iter_mut()
@@ -1319,7 +1325,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         staged: &mut [Message],
         end: End,
         persist: MutexGuard<'a, ()>,
-    ) -> Result<(Vec<StoredRef>, Vec<StoredRef>), CoreError> {
+    ) -> Result<(Vec<StoredRef>, Vec<StoredRef>, u64), CoreError> {
         let _p = persist;
         // Reads. Chats our phone deleted while the batch was staged: none
         // of their staged messages is written (the receiver's wipe holds
@@ -1446,12 +1452,15 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         // written, the repeat is skipped (no second expiry entry, no
         // second count), as a repeat in a later batch finds it stored.
         let mut handled: HashSet<&str> = HashSet::new();
+        // Staged messages not written because our phone deleted their chat.
+        let mut gone: u64 = 0;
         for (i, (message, plan)) in staged.iter().zip(plans).enumerate() {
-            if !handled.insert(&message.id) {
-                continue;
-            }
             let conv_id = &message.conv_id;
             if deleted_chats.contains(conv_id) {
+                gone += 1;
+                continue;
+            }
+            if !handled.insert(&message.id) {
                 continue;
             }
             // The archive's tombstone of a message stored under another
@@ -1566,7 +1575,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         for id in changed {
             put_conversation(self.store(), &convs[&id]).await?;
         }
-        Ok((deletes, written_refs))
+        Ok((deletes, written_refs, gone))
     }
 
     /// What to do with the archive's tombstone `m`, given the copy stored

@@ -87,6 +87,11 @@ pub(crate) struct Acceptance {
     pub added_by: Option<Aci>,
     /// The chat was deleted on the phone: it counts as empty.
     pub cleared: bool,
+    /// The chat's history was wiped by a synced DELETE in this vault (set
+    /// by the wipe, never cleared: not by an ACCEPT, not by a new
+    /// message). The archive was made before any live DELETE this vault
+    /// sees, so the history import writes nothing of such a chat.
+    pub wiped: bool,
     /// Set by the phone's live data (storage service, syncs): the history
     /// archive does not overwrite it.
     pub live: bool,
@@ -101,6 +106,7 @@ impl fmt::Debug for Acceptance {
             .field("reported", &self.reported)
             .field("added_by", &self.added_by.map(|_| "<redacted>"))
             .field("cleared", &self.cleared)
+            .field("wiped", &self.wiped)
             .field("live", &self.live)
             .finish()
     }
@@ -116,6 +122,7 @@ struct AcceptanceV1 {
     reported: bool,
     added_by: Option<[u8; 16]>,
     cleared: bool,
+    wiped: bool,
     live: bool,
 }
 
@@ -137,6 +144,7 @@ impl AcceptanceRecord {
             reported: a.reported,
             added_by: a.added_by.map(|aci| uuid::Uuid::from(aci).into_bytes()),
             cleared: a.cleared,
+            wiped: a.wiped,
             live: a.live,
         };
         encode_tagged(WHAT, V1, &v)
@@ -155,6 +163,7 @@ impl AcceptanceRecord {
             reported: v.reported,
             added_by: v.added_by.map(Aci::from_uuid_bytes),
             cleared: v.cleared,
+            wiped: v.wiped,
             live: v.live,
         }))
     }
@@ -200,16 +209,17 @@ pub(crate) async fn is_hidden<B: KvBackend + Clone>(
     }
 }
 
-/// Whether our phone deleted chat `conv_id` (a synced DELETE: `cleared`
-/// set by live data, R8) and no message came since: the history archive
-/// writes nothing of its old history (signal-facts 7.3). An unreadable
-/// record counts as no. Reads only.
+/// Whether a synced DELETE from our phone wiped chat `conv_id` in this
+/// vault (`wiped`, whatever came since: a new message, an ACCEPT). The
+/// archive is made at link time, before any live DELETE this vault sees,
+/// so the history import writes nothing of such a chat (signal-facts
+/// 7.3). An unreadable record counts as no. Reads only.
 pub(crate) async fn deleted_on_phone<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     conv_id: &str,
 ) -> Result<bool, CoreError> {
     match get_acceptance(store, conv_id).await {
-        Ok(Some(a)) => Ok(a.cleared && a.live),
+        Ok(Some(a)) => Ok(a.wiped),
         Ok(None) | Err(CoreError::Decode(_)) => Ok(false),
         Err(e) => Err(e),
     }
@@ -243,9 +253,10 @@ pub(crate) async fn note_new_message<B: KvBackend + Clone>(
 }
 
 /// After the history of chat `key` was wiped (a synced delete): it counts
-/// as empty until its next message ([`note_new_message`]). An unreadable
-/// record is replaced (as [`apply_response`] does). Buffered.
-pub(crate) async fn mark_cleared<B: KvBackend + Clone>(
+/// as empty until its next message ([`note_new_message`]), and is marked
+/// `wiped` for good. An unreadable record is replaced (as
+/// [`apply_response`] does). Buffered.
+pub(crate) async fn mark_wiped<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     key: &str,
 ) -> Result<(), CoreError> {
@@ -254,10 +265,11 @@ pub(crate) async fn mark_cleared<B: KvBackend + Clone>(
         Err(CoreError::Decode(_)) => Acceptance::default(),
         Err(e) => return Err(e),
     };
-    if a.cleared {
+    if a.cleared && a.wiped {
         return Ok(());
     }
     a.cleared = true;
+    a.wiped = true;
     put_acceptance(store, key, &a).await
 }
 
@@ -624,6 +636,14 @@ pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
     };
     if wins {
         put_acceptance(store, conv_id, &a).await?;
+    } else if a.wiped {
+        // A wipe under the group's identifier still keeps the archive out.
+        if let Ok(Some(mut t)) = get_acceptance(store, conv_id).await
+            && !t.wiped
+        {
+            t.wiped = true;
+            put_acceptance(store, conv_id, &t).await?;
+        }
     }
     store.delete(NS_ACCEPT, &pending).await
 }
