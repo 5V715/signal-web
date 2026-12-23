@@ -1380,3 +1380,78 @@ fn storage_apply_makes_no_round_trip_under_the_gate_run() {
         c.pool.run_until(c.client.lock());
     }
 }
+
+/// Final re-review N1: Desktop's order is the last writer. A response from
+/// our phone by group id for a group not known yet (`gid:`), then a storage
+/// sync with other flags for it (`g:`, newer): when the group becomes
+/// known, the storage flags stand (the older pending record went with the
+/// storage write).
+#[test]
+fn storage_after_a_pending_group_response_wins_at_adoption() {
+    on_big_stack(storage_after_a_pending_group_response_wins_at_adoption_run);
+}
+
+fn storage_after_a_pending_group_response_wins_at_adoption_run() {
+    use sp::sync_message::message_request_response::Type;
+    let mut c = storage_chat();
+    let g = [0x47; 32];
+    let gid = crate::receive::group_identifier(&g);
+    let pending = format!("gid:{}", crate::receive::hex(&gid));
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync(); // the first sync: no manifest yet
+    c.phone_sends(
+        &own,
+        &tx,
+        1,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                group_id: Some(gid.to_vec()),
+                r#type: Some(Type::Accept as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    assert_eq!(
+        c.acceptance(&pending).unwrap().response,
+        Some(MrrType::Accept)
+    );
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Group {
+            master_key: g,
+            blocked: true,
+            whitelisted: false,
+        }],
+    );
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    // The group becomes known (a message, a refresh).
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: g,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    drop(store);
+    let got = c.acceptance(&group_id(&g)).unwrap();
+    assert_eq!(
+        got.response,
+        Some(MrrType::Block),
+        "the newer storage flags"
+    );
+    assert!(!got.profile_sharing);
+    assert_eq!(c.acceptance(&pending), None);
+    c.pool.run_until(c.client.lock());
+}

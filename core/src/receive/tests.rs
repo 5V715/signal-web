@@ -4806,6 +4806,54 @@ fn the_group_index_backfill_adopts_a_pending_record() {
     });
 }
 
+/// Final re-review N2: on a cold vault cache the backfill's adoption reads
+/// nothing one by one (under the persist lock): the pending records, then
+/// the groups' own records of those that have one, in one round each.
+#[test]
+fn the_group_index_backfill_adopts_without_single_round_trips() {
+    use crate::backup::import::tests::Staged;
+    block_on(async {
+        let backend = Staged::default();
+        let store = EncryptedStore::create_with(backend.clone(), "pw", TEST_PARAMS)
+            .await
+            .unwrap();
+        let live = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            live: true,
+            ..Default::default()
+        };
+        for n in 0..5u8 {
+            let master = [0x60 + n; 32];
+            put_titled_group(&store, master, "Old").await;
+            let gid = index_key(&group_identifier_of(&master));
+            store
+                .delete(crate::receive::NS_GROUPIDX, &gid)
+                .await
+                .unwrap();
+            let conv = crate::receive::group_conversation_id(&master);
+            // Every group has its own record; the odd ones a pending one too.
+            crate::accept::put_acceptance(&store, &conv, &Default::default())
+                .await
+                .unwrap();
+            if n % 2 == 1 {
+                crate::accept::put_acceptance(&store, &format!("gid:{gid}"), &live)
+                    .await
+                    .unwrap();
+            }
+        }
+        store.flush().await.unwrap();
+        *backend.cache.borrow_mut() = Some(Default::default());
+        backfill_group_index(&store).await.unwrap();
+        assert_eq!(backend.rpcs.get(), 0, "no single round trip");
+        assert_eq!(backend.prefetch_rounds.get(), 2);
+        for n in [1u8, 3] {
+            let conv = crate::receive::group_conversation_id(&[0x60 + n; 32]);
+            let got = crate::accept::get_acceptance(&store, &conv).await.unwrap();
+            assert_eq!(got.as_ref(), Some(&live), "adopted");
+        }
+    });
+}
+
 #[test]
 fn the_group_index_marker_prevents_a_second_scan_in_a_new_session() {
     block_on(async {

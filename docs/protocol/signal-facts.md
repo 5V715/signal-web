@@ -3575,9 +3575,10 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
   record when a message, a refresh, the archive or the `groupidx` backfill makes the group known
   (`accept::adopt_pending`). Of a record already there and the pending one, the one from the
-  phone's live data wins; when both are, the pending one (storage writes only the `g:` id, so
-  the pending one came from a later MRR or Blocked sync); when neither is, the one already
-  there. A `wiped` of either is kept.
+  phone's live data wins; when both are, the pending one; when neither is, the one already
+  there. A `wiped` of either is kept. This keeps Desktop's order (the last writer wins): storage
+  writes only the `g:` id and deletes the group's pending record when it does (keeping its
+  `wiped`), so a pending record that is still there came after the last storage sync.
 - **DIFFERS: a `groupId` of an unknown group does not fall back to `threadAci`** (Desktop does,
   `messageModifiers/MessageRequests.dom.ts` L50-60): the response is about the group and is kept
   for it as above, so it must not be applied to a contact's chat. The thread ACI counts only

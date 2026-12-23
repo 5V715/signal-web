@@ -687,7 +687,9 @@ async fn acceptance_or_default<B: KvBackend + Clone>(
 ///
 /// The record is marked `live` (R8). A chat not known yet keeps its flags
 /// by id: a contact by its ACI, a group by its conversation id (moved
-/// nowhere: it is the id the group gets). Returns the acceptance key when
+/// nowhere: it is the id the group gets); a pending `gid:` record of the
+/// group, older than this, is deleted (its `wiped` kept), so the last
+/// writer wins as in Desktop. Returns the acceptance key when
 /// the record or the block lists changed. The caller holds the persist
 /// lock and stores `blocked`.
 pub(crate) async fn apply_remote<B: KvBackend + Clone>(
@@ -763,9 +765,27 @@ pub(crate) async fn apply_remote<B: KvBackend + Clone>(
         _ => {}
     }
     a.live = true;
+    // A group's record by its identifier alone (`gid:`, an earlier MRR or
+    // Blocked sync) is older than this one: it goes, so it cannot win the
+    // adoption later (Desktop: the last writer). Only its wipe is kept.
+    let pending = pending_key(r);
+    let old = match &pending {
+        Some(p) => match get_acceptance(store, p).await {
+            Ok(o) => o,
+            Err(CoreError::Decode(_)) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    if let Some(o) = &old {
+        a.wiped |= o.wiped;
+    }
     if a != before {
         put_acceptance(store, &key, &a).await?;
         changed = true;
+    }
+    if let (Some(p), Some(_)) = (&pending, &old) {
+        store.delete(NS_ACCEPT, p).await?;
     }
     Ok(changed.then_some(key))
 }
@@ -779,19 +799,34 @@ pub(crate) fn remote_key(r: &Remote) -> String {
     }
 }
 
+/// The pending key (`gid:<hex>`, [`adopt_pending`]) of a group record.
+fn pending_key(r: &Remote) -> Option<String> {
+    match r {
+        Remote::Contact { .. } => None,
+        Remote::Group { master_key, .. } => {
+            Some(format!("gid:{}", hex(&group_identifier(master_key))))
+        }
+    }
+}
+
 /// Load into the vault client's cache, in one round, what [`apply_remote`]
 /// reads for `remotes` (the caller then takes its locks): the block lists,
-/// each record's acceptance record and, only while a number is blocked
-/// (`unblock` reads none otherwise), each contact's stored record.
+/// each record's acceptance record (a group's pending one too) and, only
+/// while a number is blocked (`unblock` reads none otherwise), each
+/// contact's stored record.
 pub(crate) async fn prefetch_remotes<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     remotes: &[Remote],
 ) -> Result<(), CoreError> {
     let numbers = !load_blocked(store).await?.e164s.is_empty();
     let keys: Vec<String> = remotes.iter().map(remote_key).collect();
+    let pending: Vec<Option<String>> = remotes.iter().map(pending_key).collect();
     let mut wanted: Vec<(&str, &str)> = vec![(crate::client::NS, K_BLOCKED)];
-    for (r, k) in remotes.iter().zip(&keys) {
+    for ((r, k), p) in remotes.iter().zip(&keys).zip(&pending) {
         wanted.push((NS_ACCEPT, k));
+        if let Some(p) = p {
+            wanted.push((NS_ACCEPT, p));
+        }
         if numbers && matches!(r, Remote::Contact { .. }) {
             wanted.push((crate::receive::NS_CONTACT, k));
         }

@@ -525,7 +525,10 @@ pub async fn delete_group<B: KvBackend + Clone>(
 /// [`Receiver::ensure_group_index`]): one scan of the group records, those
 /// that cannot be read skipped, so one damaged record never hides the
 /// others. Each group adopts its pending `gid:` record
-/// ([`accept::adopt_pending`]), as [`put_group`] does. Buffered; the caller holds the persist lock and commits.
+/// ([`accept::adopt_pending`]), as [`put_group`] does; what that reads is
+/// asked for in two rounds first (the pending records, then the groups'
+/// own records of those that have one). Buffered; the caller holds the
+/// persist lock and commits.
 pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
 ) -> Result<(), CoreError> {
@@ -539,7 +542,6 @@ pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
             )
         })
         .collect();
-    // The pending records `adopt_pending` reads, in one round.
     let pending: Vec<String> = entries
         .iter()
         .map(|(gid, _)| format!("gid:{gid}"))
@@ -549,6 +551,14 @@ pub(crate) async fn backfill_group_index<B: KvBackend + Clone>(
         .map(|k| (accept::NS_ACCEPT, k.as_str()))
         .collect();
     store.prefetch(&keys).await?;
+    // Answered from the cache now: which groups have a pending record.
+    let mut targets: Vec<(&str, &str)> = vec![];
+    for (p, (_, id)) in pending.iter().zip(&entries) {
+        if let Ok(Some(_)) = accept::get_acceptance(store, p).await {
+            targets.push((accept::NS_ACCEPT, id.as_str()));
+        }
+    }
+    store.prefetch(&targets).await?;
     for (gid, id) in &entries {
         store.put(NS_GROUPIDX, gid, id).await?;
         // A response or block that named the group before it was indexed.
