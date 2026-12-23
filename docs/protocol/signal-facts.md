@@ -3563,12 +3563,17 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   synced action): the type is always recorded. ACCEPT unblocks (the ACI and its stored number,
   or the group), restores a removed contact (not from storage) and turns profile sharing on.
   BLOCK blocks and turns profile sharing off; DELETE turns it off and deletes the local
-  history; BLOCK_AND_DELETE does both; SPAM marks reported; BLOCK_AND_SPAM blocks and marks
-  reported. Nothing is sent and no group is left. signal-web: `accept::apply_response`.
-  Deleting the history is not implemented yet.
+  history; BLOCK_AND_DELETE does both; SPAM marks reported; BLOCK_AND_SPAM blocks, turns
+  profile sharing off (every block does, L2707-2712) and marks reported. Nothing is sent and no
+  group is left. signal-web: `accept::apply_response`. Deleting the history is not implemented yet.
 - **A group not known yet:** Desktop drops the response (`MessageRequests.dom.ts` L62-67).
   **DIFFERS:** signal-web keeps it as `accept/gid:<hex identifier>` and moves it to the group's
-  record when a message or the archive makes the group known (`accept::adopt_pending`).
+  record when a message or the archive makes the group known (`accept::adopt_pending`; a
+  record already there is kept unless only the pending one is from the phone's live data).
+- **DIFFERS: a `groupId` of an unknown group does not fall back to `threadAci`** (Desktop does,
+  `messageModifiers/MessageRequests.dom.ts` L50-60): the response is about the group and is kept
+  for it as above, so it must not be applied to a contact's chat. The thread ACI counts only
+  without a `groupId`.
 - **DIFFERS: a block by response adds the ACI or group only**, not the contact's phone number
   (`block`, L1062-1066, adds it too). Numbers come from the Blocked sync.
 - **Blocked sync, CONFIRMED** (`MessageReceiver.preload.ts` L4091-4420): the timed fields when
@@ -3576,16 +3581,24 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   where kept entries keep their times and ACIs stay if neither ACI field is set. A new ACI or
   group gets BLOCK, a removed one ACCEPT; then the lists are replaced. Group ids that are not
   32 bytes are skipped. Note to Self is never blocked (`block`, L1019).
-- **signal-web:** each list holds at most 4096 entries. Unreadable block lists count as empty,
-  and the next Blocked sync replaces them.
+- **DIFFERS (plan-mandated): a number added or removed gets no BLOCK or ACCEPT.** Desktop also
+  applies them to that number's chat (L4135-4163, legacy L4344-4349); signal-web only replaces
+  the number list, so a chat blocked and unblocked by number alone keeps its acceptance record.
+- **signal-web:** each list holds at most 4096 entries, the oldest (by `blockedAt`, none
+  counting as oldest) going first. Unreadable block lists count as empty, and the next Blocked
+  sync replaces them.
 - **The drop, CONFIRMED** (`MessageReceiver.preload.ts` L1653-1661, L2268-2271, L2446-2451,
   L2572-2577): after decryption, everything from a blocked sender (by ACI or stored number),
   and messages and edits of a blocked group, are dropped: no message, notification or receipt.
-  Our own transcripts are kept. **DIFFERS:** a blocked sender's sender key distribution is
-  still processed, and a server delivery receipt (no content) is still applied.
+  Our own transcripts are kept.
+- **A blocked sender's sender key distribution is still processed, CONFIRMED** (L1554-1570,
+  inside decryption, before the drop).
+- **A blocked sender's server delivery receipt is still applied, CONFIRMED** (L1475-1481,
+  dispatched before decryption; `background.preload.ts` L4170-4215 asks no block list).
 - **No read receipt to a blocked sender, CONFIRMED** (`util/sendReceipts.preload.ts`,
-  `shouldSendToDirectConversation`). A receipt queued before the block is still sent
-  (**DIFFERS**).
+  `shouldSendToDirectConversation`), asked when the send job runs (L107-113): signal-web asks
+  when it queues the receipt and again when it sends it, so one queued before the block is
+  dropped.
 
 ---
 

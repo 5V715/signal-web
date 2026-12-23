@@ -501,8 +501,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// `urgent: false`, envelope timestamp `ts`, no sync transcript (our
     /// devices get the read sync). Not sent at all, and dropped from the
     /// queue, when the read receipt setting is off by now (Desktop checks
-    /// it when the job runs, `util/sendReceipts.preload.ts` L53-56) or the
-    /// sender is our own account.
+    /// it when the job runs, `util/sendReceipts.preload.ts` L53-56), the
+    /// sender is our own account, or the sender is blocked by now (asked at
+    /// send time, as there, L107-113).
     async fn send_read_receipt(
         &self,
         ts: u64,
@@ -526,6 +527,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         // Again right before it goes (a configuration sync meanwhile).
         if !self.receiver.read_receipts().await? {
+            return Ok(ActionSent::Cancelled);
+        }
+        // Likewise a block meanwhile (store reads only).
+        if self.receiver.is_blocked(&sender).await? {
             return Ok(ActionSent::Cancelled);
         }
         let content = sp::Content {

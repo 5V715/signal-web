@@ -3457,6 +3457,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
         accept::is_accepted(&self.store, &me, sid, ConversationKind::Direct, sent).await
     }
 
+    /// Whether the contact `aci` is blocked, by ACI or stored number. Reads
+    /// the store only.
+    pub(crate) async fn is_blocked(&self, aci: &Aci) -> Result<bool, CoreError> {
+        let blocked = accept::load_blocked(&self.store).await?;
+        accept::is_sender_blocked(&self.store, &blocked, aci).await
+    }
+
     /// Whether we sent a message in `conv` ([`NS_SENTIN`]); a chat without
     /// the flag is listed once and the answer stored (buffered, in the
     /// caller's commit). Caller holds the persist lock.

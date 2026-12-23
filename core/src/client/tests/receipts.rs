@@ -888,3 +888,53 @@ fn a_receipt_whose_timestamp_is_taken_is_skipped_alone() {
     assert_eq!(c.queue().get(taken), Some(&held), "left as it was");
     c.pool.run_until(c.client.lock());
 }
+
+/// Desktop asks "blocked?" when the receipt job runs (`util/
+/// sendReceipts.preload.ts` L107-113): a receipt waiting in the queue when
+/// the phone blocks its sender is dropped, not sent.
+#[test]
+fn a_queued_receipt_to_a_since_blocked_sender_is_cancelled() {
+    let mut c = offline();
+    let me = c.me();
+    let bob = c.bob.clone();
+    c.unread(
+        ConversationKind::Direct,
+        &[
+            msg(&bob, &me, T0 - 3000, "mine", true),
+            msg(&bob, &bob, T0 - 2000, "a", false),
+        ],
+    );
+    c.read(&bob);
+    c.e.world.fail_not_urgent.set(Some(500));
+    let tx = c.connect_with_push();
+    assert_eq!(c.receipts().len(), 1, "waits for a retry");
+    assert_eq!(c.puts_to(&bob).len(), 1);
+    let phone = c.pool.run_until(Alice::own_phone(&c.phone));
+    let block = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Blocked(
+                sp::sync_message::Blocked {
+                    blocked_acis: vec![sp::sync_message::blocked::BlockedAci {
+                        aci_binary: Some(aci(&bob).service_id_binary()),
+                        timestamp: Some(T0),
+                    }],
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let bytes = c
+        .pool
+        .run_until(phone.content_to(&c.e.world, &c.phone, &block, T0 + 1));
+    push_envelope(&tx, 7001, bytes);
+    c.pool.run_until_stalled();
+    assert!(c.e.world.acks.borrow().contains(&(7001, 200)));
+    c.e.world.fail_not_urgent.set(None);
+    c.e.clock.advance(60_000);
+    c.pool.run_until_stalled();
+    assert!(c.queue().entries.is_empty(), "cancelled");
+    assert_eq!(c.puts_to(&bob).len(), 1, "not sent again");
+    c.pool.run_until(c.client.lock());
+}

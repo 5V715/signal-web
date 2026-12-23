@@ -324,7 +324,7 @@ fn blocked_record_strict_and_bounded() {
         assert!(b.unblock_aci(&aci(BOB)) && !b.unblock_aci(&aci(BOB)));
         assert!(b.unblock_group(&[4; 32]) && !b.unblock_group(&[4; 32]));
 
-        // Each list is cut at the bound when written.
+        // Each list is cut to the bound when written.
         for i in 0..MAX_BLOCKED + 3 {
             let mut id = [0; 32];
             id[..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -365,7 +365,7 @@ fn apply_response_by_type_and_source() {
             (MrrType::Block, true, false, false, false),
             (MrrType::BlockAndDelete, true, true, false, false),
             (MrrType::Spam, false, false, true, true),
-            (MrrType::BlockAndSpam, true, false, true, true),
+            (MrrType::BlockAndSpam, true, false, true, false),
         ] {
             put_acceptance(&s, BOB, &start).await.unwrap();
             blocked = Blocked::default();
@@ -375,7 +375,7 @@ fn apply_response_by_type_and_source() {
                 .unwrap();
             assert_eq!(got.key, BOB);
             assert_eq!(got.wipe, wipe, "{response:?}");
-            assert!(got.list_changed);
+            assert!(got.changed);
             assert_eq!(blocked.sender_blocked(&aci(BOB), None), blocks);
             assert_eq!(blocked.live, blocks);
             let a = get_acceptance(&s, BOB).await.unwrap().unwrap();
@@ -407,7 +407,7 @@ fn apply_response_by_type_and_source() {
         let got = apply_response(&s, &mut blocked, &bob, MrrType::Accept, source, None)
             .await
             .unwrap();
-        assert!(!got.list_changed && !got.wipe);
+        assert!(!got.changed && !got.wipe);
 
         // A group whose conversation the caller knows.
         let group = Thread::Group {
@@ -419,5 +419,95 @@ fn apply_response_by_type_and_source() {
             .unwrap();
         assert_eq!(got.key, GROUP);
         assert!(blocked.group_blocked(&[4; 32]));
+    });
+}
+
+#[test]
+fn a_full_block_list_evicts_its_oldest_entry() {
+    let id = |i: usize| {
+        let mut id = [0xAA; 32];
+        id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        id
+    };
+    let who = |i: usize| Aci::from_uuid_bytes(id(i)[..16].try_into().unwrap());
+    let mut b = Blocked::default();
+    for i in 0..MAX_BLOCKED {
+        // Entry 7 has no time: it counts as the oldest; then entry 9.
+        let at = match i {
+            7 => None,
+            9 => Some(1),
+            _ => Some(100),
+        };
+        b.acis.push((who(i), at));
+        b.groups.push((id(i), at));
+    }
+    for (new, gone) in [(MAX_BLOCKED, 7), (MAX_BLOCKED + 1, 9)] {
+        b.block_aci(who(new), Some(200));
+        b.block_group(id(new), Some(200));
+        assert_eq!(b.acis.len(), MAX_BLOCKED);
+        assert_eq!(b.groups.len(), MAX_BLOCKED);
+        assert!(b.sender_blocked(&who(new), None) && b.group_blocked(&id(new)));
+        assert!(!b.sender_blocked(&who(gone), None) && !b.group_blocked(&id(gone)));
+    }
+
+    // A list that is over the bound when written loses its oldest too.
+    b.acis.push((who(MAX_BLOCKED + 2), Some(300)));
+    b.e164s = (0..MAX_BLOCKED)
+        .map(|i| (format!("+{i}"), Some(100)))
+        .collect();
+    b.e164s[3].1 = None;
+    b.e164s.push(("+new".into(), Some(300)));
+    let bytes = BlockedRecord::V1(b).encode().unwrap();
+    let BlockedRecord::V1(got) = BlockedRecord::decode(&bytes).unwrap();
+    assert_eq!(got.acis.len(), MAX_BLOCKED);
+    assert!(got.sender_blocked(&who(MAX_BLOCKED + 2), Some("+new")));
+    assert!(!got.e164s.iter().any(|(n, _)| n == "+3"));
+}
+
+#[test]
+fn a_block_on_a_full_list_is_a_change() {
+    block_on(async {
+        let s = store();
+        let mut blocked = Blocked::default();
+        for i in 0..MAX_BLOCKED {
+            let mut id = [0xAA; 16];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            blocked.acis.push((Aci::from_uuid_bytes(id), Some(1)));
+        }
+        let bob = Thread::Direct(aci(BOB));
+        let source = ResponseSource::MrrSync;
+        apply_response(&s, &mut blocked, &bob, MrrType::Block, source, Some(2))
+            .await
+            .unwrap();
+        assert!(blocked.sender_blocked(&aci(BOB), None));
+        assert!(blocked.live);
+    });
+}
+
+#[test]
+fn adopting_a_pending_record_keeps_the_live_one() {
+    block_on(async {
+        let of = |response, live| Acceptance {
+            response: Some(response),
+            live,
+            ..Default::default()
+        };
+        // (pending live, target live, pending wins)
+        for (pending, target, wins) in [
+            (true, false, true),
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let s = store();
+            let p = of(MrrType::Block, pending);
+            put_acceptance(&s, "gid:ab", &p).await.unwrap();
+            let t = of(MrrType::Accept, target);
+            put_acceptance(&s, GROUP, &t).await.unwrap();
+            adopt_pending(&s, "ab", GROUP).await.unwrap();
+            let got = get_acceptance(&s, GROUP).await.unwrap().unwrap();
+            assert!(got == if wins { p } else { t }, "{pending} {target}");
+            assert!(get_acceptance(&s, "gid:ab").await.unwrap().is_none());
+        }
     });
 }

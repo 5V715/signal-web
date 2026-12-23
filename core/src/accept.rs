@@ -188,11 +188,29 @@ pub(crate) async fn put_acceptance<B: KvBackend + Clone>(
 /// The client key of the [`Blocked`] record.
 pub(crate) const K_BLOCKED: &str = "blocked";
 
-/// The most entries of each block list; the excess is dropped on write.
+/// The most entries of each block list; beyond it the oldest go
+/// ([`keep_newest`]).
 pub(crate) const MAX_BLOCKED: usize = 4096;
 
 /// The record's name in errors.
 const BLOCKED_WHAT: &str = "blocked";
+
+/// Drop the oldest entries (by `blockedAt`, one without a time counting as
+/// oldest) until at most `max` are left; the order of the rest stays.
+fn keep_newest<T>(list: &mut Vec<(T, Option<u64>)>, max: usize) {
+    let Some(excess) = list.len().checked_sub(max).filter(|n| *n > 0) else {
+        return;
+    };
+    let mut oldest: Vec<usize> = (0..list.len()).collect();
+    // Stable: of equal times, the earlier entry goes first.
+    oldest.sort_by_key(|&i| list[i].1);
+    let gone: HashSet<usize> = oldest.into_iter().take(excess).collect();
+    let mut i = 0;
+    list.retain(|_| {
+        i += 1;
+        !gone.contains(&(i - 1))
+    });
+}
 
 /// Who and what we block, each with its `blockedAt` (ms) if known. `Debug`
 /// gives the list sizes only.
@@ -230,9 +248,11 @@ impl Blocked {
         self.groups.iter().any(|(g, _)| g == group_id)
     }
 
-    /// Block `aci`; an entry already there keeps its time.
+    /// Block `aci`; an entry already there keeps its time. A full list
+    /// loses its oldest entry.
     pub(crate) fn block_aci(&mut self, aci: Aci, at: Option<u64>) {
         if !self.acis.iter().any(|(a, _)| *a == aci) {
+            keep_newest(&mut self.acis, MAX_BLOCKED - 1);
             self.acis.push((aci, at));
         }
     }
@@ -244,9 +264,11 @@ impl Blocked {
         self.acis.len() != n
     }
 
-    /// Block the group `id`; an entry already there keeps its time.
+    /// Block the group `id`; an entry already there keeps its time. A full
+    /// list loses its oldest entry.
     pub(crate) fn block_group(&mut self, id: [u8; 32], at: Option<u64>) {
         if !self.group_blocked(&id) {
+            keep_newest(&mut self.groups, MAX_BLOCKED - 1);
             self.groups.push((id, at));
         }
     }
@@ -277,7 +299,7 @@ struct BlockedV1 {
 }
 
 /// The stored block lists. `V1` is postcard discriminant 1 followed by the
-/// fields of [`Blocked`] in declaration order, each list cut at
+/// fields of [`Blocked`] in declaration order, each list cut to its newest
 /// [`MAX_BLOCKED`]. There is no M1 layout; unknown versions and trailing
 /// bytes are errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,17 +310,19 @@ pub(crate) enum BlockedRecord {
 impl BlockedRecord {
     pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         let Self::V1(b) = self;
-        let v = BlockedV1 {
+        let mut v = BlockedV1 {
             acis: b
                 .acis
                 .iter()
-                .take(MAX_BLOCKED)
                 .map(|(a, at)| (uuid::Uuid::from(*a).into_bytes(), *at))
                 .collect(),
-            e164s: b.e164s.iter().take(MAX_BLOCKED).cloned().collect(),
-            groups: b.groups.iter().take(MAX_BLOCKED).copied().collect(),
+            e164s: b.e164s.clone(),
+            groups: b.groups.clone(),
             live: b.live,
         };
+        keep_newest(&mut v.acis, MAX_BLOCKED);
+        keep_newest(&mut v.e164s, MAX_BLOCKED);
+        keep_newest(&mut v.groups, MAX_BLOCKED);
         encode_tagged(BLOCKED_WHAT, V1, &v)
     }
 
@@ -403,7 +427,7 @@ pub(crate) struct Applied {
     /// The chat's local history is to be deleted.
     pub wipe: bool,
     /// The acceptance record or the block lists changed.
-    pub list_changed: bool,
+    pub changed: bool,
 }
 
 /// The acceptance key of the group `group_id`: its conversation id, else
@@ -473,30 +497,37 @@ pub(crate) async fn apply_response<B: KvBackend + Clone>(
         a.profile_sharing = true;
     }
     if matches!(response, Block | BlockAndDelete | BlockAndSpam) {
-        let n = (blocked.acis.len(), blocked.groups.len());
+        // Not by length: a full list stays as long.
         match thread {
-            Thread::Direct(aci) => blocked.block_aci(*aci, blocked_at),
-            Thread::Group { group_id, .. } => blocked.block_group(*group_id, blocked_at),
+            Thread::Direct(aci) => {
+                block_changed = !blocked.sender_blocked(aci, None);
+                blocked.block_aci(*aci, blocked_at);
+            }
+            Thread::Group { group_id, .. } => {
+                block_changed = !blocked.group_blocked(group_id);
+                blocked.block_group(*group_id, blocked_at);
+            }
         }
-        block_changed = n != (blocked.acis.len(), blocked.groups.len());
     }
-    if matches!(response, Block | Delete | BlockAndDelete) {
+    if matches!(response, Block | Delete | BlockAndDelete | BlockAndSpam) {
         a.profile_sharing = false;
     }
     a.reported |= matches!(response, Spam | BlockAndSpam);
     blocked.live |= live && block_changed;
-    let list_changed = block_changed || a != old;
+    let changed = block_changed || a != old;
     put_acceptance(store, &key, &a).await?;
     Ok(Applied {
         key,
         wipe: matches!(response, Delete | BlockAndDelete),
-        list_changed,
+        changed,
     })
 }
 
 /// Move what is known of a group by its identifier alone (`gid:<hex>`) to
-/// its conversation `conv_id`, unless that has a record. An unreadable
-/// pending record is left.
+/// its conversation `conv_id`. Where that has a record already, the live
+/// one of the two wins (R8), the conversation's when both or neither are;
+/// the pending record goes either way. An unreadable pending record counts
+/// as none and is left.
 pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     group_id_hex: &str,
@@ -508,24 +539,28 @@ pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
         Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    match get_acceptance(store, conv_id).await {
-        Ok(None) => {}
-        Ok(Some(_)) | Err(CoreError::Decode(_)) => return Ok(()),
+    let wins = match get_acceptance(store, conv_id).await {
+        Ok(None) => true,
+        Ok(Some(t)) => a.live && !t.live,
+        // Unreadable: not a live record.
+        Err(CoreError::Decode(_)) => a.live,
         Err(e) => return Err(e),
+    };
+    if wins {
+        put_acceptance(store, conv_id, &a).await?;
     }
-    put_acceptance(store, conv_id, &a).await?;
     store.delete(NS_ACCEPT, &pending).await
 }
 
-/// The entries of a synced list, each value once, at most [`MAX_BLOCKED`].
+/// The entries of a synced list, each value once, its newest
+/// [`MAX_BLOCKED`].
 fn distinct<T: std::hash::Hash + Eq + Clone>(
     items: impl Iterator<Item = (T, Option<u64>)>,
 ) -> Vec<(T, Option<u64>)> {
     let mut seen = HashSet::new();
-    items
-        .filter(|(v, _)| seen.insert(v.clone()))
-        .take(MAX_BLOCKED)
-        .collect()
+    let mut list: Vec<_> = items.filter(|(v, _)| seen.insert(v.clone())).collect();
+    keep_newest(&mut list, MAX_BLOCKED);
+    list
 }
 
 /// A legacy list (values only) as entries: a kept one keeps its time.
