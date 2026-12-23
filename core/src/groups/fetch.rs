@@ -4,12 +4,16 @@
 //! §2.3, §2.6.3) over the relay tunnel.
 //!
 //! One TLS 1.3 connection per fetch (Signal roots only, from
-//! [`roots_for_host`]), one request with `Connection: close`, as
-//! [`crate::cdn`]. Authorization is Basic
+//! [`roots_for_host`]), one request with `Connection: close`, through
+//! [`crate::net::storage_host`] (shared with the storage service reader). Authorization is Basic
 //! base64(`hex(groupPublicParams):hex(presentation)`), the presentation made
 //! fresh from today's auth credential (the caller's
 //! [`crate::groups::auth::credential_for_today`]) against the pinned server
 //! params. The header and the encoded request live in zeroized buffers.
+//!
+//! An answer below 500 without `x-signal-timestamp` is a network error,
+//! never "not a member": a CDN in front of the server can answer 403 by
+//! itself (Desktop drops such answers, WebAPI.preload.ts L544-567).
 //!
 //! Answers: 200 → [`state::decode`] (members, title, timer, verified
 //! endorsements); 403 → a [`GroupState`] with
@@ -28,7 +32,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures::FutureExt;
 use libsignal_core::{Aci, Pni};
 use prost::Message;
 use rand_core09::RngCore;
@@ -39,27 +42,20 @@ use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 
 use crate::CoreError;
 use crate::chat::Clock;
-use crate::client::{TransportFactory, USER_AGENT};
+use crate::client::TransportFactory;
 use crate::groups::params::server_public_params;
 use crate::groups::state::{self, GroupState};
-use crate::net::http::{Request, Response, ResponseParser};
-use crate::net::oneshot::{Hooks, Labels, flush, read_response};
-use crate::net::tls::{Roots, TlsStream, roots_for_host};
+use crate::net::oneshot::Labels;
+pub use crate::net::storage_host::{FETCH_TIMEOUT_MS, IDLE_TIMEOUT_MS, STORAGE_HOST};
+use crate::net::storage_host::{call, encode_request};
+use crate::net::tls::{Roots, roots_for_host};
 use crate::provision::{SystemRng, proto};
 
-/// The storage service host (group state).
-pub const STORAGE_HOST: &str = "storage.signal.org";
 /// Path of the group state.
 pub const GROUP_PATH: &str = "/v2/groups";
 /// Largest 200 body accepted (a 1000-member group with endorsements is far
 /// below it).
 pub const MAX_GROUP_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
-/// Deadline for the whole fetch (connect, request and body).
-pub const FETCH_TIMEOUT_MS: u64 = 60_000;
-/// Longest wait for the next bytes from the tunnel.
-pub const IDLE_TIMEOUT_MS: u64 = 30_000;
-/// Body cap for non-200 answers (read, then discarded).
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 /// Error texts of the shared response reader.
 const LABELS: Labels = Labels {
     prefix: "group state",
@@ -124,17 +120,24 @@ pub(crate) async fn fetch_group_with<F: TransportFactory, C: Clock>(
 ) -> Result<GroupState, CoreError> {
     let request = {
         let secret = secret_params(master_key);
-        encode_request(&auth_header(params, &secret, credential))?
+        encode_request(
+            "GET",
+            GROUP_PATH.into(),
+            &auth_header(params, &secret, credential),
+            None,
+            Vec::new(),
+            &LABELS,
+        )?
     };
-    let resp = {
-        let work = exchange(factory, clock, roots, &request).fuse();
-        let deadline = clock.sleep_ms(FETCH_TIMEOUT_MS).fuse();
-        futures::pin_mut!(work, deadline);
-        futures::select_biased! {
-            r = work => r?,
-            _ = deadline => return Err(net("timed out")),
-        }
-    };
+    let resp = call(
+        factory,
+        clock,
+        roots,
+        &request,
+        MAX_GROUP_RESPONSE_BYTES,
+        &LABELS,
+    )
+    .await?;
     drop(request);
     let status = resp.status;
     let body = Zeroizing::new(resp.body);
@@ -198,52 +201,6 @@ fn auth_header(
     header.push_str("Basic ");
     STANDARD.encode_string(raw.as_bytes(), &mut header);
     header
-}
-
-/// The encoded request (zeroized: it carries the presentation).
-fn encode_request(auth: &str) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let mut request = Request {
-        method: "GET".into(),
-        path: GROUP_PATH.into(),
-        headers: vec![
-            ("Host".into(), STORAGE_HOST.into()),
-            ("Authorization".into(), auth.into()),
-            ("Accept".into(), "application/x-protobuf".into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Connection".into(), "close".into()),
-        ],
-        body: Vec::new(),
-    };
-    let encoded = request.encode().map(Zeroizing::new);
-    drop(Zeroizing::new(std::mem::take(&mut request.headers)));
-    encoded.map_err(|_| net("invalid request"))
-}
-
-/// Send `request` on a fresh transport and read one response.
-async fn exchange<F: TransportFactory, C: Clock>(
-    factory: &F,
-    clock: &C,
-    roots: Roots,
-    request: &[u8],
-) -> Result<Response, CoreError> {
-    let mut tls = TlsStream::new(STORAGE_HOST, roots)?;
-    tls.write_app(request)?;
-    let transport = factory.open(STORAGE_HOST).await?;
-    let mut parser = ResponseParser::with_body_limits(MAX_GROUP_RESPONSE_BYTES, ERROR_BODY_LIMIT);
-    let resp = read_response(
-        &mut tls,
-        &transport,
-        clock,
-        &mut parser,
-        IDLE_TIMEOUT_MS,
-        &LABELS,
-        Hooks::default(),
-    )
-    .await?;
-    // Best effort: the response is complete.
-    tls.send_close_notify();
-    let _ = flush(&mut tls, &transport).await;
-    Ok(resp)
 }
 
 #[cfg(test)]

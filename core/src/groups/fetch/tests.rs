@@ -153,7 +153,7 @@ fn response_bytes(group: proto::Group, endorsements: Vec<u8>) -> Vec<u8> {
 
 fn http(status: u16, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
-        "HTTP/1.1 {status} X\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 {status} X\r\nX-Signal-Timestamp: 1800000000000\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -362,6 +362,29 @@ fn forbidden_is_not_member() {
     assert!(st.endorsements.is_none());
 }
 
+/// A 403 (or any answer below 500) without `x-signal-timestamp` did not
+/// come from a Signal server (a CDN in front answered by itself,
+/// WebAPI.preload.ts L544-567): a network error, never "not a member".
+#[test]
+fn answer_without_timestamp_is_network_error() {
+    for status in [200, 403, 404, 499] {
+        let tg = TestGroup::new();
+        let me = random_aci();
+        let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+        match run(&tg, me, resp.into_bytes()).0 {
+            Err(CoreError::Network(m)) => assert_eq!(m, "group state: no timestamp", "{status}"),
+            other => panic!("{status}: {other:?}"),
+        }
+    }
+    // 500 and up need none: the status is the error.
+    let tg = TestGroup::new();
+    let resp = b"HTTP/1.1 503 X\r\nContent-Length: 0\r\n\r\n".to_vec();
+    match run(&tg, random_aci(), resp).0 {
+        Err(CoreError::Network(m)) => assert_eq!(m, "group state: HTTP 503"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn other_statuses_are_network_errors() {
     for status in [401, 404, 500, 204, 302] {
@@ -472,12 +495,13 @@ fn oversized_body_rejected() {
     let tg = TestGroup::new();
     let me = random_aci();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Signal-Timestamp: 1\r\nContent-Length: {}\r\n\r\n",
         MAX_GROUP_RESPONSE_BYTES + 1
     );
     assert!(run(&tg, me, head.into_bytes()).0.is_err());
     // Chunked past the cap.
-    let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let mut resp =
+        b"HTTP/1.1 200 OK\r\nX-Signal-Timestamp: 1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
     resp.extend_from_slice(format!("{:x}\r\n", MAX_GROUP_RESPONSE_BYTES + 1).as_bytes());
     assert!(run(&tg, me, resp).0.is_err());
 }

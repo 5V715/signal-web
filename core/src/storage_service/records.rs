@@ -8,8 +8,16 @@
 //! records hold the profile key and payment entropy and are never read).
 //! [`decode_items`] opens the records read for those identifiers and keeps
 //! what acceptance needs ([`Remote`]). Plaintexts are `Zeroizing` and
-//! dropped right after decoding; a group's master key is moved into a
-//! `Zeroizing` array and its decoded copy wiped.
+//! dropped right after decoding; a group's master key and the manifest's
+//! `recordIkm` are moved into `Zeroizing` buffers and their decoded copies
+//! wiped.
+//!
+//! Accepted residual, inside prost: decoding a `bytes` field from a slice
+//! (`prost::encoding::bytes::merge`, `copy_to_bytes`) allocates a temporary
+//! `Bytes` holding the field, copied into the `Vec` and freed unwiped. So
+//! one heap copy each of a group's master key and of `recordIkm` is left in
+//! freed memory per decode; prost offers no hook to wipe it. The same holds
+//! for every prost decode in this crate.
 
 use libsignal_core::Aci;
 use prost::Message;
@@ -29,9 +37,9 @@ pub(crate) const MAX_STORAGE_RECORDS: usize = 50_000;
 /// L6-21): the release-notes chat and the deleted-account placeholder. A
 /// contact record naming one is dropped (storageRecordOps.preload.ts
 /// L1603-1606).
-const RESERVED_ACIS: [&str; 2] = [
-    "11111111-1111-4111-8111-111111111111",
-    "de1e7ed0-0000-4000-8000-000000000000",
+const RESERVED_ACIS: [uuid::Uuid; 2] = [
+    uuid::Uuid::from_u128(0x11111111_1111_4111_8111_111111111111),
+    uuid::Uuid::from_u128(0xde1e7ed0_0000_4000_8000_000000000000),
 ];
 
 /// A decrypted manifest: its version, the storage ids to read (CONTACT and
@@ -104,6 +112,22 @@ pub(crate) fn decode_manifest(
     })
 }
 
+/// Why a batch of records is not used ([`decode_items`]). Carries nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItemsError {
+    /// An item without key or value, or that does not open: the keys may
+    /// have changed.
+    Undecryptable,
+    /// An item that opens but was not asked for.
+    Unrequested,
+}
+
+impl From<Undecryptable> for ItemsError {
+    fn from(_: Undecryptable) -> Self {
+        Self::Undecryptable
+    }
+}
+
 /// What acceptance takes from one record (research §1.5-§1.6). `Debug`
 /// prints the flags only: no ACI, no master key.
 pub(crate) enum Remote {
@@ -155,33 +179,48 @@ impl fmt::Debug for Remote {
     }
 }
 
+/// Desktop's `isValidUuid` (util/isValidUuid.std.ts L4-19), which
+/// `isAciString` is (util/isAciString.std.ts L7-9): the zero UUID, or
+/// version 4 or 7 with variant 8-b (RFC 4122).
+fn is_valid_uuid(u: uuid::Uuid) -> bool {
+    let b = u.as_bytes();
+    u.is_nil() || (matches!(b[6] >> 4, 4 | 7) && (0x8..=0xb).contains(&(b[8] >> 4)))
+}
+
 /// The ACI of a contact record: `aciBinary` when not empty (16 bytes, else
-/// none), else the `aci` string (a hyphenated UUID without prefix)
-/// (`fromAciUuidBytesOrString`, util/ServiceId.node.ts L93-105).
+/// none), else the `aci` string (a hyphenated UUID without prefix, any
+/// case) (`fromAciUuidBytesOrString`, util/ServiceId.node.ts L93-105); in
+/// both cases only a UUID Desktop's `isAciString` accepts
+/// (storageRecordOps.preload.ts L1592-1594).
 fn contact_aci(c: &proto::ContactRecord) -> Option<Aci> {
-    if !c.aci_binary.is_empty() {
+    let aci = if !c.aci_binary.is_empty() {
         let bytes: [u8; 16] = c.aci_binary.as_slice().try_into().ok()?;
-        return Some(Aci::from_uuid_bytes(bytes));
-    }
-    if c.aci.is_empty() {
+        Aci::from_uuid_bytes(bytes)
+    } else if c.aci.is_empty() {
         return None;
-    }
-    Aci::parse_from_service_id_string(&c.aci)
+    } else {
+        Aci::parse_from_service_id_string(&c.aci)?
+    };
+    is_valid_uuid(aci.into()).then_some(aci)
 }
 
 fn is_reserved(aci: Aci) -> bool {
-    let u = uuid::Uuid::from(aci);
-    RESERVED_ACIS
-        .iter()
-        .any(|r| uuid::Uuid::try_parse(r).is_ok_and(|r| r == u))
+    RESERVED_ACIS.contains(&uuid::Uuid::from(aci))
 }
 
 /// Decrypt and decode the records `items` read for `requested` storage ids
 /// of `manifest`, as `our_aci`.
 ///
-/// The whole batch is [`Undecryptable`] when an item has no key or no
-/// value, names a key that was not requested, or does not open with its
-/// item key (storage.preload.ts L2481-2525). Skipped, the rest kept:
+/// The whole batch fails, in Desktop's order (storage.preload.ts
+/// L2481-2525):
+/// - [`ItemsError::Undecryptable`] when an item has no key or no value, or
+///   does not open with its item key (Desktop's `CannotDecryptError`,
+///   which asks the phone for keys);
+/// - then [`ItemsError::Unrequested`] when it opens but its key was not
+///   requested (Desktop throws a plain `Error`: the sync fails, no keys
+///   are asked for).
+///
+/// Skipped, the rest kept:
 /// - a record whose plaintext does not decode (DIFFERS: Desktop fails the
 ///   sync; an authenticated record we cannot parse would fail every sync);
 /// - a record of another kind than its manifest identifier, or of a kind
@@ -197,7 +236,7 @@ pub(crate) fn decode_items(
     requested: &[Vec<u8>],
     items: Vec<proto::StorageItem>,
     our_aci: Aci,
-) -> Result<Vec<Remote>, Undecryptable> {
+) -> Result<Vec<Remote>, ItemsError> {
     let kinds: BTreeMap<&[u8], Type> = manifest
         .wanted
         .iter()
@@ -207,10 +246,13 @@ pub(crate) fn decode_items(
     let ikm = manifest.record_ikm.as_ref().map(|v| v.as_slice());
     let mut out = Vec::new();
     for item in items {
-        if item.key.is_empty() || item.value.is_empty() || !requested.contains(&item.key[..]) {
-            return Err(Undecryptable);
+        if item.key.is_empty() || item.value.is_empty() {
+            return Err(ItemsError::Undecryptable);
         }
         let plain = open(&key.item_key(&item.key, ikm), &item.value)?;
+        if !requested.contains(&item.key[..]) {
+            return Err(ItemsError::Unrequested);
+        }
         let decoded = proto::StorageRecord::decode(&plain[..]);
         drop(plain);
         let Ok(record) = decoded else { continue };

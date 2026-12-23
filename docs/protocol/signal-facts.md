@@ -391,6 +391,11 @@ Verified 2026-12-17 for the group-sending design
     not terminated** (L154-158); invited members get none;
   - **DIFFERS:** anyone else: **403**. This includes **members pending admin approval (requesting to
     join)**, not only removed members.
+- **`x-signal-timestamp` required, CONFIRMED** (Desktop `textsecure/WebAPI.preload.ts` L544-567,
+  every request to `storageUrl`, which serves the groups calls): an answer below 500 without it
+  is dropped, since the CDN in front has answered 403 by itself. signal-web: the fetch fails
+  with `Network("group state: no timestamp")`, so such a 403 is never read as "not a member"
+  (`net::storage_host::call`, shared with the storage reader, §7.4).
 - **DIFFERS:** requesting-to-join is visible only through `GET /v2/groups/join/` with an empty invite
   password: allowed for pending-admin-approval members (Storage GroupsController
   L166-200, returns `GroupJoinInfo`; 423 if terminated). Desktop on a 403 from the state
@@ -3663,7 +3668,10 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   timeouts of the group state fetch.
 - **`x-signal-timestamp` is required, CONFIRMED** (WebAPI.preload.ts L544-567): an answer from
   the storage host with a status below 500 and without it is dropped (a CDN in front may answer
-  403 by itself). signal-web: `Network("storage: no timestamp")`.
+  403 by itself). Desktop applies it to every `storageUrl` request, the group calls included.
+  signal-web: one shared call for the host (`net::storage_host::call`) used by the storage
+  reader and the group state fetch: `Network("storage: no timestamp")` /
+  `Network("group state: no timestamp")`.
 - **Manifest, CONFIRMED** (WebAPI.preload.ts L2219-2245; storage.preload.ts L1652-1666):
   `GET /v1/storage/manifest` for the latest, `.../version/{v}` for one newer than `v`; 204 = no
   newer one. **DIFFERS: 404** (no manifest): Desktop creates and uploads one; signal-web does
@@ -3686,18 +3694,26 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   iv(12) ‖ ct ‖ tag(16), at least 29 bytes.
 - **Records read, CONFIRMED** (research §1.5): only CONTACT and GROUPV2 identifiers are read
   (ACCOUNT holds the profile key and payment entropy). `PUT /v1/storage/read` takes at most
-  2500 keys (`storageConstants.std.ts` L4-5). An item without key or value, that does not
-  open, or whose key was not requested fails the whole batch (storage.preload.ts L2481-2525); a
-  requested key without an item does not (L2474-2542).
+  2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
+  (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
+  item without key or value, or that does not open, is `CannotDecryptError` (signal-web
+  `ItemsError::Undecryptable`, which asks the phone for keys, §1.8); one that opens but was not
+  requested is a plain `Error` (L2510-2518: the sync fails, no keys asked for; signal-web
+  `ItemsError::Unrequested`).
 - **Contacts, CONFIRMED** (`storageRecordOps.preload.ts` L1567-1606): `aciBinary` is preferred
   to `aci`; a record with our own id or a reserved one (`types/ReservedConversations.std.ts`
-  L6-21) is dropped. **DIFFERS (ruling R10):** a contact without an ACI (PNI only) is skipped,
+  L6-21) is dropped. So is one whose ACI fails `isAciString` (L1592-1594) = `isValidUuid`
+  (`util/isAciString.std.ts` L7-9, `util/isValidUuid.std.ts` L4-19): accepted are version 4
+  or 7 with variant 8-b, in any case, and the zero UUID; a binary ACI is turned into its string
+  first (`util/ServiceId.node.ts` L66-73), so the same holds for it. **DIFFERS (ruling R10):** a contact without an ACI (PNI only) is skipped,
   as blocks and acceptance are by ACI. Groups without a 32-byte master key are dropped
   (L1442-1444).
 - **DIFFERS: a record whose authenticated plaintext does not decode** is skipped; Desktop's
   `StorageRecord.decode` throws and fails the sync, which would fail every later sync too.
 - **Trimmed proto, INFERRED:** fields not declared (profile and identity keys, names, notes)
-  are skipped by prost while decoding and never become fields in memory.
+  are skipped by prost while decoding and never become fields in memory. Residual: prost
+  decodes a declared `bytes` field through a temporary `Bytes` that is freed unwiped, so one
+  copy of a group master key and of `recordIkm` per decode is left in freed memory.
 - **The keys of a `Keys` sync** are stored in `client/account-keys` (`KeysRecord::V1`,
   ruling R4) and override the provisioned ones; a record with neither key means no key
   (Desktop removes it). **INFERRED:** a record that does not decode also means no key (so the

@@ -6,5 +6,6 @@
 
 pub mod http;
 pub mod oneshot;
+pub mod storage_host;
 pub mod tls;
 pub mod ws;

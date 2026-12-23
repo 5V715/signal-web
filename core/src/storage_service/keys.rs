@@ -18,7 +18,8 @@
 //! Every key is a `Zeroizing` array. HMAC and HKDF are the zeroizing
 //! hmac 0.13 / hkdf 0.13 / sha2 0.11 (their hash states are wiped on drop;
 //! the HKDF PRK copy is wiped here), with the stack residuals described in
-//! [`crate::backup`].
+//! [`crate::backup`]. For the residual of decoded `bytes` fields, see
+//! [`super::records`].
 //!
 //! [`KeysRecord`] (client key [`K_ACCOUNT_KEYS`], ruling R4) holds the keys
 //! of the latest `Keys` sync; [`effective_master`] prefers it to the
@@ -170,8 +171,9 @@ const KEYS_WHAT: &str = "account keys";
 /// discriminant 1, then `Option<[u8; 32]>` (the master key) and
 /// `Option<String>` (the account entropy pool: exactly 64 of `[0-9a-z]`).
 /// There is no M1 layout; unknown versions, an invalid pool and trailing
-/// bytes are errors. Zeroized on drop; `Debug` prints no keys.
-#[derive(PartialEq, Eq)]
+/// bytes are errors. Zeroized on drop; `Debug` prints no keys. Equality
+/// (not constant-time) exists for tests only.
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) enum KeysRecord {
     V1 {
         master_key: Option<[u8; 32]>,

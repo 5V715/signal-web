@@ -17,7 +17,11 @@ const version = 7n;
 const raw = Buffer.alloc(16, 0x01);
 const ikm = Buffer.alloc(32, 0x03);
 const iv = Buffer.alloc(12, 0x04);
+// A version-4 UUID (variant 8): Desktop drops a contact whose ACI is not
+// v4/v7 with variant 8-b, or the zero UUID (util/isValidUuid.std.ts).
 const aci = Buffer.alloc(16, 0x05);
+aci[6] = 0x45;
+aci[8] = 0x85;
 // An AEP: 64 characters of [0-9a-z].
 const aep = '0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqr';
 

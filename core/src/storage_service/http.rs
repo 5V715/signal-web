@@ -14,8 +14,8 @@
 //!   most [`MAX_READ_KEYS`] keys (storageConstants.std.ts L4-5).
 //!
 //! Each storage call is one TLS 1.3 connection to `storage.signal.org`
-//! (Signal roots only) with one request and `Connection: close`, as
-//! [`crate::groups::fetch`], with its timeouts. Authorization is
+//! (Signal roots only) with one request and `Connection: close`, through
+//! [`crate::net::storage_host`] (shared with [`crate::groups::fetch`]). Authorization is
 //! `Basic base64(username:password)` of the storage credentials; the chat
 //! credentials never go there. The header and the encoded request live in
 //! zeroized buffers. Every answer with a status below 500 must carry
@@ -26,7 +26,6 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures::FutureExt;
 use prost::Message;
 use serde::Deserialize;
 use std::fmt;
@@ -35,11 +34,10 @@ use zeroize::Zeroizing;
 use super::proto;
 use crate::CoreError;
 use crate::chat::Clock;
-use crate::client::{TransportFactory, USER_AGENT};
-use crate::groups::fetch::{FETCH_TIMEOUT_MS, IDLE_TIMEOUT_MS, STORAGE_HOST};
-use crate::net::http::{Request, Response, ResponseParser};
-use crate::net::oneshot::{Hooks, Labels, flush, read_response};
-use crate::net::tls::{Roots, TlsStream, roots_for_host};
+use crate::client::TransportFactory;
+use crate::net::oneshot::Labels;
+use crate::net::storage_host::{STORAGE_HOST, call};
+use crate::net::tls::{Roots, roots_for_host};
 use crate::send::Requester;
 
 /// Path of the storage credentials on the chat service.
@@ -55,8 +53,6 @@ pub(crate) const MAX_READ_KEYS: usize = 2500;
 pub(crate) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Largest read answer.
 pub(crate) const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
-/// Body cap for answers other than 2xx (read, then discarded).
-const ERROR_BODY_LIMIT: u64 = 64 * 1024;
 const PROTOBUF: &str = "application/x-protobuf";
 const LABELS: Labels = Labels {
     prefix: "storage",
@@ -196,7 +192,7 @@ pub(crate) async fn fetch_manifest_with<F: TransportFactory, C: Clock>(
         format!("{MANIFEST_PATH}/version/{after}")
     };
     let request = encode_request("GET", path, creds, Vec::new())?;
-    let resp = call(factory, clock, roots, &request, MAX_MANIFEST_BYTES).await?;
+    let resp = call(factory, clock, roots, &request, MAX_MANIFEST_BYTES, &LABELS).await?;
     drop(request);
     match resp.status {
         200 => {}
@@ -240,7 +236,7 @@ pub(crate) async fn read_items_with<F: TransportFactory, C: Clock>(
     }
     .encode_to_vec();
     let request = encode_request("PUT", READ_PATH.to_owned(), creds, body)?;
-    let resp = call(factory, clock, roots, &request, MAX_READ_BYTES).await?;
+    let resp = call(factory, clock, roots, &request, MAX_READ_BYTES, &LABELS).await?;
     drop(request);
     if resp.status != 200 {
         return Err(status_err(resp.status));
@@ -257,73 +253,12 @@ fn encode_request(
     creds: &Credentials,
     body: Vec<u8>,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let auth = creds.basic();
-    let mut request = Request {
-        method: method.into(),
+    crate::net::storage_host::encode_request(
+        method,
         path,
-        headers: vec![
-            ("Host".into(), STORAGE_HOST.into()),
-            ("Authorization".into(), auth.as_str().into()),
-            ("Content-Type".into(), PROTOBUF.into()),
-            ("Accept".into(), PROTOBUF.into()),
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Connection".into(), "close".into()),
-        ],
+        &creds.basic(),
+        Some(PROTOBUF),
         body,
-    };
-    let encoded = request.encode().map(Zeroizing::new);
-    drop(Zeroizing::new(std::mem::take(&mut request.headers)));
-    encoded.map_err(|_| net("invalid request"))
-}
-
-/// One request with the fetch deadline; an answer below 500 without
-/// `x-signal-timestamp` is a network error.
-async fn call<F: TransportFactory, C: Clock>(
-    factory: &F,
-    clock: &C,
-    roots: Roots,
-    request: &[u8],
-    limit: u64,
-) -> Result<Response, CoreError> {
-    let resp = {
-        let work = exchange(factory, clock, roots, request, limit).fuse();
-        let deadline = clock.sleep_ms(FETCH_TIMEOUT_MS).fuse();
-        futures::pin_mut!(work, deadline);
-        futures::select_biased! {
-            r = work => r?,
-            _ = deadline => return Err(net("timed out")),
-        }
-    };
-    if resp.status < 500 && resp.header("x-signal-timestamp").is_none() {
-        return Err(net("no timestamp"));
-    }
-    Ok(resp)
-}
-
-/// Send `request` on a fresh transport and read one response.
-async fn exchange<F: TransportFactory, C: Clock>(
-    factory: &F,
-    clock: &C,
-    roots: Roots,
-    request: &[u8],
-    limit: u64,
-) -> Result<Response, CoreError> {
-    let mut tls = TlsStream::new(STORAGE_HOST, roots)?;
-    tls.write_app(request)?;
-    let transport = factory.open(STORAGE_HOST).await?;
-    let mut parser = ResponseParser::with_body_limits(limit, ERROR_BODY_LIMIT);
-    let resp = read_response(
-        &mut tls,
-        &transport,
-        clock,
-        &mut parser,
-        IDLE_TIMEOUT_MS,
         &LABELS,
-        Hooks::default(),
     )
-    .await?;
-    // Best effort: the response is complete.
-    tls.send_close_notify();
-    let _ = flush(&mut tls, &transport).await;
-    Ok(resp)
 }

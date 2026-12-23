@@ -5,7 +5,7 @@
 //! implementation of Desktop's chain with `node:crypto` only (inputs:
 //! master `[0x2a; 32]`, version 7, raw id `[0x01; 16]`, recordIkm
 //! `[0x03; 32]`, iv `[0x04; 12]`, a contact record with `aciBinary`
-//! `[0x05; 16]` and `blocked`). The HTTP tests run against a fake TLS
+//! `[0x05; 16]` made a version-4 UUID, and `blocked`). The HTTP tests run against a fake TLS
 //! server for `storage.signal.org`.
 
 use super::http::*;
@@ -44,8 +44,8 @@ const STORAGE_KEY: &str = "3f31b618172a9f8ad45e290788e6176736e6161d4ea0e8050f855
 const MANIFEST_KEY_V7: &str = "5cdbde2f7330db1645e82b8a605d9c220c1c991187bd3ebeb57945e8a941b265";
 const ITEM_KEY_HKDF: &str = "29b3eaf6d1f40cfdf553e123ddb605500c82e164a41dd19f16cc40067ad2e034";
 const ITEM_KEY_LEGACY: &str = "dc5f4603ea6975fe0e57519f0f79ed519cb1021e053f25281d2a73473b70bf5b";
-const RECORD_PLAINTEXT: &str = "0a154801ca011005050505050505050505050505050505";
-const RECORD_SEALED: &str = "040404040404040404040404c00e59abb85489d734951cb31a4efd11a409a4ee0f6ce246ece2338d706a3d9f1391d734046e2b";
+const RECORD_PLAINTEXT: &str = "0a154801ca011005050505050545058505050505050505";
+const RECORD_SEALED: &str = "040404040404040404040404c00e59abb85489d734951cb31a0efd91a409a4ee0f6ce26ba62f608fdd70f7dca47657ad2a577e";
 
 const MASTER: [u8; 32] = [0x2a; 32];
 const RAW: [u8; 16] = [0x01; 16];
@@ -67,8 +67,17 @@ fn key() -> StorageKey {
     StorageKey::from_master(&MASTER)
 }
 
+/// A random version-4 ACI (what Desktop accepts, util/isValidUuid.std.ts).
 fn random_aci() -> Aci {
-    Aci::from_uuid_bytes(rand::random())
+    Aci::from(uuid::Builder::from_random_bytes(rand::random()).into_uuid())
+}
+
+/// The vector's ACI: `[0x05; 16]` with version 4 and variant 8.
+fn vector_aci() -> Aci {
+    let mut b = [0x05; 16];
+    b[6] = 0x45;
+    b[8] = 0x85;
+    Aci::from_uuid_bytes(b)
 }
 
 /// `iv(12) ‖ AES-256-GCM(key, plain) ‖ tag`, a random iv.
@@ -234,7 +243,7 @@ fn gcm_open_vector_and_tamper_fails() {
     // The trimmed proto encodes the same record to the same bytes.
     let ours = proto::StorageRecord {
         record: Some(Record::Contact(proto::ContactRecord {
-            aci_binary: vec![0x05; 16],
+            aci_binary: uuid::Uuid::from(vector_aci()).into_bytes().to_vec(),
             blocked: true,
             ..Default::default()
         })),
@@ -258,7 +267,7 @@ fn gcm_open_vector_and_tamper_fails() {
             hidden,
             blocked_at,
         } => {
-            assert_eq!(*aci, Aci::from_uuid_bytes([0x05; 16]));
+            assert_eq!(*aci, vector_aci());
             assert!(*blocked && !*whitelisted && !*hidden);
             assert_eq!(*blocked_at, None);
         }
@@ -379,10 +388,9 @@ fn stale_manifest_rejected() {
         decode_manifest(&k, &big, 0).unwrap_err(),
         ManifestError::Malformed
     );
-    let mut ok: Vec<Identifier> = (0..MAX_STORAGE_RECORDS as u32)
+    let ok: Vec<Identifier> = (0..MAX_STORAGE_RECORDS as u32)
         .map(|i| ident(&i.to_be_bytes(), Type::Contact))
         .collect();
-    ok.truncate(MAX_STORAGE_RECORDS);
     let fits = sealed_manifest(&k, 6, 6, ok, &[]);
     assert_eq!(
         decode_manifest(&k, &fits, 0).unwrap().wanted.len(),
@@ -432,7 +440,9 @@ fn contact_decode_ignores_profile_and_identity_keys() {
         }
         Remote::Group { .. } => panic!("not a contact"),
     }
-    // The decoded proto keeps no unknown fields either.
+    // Guards a proto change that would keep unknown fields (prost 0.14
+    // drops them; the real guarantee is that SignalStorage.proto declares
+    // no field 3, 4 or 6): the keys never survive a decode.
     let decoded = proto::StorageRecord::decode(&plain[..]).unwrap();
     let re = decoded.encode_to_vec();
     assert!(!re.windows(4).any(|w| w == [0xaa; 4]));
@@ -599,34 +609,45 @@ fn unrequested_or_undecryptable_item_fails_the_batch() {
         decode_items(&k, &m, &requested, vec![good.clone(), extra], random_aci())
     };
     // In the manifest but not requested.
+    // Not undecryptable: Desktop throws a plain Error, not
+    // CannotDecryptError, so no Keys request (storage.preload.ts L2510-2518).
     assert_eq!(
         run(item(&k, b"2", Some(&IKM), contact(random_aci()))).unwrap_err(),
-        Undecryptable
+        ItemsError::Unrequested
     );
     // Not in the manifest at all.
-    assert!(run(item(&k, b"3", Some(&IKM), contact(random_aci()))).is_err());
+    assert_eq!(
+        run(item(&k, b"3", Some(&IKM), contact(random_aci()))).unwrap_err(),
+        ItemsError::Unrequested
+    );
+    // Unrequested and not decrypting: Desktop decrypts first.
+    let mut both = item(&k, b"2", Some(&IKM), contact(random_aci()));
+    both.value[20] ^= 1;
+    assert_eq!(run(both).unwrap_err(), ItemsError::Undecryptable);
     // Sealed with the legacy key while the manifest has recordIkm.
     let mut wrong = item(&k, b"1", None, contact(random_aci()));
-    assert!(run(wrong.clone()).is_err());
+    assert_eq!(run(wrong.clone()).unwrap_err(), ItemsError::Undecryptable);
     // Tampered.
     wrong = good.clone();
     let last = wrong.value.len() - 1;
     wrong.value[last] ^= 0x80;
-    assert!(run(wrong).is_err());
-    // No key, no value.
-    assert!(
+    assert_eq!(run(wrong).unwrap_err(), ItemsError::Undecryptable);
+    // No key, no value (CannotDecryptError, storage.preload.ts L2481-2486).
+    assert_eq!(
         run(proto::StorageItem {
             key: Vec::new(),
             value: good.value.clone()
         })
-        .is_err()
+        .unwrap_err(),
+        ItemsError::Undecryptable
     );
-    assert!(
+    assert_eq!(
         run(proto::StorageItem {
             key: b"1".to_vec(),
             value: Vec::new()
         })
-        .is_err()
+        .unwrap_err(),
+        ItemsError::Undecryptable
     );
     // The good one alone decodes; a requested key without an item is no
     // error (Desktop logs it, storage.preload.ts L2474-2542).
@@ -637,6 +658,48 @@ fn unrequested_or_undecryptable_item_fails_the_batch() {
             .len(),
         1
     );
+}
+
+#[test]
+fn aci_must_be_a_desktop_valid_uuid() {
+    // Desktop `isAciString` = `isValidUuid` (util/isAciString.std.ts L7-9,
+    // util/isValidUuid.std.ts L4-19): version 4 or 7, variant 8-b, any
+    // case, or the zero UUID; storageRecordOps.preload.ts L1592-1594 drops
+    // the rest. The same check holds for a binary ACI (it is made a string
+    // first, util/ServiceId.node.ts L66-73).
+    let k = key();
+    let me = random_aci();
+    let u = |s: &str| uuid::Uuid::try_parse(s).unwrap();
+    let cases: [(&str, bool); 9] = [
+        ("8a3c5e4f-1b2d-4c6e-9f80-123456789abc", true),
+        ("8A3C5E4F-1B2D-4C6E-BF80-123456789ABC", true),
+        ("018f3c5e-1b2d-7c6e-8f80-123456789abc", true),
+        ("00000000-0000-0000-0000-000000000000", true),
+        ("8a3c5e4f-1b2d-1c6e-9f80-123456789abc", false),
+        ("8a3c5e4f-1b2d-5c6e-9f80-123456789abc", false),
+        ("8a3c5e4f-1b2d-4c6e-cf80-123456789abc", false),
+        ("8a3c5e4f-1b2d-4c6e-7f80-123456789abc", false),
+        ("ffffffff-ffff-ffff-ffff-ffffffffffff", false),
+    ];
+    for (s, valid) in cases {
+        let by_string = Record::Contact(proto::ContactRecord {
+            aci: s.to_owned(),
+            ..Default::default()
+        });
+        let by_binary = Record::Contact(proto::ContactRecord {
+            aci_binary: u(s).into_bytes().to_vec(),
+            ..Default::default()
+        });
+        for rec in [by_string, by_binary] {
+            let m = manifest(vec![(b"c".to_vec(), Type::Contact)], None);
+            let it = item(&k, b"c", None, rec);
+            let got = decode_items(&k, &m, &[b"c".to_vec()], vec![it], me).unwrap();
+            assert_eq!(got.len(), usize::from(valid), "{s}");
+            if valid {
+                assert_eq!(uuid::Uuid::from(contact_aci(&got[0])), u(s));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -924,6 +987,40 @@ fn read_items_limits() {
 }
 
 #[test]
+fn bodies_over_the_caps_are_rejected() {
+    // A declared length over the cap fails on the head.
+    let over = |cap: u64| {
+        format!(
+            "HTTP/1.1 200 OK\r\nX-Signal-Timestamp: 1\r\nContent-Length: {}\r\n\r\n",
+            cap + 1
+        )
+        .into_bytes()
+    };
+    let (a, ..) = run(Call::Manifest(0), over(MAX_MANIFEST_BYTES));
+    assert!(matches!(a.manifest(), Err(CoreError::Network(_))));
+    let keys = [b"k".to_vec()];
+    let (a, ..) = run(Call::Read(&keys), over(MAX_READ_BYTES));
+    assert!(matches!(a.read(), Err(CoreError::Network(_))));
+
+    // A read answer over the manifest cap (but under its own) is read whole.
+    let big = proto::StorageItems {
+        items: vec![proto::StorageItem {
+            key: b"k".to_vec(),
+            value: vec![7; MAX_MANIFEST_BYTES as usize + 1],
+        }],
+    }
+    .encode_to_vec();
+    let (a, ..) = run(Call::Read(&keys), http(200, true, &big));
+    assert_eq!(
+        a.read().unwrap()[0].value.len(),
+        MAX_MANIFEST_BYTES as usize + 1
+    );
+    // The same body as a manifest answer is too large.
+    let (a, ..) = run(Call::Manifest(0), http(200, true, &big));
+    assert!(matches!(a.manifest(), Err(CoreError::Network(_))));
+}
+
+#[test]
 fn missing_timestamp_header_is_network_error() {
     for status in [200, 204, 403, 404, 499] {
         let (a, ..) = run(Call::Manifest(0), http(status, false, &manifest_body()));
@@ -1040,6 +1137,7 @@ fn errors_and_debug_carry_no_ids_keys_or_bodies() {
     );
     assert_eq!(p, "GroupV2Record { .. }");
     assert_eq!(format!("{:?}", Undecryptable), "Undecryptable");
+    assert_eq!(format!("{:?}", ItemsError::Unrequested), "Unrequested");
     assert_eq!(format!("{:?}", ManifestError::Stale), "Stale");
 }
 
