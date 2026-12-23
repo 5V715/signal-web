@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The renderer document never grows taller than its frame: the build banner (and the core-failed
+// bar) sit above the screen in a column, the screen takes the rest, and nothing positioned inside
+// a scroll area escapes it into the page's scrollable overflow ("I can scroll below the UI").
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const CSS = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8")
+  .replace(/\/\*[\s\S]*?\*\//g, "");
+
+/** [selector list, Map(property -> value)] for every innermost `selector { declarations }`. */
+const RULES = [...CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
+  const decls = new Map();
+  for (const d of m[2].split(";")) {
+    const i = d.indexOf(":");
+    if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim());
+  }
+  return [m[1].trim().split(",").map((s) => s.trim()), decls];
+});
+
+/** The value of `prop` for exactly `selector` (the last rule wins), or undefined. */
+function prop(selector, name) {
+  let v;
+  for (const [sels, decls] of RULES) if (sels.includes(selector) && decls.has(name)) v = decls.get(name);
+  return v;
+}
+
+test("renderer_body_is_a_column_banner_on_top_screen_takes_the_rest", () => {
+  assert.equal(prop("body", "display"), "flex");
+  assert.equal(prop("body", "flex-direction"), "column");
+  assert.equal(prop(".build-banner", "flex"), "none", "the banner keeps its height and stays visible");
+  assert.equal(prop(".note.err.core-failed", "flex"), "none", "the core-failed bar keeps its height");
+  assert.equal(prop(".note.err.core-failed", "align-self"), "stretch", "full-width bar in the column");
+  assert.match(prop(".app", "flex") ?? "", /^1 1 0(px|%)?$|^1 1 auto$|^1$/, ".app takes the rest of the frame");
+  assert.equal(prop(".app", "min-height"), "0", ".app may shrink below its content");
+  assert.equal(prop(".app", "overflow-y"), "auto", "a screen taller than the rest scrolls inside .app");
+  assert.equal(prop(".app", "position"), "relative", "absolutely positioned leftovers stay inside .app");
+});
+
+test("renderer_sizes_nothing_by_the_viewport", () => {
+  // 100vh is the frame's height: with the banner above it the page is taller than the frame.
+  const vh = RULES.filter(([, d]) => [...d.values()].some((v) => /\d(\.\d+)?[sld]?vh\b/.test(v)))
+    .map(([s, d]) => `${s.join(",")} { ${[...d].filter(([, v]) => /vh\b/.test(v)).map(([k, v]) => `${k}: ${v}`).join("; ")} }`);
+  assert.deepEqual(vh, []);
+});
+
+test("cards_center_without_clipping_their_top_in_the_app_scroller", () => {
+  // align-self: center overflows above the scroll origin (unreachable) when the card is taller
+  // than .app; auto margins centre and never go negative.
+  assert.notEqual(prop(".app > .card", "align-self"), "center");
+  assert.equal(prop(".app > .card", "margin"), "auto");
+});
+
+test("scroll_containers_are_containing_blocks_for_their_absolute_descendants", () => {
+  // An absolutely positioned descendant (a visually hidden .vh label in a message) whose
+  // containing block is outside the scroll area is not clipped by it: its static position far
+  // down the history becomes the page's scrollable overflow.
+  const scrollers = new Set();
+  for (const [sels, d] of RULES) {
+    for (const k of ["overflow", "overflow-x", "overflow-y"]) {
+      if (/\b(auto|scroll)\b/.test(d.get(k) ?? "")) for (const s of sels) scrollers.add(s);
+    }
+  }
+  assert.ok(scrollers.has(".messages") && scrollers.has(".list"), "the main scroll areas are found");
+  const loose = [...scrollers].filter((s) => !/^(relative|absolute|fixed|sticky)$/.test(prop(s, "position") ?? ""));
+  assert.deepEqual(loose, [], "scroll containers without a position");
+});
+
+test("link_screen_qr_column_shrinks_on_narrow_frames", () => {
+  // flex: 0 0 auto kept the QR column at its max-content width (its one-line note): wider than a
+  // 380 px frame, so the link screen overflowed sideways.
+  const flex = (prop(".card.wide > .stack.center", "flex") ?? "").split(/\s+/);
+  assert.notEqual(flex[1], "0", "the QR column may shrink");
+  assert.equal(prop(".card.wide > .stack.center", "min-width"), "0");
+  // The 264 px QR box does not shrink (fixed module size): the paddings around it do.
+  assert.match(prop(".card.wide", "padding") ?? "", /^clamp\(12px, /);
+  assert.match(prop(".app:has(> .card)", "padding") ?? "", /^clamp\(8px, /);
+});
+
+test("pair_card_padding_narrows_so_the_qr_fits_at_320px", () => {
+  // At 320 px the .app padding left the narrow card 235 px of content for a 238 px QR box.
+  assert.match(prop(".card.narrow", "padding") ?? "", /^clamp\(20px, /);
+});

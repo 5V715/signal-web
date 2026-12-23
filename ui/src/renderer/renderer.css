@@ -2,7 +2,11 @@
 /* Renderer styles (inlined into the srcdoc after palette.css, hashed into its CSP). System fonts only.
    Colours come from the palette's custom properties; the QR code and avatars use fixed colours. */
 html, body { margin: 0; height: 100%; }
+/* A column the frame's height: the build banner (and the core-failed bar) on top keep their
+   height, the screen (.app) takes the rest and scrolls inside itself. Nothing is sized by the
+   viewport (100vh is the whole frame, banner included): the page is never taller than the frame. */
 body {
+  display: flex; flex-direction: column;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   color: var(--text); background: var(--bg);
 }
@@ -11,7 +15,13 @@ input, textarea { color: var(--text); }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.6; }
 h1 { margin: 0; font-size: 24px; font-weight: 600; }
-.app { min-height: 100%; display: flex; }
+.app { flex: 1 1 auto; min-height: 0; overflow-y: auto; position: relative; display: flex; }
+/* A card screen keeps up to 24 px around the card (less on a narrow frame, where the link
+   screen's 264 px QR box needs the room); auto margins centre it and, taller than .app, never
+   push its top out of reach (align-self: center would). */
+.app:has(> .card) { padding: clamp(8px, 3vw, 24px); box-sizing: border-box; }
+/* Overrides .note.err's align-self: center by specificity (three classes): the core-failed bar is full width. */
+.note.err.core-failed { flex: none; align-self: stretch; }
 .muted { margin: 0; font-size: 14px; line-height: 1.5; color: var(--muted); }
 .small { font-size: 12px; }
 .pad { padding: 0 16px 12px; }
@@ -28,14 +38,15 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   margin: auto; width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
   box-sizing: border-box; display: flex;
 }
-.card.narrow { max-width: 420px; padding: 32px; flex-direction: column; gap: 20px; }
-.card.wide { max-width: 880px; padding: 40px; flex-wrap: wrap; gap: 40px; align-items: center; }
+.card.narrow { max-width: 420px; padding: clamp(20px, 6vw, 32px); flex-direction: column; gap: 20px; }
+.card.wide { max-width: 880px; padding: clamp(12px, 4vw, 40px); flex-wrap: wrap; gap: 40px; align-items: center; }
 .card.wide > .stack { flex: 1 1 320px; gap: 20px; }
-.card.wide > .stack.center { flex: 0 0 auto; gap: 12px; }
+/* Shrinks below its one-line note's width (the note wraps), so the link screen fits a narrow frame. */
+.card.wide > .stack.center { flex: 0 1 auto; min-width: 0; gap: 12px; }
 .card.danger { border-color: var(--danger-border); background: var(--danger-bg); }
 .card.danger h1 { color: var(--danger); }
 .card.warn { border-color: var(--warn-border); background: var(--warn-bg); }
-.app > .card { margin: 24px auto; align-self: center; }
+.app > .card { margin: auto; }
 .lock-icon {
   display: block; width: 14px; height: 10px; border: 2px solid var(--accent); border-radius: 3px;
   position: relative; margin-top: 10px;
@@ -95,7 +106,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .qr-empty { width: 100%; height: 100%; background: #f4f5f7; border-radius: 8px; }
 
 /* chats */
-.chats { display: flex; flex-wrap: wrap; width: 100%; height: 100vh; }
+.chats { display: flex; flex-wrap: wrap; width: 100%; height: 100%; }
 .side {
   flex: 1 1 320px; max-width: 380px; min-width: 280px; height: 100%; background: var(--surface);
   border-right: 1px solid var(--border); display: flex; flex-direction: column;
@@ -145,7 +156,9 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .pill.online { background: var(--ok-bg); color: var(--ok-text); }
 .pill.connecting { background: var(--primary-soft); color: var(--primary-soft-text); }
 .pill.offline { background: var(--warn-bg); color: var(--warn-text); }
-.list { flex: 1; overflow-y: auto; }
+/* Every scroll area is positioned: an absolute descendant (a visually hidden .vh label) is then
+   clipped by it instead of adding its static position to the page's scrollable overflow. */
+.list { flex: 1; overflow-y: auto; position: relative; }
 .conv {
   width: 100%; min-height: 64px; border: 0; padding: 10px 16px; display: flex; align-items: center;
   gap: 12px; text-align: left; color: inherit; background: var(--surface);
@@ -185,7 +198,7 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   margin: 16px 24px 0; padding: 12px 16px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-text);
   font-size: 13px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
 }
-.messages { flex: 1; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 10px; }
+.messages { flex: 1; overflow-y: auto; position: relative; padding: 24px; display: flex; flex-direction: column; gap: 10px; }
 .more {
   align-self: center; font-size: 12px; color: var(--text-2); background: var(--subtle); border: 0;
   min-height: 44px; padding: 4px 14px; border-radius: 10px;
@@ -289,7 +302,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   display: flex; flex-direction: column; gap: 8px;
 }
 .reactions-head { display: flex; align-items: flex-start; gap: 8px; }
-.reactions-tabs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; }
+.reactions-tabs { flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; position: relative; }
 .reactions-tab {
   flex: none; min-height: 44px; min-width: 44px; padding: 0 10px; border-radius: 10px;
   border: 1px solid var(--surface); background: var(--surface); color: var(--text-2);
@@ -303,7 +316,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   background: var(--surface); color: var(--text); font-size: 16px; line-height: 1;
 }
 .reactions-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.reactions-panel { overflow-y: auto; min-height: 0; border-radius: 8px; }
+.reactions-panel { overflow-y: auto; position: relative; min-height: 0; border-radius: 8px; }
 .reactions-panel:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .reactors { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
 .reactor { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 4px; }
@@ -385,7 +398,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 }
 .composer { padding: 12px 24px 20px; display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
 /* drafts: the strip above the textarea, its status line, the Attach button */
-.drafts { flex-basis: 100%; display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+.drafts { flex-basis: 100%; display: flex; gap: 8px; overflow-x: auto; position: relative; padding-bottom: 4px; }
 .drafts[hidden] { display: none; }
 .draft {
   flex: none; width: 180px; box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; padding: 8px;
@@ -439,7 +452,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .decide { display: flex; justify-content: center; gap: 12px; }
 
 /* Not an owner release (CI throwaway key), or another build was refused: always visible. */
-.build-banner { background: var(--alert-solid); color: var(--on-primary); padding: 8px 14px; font-size: 14px; font-weight: 600; text-align: center; }
+.build-banner { flex: none; background: var(--alert-solid); color: var(--on-primary); padding: 8px 14px; font-size: 14px; font-weight: 600; text-align: center; }
 .build-banner[hidden] { display: none; }
 
 /* Message actions (PR 4, facts 6.2-6.6). Every colour is a pair measured in
@@ -531,7 +544,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .edit-discard:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mention-box { flex-basis: 100%; }
 .mention-list {
-  list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow-y: auto; border-radius: 12px;
+  list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow-y: auto; position: relative; border-radius: 12px;
   border: 1px solid var(--border-strong); background: var(--surface);
 }
 .mention-option {
@@ -540,7 +553,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 }
 .mention-option[aria-selected="true"] { background: var(--primary-soft); color: var(--primary-soft-text); outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Startup: centred on the page until the first screen. */
-.startup { min-height: 100vh; justify-content: center; box-sizing: border-box; }
+.startup { flex: 1 1 auto; justify-content: center; box-sizing: border-box; }
 /* Emoji (facts 6.14): the composer's button, the :shortcode list, the picker and the reaction
    picker's More. Emoji are text in the system's emoji font. Targets are 44px; colours are the
    palette's measured pairs (text/muted on surface, the pressed pair, accent outlines). */
@@ -553,7 +566,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .emoji-box { flex-basis: 100%; }
 .emoji-box[hidden] { display: none; }
 .emoji-list {
-  list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow-y: auto; border-radius: 12px;
+  list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow-y: auto; position: relative; border-radius: 12px;
   border: 1px solid var(--border-strong); background: var(--surface);
 }
 .emoji-option {
@@ -587,7 +600,7 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
    FunSubNav__ScrollerViewport (FunSubNav.scss L81-82): no scrollbar (the wheel scrolls it sideways),
    100 px scroll padding for the focused entry. */
 .emoji-nav {
-  flex: none; contain: inline-size; display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none;
+  flex: none; contain: inline-size; display: flex; gap: 2px; overflow-x: auto; position: relative; scrollbar-width: none;
   scroll-padding-inline: 100px;
 }
 .emoji-nav[hidden] { display: none; }
