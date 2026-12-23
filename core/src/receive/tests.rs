@@ -11771,18 +11771,41 @@ fn group_update(
     ts: u64,
 ) -> sp::Content {
     sp::Content {
-        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
-            body: body.map(Into::into),
+        content: Some(sp::content::Content::DataMessage(update_dm(
+            body, revision, change, ts,
+        ))),
+        ..Default::default()
+    }
+}
+
+fn update_dm(
+    body: Option<&str>,
+    revision: u32,
+    change: Option<Vec<u8>>,
+    ts: u64,
+) -> sp::DataMessage {
+    sp::DataMessage {
+        body: body.map(Into::into),
+        timestamp: Some(ts),
+        group_v2: Some(sp::GroupContextV2 {
+            master_key: Some(ADDED_MK.to_vec()),
+            revision: Some(revision),
+            group_change: change,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Our phone's transcript of a group update (no body) it sent.
+fn sent_update(revision: u32, change: Vec<u8>, ts: u64) -> sp::Content {
+    sync(sp::SyncMessage {
+        content: Some(sp::sync_message::Content::Sent(sp::sync_message::Sent {
             timestamp: Some(ts),
-            group_v2: Some(sp::GroupContextV2 {
-                master_key: Some(ADDED_MK.to_vec()),
-                revision: Some(revision),
-                group_change: change,
-            }),
+            message: Some(update_dm(None, revision, Some(change), ts)),
             ..Default::default()
         })),
         ..Default::default()
-    }
+    })
 }
 
 /// Alice is a trusted contact (we share our profile with her).
@@ -11808,8 +11831,10 @@ fn aci_of(p: &Peer) -> Aci {
     Aci::parse_from_service_id_string(&p.aci()).unwrap()
 }
 
+/// A verified change is held for the state (review I1), never stored at
+/// once; the update shows nothing (review M4).
 #[test]
-fn signed_embedded_change_from_trusted_adder_accepts() {
+fn signed_embedded_change_is_held_for_the_state() {
     use crate::groups::change::tests::TestChange;
     block_on(async {
         let us = us().await;
@@ -11824,39 +11849,48 @@ fn signed_embedded_change_from_trusted_adder_accepts() {
         // Alice adds us at revision 3: the update message carries no body.
         let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
         let ev = take(&rx, &a, &us, group_update(None, 3, Some(change), T0), T0).await;
-        assert!(added(&ev).is_empty());
-        assert_eq!(
-            acceptance(&us, &g).await.unwrap().added_by,
-            Some(aci_of(&a))
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_adders(), [(g.clone(), aci_of(&a), 3)]);
+        assert!(
+            acceptance(&us, &g).await.is_none(),
+            "not stored before the state"
         );
-        assert!(group_accepted(&us).await);
-        // The group became known (to be fetched).
+        assert!(!group_accepted(&us).await);
+        // The group became known (to be fetched), but no chat was made.
         assert!(get_group(&us.store, &g).await.unwrap().is_some());
-        // Her next message lands in an accepted chat.
+        assert!(us.conversation(&g).await.is_none());
+        assert!(us.conversations().await.is_empty());
+        assert_eq!(rx.take_revisions_seen(), [(g.clone(), 3)]);
+        // A change at or below a stored revision is held too (the state
+        // decides it), and a duplicate is held once.
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
         take(
             &rx,
             &a,
             &us,
-            group_update(Some("hi"), 3, None, T0 + 1),
+            group_update(Some("hi"), 3, Some(change), T0 + 1),
             T0 + 1,
         )
         .await;
-        let c = us.conversation(&g).await.unwrap();
-        let me = us.aci_str();
-        assert!(
-            conversation_accepted(&us.store, Some(&me), &c, None)
-                .await
-                .unwrap()
-        );
-        // Durable with the envelope's commit.
-        let reopened = EncryptedStore::unlock(us.backend.clone(), "pw")
-            .await
-            .unwrap();
-        let got = accept::get_acceptance(&reopened, &g)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.added_by, Some(aci_of(&a)));
+        assert_eq!(rx.held_adders(), [(g.clone(), aci_of(&a), 3)]);
+        // Cleared with the rest of the held state.
+        rx.clear_held_state();
+        assert!(rx.held_adders().is_empty());
+    });
+}
+
+#[test]
+fn held_adders_are_bounded() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        for v in 0..(MAX_HELD_ADDERS as u32 + 5) {
+            rx.hold_adder("g:x", a, v);
+        }
+        let held = rx.held_adders();
+        assert_eq!(held.len(), MAX_HELD_ADDERS);
+        assert_eq!(held[0].2, 5, "the oldest went");
     });
 }
 
@@ -11899,6 +11933,7 @@ fn unsigned_or_forged_group_change_sets_no_adder() {
             ts += 1;
             take(&rx, &a, &us, group_update(Some("hi"), 3, Some(bad), ts), ts).await;
             ts += 1;
+            assert!(rx.held_adders().is_empty());
             assert!(
                 acceptance(&us, &g)
                     .await
@@ -11917,11 +11952,7 @@ fn unsigned_or_forged_group_change_sets_no_adder() {
             ts,
         )
         .await;
-        assert!(
-            acceptance(&us, &g)
-                .await
-                .is_none_or(|a| a.added_by.is_none())
-        );
+        assert!(rx.held_adders().is_empty());
         assert!(!group_accepted(&us).await);
         let c = us.conversation(&g).await.unwrap();
         let me = us.aci_str();
@@ -11933,10 +11964,44 @@ fn unsigned_or_forged_group_change_sets_no_adder() {
     });
 }
 
-/// A replayed change: at or below the stored state's revision it is not
-/// read (an old add after we left sets no adder again).
+/// Review M2: a link join or approval done on our phone reaches us as a
+/// bodyless transcript; its verified change holds ourselves as the adder.
 #[test]
-fn embedded_change_at_or_below_stored_revision_is_ignored() {
+fn phone_transcript_of_link_join_holds_us() {
+    use crate::groups::change::tests::TestChange;
+    block_on(async {
+        let us = us().await;
+        let t = TestChange::new(1, ADDED_MK);
+        let rx = us
+            .receiver()
+            .with_group_server(t.server.get_public_params());
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let g = group_conversation_id(&ADDED_MK);
+        let mut forged = sp_group_change(&t.signed(&t.add(4, us.aci, us.aci, true)));
+        forged.server_signature[0] ^= 1;
+        let ev = take(
+            &rx,
+            &ph,
+            &us,
+            sent_update(4, forged.encode_to_vec(), T0),
+            T0,
+        )
+        .await;
+        assert!(ev.is_empty());
+        assert!(rx.held_adders().is_empty());
+        let join = t.signed(&t.add(4, us.aci, us.aci, true));
+        let ev = take(&rx, &ph, &us, sent_update(4, join, T0 + 1), T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.held_adders(), [(g.clone(), us.aci, 4)]);
+        assert!(us.conversation(&g).await.is_none());
+    });
+}
+
+/// Review M4: a bodyless update from a blocked sender or of a blocked
+/// group does nothing.
+#[test]
+fn bodyless_update_blocked_does_nothing() {
     use crate::groups::change::tests::TestChange;
     block_on(async {
         let us = us().await;
@@ -11946,41 +12011,38 @@ fn embedded_change_at_or_below_stored_revision_is_ignored() {
             .with_group_server(t.server.get_public_params());
         let a = alice().await;
         establish(&a, &us, 0).await;
-        trust(&us, &a).await;
         let g = group_conversation_id(&ADDED_MK);
-        let mut state = crate::testutil::sample_group_state();
-        state.revision = 5;
-        state.our_status = crate::groups::state::MembershipStatus::NotMember;
-        put_group(
-            &us.store,
-            &GroupInfo {
-                title: None,
-                master_key: ADDED_MK,
-                state: Some(state),
-            },
-        )
-        .await
-        .unwrap();
-        for (i, rev) in [3, 5].into_iter().enumerate() {
-            let change = t.signed(&t.add(rev, aci_of(&a), us.aci, false));
-            let ts = T0 + i as u64;
-            take(&rx, &a, &us, group_update(None, rev, Some(change), ts), ts).await;
-            assert!(acceptance(&us, &g).await.is_none(), "revision {rev}");
-        }
-        // A real re-add above it counts.
-        let change = t.signed(&t.add(6, aci_of(&a), us.aci, false));
+        let mut blocked = accept::Blocked::default();
+        blocked.block_aci(aci_of(&a), None);
+        accept::store_blocked(&us.store, &blocked).await.unwrap();
+        let change = t.signed(&t.add(3, aci_of(&a), us.aci, false));
         take(
             &rx,
             &a,
             &us,
-            group_update(None, 6, Some(change), T0 + 5),
-            T0 + 5,
+            group_update(None, 3, Some(change.clone()), T0),
+            T0,
         )
         .await;
-        assert_eq!(
-            acceptance(&us, &g).await.unwrap().added_by,
-            Some(aci_of(&a))
-        );
+        assert!(rx.held_adders().is_empty());
+        assert!(get_group(&us.store, &g).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+
+        let mut blocked = accept::Blocked::default();
+        blocked.block_group(group_identifier(&ADDED_MK), None);
+        accept::store_blocked(&us.store, &blocked).await.unwrap();
+        take(
+            &rx,
+            &a,
+            &us,
+            group_update(None, 3, Some(change), T0 + 1),
+            T0 + 1,
+        )
+        .await;
+        assert!(rx.held_adders().is_empty());
+        assert!(get_group(&us.store, &g).await.unwrap().is_none());
+        assert!(rx.take_revisions_seen().is_empty());
+        assert!(us.conversations().await.is_empty());
     });
 }
 

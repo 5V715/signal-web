@@ -67,8 +67,12 @@
 //! An avatar path that changed (or went) also deletes the group's stored
 //! picture ([`crate::pictures::forget`]). The group's acceptance record
 //! gets who added us ([`crate::accept::set_added_by`]): an invite state's
-//! `invited_by` when known, none from a `NotMember` state (we left), a
-//! member state keeps it. One commit under the gate makes
+//! `invited_by` when known, none from a `NotMember` state (we left); a
+//! member state takes the adder the receiver holds from a verified change
+//! at exactly our `joinedAtVersion` ([`Receiver::take_held_adders`]: those
+//! at or below the state's revision are decided and dropped, later ones
+//! stay held), else keeps the known one, unless we were a member in the
+//! stored state and joined after it (a new membership: none). One commit under the gate makes
 //! all of it durable; after it the conversation is reported as
 //! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
 //! was deleted.
@@ -467,6 +471,12 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 .filter(|_| fetched.our_status == MembershipStatus::NotMember)
                 .map(|p| (p.revision, p.server_title.clone(), p.avatar_path.clone()));
             let previous_avatar = previous.and_then(|p| p.avatar_path.clone());
+            // A member before, but joined after that state: a new
+            // membership (removed and re-added meanwhile).
+            let rejoined = previous.is_some_and(|p| {
+                matches!(p.our_status, MembershipStatus::Member { .. })
+                    && fetched.our_joined_at.is_some_and(|j| j > p.revision)
+            });
             drop(current);
             // Marked applied only when it was (the conversation exists);
             // otherwise the next fetch tries again.
@@ -474,12 +484,21 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
                 timer_revision = fetched.revision;
             }
             // Who added us (signal-facts 7.6): our invite's adder; none
-            // once we are out (Desktop groups.preload.ts L6020-6023). A
-            // member state without a change keeps what is known.
+            // once we are out (Desktop groups.preload.ts L6020-6023,
+            // L6474-6476); as a member, a held adder of a verified change
+            // at exactly our `joinedAtVersion` (L6266-6281), else what is
+            // known. The held adders this state decides go either way.
+            let held = self.receiver.take_held_adders(conv_id, fetched.revision);
             let adder = match fetched.our_status {
                 MembershipStatus::Pending => fetched.invited_by.map(Some),
                 MembershipStatus::NotMember => Some(None),
-                MembershipStatus::Member { .. } => None,
+                MembershipStatus::Member { .. } => held
+                    .iter()
+                    .rev()
+                    .find(|(_, v)| Some(*v) == fetched.our_joined_at)
+                    .map(|(a, _)| Some(*a))
+                    // The earlier membership's adder is not this one's.
+                    .or(rejoined.then_some(None)),
             };
             let mut state = stored(fetched, now_secs, timer_revision);
             if let Some((revision, server_title, avatar_path)) = kept {

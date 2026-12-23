@@ -1707,6 +1707,7 @@ fn server_state(w: &World, revision: u32, others: &[Aci]) -> crate::groups::stat
         endorsements: s.endorsements,
         avatar_path: None,
         invited_by: None,
+        our_joined_at: None,
     }
 }
 

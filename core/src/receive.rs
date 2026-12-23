@@ -126,8 +126,9 @@
 //!   the envelope's commit, never inside `handle`. Such a message's
 //!   embedded `groupChange`, once its server signature verifies, gives who
 //!   added us (`accept` `added_by`, [`crate::groups::change`],
-//!   signal-facts 7.6); a group update with no content is noted the same
-//!   way and shows nothing.
+//!   signal-facts 7.6), held in memory until the group's fetched state
+//!   confirms it; a group update with no content (also our phone's
+//!   transcript of one) is noted the same way and shows nothing.
 
 use crate::CoreError;
 use crate::accept;
@@ -1367,6 +1368,16 @@ impl Target {
     }
 }
 
+/// Most adders held at once ([`Receiver::hold_adder`]); the oldest goes.
+pub(crate) const MAX_HELD_ADDERS: usize = 64;
+
+/// An adder from a verified embedded change, not yet confirmed.
+struct HeldAdder {
+    conv_id: String,
+    adder: Aci,
+    version: u32,
+}
+
 pub struct Receiver<B: KvBackend + Clone> {
     store: Rc<EncryptedStore<B>>,
     aci: ProtocolStores<B>,
@@ -1403,6 +1414,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// revision, since the last [`Self::take_revisions_seen`]. In memory
     /// only; the client refreshes them after the envelopes' commit.
     revisions_seen: RefCell<Vec<(String, u32)>>,
+    /// Adders read from verified embedded group changes, waiting for the
+    /// group's state to confirm them ([`Self::hold_adder`]); in memory
+    /// only, cleared on lock and wipe.
+    held_adders: RefCell<Vec<HeldAdder>>,
     /// Early edits waiting for their target; in memory only, cleared on
     /// lock and wipe (`edit` module docs).
     held_edits: RefCell<Vec<edit::HeldEdit>>,
@@ -1533,6 +1548,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             last_prune_ms: Cell::new(None),
             keep_enqueued: Cell::new(false),
             revisions_seen: RefCell::new(vec![]),
+            held_adders: RefCell::new(vec![]),
             held_edits: RefCell::new(vec![]),
             held_deletes: RefCell::new(vec![]),
             held_reactions: RefCell::new(vec![]),
@@ -1785,12 +1801,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some(revision) = ctx.revision else {
             return Ok(());
         };
-        if stored_revision.is_some_and(|r| revision <= r) {
-            return Ok(());
-        }
-        // Who added us (signal-facts 7.6), only from a change the server
-        // signed for this group at this revision; a change at or below the
-        // stored revision (a replay) is never read.
+        // Who added us (signal-facts 7.6): only from a change the server
+        // signed for this group at this revision, and only held until a
+        // fetched state shows we joined at that version (the refresh
+        // commits it then). Held at any revision: the state decides.
         if let Some(change) = ctx.group_change.as_deref().filter(|c| !c.is_empty()) {
             use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
             let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*key));
@@ -1801,11 +1815,59 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 revision,
                 self.our_aci,
             ) {
-                accept::set_added_by(&self.store, &id, Some(adder)).await?;
+                self.hold_adder(&id, adder, revision);
             }
+        }
+        if stored_revision.is_some_and(|r| revision <= r) {
+            return Ok(());
         }
         self.note_revision(id, revision);
         Ok(())
+    }
+
+    /// Hold `adder`, read from a verified change at `version`, for group
+    /// conversation `conv_id` until a fetched state confirms it
+    /// ([`Self::take_held_adders`]).
+    pub(crate) fn hold_adder(&self, conv_id: &str, adder: Aci, version: u32) {
+        let mut held = self.held_adders.borrow_mut();
+        if held
+            .iter()
+            .any(|h| h.conv_id == conv_id && h.adder == adder && h.version == version)
+        {
+            return;
+        }
+        if held.len() >= MAX_HELD_ADDERS {
+            held.remove(0);
+        }
+        held.push(HeldAdder {
+            conv_id: conv_id.to_owned(),
+            adder,
+            version,
+        });
+    }
+
+    /// The held adders of `conv_id` at or below `revision`, removed (a state
+    /// at `revision` decides them); later ones stay held.
+    pub(crate) fn take_held_adders(&self, conv_id: &str, revision: u32) -> Vec<(Aci, u32)> {
+        let mut taken = vec![];
+        self.held_adders.borrow_mut().retain(|h| {
+            let decided = h.conv_id == conv_id && h.version <= revision;
+            if decided {
+                taken.push((h.adder, h.version));
+            }
+            !decided
+        });
+        taken
+    }
+
+    /// Test hook: the held adders.
+    #[cfg(test)]
+    pub(crate) fn held_adders(&self) -> Vec<(String, Aci, u32)> {
+        self.held_adders
+            .borrow()
+            .iter()
+            .map(|h| (h.conv_id.clone(), h.adder, h.version))
+            .collect()
     }
 
     /// Note group `id` for a refresh up to `revision` (the highest wins).
@@ -2753,10 +2815,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// only noted for its group ([`Self::note_group`]: who added us, the
     /// revision to fetch) once it passes the receive checks (timestamp,
     /// first delivery); nothing is shown. Anything else is dropped.
+    ///
+    /// `ts` is the timestamp the message must carry (the envelope's, or a
+    /// transcript's `timestamp`), `client_ts` the envelope's (dedupe).
     async fn on_group_update(
         &self,
         d: &Decrypted,
         client_ts: u64,
+        ts: u64,
         dm: &sp::DataMessage,
     ) -> Result<Vec<Event>, CoreError> {
         let update = dm
@@ -2764,8 +2830,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             .as_ref()
             .is_some_and(|g| g.group_change.as_deref().is_some_and(|c| !c.is_empty()));
         if !update
-            || client_ts == 0
-            || dm.timestamp != Some(client_ts)
+            || ts == 0
+            || dm.timestamp != Some(ts)
             || data_target(dm, || None).is_none()
             || !self.first_delivery(d, client_ts).await?
         {
@@ -2808,7 +2874,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 .await;
         }
         let Some((body, attachments)) = Self::payload(&mut dm, client_ts) else {
-            return self.on_group_update(d, client_ts, &dm).await;
+            return self.on_group_update(d, client_ts, client_ts, &dm).await;
         };
         let Some(target) = data_target(&dm, || Some(Target::direct(d.sender.clone(), None))) else {
             return Ok(vec![]);
@@ -3164,7 +3230,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             return Ok(vec![]);
         }
         let Some((body, attachments)) = payload.or(timer_update.then(Default::default)) else {
-            return Ok(vec![]);
+            // Our phone's group update (a link join, an approval).
+            return self.on_group_update(d, client_ts, ts, dm).await;
         };
         let dest = || {
             parse_service_id(

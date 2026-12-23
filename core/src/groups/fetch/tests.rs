@@ -804,3 +804,24 @@ fn bad_invite_adder_does_not_reject_state() {
         assert_eq!(st.invited_by, None);
     }
 }
+
+#[test]
+fn our_joined_at_version_decoded() {
+    let tg = TestGroup::new();
+    let (me, a) = (random_aci(), random_aci());
+    let mut group = tg.group(&[(a, true), (me, false)]);
+    group.members[0].joined_at_version = 2;
+    group.members[1].joined_at_version = 4;
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, Some(4));
+    // Joined at the creation (0) is a version too.
+    let mut group = tg.group(&[(me, false)]);
+    group.members[0].joined_at_version = 0;
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, Some(0));
+    // Invited only: none.
+    let mut group = tg.group(&[(a, true)]);
+    group.members_pending_profile_key = vec![tg.pending(me)];
+    let st = run(&tg, me, response_bytes(group, Vec::new())).0.unwrap();
+    assert_eq!(st.our_joined_at, None);
+}

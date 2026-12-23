@@ -126,6 +126,9 @@ pub struct GroupState {
     /// or PNI) when it decrypts to an ACI; `None` otherwise (never a state
     /// error).
     pub invited_by: Option<Aci>,
+    /// Our own full member entry's `joinedAtVersion`; `None` when we are
+    /// not a full member.
+    pub our_joined_at: Option<u32>,
 }
 
 impl fmt::Debug for GroupState {
@@ -146,6 +149,7 @@ impl fmt::Debug for GroupState {
                 "avatar_path",
                 &self.avatar_path.as_ref().map(|_| "<redacted>"),
             )
+            .field("our_joined_at", &self.our_joined_at)
             .field(
                 "invited_by",
                 &self.invited_by.as_ref().map(|_| "<redacted>"),
@@ -274,6 +278,14 @@ pub(crate) fn decode(
         }
     }
 
+    // Our entry's `joinedAtVersion` (Desktop's check of who added us,
+    // groups.preload.ts L6266-6281).
+    let our_joined_at = group
+        .members
+        .iter()
+        .zip(&members)
+        .find(|(_, m)| m.aci == our_aci)
+        .map(|(p, _)| p.joined_at_version);
     let our_status = match members.iter().find(|m| m.aci == our_aci) {
         Some(m) => MembershipStatus::Member { admin: m.admin },
         None if pending => MembershipStatus::Pending,
@@ -317,6 +329,7 @@ pub(crate) fn decode(
         endorsements,
         avatar_path,
         invited_by,
+        our_joined_at,
     })
 }
 

@@ -3788,18 +3788,23 @@ the client's storage worker.
 
 ### 7.6 Who added us to a group
 
-Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (`invited_by`),
-`groups::refresh`, `Receiver::note_group`. Stored as the group's `accept/<g:…>` `added_by`; its
-trust is asked when the rule runs (7.1).
+Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (`invited_by`,
+`our_joined_at`), `groups::refresh`, `Receiver::note_group` / `hold_adder`. Stored as the group's
+`accept/<g:…>` `added_by`; its trust is asked when the rule runs (7.1).
 
-- **Invite, CONFIRMED** (`groups.preload.ts` L3299-3304): the `addedByUserId` of our own
-  `membersPendingProfileKey` entry (our ACI or PNI) in the state of `GET /v2/groups`, else the
-  adder already known. signal-web: decrypted with `decrypt_service_id`; a value that is not an
-  ACI or does not decrypt is unknown and never rejects the state. Written with the fetched state
-  in one commit; a pending state without an adder keeps the known one.
-- **Leaving clears it, CONFIRMED** (L6020-6023, `result.left → addedBy = undefined`).
-  signal-web: a `NotMember` state (403) clears `added_by` in the refresh's commit. A member
-  state (no change with it) keeps it.
+- **DIFFERS (mechanism): invite.** In Desktop the `addedByUserId` of our own
+  `membersPendingProfileKey` entry (L3299-3304) only feeds the auto-leave and, for a trusted
+  inviter, `enableProfileSharing` (L3354-3359): trust is snapshotted into the group's profile
+  sharing at add time. Its state path does not keep `addedBy` for an invite: `result.left = true`
+  unless we are a full member (L6257-6258), and `left` clears `addedBy` (L6474-6476). signal-web
+  (plan): the inviter is stored as `added_by` and its trust is asked each time, so the net effect is
+  close (a pending group is empty; Desktop accepts it via `isEmptyWhitelistedGroup`), but an
+  inviter who stops being trusted later turns the group back into a request. INFERRED: that
+  difference is the only visible one. Decrypted with `decrypt_service_id`; not an ACI or not
+  decryptable is unknown and never rejects the state. Written with the fetched state in one
+  commit; a pending state without an adder keeps the known one.
+- **Leaving clears it, CONFIRMED:** change path L6020-6023, state path L6257-6258 with
+  L6474-6476. signal-web: a `NotMember` state (403) clears `added_by` in the refresh's commit.
 - **Embedded change, CONFIRMED** (L3746-3811): a change in the message (`GroupContextV2
   .groupChange`, not trusted) is used only after `verifyNotarySignature(serverPublicParams,
   actions, serverSignature)` (L3766-3791) and only when the signed `Actions.group_id` is this
@@ -3812,19 +3817,36 @@ trust is asked when the rule runs (7.1).
   (L5463-5467; decrypted at L6640-6657); a link join is signed with us as the source, so the
   adder is ourselves. A `PromoteMemberPendingAdminApprovalAction` for our ACI (join request
   approved) → ourselves (L5941-5943). signal-web: a source that is not an ACI gives no adder.
-- **DIFFERS: only a change above the stored revision is read.** Desktop processes a single
-  change when it is one version up, the creation, or while awaiting approval (L3743-3753), else
-  goes through the logs. signal-web reads a change whose revision is above the stored state's
-  (or with no state yet), so a replayed old add (after we left) sets no adder again.
+- **DIFFERS: an embedded change's adder waits for the state.** Desktop applies a single change
+  only when it is one version up, the creation, or while awaiting approval (L3743-3753), else
+  reads the logs, and applies changes in order (a later `left` clears an earlier adder). Its
+  state path trusts a source only when our `member.joinedAtVersion === version` (L6266-6281).
+  signal-web has neither order nor logs, so it uses the state rule: the adder of a verified
+  change is held in memory (at most 64, the oldest dropped; cleared on lock and wipe) and
+  committed by the next successful refresh only when the fetched state shows us a full member
+  with `joinedAtVersion` equal to the change's version. A state at or above the change's version
+  decides it either way (a pending or `NotMember` state drops it); a later one stays held. So a
+  genuine but stale add (an earlier membership while offline, a replay with no state yet) never
+  stands, and an adder held when the session ends is lost (fail closed: the group stays a request
+  unless something else accepts it). A change at or below the stored revision is held too, and
+  decided by the next fetch (opening the chat, before a send, or the 24 h rule).
+- **INFERRED: a member state with no confirmed adder keeps the stored one**, except when the
+  stored state had us as a member and the fetched `joinedAtVersion` is above its revision (we were
+  removed and re-added meanwhile, as Desktop's `left` would show): then none. Known gap: after a
+  pending (invite) state, a re-add seen only through the state keeps the inviter, since accepting
+  the invite and a remove-and-re-add look the same without logs (StoredGroupState `V3`, shipped,
+  keeps no `joinedAtVersion`).
 - **DIFFERS: no group change logs.** `GET /v2/groups/logs` and `joined_at_version` are not
   fetched; without an invite or an embedded change, who added us stays unknown, as Desktop's
   state-only path (research §3.1 item 3).
 - **DIFFERS: no auto-leave.** Desktop leaves a group a blocked contact added us to
   (L3299-3361); signal-web never writes to the group server.
-- **signal-web: a group update with no content** (the message that added us: a group context
-  with a change, no body or attachments) is only noted for its group after the receive checks
-  (timestamp, first delivery, blocked drop): the group becomes known, its revision is fetched,
-  and the adder is read. Nothing is shown.
+- **signal-web: a group update with no content** (a group context with a change, no body or
+  attachments) is only noted for its group after the receive checks (timestamp, first delivery,
+  blocked drop): the group becomes known, its revision is fetched, and the adder is held. Nothing
+  is shown and no chat is made. The same holds for our phone's sent transcript of one (a link join
+  or an approval done on the phone: the adder held is ourselves); a transcript with a body was
+  already noted.
 
 ---
 

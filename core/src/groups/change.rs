@@ -18,8 +18,14 @@
 //! Anything else (no or a bad signature, another group, an unsupported
 //! change epoch, a version other than the message's revision, a source
 //! that does not decrypt to an ACI, a change not about us) gives `None`.
-//! Nothing is sent to the group server. The decoded actions live in a
-//! zeroized buffer and are dropped on return.
+//! Nothing is sent to the group server. The serialized actions are held
+//! in a zeroized buffer, and every byte field of the decoded actions (ids
+//! and member ciphertexts) is overwritten when they are dropped on return.
+//!
+//! The adder found is only a candidate: the caller holds it until a
+//! fetched group state shows we joined at the change's version (Desktop's
+//! `joinedAtVersion` rule, L6266-6281), so a genuine but stale add (an
+//! earlier membership, a replay) never stands.
 
 use libsignal_core::{Aci, ServiceId};
 use prost::Message;
@@ -51,7 +57,8 @@ pub(crate) fn adder_from_change(
     }
     let signature: [u8; zkgroup::SIGNATURE_LEN] = change.server_signature[..].try_into().ok()?;
     server.verify_signature(&actions, signature).ok()?;
-    let actions = proto::group_change::Actions::decode(&actions[..]).ok()?;
+    let actions = WipedActions(proto::group_change::Actions::decode(&actions[..]).ok()?);
+    let actions = &actions.0;
     if actions.group_id[..] != secret.get_group_identifier()[..] || actions.version != revision {
         return None;
     }
@@ -71,6 +78,50 @@ pub(crate) fn adder_from_change(
         .iter()
         .any(|p| is_us(&p.user_id))
         .then_some(our_aci)
+}
+
+/// Overwrite every byte field of decoded `actions` (ids, member
+/// ciphertexts) with zeros.
+fn wipe(actions: &mut proto::group_change::Actions) {
+    actions.source_user_id.zeroize_in_place();
+    actions.group_id.zeroize_in_place();
+    for a in &mut actions.add_members {
+        if let Some(m) = a.added.as_mut() {
+            for f in [
+                &mut m.user_id,
+                &mut m.profile_key,
+                &mut m.presentation,
+                &mut m.label_emoji,
+                &mut m.label_string,
+            ] {
+                f.zeroize_in_place();
+            }
+        }
+    }
+    for p in &mut actions.promote_members_pending_admin_approval {
+        p.user_id.zeroize_in_place();
+    }
+}
+
+/// Zeroing in place, keeping the length (`Vec::zeroize` also clears it).
+trait ZeroizeInPlace {
+    fn zeroize_in_place(&mut self);
+}
+
+impl ZeroizeInPlace for Vec<u8> {
+    fn zeroize_in_place(&mut self) {
+        use zeroize::Zeroize;
+        self.as_mut_slice().zeroize();
+    }
+}
+
+/// Decoded actions, wiped ([`wipe`]) when dropped.
+struct WipedActions(proto::group_change::Actions);
+
+impl Drop for WipedActions {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
 }
 
 /// The service id in a serialized `UuidCiphertext` of this group, if it
@@ -155,6 +206,38 @@ pub(crate) mod tests {
             revision,
             me,
         )
+    }
+
+    #[test]
+    fn decoded_actions_are_wiped() {
+        let t = TestChange::new(1, MK);
+        let mut a = t.add(4, aci(2), aci(1), false);
+        {
+            let m = a.add_members[0].added.as_mut().unwrap();
+            m.profile_key = vec![5; 40];
+            m.presentation = vec![6; 40];
+            m.label_emoji = vec![7; 4];
+            m.label_string = vec![8; 4];
+        }
+        a.promote_members_pending_admin_approval
+            .push(PromoteMemberPendingAdminApprovalAction {
+                user_id: t.uid(aci(3)),
+            });
+        wipe(&mut a);
+        let zero = |v: &[u8]| v.iter().all(|b| *b == 0);
+        assert!(zero(&a.source_user_id) && zero(&a.group_id));
+        let m = a.add_members[0].added.as_ref().unwrap();
+        for f in [
+            &m.user_id,
+            &m.profile_key,
+            &m.presentation,
+            &m.label_emoji,
+            &m.label_string,
+        ] {
+            assert!(zero(f));
+        }
+        assert!(zero(&a.promote_members_pending_admin_approval[0].user_id));
+        assert!(!a.source_user_id.is_empty(), "overwritten in place");
     }
 
     #[test]
