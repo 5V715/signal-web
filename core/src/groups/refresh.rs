@@ -71,9 +71,10 @@
 //! member state takes the adder the receiver holds from a verified change
 //! at exactly our `joinedAtVersion` ([`Receiver::take_held_adders`]: those
 //! at or below the state's revision are decided and dropped, later ones
-//! stay held; a `NotMember` state drops them all), else keeps the known one, unless we were a member in the
-//! stored state and joined after it (a new membership: none). One commit under the gate makes
-//! all of it durable; after it the conversation is reported as
+//! stay held; a `NotMember` state drops them all), else keeps the known
+//! one, unless we were a member in the stored state and joined after it (a
+//! new membership: none). One commit under the gate makes all of it
+//! durable; after it the conversation is reported as
 //! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
 //! was deleted.
 //!

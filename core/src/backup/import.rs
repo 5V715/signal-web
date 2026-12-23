@@ -157,6 +157,14 @@
 //! frames that are not chat items (settings, sticker packs, call log,
 //! notification profiles, chat folders) are skipped without a count.
 //!
+//! A recipient's acceptance flags (profile sharing, a contact's visibility,
+//! a group's `whitelisted`) and its `blocked` go into the acceptance record
+//! and the block lists in the recipient's lock and batch
+//! ([`accept::apply_import_contact`], [`accept::apply_import_group`]; a
+//! blocked contact without an ACI blocks its number). The phone's live data
+//! wins (R8, signal-facts 7.7): a record it set is left whole, with its
+//! block-list entries, and no entry is added once a sync set the lists.
+//!
 //! Every string from the archive is bounded before it is stored (names by
 //! [`names::bound`] in `put_contact` / `put_group`, bodies and attachment
 //! fields as on the live receive path). Nothing here logs, and no error
@@ -174,6 +182,7 @@ use super::proto;
 use super::state::{ImportCounters, ImportState, clear_state, save_state};
 use super::{BackupError, Frame, FrameIter};
 use crate::CoreError;
+use crate::accept::{self, Blocked};
 use crate::cdn::cdn_location;
 use crate::client::{K_ACCOUNT, NS as NS_CLIENT};
 use crate::expiry;
@@ -188,11 +197,11 @@ use crate::receive::{
     APPLICATION_OCTET_STREAM, DIGEST_LEN, Located, MAX_BLUR_HASH_CHARS, MAX_BODY_BYTES,
     MAX_CONTENT_TYPE_BYTES, MAX_EDIT_INDEX, MAX_QUOTE_REPLIES, NS_CONV, NS_EDITIDX, NS_MSGIDX,
     NS_QUOTEDBY, NS_QUOTEIDX, Names, QuotedBy, Settle, TimerOrder, edit_index_keys, get_contact,
-    get_conversation, get_group, get_message, group_conversation_id_of, import_quote,
-    import_ranges, import_reactions, index_key_of, locate_target, msg_ns, names_of, put_contact,
-    put_conversation, put_edit_index, put_group, put_message, quote_key, quoted_by_key_of,
-    quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote, shorten, timer_order,
-    wipe_reactions, write_quoted_by,
+    get_conversation, get_group, get_message, group_conversation_id_of, group_identifier,
+    import_quote, import_ranges, import_reactions, index_key_of, locate_target, msg_ns, names_of,
+    put_contact, put_conversation, put_edit_index, put_group, put_message, quote_key,
+    quoted_by_key_of, quoted_by_keys, read_quote_index, read_quoted_by, settle_imported_quote,
+    shorten, timer_order, wipe_reactions, write_quoted_by,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -528,17 +537,21 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             Some(Destination::ReleaseNotes(_)) => (Peer::ReleaseNotes, Outcome::Silent),
             Some(Destination::Contact(c)) => match aci_of(&c) {
                 Some(uuid) => {
-                    if write {
-                        let aci = aci_string(uuid);
-                        if self.merge_contact(&aci, &c).await? {
-                            self.touched.insert(aci);
-                        }
+                    if write && self.merge_contact(uuid, &c).await? {
+                        self.touched.insert(aci_string(uuid));
                     }
                     (Peer::Contact(uuid), Outcome::Name)
                 }
                 // PNI- or phone-number-only contacts: no conversation id
-                // the live path would use.
-                None => (Peer::Unsupported, Outcome::Silent),
+                // the live path would use; only a block of the number.
+                None => {
+                    let outcome = if write && c.blocked && self.block_number(&c).await? {
+                        Outcome::Name
+                    } else {
+                        Outcome::Silent
+                    };
+                    (Peer::Unsupported, outcome)
+                }
             },
             Some(Destination::Group(g)) => {
                 let Ok(master_key) = <[u8; 32]>::try_from(g.master_key.as_slice()) else {
@@ -548,7 +561,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
                 let digest: [u8; 32] = Sha256::digest(master_key).into();
                 if write {
                     let id = group_conversation_id_of(&digest);
-                    if self.merge_group(&id, master_key, group_title(&g)).await? {
+                    if self.merge_group(&id, master_key, &g).await? {
                         self.touched.insert(id);
                     }
                 }
@@ -562,9 +575,69 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         Ok(outcome)
     }
 
-    /// Merge the archive's names into `contact/<aci>`; `true` if written.
-    async fn merge_contact(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
+    /// Merge the archive's names into `contact/<aci>` and its flags into
+    /// the acceptance record and the block lists
+    /// ([`accept::apply_import_contact`]); `true` if the names or the
+    /// acceptance record were written.
+    async fn merge_contact(&self, uuid: [u8; 16], c: &proto::Contact) -> Result<bool, CoreError> {
         let _p = self.vault.persist_lock().lock().await;
+        let aci = Aci::from_uuid_bytes(uuid);
+        let names = self.merge_names(&aci.service_id_string(), c).await?;
+        let (flags, _) = self.contact_flags(Some(aci), c).await?;
+        Ok(names || flags)
+    }
+
+    /// A blocked contact without an ACI: its number is blocked
+    /// ([`accept::apply_import_contact`]); `true` if the lists changed.
+    async fn block_number(&self, c: &proto::Contact) -> Result<bool, CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        Ok(self.contact_flags(None, c).await?.1)
+    }
+
+    /// [`accept::apply_import_contact`] over the stored block lists, which
+    /// are read only for a blocked contact (else the lists stay untouched)
+    /// and written only when changed: whether the acceptance record and
+    /// whether the lists changed. The caller holds the persist lock.
+    async fn contact_flags(
+        &self,
+        aci: Option<Aci>,
+        c: &proto::Contact,
+    ) -> Result<(bool, bool), CoreError> {
+        let mut blocked = self.blocked_for(c.blocked).await?;
+        let before = blocked.clone();
+        let e164 = e164_of(c);
+        let record =
+            accept::apply_import_contact(self.store(), &mut blocked, aci, e164.as_deref(), c)
+                .await?;
+        Ok((record, self.store_if_changed(&before, &blocked).await?))
+    }
+
+    /// The stored block lists when the recipient is `blocked` (they may
+    /// change), else empty ones, which the import leaves alone.
+    async fn blocked_for(&self, blocked: bool) -> Result<Blocked, CoreError> {
+        if blocked {
+            accept::load_blocked(self.store()).await
+        } else {
+            Ok(Blocked::default())
+        }
+    }
+
+    /// Store `blocked` if it is not `before`; whether it was stored.
+    async fn store_if_changed(
+        &self,
+        before: &Blocked,
+        blocked: &Blocked,
+    ) -> Result<bool, CoreError> {
+        if blocked == before {
+            return Ok(false);
+        }
+        accept::store_blocked(self.store(), blocked).await?;
+        Ok(true)
+    }
+
+    /// Merge the archive's names into `contact/<aci>`; `true` if written.
+    /// The caller holds the persist lock.
+    async fn merge_names(&self, aci: &str, c: &proto::Contact) -> Result<bool, CoreError> {
         // A record that does not decode (newer version, damaged) is left
         // alone, as titles treat it: names never block the import. A
         // storage error is an error.
@@ -587,9 +660,9 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         fill(&mut merged.profile_given, c.profile_given_name.as_deref());
         fill(&mut merged.profile_family, c.profile_family_name.as_deref());
         if merged.e164.as_deref().is_none_or(str::is_empty)
-            && let Some(n) = c.e164.filter(|n| *n != 0)
+            && let Some(n) = e164_of(c)
         {
-            merged.e164 = Some(format!("+{n}"));
+            merged.e164 = Some(n);
         }
         if merged.profile_key.is_none()
             && let Some(k) = c
@@ -608,15 +681,37 @@ impl<'a, V: ImportVault> Importer<'a, V> {
         Ok(false)
     }
 
-    /// Merge the archive's title and key into `group/<id>`; `true` if
-    /// written.
+    /// Merge the archive's title and key into `group/<id>` and its flags
+    /// into the acceptance record and the block lists
+    /// ([`accept::apply_import_group`]); `true` if the group or the
+    /// acceptance record were written.
     async fn merge_group(
+        &self,
+        id: &str,
+        master_key: [u8; 32],
+        g: &proto::Group,
+    ) -> Result<bool, CoreError> {
+        let _p = self.vault.persist_lock().lock().await;
+        // First the group: storing it adopts what was known by its
+        // identifier alone.
+        let names = self.merge_title(id, master_key, group_title(g)).await?;
+        let mut blocked = self.blocked_for(g.blocked).await?;
+        let before = blocked.clone();
+        let group_id = group_identifier(&master_key);
+        let record =
+            accept::apply_import_group(self.store(), &mut blocked, id, group_id, g).await?;
+        self.store_if_changed(&before, &blocked).await?;
+        Ok(names || record)
+    }
+
+    /// Merge the archive's title and key into `group/<id>`; `true` if
+    /// written. The caller holds the persist lock.
+    async fn merge_title(
         &self,
         id: &str,
         master_key: [u8; 32],
         title: Option<&str>,
     ) -> Result<bool, CoreError> {
-        let _p = self.vault.persist_lock().lock().await;
         let existing = match get_group(self.store(), id).await {
             Err(CoreError::Decode(_)) => return Ok(false),
             r => r?,
@@ -1788,6 +1883,11 @@ fn refresh_of(m: &Message, s: Message) -> Option<Box<(Message, Message)>> {
 /// The UUID bytes of the contact's ACI, if it has a valid one.
 fn aci_of(c: &proto::Contact) -> Option<[u8; 16]> {
     c.aci.as_deref()?.try_into().ok()
+}
+
+/// A contact's phone number as stored (`+<digits>`); 0 is none.
+fn e164_of(c: &proto::Contact) -> Option<String> {
+    c.e164.filter(|n| *n != 0).map(|n| format!("+{n}"))
 }
 
 /// `dateReceived` of an incoming or outgoing item (0: unset).

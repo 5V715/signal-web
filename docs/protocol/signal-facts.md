@@ -3849,6 +3849,32 @@ Research §3; signal-web: `groups::change::adder_from_change`, `groups::state` (
   or an approval done on the phone: the adder held is ourselves); a transcript with a body was
   already noted.
 
+### 7.7 The history archive's flags
+
+signal-web: `accept::apply_import_contact` / `apply_import_group`, called by
+`backup::import` (`merge_contact`, `merge_group`, `block_number`) under the persist lock, in the
+frame's batch.
+
+- **Contact, CONFIRMED** (`services/backups/import.preload.ts` L1192-1285): `profileSharing` is
+  the profile sharing; `visibility` `HIDDEN` → `removalStage` `justNotification`,
+  `HIDDEN_MESSAGE_REQUEST` → `messageRequest`, `VISIBLE` → none; `blocked` adds the ACI (only an
+  ACI service id) and the `+<e164>` to the block lists, each at `blockedAtTimestamp` (0: unknown).
+  A PNI- or phone-only contact therefore blocks its number only; signal-web makes no chat and no
+  acceptance record for it.
+- **Group, CONFIRMED:** `profileSharing = whitelisted` and `messageRequestResponseType = ACCEPT`
+  when whitelisted (L1349-1352); `blocked` adds the group identifier at `blockedAtTimestamp`
+  (L1465-1471).
+- **DIFFERS: the archive never overrides the phone's live data (R8).** Desktop imports into an
+  empty database, before any sync. signal-web may get the storage service, message request and
+  Blocked syncs first: a record they set (`live`) is left whole, and so are the block lists for
+  that contact or group (an MRR ACCEPT that changed no list leaves `Blocked.live` unset, so the
+  record's own mark is what keeps the archive's `blocked` out); once a sync set the lists
+  (`Blocked.live`), the archive adds no entry at all. A record that does not decode is left too.
+  The storage sync after the import overrides what the archive set (7.5).
+- **INFERRED: only the archive's fields change.** The rest of a record that is not live (a
+  group's adder, 7.6) stays; a recipient without flags writes no record, and a second import of
+  the same archive writes nothing.
+
 ---
 
 ## Design deltas

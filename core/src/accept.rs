@@ -369,6 +369,15 @@ impl Blocked {
         }
     }
 
+    /// Block the number `e164`; an entry already there keeps its time. A
+    /// full list loses its oldest entry.
+    pub(crate) fn block_e164(&mut self, e164: &str, at: Option<u64>) {
+        if !self.e164s.iter().any(|(b, _)| b == e164) {
+            keep_newest(&mut self.e164s, MAX_BLOCKED - 1);
+            self.e164s.push((e164.to_owned(), at));
+        }
+    }
+
     /// Whether `aci` was blocked.
     pub(crate) fn unblock_aci(&mut self, aci: &Aci) -> bool {
         let n = self.acis.len();
@@ -794,6 +803,115 @@ pub(crate) async fn adopt_pending<B: KvBackend + Clone>(
         put_acceptance(store, conv_id, &t).await?;
     }
     store.delete(NS_ACCEPT, &pending).await
+}
+
+/// The acceptance record of `key` for the archive import: `None` when the
+/// phone's live data set it (R8) or it does not decode (it may be newer
+/// than this code: left alone), else the record or the default.
+async fn importable<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+) -> Result<Option<Acceptance>, CoreError> {
+    match get_acceptance(store, key).await {
+        Ok(Some(a)) if a.live => Ok(None),
+        Ok(a) => Ok(Some(a.unwrap_or_default())),
+        Err(CoreError::Decode(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `blockedAtTimestamp` (0: unknown).
+fn blocked_at(ms: u64) -> Option<u64> {
+    (ms != 0).then_some(ms)
+}
+
+/// Write `a` over `old` for `key` when it differs; whether it did.
+async fn put_if_changed<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &str,
+    old: &Acceptance,
+    a: &Acceptance,
+) -> Result<bool, CoreError> {
+    if a == old {
+        return Ok(false);
+    }
+    put_acceptance(store, key, a).await?;
+    Ok(true)
+}
+
+/// A contact of the history archive (Desktop `#fromContact`,
+/// `services/backups/import.preload.ts` L1192-1285): `profileSharing`;
+/// `visibility` `HIDDEN` → [`RemovalStage::JustNotification`],
+/// `HIDDEN_MESSAGE_REQUEST` → [`RemovalStage::MessageRequest`], `VISIBLE`
+/// → none; `blocked` blocks the ACI and the phone number `e164` at
+/// `blockedAtTimestamp`. `aci` is `None` for a PNI- or phone-only contact:
+/// only its number can be blocked. The rest of the record stays.
+///
+/// R8: a contact whose record is `live` (or unreadable) is skipped whole,
+/// its block-list entries too; no entry is added once `blocked.live`. The
+/// caller holds the persist lock and stores `blocked` when it changed.
+/// Whether the acceptance record changed. Buffered.
+pub(crate) async fn apply_import_contact<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &mut Blocked,
+    aci: Option<Aci>,
+    e164: Option<&str>,
+    c: &crate::backup::proto::Contact,
+) -> Result<bool, CoreError> {
+    use crate::backup::proto::contact::Visibility;
+    let mut changed = false;
+    if let Some(aci) = aci {
+        let key = aci.service_id_string();
+        let Some(old) = importable(store, &key).await? else {
+            return Ok(false);
+        };
+        let mut a = old.clone();
+        a.profile_sharing = c.profile_sharing;
+        a.removal_stage = match Visibility::try_from(c.visibility) {
+            Ok(Visibility::Hidden) => Some(RemovalStage::JustNotification),
+            Ok(Visibility::HiddenMessageRequest) => Some(RemovalStage::MessageRequest),
+            Ok(Visibility::Visible) | Err(_) => None,
+        };
+        changed = put_if_changed(store, &key, &old, &a).await?;
+    }
+    if c.blocked && !blocked.live {
+        let at = blocked_at(c.blocked_at_timestamp);
+        if let Some(aci) = aci {
+            blocked.block_aci(aci, at);
+        }
+        if let Some(n) = e164.filter(|n| !n.is_empty()) {
+            blocked.block_e164(n, at);
+        }
+    }
+    Ok(changed)
+}
+
+/// A group of the history archive (Desktop `#fromGroup`,
+/// `services/backups/import.preload.ts` L1349-1352, L1465-1471):
+/// `whitelisted` is the profile sharing and, when set, an ACCEPT; `blocked`
+/// blocks its identifier `group_id` at `blockedAtTimestamp`. `conv_id` is
+/// its conversation id. The rest of the record (the adder) stays. The same
+/// precedence and locking as [`apply_import_contact`].
+pub(crate) async fn apply_import_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &mut Blocked,
+    conv_id: &str,
+    group_id: [u8; 32],
+    g: &crate::backup::proto::Group,
+) -> Result<bool, CoreError> {
+    let Some(old) = importable(store, conv_id).await? else {
+        return Ok(false);
+    };
+    let mut a = old.clone();
+    a.profile_sharing = g.whitelisted;
+    if g.whitelisted {
+        a.response = Some(MrrType::Accept);
+    }
+    let changed = put_if_changed(store, conv_id, &old, &a).await?;
+    if g.blocked && !blocked.live {
+        blocked.block_group(group_id, blocked_at(g.blocked_at_timestamp));
+    }
+    Ok(changed)
 }
 
 /// The entries of a synced list, each value once, its newest

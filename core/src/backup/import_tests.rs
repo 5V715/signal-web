@@ -5464,3 +5464,427 @@ fn import_skips_a_wiped_chat_after_a_new_message_or_an_accept() {
         }
     }
 }
+
+// --- Block, profile sharing and visibility (signal-facts 7.7) ---
+
+const DAVE: [u8; 16] = [0x44; 16];
+const R_DAVE: u64 = 7;
+const R_PHONE: u64 = 8;
+const R_GROUP_B: u64 = 9;
+const GROUP_B_KEY: [u8; 32] = [0x56; 32];
+
+fn acceptance(vault: &TestVault, key: &str) -> Option<crate::accept::Acceptance> {
+    block_on(crate::accept::get_acceptance(&vault.store, key)).unwrap()
+}
+
+fn blocked(vault: &TestVault) -> crate::accept::Blocked {
+    block_on(crate::accept::load_blocked(&vault.store)).unwrap()
+}
+
+/// Our own recipient, then `rest`.
+fn with_recipients(rest: Vec<Frame>) -> Vec<Frame> {
+    use proto::recipient::Destination;
+    let mut f = vec![
+        info(),
+        recipient(R_SELF, Destination::Self_(proto::Self_::default())),
+    ];
+    f.extend(rest);
+    f
+}
+
+fn flagged_group(id: u64, master_key: [u8; 32], g: proto::Group) -> Frame {
+    recipient(
+        id,
+        proto::recipient::Destination::Group(proto::Group {
+            master_key: master_key.to_vec(),
+            ..g
+        }),
+    )
+}
+
+/// Desktop import.preload.ts L1192-1285: `profileSharing`, `visibility`
+/// as the removal stage, `blocked` adds the ACI and the number with
+/// `blockedAtTimestamp` (0: unknown). Nothing is marked live, and a second
+/// import writes nothing.
+#[test]
+fn import_applies_contact_blocked_profile_sharing_visibility() {
+    use crate::accept::RemovalStage;
+    use proto::contact::Visibility;
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                e164: Some(4_930_123_456),
+                blocked: true,
+                blocked_at_timestamp: 1234,
+                profile_sharing: true,
+                visibility: Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_CAROL,
+            CAROL,
+            proto::Contact {
+                blocked: true,
+                visibility: Visibility::HiddenMessageRequest as i32,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_DAVE,
+            DAVE,
+            proto::Contact {
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+    ]);
+    run(&vault, &f);
+    let bob = acceptance(&vault, &sid(BOB)).unwrap();
+    assert!(bob.profile_sharing);
+    assert_eq!(bob.removal_stage, Some(RemovalStage::JustNotification));
+    assert_eq!(bob.response, None);
+    assert!(!bob.live);
+    let carol = acceptance(&vault, &sid(CAROL)).unwrap();
+    assert!(!carol.profile_sharing);
+    assert_eq!(carol.removal_stage, Some(RemovalStage::MessageRequest));
+    let dave = acceptance(&vault, &sid(DAVE)).unwrap();
+    assert!(dave.profile_sharing && dave.removal_stage.is_none() && !dave.live);
+    let b = blocked(&vault);
+    assert_eq!(
+        b.acis,
+        vec![
+            (Aci::from_uuid_bytes(BOB), Some(1234)),
+            (Aci::from_uuid_bytes(CAROL), None)
+        ]
+    );
+    assert_eq!(b.e164s, vec![("+4930123456".to_owned(), Some(1234))]);
+    assert!(b.groups.is_empty() && !b.live);
+    // A hidden contact is a message request.
+    assert!(
+        !block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &sid(BOB),
+            ConversationKind::Direct,
+            false
+        ))
+        .unwrap()
+    );
+
+    let before = vault.backend.committed.borrow().clone();
+    vault.backend.writes.borrow_mut().clear();
+    run(&vault, &f);
+    assert_eq!(vault.backend.data_writes(), Vec::<String>::new());
+    assert_eq!(*vault.backend.committed.borrow(), before);
+}
+
+/// Desktop import.preload.ts L1349-1352 and L1465-1471: a whitelisted
+/// group has profile sharing and an ACCEPT; a blocked one is blocked by
+/// its identifier. The adder the record already has stays.
+#[test]
+fn import_group_whitelisted_accepts_and_blocked_blocks() {
+    let vault = TestVault::new(Staged::default());
+    let a_id = group_conversation_id(&GROUP_KEY);
+    let b_id = group_conversation_id(&GROUP_B_KEY);
+    block_on(crate::accept::set_added_by(
+        &vault.store,
+        &a_id,
+        Some(Aci::from_uuid_bytes(CAROL)),
+    ))
+    .unwrap();
+    let f = with_recipients(vec![
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                whitelisted: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP_B,
+            GROUP_B_KEY,
+            proto::Group {
+                blocked: true,
+                blocked_at_timestamp: 77,
+                ..Default::default()
+            },
+        ),
+    ]);
+    run(&vault, &f);
+    let a = acceptance(&vault, &a_id).unwrap();
+    assert_eq!(a.response, Some(crate::accept::MrrType::Accept));
+    assert!(a.profile_sharing && !a.live);
+    assert_eq!(a.added_by, Some(Aci::from_uuid_bytes(CAROL)));
+    assert!(
+        block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &a_id,
+            ConversationKind::Group,
+            false
+        ))
+        .unwrap()
+    );
+    assert_eq!(acceptance(&vault, &b_id), None, "no flags but blocked");
+    let b = blocked(&vault);
+    assert_eq!(
+        b.groups,
+        vec![(crate::receive::group_identifier(&GROUP_B_KEY), Some(77))]
+    );
+    assert!(b.acis.is_empty() && !b.live);
+}
+
+/// A PNI- or phone-only contact (no ACI, no chat) that is blocked blocks
+/// its number only; no acceptance record.
+#[test]
+fn blocked_phone_only_contact_blocks_its_number() {
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        recipient(
+            R_PHONE,
+            proto::recipient::Destination::Contact(proto::Contact {
+                pni: Some(vec![0x66; 16]),
+                e164: Some(491_701_234),
+                blocked: true,
+                blocked_at_timestamp: 5,
+                profile_sharing: true,
+                ..Default::default()
+            }),
+        ),
+        // Blocked, without a number: nothing to block.
+        recipient(
+            R_PNI_ONLY,
+            proto::recipient::Destination::Contact(proto::Contact {
+                pni: Some(vec![0x67; 16]),
+                blocked: true,
+                ..Default::default()
+            }),
+        ),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.e164s, vec![("+491701234".to_owned(), Some(5))]);
+    assert!(b.acis.is_empty() && b.groups.is_empty() && !b.live);
+    assert_eq!(
+        ns_keys(&vault, crate::accept::NS_ACCEPT),
+        Vec::<String>::new()
+    );
+}
+
+/// R8: the phone's live data wins. An MRR ACCEPT (no list change, so
+/// `Blocked.live` stays false) keeps its record and keeps the contact off
+/// the block lists; once a Blocked sync set the lists, the archive adds no
+/// entry, but still sets a non-live record's flags.
+#[test]
+fn live_flags_win_over_import() {
+    use crate::accept::{MrrType, ResponseSource, Thread};
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        let mut b = crate::accept::load_blocked(&vault.store).await.unwrap();
+        let group = Thread::Group {
+            group_id: crate::receive::group_identifier(&GROUP_KEY),
+            conv_id: Some(group_conversation_id(&GROUP_KEY)),
+        };
+        for thread in [Thread::Direct(Aci::from_uuid_bytes(BOB)), group] {
+            crate::accept::apply_response(
+                &vault.store,
+                &mut b,
+                &thread,
+                MrrType::Accept,
+                ResponseSource::MrrSync,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!b.live);
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let accepted = acceptance(&vault, &sid(BOB)).unwrap();
+    assert!(accepted.live);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    let group_accepted = acceptance(&vault, &g_id).unwrap();
+    let f = with_recipients(vec![
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                e164: Some(4_930_123_456),
+                blocked: true,
+                visibility: proto::contact::Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+    ]);
+    run(&vault, &f);
+    assert_eq!(acceptance(&vault, &sid(BOB)).unwrap(), accepted);
+    assert_eq!(acceptance(&vault, &g_id).unwrap(), group_accepted);
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.e164s.is_empty(), "Bob not blocked");
+    assert!(b.groups.is_empty(), "the group not blocked");
+    assert!(
+        block_on(crate::accept::is_accepted(
+            &vault.store,
+            &sid(ME),
+            &sid(BOB),
+            ConversationKind::Direct,
+            false
+        ))
+        .unwrap()
+    );
+
+    // Live lists (a Blocked sync blocked Carol): no entry from the archive.
+    let vault = TestVault::new(Staged::default());
+    block_on(async {
+        let mut b = crate::accept::Blocked::default();
+        b.block_aci(Aci::from_uuid_bytes(CAROL), None);
+        b.live = true;
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let f = with_recipients(vec![
+        contact(
+            R_DAVE,
+            DAVE,
+            proto::Contact {
+                e164: Some(4_930_999),
+                blocked: true,
+                profile_sharing: true,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.acis, vec![(Aci::from_uuid_bytes(CAROL), None)]);
+    assert!(b.e164s.is_empty() && b.groups.is_empty() && b.live);
+    assert!(acceptance(&vault, &sid(DAVE)).unwrap().profile_sharing);
+}
+
+/// The storage service applied after the import replaces what the archive
+/// set: a blocked, hidden contact and a blocked group, whitelisted in
+/// storage, are accepted and unblocked.
+#[test]
+fn storage_after_import_overrides() {
+    use crate::storage_service::records::Remote;
+    let vault = TestVault::new(Staged::default());
+    let f = with_recipients(vec![
+        contact(
+            R_BOB,
+            BOB,
+            proto::Contact {
+                blocked: true,
+                visibility: proto::contact::Visibility::Hidden as i32,
+                ..Default::default()
+            },
+        ),
+        flagged_group(
+            R_GROUP,
+            GROUP_KEY,
+            proto::Group {
+                whitelisted: false,
+                blocked: true,
+                ..Default::default()
+            },
+        ),
+        chat(C_BOB, R_BOB),
+        chat(C_GROUP, R_GROUP),
+    ]);
+    run(&vault, &f);
+    let b = blocked(&vault);
+    assert_eq!(b.acis.len() + b.groups.len(), 2);
+    let g_id = group_conversation_id(&GROUP_KEY);
+    block_on(async {
+        let mut b = crate::accept::load_blocked(&vault.store).await.unwrap();
+        for r in [
+            Remote::Contact {
+                aci: Aci::from_uuid_bytes(BOB),
+                blocked: false,
+                whitelisted: true,
+                hidden: false,
+                blocked_at: None,
+            },
+            Remote::Group {
+                master_key: Zeroizing::new(GROUP_KEY),
+                blocked: false,
+                whitelisted: true,
+                blocked_at: None,
+            },
+        ] {
+            crate::accept::apply_remote(&vault.store, &mut b, &r)
+                .await
+                .unwrap();
+        }
+        crate::accept::store_blocked(&vault.store, &b)
+            .await
+            .unwrap();
+    });
+    let b = blocked(&vault);
+    assert!(b.acis.is_empty() && b.groups.is_empty());
+    for (key, kind) in [
+        (sid(BOB), ConversationKind::Direct),
+        (g_id, ConversationKind::Group),
+    ] {
+        let a = acceptance(&vault, &key).unwrap();
+        assert_eq!(a.response, Some(crate::accept::MrrType::Accept));
+        assert!(a.profile_sharing && a.live && a.removal_stage.is_none());
+        assert!(
+            block_on(crate::accept::is_accepted(
+                &vault.store,
+                &sid(ME),
+                &key,
+                kind,
+                false
+            ))
+            .unwrap()
+        );
+    }
+}
+
+/// Recipients without flags write no acceptance record and no block list.
+#[test]
+fn import_without_flags_writes_no_acceptance_record() {
+    let vault = TestVault::new(Staged::default());
+    let mut f = header();
+    f.push(from_bob(NOW - 1000, "hi"));
+    run(&vault, &f);
+    assert_eq!(
+        ns_keys(&vault, crate::accept::NS_ACCEPT),
+        Vec::<String>::new()
+    );
+    assert!(
+        !vault
+            .backend
+            .writes
+            .borrow()
+            .iter()
+            .any(|k| String::from_utf8_lossy(k).contains("blocked")),
+        "no block list"
+    );
+}
