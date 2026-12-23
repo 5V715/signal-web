@@ -13,6 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
+  type Layout,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -32,7 +33,7 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LAYOUT_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
   actionErrorText,
   sendErrorText,
 } from "./texts.js";
@@ -460,7 +461,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
     emojiBox?: HTMLElement; emojiBtn?: HTMLButtonElement;
+    /** The chat list's pane, its title and the Lock button's text (an icon only in phone and tablet). */
+    side?: HTMLElement; listTitle?: HTMLElement; lockLabel?: HTMLElement;
+    /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
+    listOverflow?: HTMLButtonElement; chatOverflow?: HTMLButtonElement;
   } = {};
+
+  /** The layout the shell last reported (desktop until it does: today's layout). */
+  let layout: { mode: Layout; touch: boolean } = { mode: "desktop", touch: false };
+  /** The open ⋮ menu (phone and tablet), or null. */
+  let overflow: { kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement } | null = null;
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
   const visible = (): boolean => (doc as { visibilityState?: string }).visibilityState !== "hidden";
@@ -631,6 +641,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
+    closeOverflow(false);
     closeReactions("drop");
     closeAction("drop");
     closeEmojiDialog(false);
@@ -880,7 +891,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const head = el("div", "side-head", "", doc);
     const lock = el("button", "ghost", "", doc);
     lock.setAttribute("type", "button");
-    lock.append(lockIcon(), doc.createTextNode("Lock"));
+    lock.setAttribute("aria-label", LAYOUT_TEXT.lock);
+    // In phone and tablet the text is visually hidden (refreshLayout): the icon alone shows.
+    const lockLabel = el("span", "", LAYOUT_TEXT.lock, doc);
+    lock.append(lockIcon(), lockLabel);
     lock.addEventListener("click", () => {
       revokeAll();
       wipeSending();
@@ -905,20 +919,23 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // Names the state a click led to (touch has no hover); in the DOM before it is filled.
     const notifyStatus = el("div", "notify-status", "", doc);
     notifyStatus.setAttribute("role", "status");
-    const reset = el("button", "ghost", "Reset", doc);
+    const reset = el("button", "ghost reset-entry", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
     // The shell asks for the confirmation in its own dialog.
     reset.addEventListener("click", () => send({ t: "resetData" }));
     // The settings entry of the media picker (the same dialog as the card after the import).
-    const mediaEntry = el("button", "ghost", MEDIA_TEXT.entry, doc);
+    const mediaEntry = el("button", "ghost media-entry", MEDIA_TEXT.entry, doc);
     mediaEntry.setAttribute("type", "button");
     mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     // The bell's status line hangs under the buttons as an overlay (renderer.css).
-    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, notifyStatus);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
+    // Phone and tablet: the theme, Media and Reset move into this ⋮ menu (hidden on desktop).
+    const listOverflow = overflowButton(() => openOverflow("list", listOverflow));
+    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, listOverflow, notifyStatus);
+    const listTitle = el("h1", "", LAYOUT_TEXT.desktopTitle, doc);
+    head.append(listTitle, actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -959,7 +976,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry };
+    ui = {
+      list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
+      side: aside, listTitle, lockLabel, listOverflow,
+    };
+    refreshLayout();
     refreshTheme();
     refreshNotify();
     refreshPill();
@@ -1224,7 +1245,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     stopMediaTimer();
     d.node.remove();
     if (!viewer && !emojiDialog) root.inert = false;
-    if (refocus) ui.mediaEntry?.focus?.();
+    // Phone and tablet: the settings entry is in the ⋮ menu (its button is not shown).
+    if (refocus) (layout.mode === "desktop" ? ui.mediaEntry : ui.listOverflow)?.focus?.();
   }
 
   /** Rebuild the dialog body for its phase (slider moves only update the readouts). */
@@ -1592,6 +1614,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ui.pane) return;
     msgSection = null;
     delete ui.headAv;
+    delete ui.chatOverflow;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
       ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
@@ -1607,7 +1630,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
     const headAv = avatarFor(convId, title);
     ui.headAv = headAv;
-    const autoKeep = el("button", "toggle", "Keep media automatically", doc);
+    const autoKeep = el("button", "toggle", LAYOUT_TEXT.keepMedia, doc);
     autoKeep.setAttribute("type", "button");
     autoKeep.addEventListener("click", () => {
       const cur = st.convs.get(convId);
@@ -1615,7 +1638,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ui.autoKeep = autoKeep;
     refreshAutoKeep();
-    header.append(headAv, col, autoKeep);
+    // Phone and tablet: the toggle moves into this ⋮ menu (hidden on desktop).
+    const chatOverflow = overflowButton(() => openOverflow("chat", chatOverflow));
+    chatOverflow.hidden = layout.mode === "desktop";
+    ui.chatOverflow = chatOverflow;
+    header.append(headAv, col, autoKeep, chatOverflow);
     const parts: HTMLElement[] = [header];
     const capNotice = el("div", "note warn cap", "", doc);
     capNotice.setAttribute("role", "status");
@@ -1942,6 +1969,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const on = c?.autoKeep === true;
     ui.autoKeep.setAttribute("aria-pressed", on ? "true" : "false");
     ui.autoKeep.className = on ? "toggle on" : "toggle";
+    if (overflow?.kind === "chat") {
+      overflow.node.querySelector("[role=menuitemcheckbox]")?.setAttribute("aria-checked", on ? "true" : "false");
+    }
   }
 
   function refreshCapNotice(): void {
@@ -2568,7 +2598,96 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function busy(): boolean {
-    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null;
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null || overflow !== null;
+  }
+
+  // ---- phone and tablet top bars: the ⋮ menus ----------------------------------------
+  // Signal Android's overflow menu: the list's holds the theme, Media and Reset, the chat's
+  // "Keep media automatically" (their desktop buttons are not shown in phone and tablet).
+  // One overlay like the message menu, at the sheet level; closed on lock, screen and chat
+  // change (revokeAll) and when the layout becomes desktop.
+
+  /** A ⋮ button (hidden until refreshLayout shows it in phone and tablet). */
+  function overflowButton(onOpen: () => void): HTMLButtonElement {
+    const b = el("button", "ghost overflow", "\u22EE", doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    b.setAttribute("aria-haspopup", "menu");
+    b.setAttribute("aria-expanded", "false");
+    b.hidden = true;
+    b.addEventListener("click", () => onOpen());
+    return b;
+  }
+
+  /**
+   * Draw the chats screen for the layout, in place (idempotent): the list's title, the Lock
+   * button's text and the ⋮ buttons. The CSS does the rest (renderer.css, phone and tablet).
+   */
+  function refreshLayout(): void {
+    const desktop = layout.mode === "desktop";
+    if (ui.listTitle) ui.listTitle.textContent = desktop ? LAYOUT_TEXT.desktopTitle : LAYOUT_TEXT.appTitle;
+    ui.lockLabel?.classList.toggle("vh", !desktop);
+    if (ui.listOverflow) ui.listOverflow.hidden = desktop;
+    if (ui.chatOverflow) ui.chatOverflow.hidden = desktop;
+    // Desktop has no ⋮: a menu that is open goes (its buttons are shown again).
+    if (desktop) closeOverflow(false);
+  }
+
+  /** Open the ⋮ menu of the list's top bar or of the open chat's header. */
+  function openOverflow(kind: "list" | "chat", opener: HTMLElement): void {
+    if (st.screen !== "chats" || layout.mode === "desktop" || busy()) return;
+    let entries: ActionEntry[];
+    if (kind === "list") {
+      // Named for the theme it switches to; not optimistic, as the toggle.
+      const toLight = st.theme === "dark";
+      entries = [
+        { label: toLight ? LAYOUT_TEXT.lightTheme : LAYOUT_TEXT.darkTheme, act: () => {
+          closeOverflow(true);
+          send({ t: "setTheme", mode: toLight ? "light" : "dark" });
+        } },
+        { label: MEDIA_TEXT.entry, act: () => { closeOverflow(false); openMediaDialog(); } },
+        // The shell asks for the confirmation in its own dialog.
+        { label: "Reset", act: () => { closeOverflow(true); send({ t: "resetData" }); } },
+      ];
+    } else {
+      const convId = st.current;
+      if (convId === null) return;
+      entries = [{ label: LAYOUT_TEXT.keepMedia, act: () => {
+        closeOverflow(true);
+        const cur = st.convs.get(convId);
+        if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
+      } }];
+    }
+    const box = renderActionMenu(entries, doc);
+    box.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    if (kind === "chat") {
+      const item = box.querySelector<HTMLElement>("[role=menuitem]");
+      item?.setAttribute("role", "menuitemcheckbox");
+      item?.setAttribute("aria-checked", st.convs.get(st.current ?? "")?.autoKeep === true ? "true" : "false");
+    }
+    const overlay = el("div", "overflow-menu", "", doc);
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeOverflow(true); });
+    modalKeys(overlay, () => closeOverflow(true));
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    overflow = { kind, node: overlay, opener };
+    opener.setAttribute("aria-expanded", "true");
+    box.querySelector<HTMLElement>("button")?.focus?.();
+  }
+
+  /** Close the ⋮ menu; `refocus` (a user close): focus back on its ⋮ (the one now shown). */
+  function closeOverflow(refocus: boolean): void {
+    const o = overflow;
+    if (!o) return;
+    overflow = null;
+    o.node.remove();
+    o.opener.setAttribute("aria-expanded", "false");
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action) root.inert = false;
+    if (!refocus) return;
+    // The chat's header may have been drawn again meanwhile: its current ⋮.
+    const back = doc.body.contains(o.opener) ? o.opener : o.kind === "list" ? ui.listOverflow : ui.chatOverflow;
+    back?.focus?.();
   }
 
   function openMenu(msgId: string): void {
@@ -3592,6 +3711,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           return;
         }
         if (pictures.set(u.convId, u.bytes)) repaintPicture(u.convId);
+        return;
+      case "layout":
+        // Only the attributes: renderer.css switches on them (no inline style).
+        layout = { mode: u.mode, touch: u.touch };
+        if (u.mode === "desktop") delete doc.documentElement.dataset.layout;
+        else doc.documentElement.dataset.layout = u.mode;
+        if (u.touch) doc.documentElement.dataset.touch = "true";
+        else delete doc.documentElement.dataset.touch;
+        refreshLayout();
         return;
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).

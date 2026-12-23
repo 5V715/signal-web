@@ -50,3 +50,7 @@ iframe.renderer { display: block; width: 100%; height: 100vh; border: 0; }
 }
 
 .shell-card.loading { align-items: center; }
+
+/* Phone and tablet (the shell's own data-layout, ui/src/nav.ts): its dialogs are bottom sheets. */
+:root[data-layout] .overlay { align-items: flex-end; padding: 0; }
+:root[data-layout] .dialog { max-width: none; border-radius: 16px 16px 0 0; }

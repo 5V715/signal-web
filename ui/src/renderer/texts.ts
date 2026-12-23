@@ -334,3 +334,18 @@ export const EMOJI_TEXT = Object.freeze({
     FLAGS: "Flags",
   }),
 });
+
+/**
+ * The phone and tablet top bars (Signal Android's): the list's title, the ⋮ overflow
+ * button and the names of the theme item in its menu (the theme it switches to).
+ */
+export const LAYOUT_TEXT = Object.freeze({
+  /** The chat list's title in phone and tablet (desktop keeps "Chats"). */
+  appTitle: "Signal",
+  desktopTitle: "Chats",
+  moreOptions: "More options",
+  lightTheme: "Light theme",
+  darkTheme: "Dark theme",
+  keepMedia: "Keep media automatically",
+  lock: "Lock",
+});

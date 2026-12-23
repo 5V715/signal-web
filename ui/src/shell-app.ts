@@ -9,12 +9,13 @@
 
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
-  type BuildRefusal, type EmojiPrefs, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
+import { DESKTOP_LAYOUT_ENV, layoutOf, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
@@ -54,6 +55,8 @@ export interface ShellEnv {
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
   /** The Notification API (default: none, so notifications stay off and show "blocked"). */
   notify?: NotifyEnv;
+  /** The top window's layout queries (default: DESKTOP_LAYOUT_ENV, the desktop layout). */
+  layout?: LayoutEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */
@@ -388,6 +391,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     sentTheme = theme;
     renderer.post({ t: "theme", mode: theme });
   }
+  // ---- layout --------------------------------------------------------------------
+  // The shell decides the layout (phone, tablet or desktop) from its own window's queries
+  // and tells the renderer: one source of truth for its CSS and the shell's history rules.
+  const layoutEnv = env.layout ?? DESKTOP_LAYOUT_ENV;
+  let layout: { mode: Layout; touch: boolean } = layoutOf((q) => layoutEnv.matches(q));
+  /** The shell's own page (its dialogs become bottom sheets): the attribute in phone and tablet only. */
+  function markLayout(): void {
+    if (layout.mode === "desktop") delete doc.documentElement.dataset.layout;
+    else doc.documentElement.dataset.layout = layout.mode;
+  }
+  markLayout();
+  layoutEnv.onChange(() => {
+    const next = layoutOf((q) => layoutEnv.matches(q));
+    if (next.mode === layout.mode && next.touch === layout.touch) return;
+    layout = next;
+    markLayout();
+    renderer?.post({ t: "layout", ...layout });
+  });
+
   /** Locked (or never unlocked): dark. */
   function themeToDefault(): void {
     theme = "dark";
@@ -866,6 +888,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     });
     renderer = r;
     shownContent = false;
+    // First: the renderer draws desktop until it knows the layout.
+    renderer.post({ t: "layout", ...layout });
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
     applyTheme(true);

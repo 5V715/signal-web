@@ -1661,6 +1661,156 @@ test("a_running_open_or_keep_can_be_cancelled", () => {
   assert.ok(button(r.document, "Kept ✓ (remove)"));
 });
 
+// ---- phone and tablet layout: top bars and ⋮ menus ----
+
+const overflowMenu = (document) => document.querySelector(".overflow-menu");
+const listOverflow = (document) => document.querySelector(".side-actions .overflow");
+const chatOverflow = (document) => document.querySelector(".pane-head .overflow");
+/** The item of the open ⋮ menu with `label` (the hidden desktop buttons have the same texts). */
+const menuItem = (document, label) => [...overflowMenu(document).querySelectorAll("button")].find((b) => b.textContent === label);
+const menuLabels = (document) => [...overflowMenu(document).querySelectorAll("button")].map((b) => b.textContent);
+
+test("desktop_chats_screen_is_unchanged_by_the_layout_code", () => {
+  for (const apply of [false, true]) {
+    const r = chatWith([]);
+    if (apply) r.h.apply({ t: "layout", mode: "desktop", touch: false });
+    const d = r.document;
+    const tag = apply ? "after a desktop layout" : "before any layout";
+    assert.equal(d.documentElement.hasAttribute("data-layout"), false, tag);
+    assert.equal(d.documentElement.hasAttribute("data-touch"), false, tag);
+    assert.equal(d.querySelector(".side-head h1").textContent, "Chats", tag);
+    const overflows = [...d.querySelectorAll(".overflow")];
+    assert.equal(overflows.length, 2, `${tag}: both ⋮ are in the DOM`);
+    assert.ok(overflows.every((b) => b.hidden === true), `${tag}: every ⋮ is hidden`);
+    const shown = [...d.querySelector(".side-actions").children].filter((e) => e.tagName === "BUTTON" && !e.hidden);
+    assert.deepEqual(shown.map((b) => b.className), ["ghost theme-toggle", "ghost notify-toggle", "ghost media-entry", "ghost reset-entry", "ghost"], tag);
+    assert.deepEqual(shown.slice(2).map((b) => b.textContent), [R.MEDIA_TEXT.entry, "Reset", "Lock"], tag);
+    const keep = button(d, "Keep media automatically");
+    assert.ok(keep && !keep.hidden, `${tag}: the header toggle stays`);
+    assert.equal(keep.parentElement.className, "pane-head");
+    // The ⋮ of the header comes after the toggle (shown only in phone and tablet).
+    assert.ok(keep.nextElementSibling === chatOverflow(d), tag);
+  }
+});
+
+test("phone_list_overflow_menu_holds_theme_media_and_reset", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    r.h.apply({ t: "layout", mode: "phone", touch: true });
+    assert.equal(d.documentElement.dataset.layout, "phone");
+    assert.equal(d.documentElement.dataset.touch, "true");
+    assert.equal(d.querySelector(".side-head h1").textContent, "Signal");
+    const more = listOverflow(d);
+    assert.equal(more.hidden, false);
+    assert.equal(more.textContent, "\u22EE");
+    assert.equal(more.getAttribute("aria-label"), "More options");
+    assert.equal(more.getAttribute("aria-haspopup"), "menu");
+    assert.equal(more.getAttribute("type"), "button");
+    assert.equal(more.previousElementSibling.textContent, "Lock", "after the Lock button");
+    // The Lock button shows its icon; its text stays for screen readers.
+    const lock = more.previousElementSibling;
+    assert.equal(lock.getAttribute("aria-label"), "Lock");
+    assert.equal(lock.querySelector("span.vh")?.textContent, "Lock");
+    // Dark theme in effect: the item names the theme it switches to.
+    r.click(more);
+    assert.ok(overflowMenu(d), "the menu opens");
+    assert.deepEqual(menuLabels(d), ["Light theme", R.MEDIA_TEXT.entry, "Reset"]);
+    assert.equal(d.querySelector(".app").inert, true, "the rest is inert");
+    assert.equal(f.last?.textContent, "Light theme", "focus on the first item");
+    r.click(menuItem(d, "Light theme"));
+    assert.deepEqual(r.sent.at(-1), { t: "setTheme", mode: "light" });
+    assert.ok(overflowMenu(d) === null, "an item closes the menu");
+    assert.equal(d.querySelector(".app").inert, false);
+    r.h.apply({ t: "theme", mode: "light" });
+    r.click(more);
+    assert.deepEqual(menuLabels(d), ["Dark theme", R.MEDIA_TEXT.entry, "Reset"]);
+    r.click(menuItem(d, "Reset"));
+    assert.deepEqual(r.sent.at(-1), { t: "resetData" });
+    assert.ok(overflowMenu(d) === null);
+    r.click(more);
+    r.click(menuItem(d, R.MEDIA_TEXT.entry));
+    assert.ok(overflowMenu(d) === null);
+    assert.ok(d.querySelector(".media-dialog"), "the media picker opens");
+    // Closed by the user: focus back on the ⋮ (the settings entry is not shown in phone).
+    r.click(button(d, R.MEDIA_TEXT.notNow));
+    assert.ok(d.querySelector(".media-dialog") === null);
+    assert.ok(f.last === more, "focus on the ⋮");
+    // Escape and the backdrop close it; Escape gives focus back to the ⋮.
+    r.click(more);
+    f.last = null;
+    fire(d, overflowMenu(d).querySelector("button"), "keydown", { key: "Escape" });
+    assert.ok(overflowMenu(d) === null);
+    assert.ok(f.last === more, "focus on the ⋮");
+    r.click(more);
+    fire(d, overflowMenu(d), "click");
+    assert.ok(overflowMenu(d) === null, "the backdrop closes it");
+    // A click inside the box does not.
+    r.click(more);
+    fire(d, overflowMenu(d).querySelector(".action-box"), "click");
+    assert.ok(overflowMenu(d));
+    // One menu at a time.
+    r.click(more);
+    assert.equal(d.querySelectorAll(".overflow-menu").length, 1);
+  } finally { f.restore(); }
+});
+
+test("conversation_overflow_toggles_keep_media", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.equal(d.documentElement.dataset.layout, "tablet");
+  assert.equal(d.querySelector(".side-head h1").textContent, "Signal");
+  const more = chatOverflow(d);
+  assert.equal(more.hidden, false);
+  assert.equal(more.getAttribute("aria-label"), "More options");
+  assert.equal(more.getAttribute("aria-haspopup"), "menu");
+  r.click(more);
+  const items = [...overflowMenu(d).querySelectorAll("button")];
+  assert.equal(items.length, 1);
+  assert.equal(items[0].textContent, "Keep media automatically");
+  assert.equal(items[0].getAttribute("role"), "menuitemcheckbox");
+  assert.equal(items[0].getAttribute("aria-checked"), "false");
+  r.click(items[0]);
+  assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: true });
+  assert.ok(overflowMenu(d) === null);
+  r.h.apply({ t: "conversations", items: [{ ...CONV, autoKeep: true }] });
+  r.click(chatOverflow(d));
+  assert.equal(overflowMenu(d).querySelector("button").getAttribute("aria-checked"), "true");
+  r.click(overflowMenu(d).querySelector("button"));
+  assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
+  // Back to desktop: the ⋮ hide, the title is "Chats" again, nothing else changes.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.equal(d.documentElement.hasAttribute("data-layout"), false);
+  assert.equal(d.documentElement.hasAttribute("data-touch"), false);
+  assert.equal(d.querySelector(".side-head h1").textContent, "Chats");
+  assert.ok([...d.querySelectorAll(".overflow")].every((b) => b.hidden));
+  assert.equal([...button(d, "Lock").querySelectorAll("span")].at(-1).className, "", "the Lock text is shown again");
+  // A touch-less phone layout (a narrow desktop window) keeps the ⋮ menus.
+  r.h.apply({ t: "layout", mode: "phone", touch: false });
+  assert.equal(d.documentElement.hasAttribute("data-touch"), false);
+  assert.equal(chatOverflow(d).hidden, false);
+});
+
+test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  r.click(chatOverflow(d));
+  assert.ok(overflowMenu(d));
+  // Another chat opens (a notification click): the chat's menu goes with its header.
+  r.h.apply({ t: "openChat", convId: CONV2.id });
+  assert.ok(overflowMenu(d) === null);
+  assert.equal(d.querySelector(".app").inert, false);
+  // The media picker is open: no ⋮ menu over it.
+  r.click(listOverflow(d));
+  r.click(menuItem(d, R.MEDIA_TEXT.entry));
+  assert.ok(d.querySelector(".media-dialog"));
+  r.click(listOverflow(d));
+  assert.ok(overflowMenu(d) === null);
+});
+
 test("reset_button_asks_the_shell_and_reset_notices_have_fixed_text", () => {
   const { h, document, sent } = chatsOnly();
   click(document, document.querySelector("button[aria-label='Reset signal-web data']"));

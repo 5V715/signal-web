@@ -29,6 +29,16 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
 export type ThemeMode = "light" | "dark";
 
 /**
+ * The layout the shell computed from its top window's media queries (ui/src/nav.ts):
+ * single-pane phone, two-pane tablet, or desktop (today's layout).
+ */
+export type Layout = "phone" | "tablet" | "desktop";
+export const LAYOUTS: readonly Layout[] = Object.freeze(["phone", "tablet", "desktop"] as const);
+/** The levels the renderer opens over the chat list, lowest first (rank = index). */
+export type NavLevel = "chat" | "viewer" | "sheet";
+export const NAV_LEVELS: readonly NavLevel[] = Object.freeze(["chat", "viewer", "sheet"] as const);
+
+/**
  * What a notification shows (facts 6.13): Desktop's stored `NotificationSetting` values
  * (`services/notifications.dom.ts` L125-130): "count" No name or content (the default),
  * "name" Name only, "message" Name, content, and actions.
@@ -642,6 +652,11 @@ export type ViewUpdate =
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
   | { t: "theme"; mode: ThemeMode }
+  /**
+   * Shell-issued: the layout in effect, posted first on mount and on every change; never
+   * worker data. `touch` (a coarse pointer) only with phone or tablet.
+   */
+  | { t: "layout"; mode: Layout; touch: boolean }
   /** Shell-issued: the stored notifications setting of this session (chats screen). */
   | { t: "notifySetting"; on: boolean }
   /** Shell-issued: what notifications show, as stored in this session (chats screen). */
@@ -2493,6 +2508,13 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     return mode ? { t, mode } : null;
   }
   if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported" || t === "coreFailed") return exactKeys(o, []) ? { t } : null;
+  if (t === "layout") {
+    if (!exactKeys(o, ["mode", "touch"])) return null;
+    const mode = oneOf(o, "mode", LAYOUTS);
+    const touch = bool(o, "touch");
+    // Desktop is never touch (nav.ts layoutOf).
+    return mode && touch !== null && !(mode === "desktop" && touch) ? { t, mode, touch } : null;
+  }
   if (t === "notifySetting") {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");

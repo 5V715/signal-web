@@ -411,6 +411,22 @@ test("theme_messages_validate", () => {
   assert.equal(parseRendererAction({ t: "theme", mode: "dark" }), null);
 });
 
+test("layout_update_is_validated_exactly", () => {
+  assert.deepEqual(parseViewUpdate({ t: "layout", mode: "phone", touch: true }), { t: "layout", mode: "phone", touch: true });
+  for (const mode of ["phone", "tablet"]) for (const touch of [true, false]) {
+    assert.deepEqual(parseViewUpdate({ t: "layout", mode, touch }), { t: "layout", mode, touch });
+  }
+  assert.deepEqual(parseViewUpdate({ t: "layout", mode: "desktop", touch: false }), { t: "layout", mode: "desktop", touch: false });
+  for (const bad of [{ t: "layout", mode: "watch", touch: false }, { t: "layout", mode: "phone" },
+    { t: "layout", mode: "phone", touch: 1 }, { t: "layout", mode: "desktop", touch: true },
+    { t: "layout", mode: "phone", touch: false, convId: "x" }, { t: "layout", touch: false },
+    { t: "layout", mode: "Phone", touch: false }]) assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  assert.equal(parseViewUpdate(Object.assign(Object.create({ touch: true }), { t: "layout", mode: "phone" })), null, "inherited touch");
+  // The shell alone issues it: no worker event or renderer action of that name.
+  assert.equal(parseWorkerEvent({ t: "layout", mode: "phone", touch: true }), null);
+  assert.equal(parseRendererAction({ t: "layout", mode: "phone", touch: true }), null);
+});
+
 // ---- history import, reset, read, cancel: strict shapes ----
 
 const hp = (over = {}) => ({ t: "historyProgress", phase: "importing", done: 3, total: 5, detail: null, ...over });

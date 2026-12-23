@@ -12,10 +12,22 @@ before(async () => {
 });
 
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify } = {}) {
+/** A fake LayoutEnv: `set(list)` makes exactly those queries match and fires onChange. */
+function fakeLayout(on = []) {
+  const l = {
+    on, fns: [],
+    matches: (q) => l.on.includes(q),
+    onChange: (fn) => { l.fns.push(fn); },
+    set(list) { l.on = list; for (const fn of l.fns) fn(); },
+  };
+  return l;
+}
+
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout } = {}) {
   const { document } = installDom();
   const env = {
     ...(notify ? { notify } : {}),
+    ...(layout ? { layout } : {}),
     doc: document,
     deviceName: "signal-web (Test)",
     clock: 0,
@@ -76,6 +88,8 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
 }
 
 const screens = (r) => r.got.filter((u) => u.t === "screen").map((u) => u.screen);
+/** The layout every renderer is told first when ShellEnv.layout is absent. */
+const DESKTOP = Object.freeze({ t: "layout", mode: "desktop", touch: false });
 
 test("second_tab_gets_other_tab_screen", async () => {
   const env = fakeEnv({ lock: false });
@@ -99,7 +113,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   const h = await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  assert.deepEqual(r.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.deepEqual(r.got.slice(0, 2), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }]);
   w.emit({ t: "state", state: "pair" });
   assert.deepEqual(screens(r), ["pair"]);
   env.alertCb({ type: "integrity-alert" });
@@ -187,7 +201,7 @@ test("pair_events_reach_the_renderer_only_on_the_pair_screen", async () => {
   w.emit({ t: "pairSas", sas: "123456" });
   w.emit({ t: "pairSas", sas: "12345x" }); // invalid: dropped
   w.emit({ t: "pairState", state: "awaitingApproval" });
-  assert.deepEqual(r.got.slice(1).filter((u) => u.t !== "theme").map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
+  assert.deepEqual(r.got.slice(2).filter((u) => u.t !== "theme").map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
     "screen:pair", "pairState:pairing", "pairOffer", "pairSas", "pairState:awaitingApproval",
   ]);
   w.emit({ t: "state", state: "chats" });
@@ -263,7 +277,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
-  assert.deepEqual(second.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.deepEqual(second.got.slice(0, 2), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }]);
 });
 
 test("open_link_is_confirmed_with_punycode", async () => {
@@ -387,6 +401,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
+    DESKTOP,
     { t: "release", version: 7, channel: "release", signer: SIG },
     { t: "theme", mode: "dark" },
     { t: "screen", screen: "pair" },
@@ -532,7 +547,7 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
   const fresh = env.renderers.at(-1);
-  assert.deepEqual(fresh.got.slice(2), [
+  assert.deepEqual(fresh.got.slice(3), [
     { t: "screen", screen: "pair" }, { t: "pairState", state: "closed", reason: "terminated" },
   ]);
   // nothing from the old session is addressable any more
@@ -547,7 +562,7 @@ test("channel_signer_and_refusal_reach_the_renderer_and_survive_a_remount", asyn
   await S.startShell(env);
   const [w] = env.workers;
   const rel = { t: "release", version: 0, channel: "ci-ephemeral", signer: SIG };
-  assert.deepEqual(env.renderers[0].got[0], rel);
+  assert.deepEqual(env.renderers[0].got.slice(0, 2), [DESKTOP, rel]);
   const why = { kind: "mismatch", channel: "ci-ephemeral", signer: OTHER };
   env.refusedCb(why);
   assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused", ...why });
@@ -557,7 +572,7 @@ test("channel_signer_and_refusal_reach_the_renderer_and_survive_a_remount", asyn
   w.emit({ t: "unlinked" });
   w.emit({ t: "state", state: "pair" });
   const last = env.renderers.at(-1);
-  assert.deepEqual(last.got.slice(0, 2), [rel, { t: "buildRefused", ...why }]);
+  assert.deepEqual(last.got.slice(0, 3), [DESKTOP, rel, { t: "buildRefused", ...why }]);
 });
 
 test("a_plain_install_failure_reaches_the_renderer_as_failed_not_as_a_mismatch", async () => {
@@ -571,7 +586,54 @@ test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", a
   const why = { kind: "mismatch", channel: "release", signer: OTHER };
   const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
   await S.startShell(env);
-  assert.deepEqual(env.renderers[0].got.slice(0, 2), [{ t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+  assert.deepEqual(env.renderers[0].got.slice(0, 3), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+});
+
+test("shell_posts_the_layout_first_on_mount_and_on_change_only", async () => {
+  const N = await import("../build/nav.js");
+  // No env.layout: the desktop layout, posted first, and no attribute on the shell's <html>.
+  const plain = fakeEnv();
+  await S.startShell(plain);
+  assert.deepEqual(plain.renderers[0].got[0], { t: "layout", mode: "desktop", touch: false });
+  assert.deepEqual(plain.renderers[0].got[1], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.equal(plain.doc.documentElement.hasAttribute("data-layout"), false);
+
+  const layout = fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]);
+  const env = fakeEnv({ layout });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  assert.deepEqual(r.got[0], { t: "layout", mode: "phone", touch: true });
+  assert.deepEqual(r.got[1], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.equal(env.doc.documentElement.dataset.layout, "phone");
+  const layouts = (x) => x.got.filter((u) => u.t === "layout");
+  // A change of the queries with the same result posts nothing.
+  layout.set([N.COARSE_QUERY, N.PHONE_QUERY]);
+  assert.equal(layouts(r).length, 1);
+  // Rotated to a tablet: one update.
+  layout.set([N.TABLET_QUERY, N.COARSE_QUERY]);
+  assert.deepEqual(layouts(r), [{ t: "layout", mode: "phone", touch: true }, { t: "layout", mode: "tablet", touch: true }]);
+  assert.equal(env.doc.documentElement.dataset.layout, "tablet");
+  // A desktop window: the attribute goes.
+  layout.set([]);
+  assert.deepEqual(layouts(r).at(-1), { t: "layout", mode: "desktop", touch: false });
+  assert.equal(env.doc.documentElement.hasAttribute("data-layout"), false);
+  assert.equal(layouts(r).length, 3);
+  // A new renderer (lock, then the pair screen) is told the layout in effect first.
+  layout.set([N.PHONE_QUERY]);
+  w.emit({ t: "state", state: "chats" });
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  const second = env.renderers.at(-1);
+  assert.notEqual(second, r);
+  assert.deepEqual(second.got[0], { t: "layout", mode: "phone", touch: false });
+  assert.equal(layouts(second).length, 1);
+  await sleep(0);
+  // Only the current renderer hears a change.
+  const before = layouts(r).length;
+  layout.set([N.TABLET_QUERY, N.COARSE_QUERY]);
+  assert.equal(layouts(r).length, before, "a retired renderer is not told");
+  assert.deepEqual(layouts(second).at(-1), { t: "layout", mode: "tablet", touch: true });
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3126,7 +3188,7 @@ test("reset_clears_screen_before_lock_completes", async () => {
 
 // ---- Task 2 fix round 4 ------------------------------------------------------------------
 /** Everything a renderer got beyond the shell's own mount posts (release, theme, refusal). */
-const beyondMount = (r) => r.got.filter((u) => u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
+const beyondMount = (r) => r.got.filter((u) => u.t !== "layout" && u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
 
 test("no_session_data_reaches_a_renderer_before_a_screen", async () => {
   // (a) A lock is pending (no screen): the worker's late session events (sent before it

@@ -82,3 +82,62 @@ test("pair_card_padding_narrows_so_the_qr_fits_at_320px", () => {
   // At 320 px the .app padding left the narrow card 235 px of content for a 238 px QR box.
   assert.match(prop(".card.narrow", "padding") ?? "", /^clamp\(20px, /);
 });
+
+const MARKER = "/* ---- phone and tablet ---- */";
+
+/** The selector lists of every innermost rule of `css` (comments removed). */
+function selectorsOf(css) {
+  const plain = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  return [...plain.matchAll(/([^{}]+)\{[^{}]*\}/g)].map((m) => m[1].trim().split(",").map((s) => s.trim()));
+}
+
+test("phone_and_tablet_rules_are_scoped_to_the_layout_attributes", () => {
+  const raw = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const at = raw.indexOf(MARKER);
+  assert.ok(at > 0, "the section marker is there");
+  assert.equal(raw.indexOf(MARKER, at + 1), -1, "one section");
+  const after = selectorsOf(raw.slice(at));
+  assert.ok(after.length > 0, "the section has rules");
+  const loose = after.flat().filter((s) => !s.startsWith(":root[data-layout") && !s.startsWith(":root[data-touch"));
+  assert.deepEqual(loose, [], "a rule of the section without the layout prefix would apply on desktop");
+  const before = selectorsOf(raw.slice(0, at)).flat()
+    .filter((s) => /data-layout|data-touch|\.overflow\b/.test(s));
+  assert.deepEqual(before, [], "desktop rules never mention the layout");
+});
+
+test("phone_and_tablet_top_bars_are_one_56px_line_without_the_moved_buttons", () => {
+  const raw = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const section = raw.slice(raw.indexOf(MARKER)).replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...section.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
+    const decls = new Map();
+    for (const d of m[2].split(";")) {
+      const i = d.indexOf(":");
+      if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim());
+    }
+    return [m[1].trim().split(",").map((s) => s.trim()), decls];
+  });
+  const val = (selector, name) => {
+    let v;
+    for (const [sels, decls] of rules) if (sels.includes(selector) && decls.has(name)) v = decls.get(name);
+    return v;
+  };
+  for (const s of [".side-actions .theme-toggle", ".side-actions .media-entry", ".side-actions .reset-entry", ".pane-head .toggle"]) {
+    assert.equal(val(`:root[data-layout] ${s}`, "display"), "none", s);
+  }
+  for (const s of [".side-head", ".pane-head"]) {
+    assert.equal(val(`:root[data-layout] ${s}`, "height"), "56px", s);
+    assert.equal(val(`:root[data-layout] ${s}`, "flex-wrap"), "nowrap", s);
+  }
+});
+
+test("shell_dialogs_are_bottom_sheets_in_phone_and_tablet", () => {
+  const raw = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const decl = (selector) => {
+    const m = [...raw.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find((r) => r[1].split(",").map((x) => x.trim()).includes(selector));
+    return m ? m[2].replace(/\s+/g, " ").trim() : null;
+  };
+  assert.equal(decl(":root[data-layout] .overlay"), "align-items: flex-end; padding: 0;");
+  assert.equal(decl(":root[data-layout] .dialog"), "max-width: none; border-radius: 16px 16px 0 0;");
+  // The desktop rules stay as they are.
+  assert.match(decl(".overlay"), /align-items: center;.*padding: 16px;/);
+});
