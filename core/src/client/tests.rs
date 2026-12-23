@@ -149,6 +149,8 @@ struct StorageWorld {
     log: RefCell<Vec<(String, String, Vec<u8>)>>,
     /// While set, answers wait for this gate.
     gate: RefCell<Option<Rc<Gate>>>,
+    /// The gate holds only `PUT /v1/storage/read`.
+    gate_reads_only: Cell<bool>,
 }
 
 /// The fake storage credentials.
@@ -510,7 +512,8 @@ async fn storage_server(w: Rc<World>, mut s: FakeServer) {
         .log
         .borrow_mut()
         .push((line.clone(), head.clone(), body.clone()));
-    let gate = w.storage.gate.borrow().clone();
+    let held = !w.storage.gate_reads_only.get() || line.starts_with("PUT /v1/storage/read ");
+    let gate = w.storage.gate.borrow().clone().filter(|_| held);
     if let Some(g) = gate {
         futures::future::poll_fn(|cx| {
             if g.open.get() {

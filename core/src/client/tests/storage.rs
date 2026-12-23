@@ -1062,3 +1062,227 @@ fn later_manifest_unblocks_and_restores_run() {
     assert!(rh.profile_sharing);
     c.pool.run_until(c.client.lock());
 }
+
+/// Fix round 1 (M1): a `Keys` sync during the backoff's wait recovers at
+/// once: the sync with the new key runs after its debounce, not after the
+/// wait, and the wait then drops no key and asks for none.
+#[test]
+fn keys_sync_during_the_wait_recovers_at_once() {
+    on_big_stack(keys_sync_during_the_wait_recovers_at_once_run);
+}
+
+fn keys_sync_during_the_wait_recovers_at_once_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &OTHER, 3, &[contact(a, false, true, false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    c.wait(1_000);
+    assert_eq!(c.own_sends(), base + 1);
+    // The answer with the old key: the second failure waits 5 s.
+    c.phone_sends(&own, &tx, 1, keys(Some(MASTER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 2);
+    // 100 ms into the wait the new key arrives: synced 500 ms later.
+    c.wait(100);
+    c.phone_sends(&own, &tx, 2, keys(Some(OTHER.to_vec()), None));
+    c.sync();
+    assert_eq!(c.syncs(), 3, "not after the 5 s wait");
+    assert_eq!(c.version(), Some(3));
+    assert!(
+        c.acceptance(&a.service_id_string())
+            .unwrap()
+            .profile_sharing
+    );
+    // The wait is over without a drop or a request: the key still works.
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 1);
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert_eq!(c.syncs(), 4, "a sync with the key, not NoKey");
+    assert_eq!(c.own_sends(), base + 1);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M1): a `FetchLatest` during the wait runs its sync with the
+/// key (Desktop: the wait is not a sync). A failure again joins the wait
+/// in progress: one Keys request, and the backoff advances one step.
+#[test]
+fn fetch_latest_during_the_wait_sends_no_second_keys_request() {
+    on_big_stack(fetch_latest_during_the_wait_sends_no_second_keys_request_run);
+}
+
+fn fetch_latest_during_the_wait_sends_no_second_keys_request_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &OTHER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let base = c.own_sends();
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    // 100 ms into the 1 s wait.
+    c.wait(100);
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.syncs(), 2, "ran during the wait, with the key");
+    assert_eq!(c.own_sends(), base, "no request yet");
+    c.wait(400);
+    assert_eq!(c.own_sends(), base + 1, "the first wait's end: one request");
+    c.wait(600_000);
+    assert_eq!(c.own_sends(), base + 1, "no second request");
+    // The backoff took one step: the next failure waits 5 s.
+    c.phone_sends(&own, &tx, 2, keys(Some(MASTER.to_vec()), None));
+    c.sync();
+    c.wait(4_999);
+    assert_eq!(c.own_sends(), base + 1);
+    c.wait(1);
+    assert_eq!(c.own_sends(), base + 2);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a sync cut off by the connection's end stays wanted
+/// and runs on the next connection.
+#[test]
+fn sync_cut_off_by_connection_end_runs_on_the_next_connection() {
+    on_big_stack(sync_cut_off_by_connection_end_runs_on_the_next_connection_run);
+}
+
+fn sync_cut_off_by_connection_end_runs_on_the_next_connection_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    c.e.world.close_on_push_end.set(true);
+    let tx = c.connect_pushing();
+    c.sync();
+    assert_eq!(c.storage_lines(), ["GET /v1/storage/manifest HTTP/1.1"]);
+    // The connection ends while the manifest is held.
+    let (tx2, rx2) = mpsc::unbounded();
+    *c.e.world.pushes.borrow_mut() = Some(rx2);
+    drop(tx);
+    c.pool.run_until_stalled();
+    c.e.world.storage.gate.borrow_mut().take();
+    gate.release();
+    c.pool.run_until_stalled();
+    assert_eq!(c.version(), None, "nothing applied");
+    c.wait(1_000);
+    c.sync();
+    assert_eq!(c.syncs(), 2, "again on the next connection");
+    assert_eq!(c.version(), Some(3));
+    assert!(
+        c.acceptance(&a.service_id_string())
+            .unwrap()
+            .profile_sharing
+    );
+    drop(tx2);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a `Keys` sync that changes the effective key while
+/// the records are on their way: nothing of the old key's sync is applied.
+#[test]
+fn nothing_applied_when_the_key_changes_mid_sync() {
+    on_big_stack(nothing_applied_when_the_key_changes_mid_sync_run);
+}
+
+fn nothing_applied_when_the_key_changes_mid_sync_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(&c.e.world, &MASTER, 3, &[contact(a, false, true, false)]);
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    c.e.world.storage.gate_reads_only.set(true);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(
+        c.storage_lines(),
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ]
+    );
+    c.phone_sends(&own, &tx, 1, keys(Some(OTHER.to_vec()), None));
+    assert_eq!(c.version(), Some(0), "reset by the new key");
+    c.e.world.storage.gate.borrow_mut().take();
+    gate.release();
+    c.pool.run_until_stalled();
+    assert_eq!(c.acceptance(&a.service_id_string()), None);
+    assert_eq!(c.version(), Some(0));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Fix round 1 (M3): a failure after the sync staged a write ends the
+/// session uncommitted: nothing of it is durable.
+#[test]
+fn failure_after_staging_ends_the_session_uncommitted() {
+    on_big_stack(failure_after_staging_ends_the_session_uncommitted_run);
+}
+
+fn failure_after_staging_ends_the_session_uncommitted_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    let (a_id, b_id) = (a.service_id_string(), b.service_id_string());
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, false, true, false),
+            contact(b, false, true, false),
+        ],
+    );
+    // B's acceptance record cannot be read: A's is staged by then.
+    let store = c.client.store().unwrap();
+    *c.e.backend.fail_get.borrow_mut() = Some(store.physical_key_for_test(NS_ACCEPT, &b_id));
+    drop(store);
+    let _tx = c.connect_pushing();
+    let flushes = c.e.backend.flushes.get();
+    let from = c.e.backend.ops.borrow().len();
+    // The committed state (the test backend writes through; the vault keeps
+    // staged writes until a commit and drops them when the session ends).
+    let committed = c.e.backend.inner.raw_entries();
+    let a_key = c
+        .client
+        .store()
+        .unwrap()
+        .physical_key_for_test(NS_ACCEPT, &a_id);
+    c.sync();
+    assert_eq!(c.syncs(), 1);
+    assert!(
+        c.e.backend.ops.borrow()[from..].contains(&("put", a_key)),
+        "A was staged"
+    );
+    assert_eq!(c.e.backend.flushes.get(), flushes, "no commit");
+    assert!(c.client.session().is_err(), "the session ended");
+    c.e.backend.fail_get.borrow_mut().take();
+    // What the vault keeps of an uncommitted session: its last commit.
+    c.pool.run_until(async {
+        c.e.backend.inner.clear().await.unwrap();
+        for (k, v) in committed {
+            c.e.backend.inner.put(&k, &v).await.unwrap();
+        }
+    });
+    let again = c
+        .pool
+        .run_until(Client::unlock(
+            c.e.backend.clone(),
+            c.e.factory.clone(),
+            c.e.clock.clone(),
+            PASS,
+        ))
+        .unwrap();
+    c.client = again;
+    assert_eq!(c.acceptance(&a_id), None, "nothing half-applied");
+    assert_eq!(c.acceptance(&b_id), None);
+    assert_eq!(c.version(), None);
+    c.pool.run_until(c.client.lock());
+}

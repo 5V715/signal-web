@@ -1397,6 +1397,9 @@ struct Session<B: KvBackend + Clone> {
     storage_wake: Pulse,
     /// `Keys` syncs seen in this session (whether one came during a run).
     storage_keys_seen: Cell<u64>,
+    /// After a decrypt failure: when the stop is due (clock ms) and the
+    /// `storage_keys_seen` it was set at (a newer `Keys` sync cancels it).
+    storage_stop: Cell<Option<(u64, u64)>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1479,6 +1482,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_pending: Cell::new(false),
             storage_wake: Pulse::default(),
             storage_keys_seen: Cell::new(0),
+            storage_stop: Cell::new(None),
         })
     }
 }
@@ -6116,31 +6120,57 @@ where
     /// (L1366-1394, L2888-2897):
     /// - `NoKey`: the backoff is reset and the phone asked for its keys
     ///   once;
-    /// - `Undecryptable`: after the backoff's wait (no lock held) the key is
-    ///   dropped and, unless the backoff is full, the phone asked for its
-    ///   keys. A `Keys` sync during the run or the wait makes both moot (its
-    ///   own sync is pending). The connection ending during the wait drops
-    ///   the key and leaves a sync pending, so the next connection asks;
+    /// - `Undecryptable`: a stop is due after the backoff's wait
+    ///   (`Session::storage_stop`; Desktop's detached, deduplicated
+    ///   `stopStorageServiceSync`). The wait blocks nothing: syncs wanted
+    ///   meanwhile run with the key, and one that fails again joins the
+    ///   stop in progress (no second step, no second request). When it is
+    ///   due, the key is dropped and, unless the backoff is full, the phone
+    ///   asked for its keys. A `Keys` sync during the run or the wait, or
+    ///   a sync that applied a manifest meanwhile, cancels the stop. The
+    ///   stop is the session's: a reconnect keeps it;
     /// - anything else: nothing (the next trigger tries again), except a
     ///   sync cut off by the connection's end, which the next connection
     ///   runs again.
     async fn storage_worker(&self, s: &Session<B>, chat: &Chat, ended: &Signal) {
         use crate::storage_service::sync::SyncOutcome;
         loop {
+            // A stop that is due, or moot after a `Keys` sync.
+            if let Some((due, keys_seen)) = s.storage_stop.get() {
+                if s.storage_keys_seen.get() != keys_seen {
+                    s.storage_stop.set(None);
+                } else if self.clock.now_ms() >= due {
+                    s.storage_stop.set(None);
+                    s.storage_key_dropped.set(true);
+                    if !s.storage_backoff.get().is_full() {
+                        self.request_keys(s).await;
+                    }
+                    continue;
+                }
+            }
             let seen = s.storage_wake.count();
+            let stop_in = s
+                .storage_stop
+                .get()
+                .map(|(due, _)| due.saturating_sub(self.clock.now_ms()));
+            let stop = async {
+                match stop_in {
+                    Some(ms) => self.clock.sleep_ms(ms).await,
+                    None => futures::future::pending::<()>().await,
+                }
+            };
+            let woken = s.storage_wake.after(seen);
+            pin_mut!(stop, woken);
             if !s.storage_pending.get() {
-                if unless_stopped(s.storage_wake.after(seen), ended)
-                    .await
-                    .is_none()
-                {
+                // A trigger, or the stop's time.
+                if unless_stopped(select(woken, stop), ended).await.is_none() {
                     return;
                 }
                 continue;
             }
             // Debounced: a new trigger starts the wait again.
             let quiet = self.clock.sleep_ms(STORAGE_DEBOUNCE_MS);
-            let woken = s.storage_wake.after(seen);
-            pin_mut!(quiet, woken);
+            pin_mut!(quiet);
             match unless_stopped(select(quiet, woken), ended).await {
                 None => return,
                 Some(Either::Right(_)) => continue,
@@ -6157,32 +6187,26 @@ where
                     s.storage_backoff.set(b);
                     self.request_keys(s).await;
                 }
+                // A stop in progress takes it (Desktop deduplicates); new
+                // keys during the run make it moot.
+                SyncOutcome::Undecryptable
+                    if s.storage_stop.get().is_some() || s.storage_keys_seen.get() != keys_seen => {
+                }
                 SyncOutcome::Undecryptable => {
                     let mut b = s.storage_backoff.get();
                     let wait = b.delay_and_increment();
                     s.storage_backoff.set(b);
-                    let slept = unless_stopped(self.clock.sleep_ms(wait), ended).await;
-                    if s.storage_keys_seen.get() != keys_seen {
-                        continue;
-                    }
-                    s.storage_key_dropped.set(true);
-                    if slept.is_none() {
-                        s.storage_pending.set(true);
-                        return;
-                    }
-                    if !b.is_full() {
-                        self.request_keys(s).await;
-                    }
+                    let due = self.clock.now_ms().saturating_add(wait);
+                    s.storage_stop.set(Some((due, keys_seen)));
                 }
+                // The key works.
+                SyncOutcome::Done => s.storage_stop.set(None),
                 // Cut off by the connection's end: the next one tries again.
                 SyncOutcome::Failed if ended.is_set() => {
                     s.storage_pending.set(true);
                     return;
                 }
-                SyncOutcome::Done
-                | SyncOutcome::Same
-                | SyncOutcome::NoManifest
-                | SyncOutcome::Failed => {}
+                SyncOutcome::Same | SyncOutcome::NoManifest | SyncOutcome::Failed => {}
             }
         }
     }

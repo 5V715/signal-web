@@ -3756,10 +3756,12 @@ the client's storage worker.
 - **Keys sync, CONFIRMED** (`onKeysSync`, `background.preload.ts` L3814-3876;
   `MessageReceiver.preload.ts` L3394-3412): `master` (when not empty) is preferred to the
   master key of `accountEntropyPool`; `mediaRootBackupKey` is not used here. signal-web: from our
-  own account only (as every sync message), stored as `KeysRecord::V1`; `master` counts only with
-  32 bytes, the pool only when valid (64 of `[0-9a-z]`), a field that is not counts as absent.
-  When the effective key changed, the manifest version goes back to 0 (`syncAfterNewKey`
-  erases the storage state, storage.preload.ts L3114-3142), and a dropped key is restored.
+  own account only (as every sync message), stored as `KeysRecord::V1`. When the effective key
+  changed, the manifest version goes back to 0 (`syncAfterNewKey` erases the storage state,
+  storage.preload.ts L3114-3142), and a dropped key is restored.
+- **DIFFERS: the `Keys` fields are checked.** Desktop takes any non-empty `master` and throws
+  on a pool `deriveMasterKey` cannot read. signal-web counts `master` only with exactly 32 bytes
+  and the pool only when valid (64 of `[0-9a-z]`); a field that is not counts as absent.
 - **DIFFERS: a `Keys` sync that leaves no key starts no sync.** Desktop syncs anyway, which can
   only end "missing key" and ask the phone for keys again.
 - **Decrypt failure, CONFIRMED** (`runStopStorageServiceSync`, storage.preload.ts L1366-1394;
@@ -3767,8 +3769,17 @@ the client's storage worker.
   (`CannotDecryptError`); a stale or malformed manifest or an unrequested record is a plain
   failure (no Keys request). Wait 1 s, 5 s, 30 s, 2 min, then 5 min (each failure one step;
   full after the fourth), then drop the storage key and, unless full, send `Request{KEYS}` to
-  our devices. Nothing is applied. signal-web: the wait holds no lock; a `Keys` sync during the
-  sync or the wait skips the drop and the request (its own sync is pending).
+  our devices. Nothing is applied.
+- **The wait is not a sync, CONFIRMED** (the stop runs detached, `drop(stopStorageServiceSync)`
+  L3324, deduplicated by `TaskDeduplicator` L1355-1358): syncs wanted during the wait run at
+  once with the key; one that fails again joins the stop in progress (no second backoff step or
+  Keys request). signal-web: the same, from the storage worker, with no lock held; the stop
+  belongs to the session, so a reconnect during the wait keeps it (the request goes out on the
+  connection that is up when it is due).
+- **DIFFERS: a stop that has become moot is skipped.** Desktop drops `storageKey` and asks for
+  keys when the wait ends, whatever happened meanwhile. signal-web cancels the stop when a
+  `Keys` sync arrives during the failed sync or the wait (its own sync, with the new key, runs
+  after its debounce) or when a sync meanwhile applied a manifest (the key works).
 - **No key, CONFIRMED** (storage.preload.ts L2888-2897): a sync without a storage key resets the
   backoff and sends one `Request{KEYS}`.
 - **Never written, CONFIRMED read-only (DIFFERS from Desktop's uploads):** no `PUT /v1/storage/`,
