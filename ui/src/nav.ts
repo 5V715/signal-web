@@ -21,8 +21,8 @@ export function layoutOf(matches: (q: string) => boolean): { mode: Layout; touch
 /** What the shell needs to know of its window's media queries. */
 export interface LayoutEnv {
   matches(q: string): boolean;
-  /** `fn` runs on a change of any of the three queries. */
-  onChange(fn: () => void): void;
+  /** `fn` runs on a change of any of the three queries until the returned function is called. */
+  onChange(fn: () => void): () => void;
 }
 
 /** The queries of `win` (the top window), live. */
@@ -31,12 +31,16 @@ export function browserLayoutEnv(win: Window): LayoutEnv {
   for (const q of [PHONE_QUERY, TABLET_QUERY, COARSE_QUERY]) lists.set(q, win.matchMedia(q));
   return {
     matches: (q) => lists.get(q)?.matches === true,
-    onChange: (fn) => { for (const l of lists.values()) l.addEventListener("change", () => fn()); },
+    onChange: (fn) => {
+      const listener = (): void => fn();
+      for (const l of lists.values()) l.addEventListener("change", listener);
+      return () => { for (const l of lists.values()) l.removeEventListener("change", listener); };
+    },
   };
 }
 
 /** No query ever matches: the desktop layout (the default when ShellEnv.layout is absent). */
 export const DESKTOP_LAYOUT_ENV: LayoutEnv = Object.freeze({
   matches: () => false,
-  onChange: () => {},
+  onChange: () => () => {},
 });

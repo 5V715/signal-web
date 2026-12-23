@@ -402,6 +402,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     else doc.documentElement.dataset.layout = layout.mode;
   }
   markLayout();
+  // One subscription for the page's lifetime (startShell runs once per page): never unsubscribed.
   layoutEnv.onChange(() => {
     const next = layoutOf((q) => layoutEnv.matches(q));
     if (next.mode === layout.mode && next.touch === layout.touch) return;

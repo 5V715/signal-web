@@ -1642,6 +1642,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const chatOverflow = overflowButton(() => openOverflow("chat", chatOverflow));
     chatOverflow.hidden = layout.mode === "desktop";
     ui.chatOverflow = chatOverflow;
+    // Its menu is open (the header was drawn again for the same chat): the new ⋮ owns it.
+    if (overflow?.kind === "chat") {
+      overflow.opener = chatOverflow;
+      chatOverflow.setAttribute("aria-expanded", "true");
+    }
     header.append(headAv, col, autoKeep, chatOverflow);
     const parts: HTMLElement[] = [header];
     const capNotice = el("div", "note warn cap", "", doc);
@@ -2660,6 +2665,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     const box = renderActionMenu(entries, doc);
     box.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    // The list's Reset names what it resets, as the desktop button does.
+    if (kind === "list") {
+      [...box.querySelectorAll<HTMLElement>("[role=menuitem]")].find((i) => i.textContent === "Reset")
+        ?.setAttribute("aria-label", "Reset signal-web data");
+    }
     if (kind === "chat") {
       const item = box.querySelector<HTMLElement>("[role=menuitem]");
       item?.setAttribute("role", "menuitemcheckbox");

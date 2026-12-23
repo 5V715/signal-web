@@ -17,7 +17,7 @@ function fakeLayout(on = []) {
   const l = {
     on, fns: [],
     matches: (q) => l.on.includes(q),
-    onChange: (fn) => { l.fns.push(fn); },
+    onChange: (fn) => { l.fns.push(fn); return () => { l.fns = l.fns.filter((x) => x !== fn); }; },
     set(list) { l.on = list; for (const fn of l.fns) fn(); },
   };
   return l;

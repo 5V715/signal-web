@@ -51,3 +51,30 @@ test("browser_layout_env_listens_to_each_query", () => {
   for (const q of [PHONE_QUERY, TABLET_QUERY, COARSE_QUERY]) for (const fn of lists.get(q).fns) fn();
   assert.equal(fired, 3, "a change of any of the three queries");
 });
+
+test("browser_layout_env_on_change_returns_an_unsubscribe", () => {
+  const { browserLayoutEnv, DESKTOP_LAYOUT_ENV } = N;
+  const lists = new Map();
+  const win = {
+    matchMedia(q) {
+      if (!lists.has(q)) {
+        const l = {
+          matches: false, fns: new Set(),
+          addEventListener(type, fn) { assert.equal(type, "change"); l.fns.add(fn); },
+          removeEventListener(type, fn) { assert.equal(type, "change"); l.fns.delete(fn); },
+        };
+        lists.set(q, l);
+      }
+      return lists.get(q);
+    },
+  };
+  const env = browserLayoutEnv(win);
+  let fired = 0;
+  const off = env.onChange(() => { fired++; });
+  assert.equal(typeof off, "function");
+  off();
+  for (const l of lists.values()) assert.equal(l.fns.size, 0, "every listener removed");
+  for (const l of lists.values()) for (const fn of l.fns) fn();
+  assert.equal(fired, 0);
+  assert.equal(typeof DESKTOP_LAYOUT_ENV.onChange(() => {}), "function");
+});

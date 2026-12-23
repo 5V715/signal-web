@@ -1793,6 +1793,34 @@ test("conversation_overflow_toggles_keep_media", () => {
   assert.equal(chatOverflow(d).hidden, false);
 });
 
+test("chat_overflow_menu_follows_a_redrawn_header", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    r.h.apply({ t: "layout", mode: "phone", touch: true });
+    const first = chatOverflow(d);
+    r.click(first);
+    assert.equal(first.getAttribute("aria-expanded"), "true");
+    // The open chat's header is drawn again (a safety number change) with the menu open.
+    r.h.apply({ t: "identityChanged", convId: CONV.id });
+    const next = chatOverflow(d);
+    assert.ok(next !== first, "a new header");
+    assert.ok(overflowMenu(d) !== null, "the menu stays");
+    assert.equal(next.getAttribute("aria-expanded"), "true", "the new ⋮ says its menu is open");
+    fire(d, overflowMenu(d).querySelector("button"), "keydown", { key: "Escape" });
+    assert.equal(next.getAttribute("aria-expanded"), "false");
+    assert.ok(f.last === next, "focus on the shown ⋮");
+  } finally { f.restore(); }
+});
+
+test("list_overflow_reset_item_names_what_it_resets", () => {
+  const r = chatsOnly();
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  r.click(listOverflow(r.document));
+  assert.equal(menuItem(r.document, "Reset").getAttribute("aria-label"), "Reset signal-web data");
+});
+
 test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
   const r = chatWith([]);
   const d = r.document;
