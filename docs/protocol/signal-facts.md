@@ -3617,8 +3617,8 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   kept (its own cleanup fields only for a group we left). signal-web
   (`Receiver::wipe_history`, in the sync message's commit): each message with its media, kept
   chunks, keep-queue, media, edit, quote and expiry entries (as the sweep removes one), its
-  `sentin` flag (`sentMessageCount`) with the session's remembered "we sent" answer for a chat that has none stored, its queued actions (reactions, edits, deletes, read
-  receipts); the conversation record stays with `unread` 0 and `last_ts` 0, and its acceptance
+  `sentin` flag (`sentMessageCount`) with the session's remembered "we sent" answer of a chat
+  that has none stored, its queued actions (reactions, edits, deletes, read receipts); the conversation record stays with `unread` 0 and `last_ts` 0, and its acceptance
   record gets `cleared` (counts as empty, 7.1 R5) and `wiped` (for good; see the import below).
   The stored group is untouched.
 - **Nothing queued for the chat is sent afterwards, INFERRED** (Desktop's queued jobs find their
