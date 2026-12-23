@@ -4063,3 +4063,66 @@ test("conversation_removed_of_an_unknown_chat_is_not_forwarded", async () => {
   w.emit({ t: "conversationRemoved", convId: "aci:never-listed" });
   assert.deepEqual(r.got.slice(n), []);
 });
+
+// ---- closing a chat (phone and tablet back) ----
+
+test("close_conversation_forgets_the_open_chat_in_shell_and_worker", async () => {
+  const { w, r } = await openGroup();
+  r.act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, [{ t: "closeConversation" }]);
+  w.sent.length = 0;
+  // The closed chat's shown messages are no targets any more.
+  const a = { t: "react", convId: "g:abc", msgId: "a.1", emoji: "\u{1F44D}", remove: false };
+  const n = r.got.length;
+  r.act(a);
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(n), [failedAnswer(a, "bad target")]);
+  r.act({ t: "members", convId: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  r.act({ t: "loadMore", convId: "g:abc", before: 5 });
+  assert.deepEqual(w.sent, [], "nothing for the closed chat");
+  // Its live messages no longer become targets.
+  w.emit({ t: "messages", convId: "g:abc", append: true, items: [gmsg("a.2")] });
+  r.act({ ...a, msgId: "a.2" });
+  assert.deepEqual(w.sent, []);
+  // Nothing open: a second close sends nothing; extra keys are dropped by the parser.
+  r.act({ t: "closeConversation" });
+  r.act({ t: "closeConversation", convId: "g:abc" });
+  assert.deepEqual(w.sent, []);
+  // Opened again: everything works as before.
+  r.act({ t: "openConversation", id: "g:abc" });
+  assert.deepEqual(w.sent[0], { t: "openConversation", convId: "g:abc" });
+});
+
+test("close_conversation_lets_the_notifier_show_the_closed_chat", async () => {
+  const v = await notifyChats("granted");
+  v.w.emit({ t: "notifySetting", on: true });
+  v.r.act({ t: "openConversation", id: "a" });
+  v.notify.isHidden = false;
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 0, "the open chat on screen: no notification");
+  v.r.act({ t: "closeConversation" });
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 1, "closed: it notifies again");
+});
+
+test("close_conversation_drops_saves_in_flight", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "closeConversation" });
+  const a = bytesOf(0, 2);
+  w.emit(a);
+  assert.ok(saveDialog(env) === null);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "the late bytes are wiped");
+});
+
+test("close_conversation_only_on_the_chats_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "pair" });
+  w.sent.length = 0;
+  r.act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, []);
+});

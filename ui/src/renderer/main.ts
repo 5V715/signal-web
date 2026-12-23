@@ -463,6 +463,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     emojiBox?: HTMLElement; emojiBtn?: HTMLButtonElement;
     /** The chat list's pane, its title and the Lock button's text (an icon only in phone and tablet). */
     side?: HTMLElement; listTitle?: HTMLElement; lockLabel?: HTMLElement;
+    /** The chats screen (the list and the pane): `data-open` while a chat is open. */
+    chats?: HTMLElement;
     /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
     listOverflow?: HTMLButtonElement; chatOverflow?: HTMLButtonElement;
   } = {};
@@ -978,7 +980,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     shell.append(aside, pane);
     ui = {
       list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
-      side: aside, listTitle, lockLabel, listOverflow,
+      side: aside, listTitle, lockLabel, listOverflow, chats: shell,
     };
     refreshLayout();
     refreshTheme();
@@ -1584,6 +1586,56 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     refreshPane();
   }
 
+  /**
+   * Close the open chat (phone and tablet back): the list alone in phone, the placeholder in
+   * the tablet's pane. The same teardown as a switch to another chat; nothing is open after it.
+   */
+  function closeConversation(): void {
+    const id = st.current;
+    if (id === null) return;
+    // The removed chat that stayed open goes for good once it is left.
+    if (st.removedOpen !== null) {
+      st.convs.delete(st.removedOpen);
+      st.removedOpen = null;
+    }
+    // Every overlay of the chat goes: the viewer, then (revokeAll) the ⋮ menu, the reaction
+    // picker, the action sheet and the emoji dialog, with every URL and no focus restored.
+    closeViewer(false);
+    revokeAll();
+    queue.dropCopies(id);
+    drafts.clear(id);
+    st.msgs.clear();
+    st.retrying.clear();
+    st.removing.clear();
+    st.ndOpen.clear();
+    st.revealed.clear();
+    st.flash = null;
+    st.openNotes = [];
+    st.msgsLoading = false;
+    forgetCompose();
+    st.current = null;
+    send({ t: "closeConversation" });
+    refreshList();
+    refreshPane();
+    // Focus back on the closed chat's row (the pane it was in is gone or hidden).
+    rowEls.get(id)?.focus?.();
+  }
+
+  /**
+   * One screen at a time in phone: the hidden one is inert (out of the tab order and the
+   * accessibility tree). Tablet and desktop show both. `data-open` drives the CSS (renderer.css).
+   */
+  function refreshPanes(): void {
+    const open = st.current !== null;
+    if (ui.chats) {
+      if (open) ui.chats.setAttribute("data-open", "");
+      else ui.chats.removeAttribute("data-open");
+    }
+    const phone = layout.mode === "phone";
+    if (ui.side) ui.side.inert = phone && open;
+    if (ui.pane) ui.pane.inert = phone && !open;
+  }
+
   function refreshList(): void {
     if (!ui.list) return;
     const convs = sortedConvs();
@@ -1612,6 +1664,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function refreshPane(): void {
     if (!ui.pane) return;
+    refreshPanes();
     msgSection = null;
     delete ui.headAv;
     delete ui.chatOverflow;
@@ -1622,6 +1675,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     const convId = st.current;
     const header = el("header", "pane-head", "", doc);
+    // Phone only (renderer.css): back to the chat list.
+    const back = el("button", "ghost nav-back", "\u2190", doc);
+    back.setAttribute("type", "button");
+    back.setAttribute("aria-label", LAYOUT_TEXT.back);
+    back.addEventListener("click", () => closeConversation());
     const title = c ? displayTitle(c.title) : "Unknown";
     const titleEl = safeText(title, doc);
     titleEl.className = "title";
@@ -1647,7 +1705,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       overflow.opener = chatOverflow;
       chatOverflow.setAttribute("aria-expanded", "true");
     }
-    header.append(headAv, col, autoKeep, chatOverflow);
+    header.append(back, headAv, col, autoKeep, chatOverflow);
     const parts: HTMLElement[] = [header];
     const capNotice = el("div", "note warn cap", "", doc);
     capNotice.setAttribute("role", "status");
@@ -2636,6 +2694,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (ui.chatOverflow) ui.chatOverflow.hidden = desktop;
     // Desktop has no ⋮: a menu that is open goes (its buttons are shown again).
     if (desktop) closeOverflow(false);
+    refreshPanes();
   }
 
   /** Open the ⋮ menu of the list's top bar or of the open chat's header. */

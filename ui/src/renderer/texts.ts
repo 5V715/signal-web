@@ -348,4 +348,6 @@ export const LAYOUT_TEXT = Object.freeze({
   darkTheme: "Dark theme",
   keepMedia: "Keep media automatically",
   lock: "Lock",
+  /** The phone's ← in the conversation's top bar (back to the chat list). */
+  back: "Back",
 });

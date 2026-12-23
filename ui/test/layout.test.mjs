@@ -141,3 +141,109 @@ test("shell_dialogs_are_bottom_sheets_in_phone_and_tablet", () => {
   // The desktop rules stay as they are.
   assert.match(decl(".overlay"), /align-items: center;.*padding: 16px;/);
 });
+
+/** [selectors, decls] of every innermost rule of the phone and tablet section (comments removed). */
+function sectionRules() {
+  const raw = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  // Without the @media blocks: their rules apply only under their condition.
+  const plain = raw.slice(raw.indexOf(MARKER)).replace(/\/\*[\s\S]*?\*\//g, "").replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, "");
+  return rulesOf(plain);
+}
+
+function rulesOf(css) {
+  const plain = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  return [...plain.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => {
+    const decls = new Map();
+    for (const d of m[2].split(";")) {
+      const i = d.indexOf(":");
+      if (i > 0) decls.set(d.slice(0, i).trim(), d.slice(i + 1).trim());
+    }
+    return [m[1].trim().split(",").map((s) => s.trim()), decls];
+  });
+}
+
+const valIn = (rules, selector, name) => {
+  let v;
+  for (const [sels, decls] of rules) if (sels.includes(selector) && decls.has(name)) v = decls.get(name);
+  return v;
+};
+
+/** The body of the first `@media (prefers-reduced-motion: reduce) { … }` block of the section. */
+function reducedMotionBlock() {
+  const raw = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
+  const section = raw.slice(raw.indexOf(MARKER)).replace(/\/\*[\s\S]*?\*\//g, "");
+  const at = section.indexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(at >= 0, "a reduced-motion block in the section");
+  const open = section.indexOf("{", at);
+  let depth = 0;
+  for (let i = open; i < section.length; i++) {
+    if (section[i] === "{") depth++;
+    else if (section[i] === "}" && --depth === 0) return section.slice(open + 1, i);
+  }
+  throw new Error("unclosed block");
+}
+
+test("phone_slide_honours_reduced_motion_and_tablet_side_width", () => {
+  const rules = sectionRules();
+  const P = ':root[data-layout="phone"]';
+  const T = ':root[data-layout="tablet"]';
+  // Phone: the list and the conversation are two full screens on top of each other.
+  assert.equal(valIn(rules, `${P} .chats`, "position"), "relative");
+  assert.equal(valIn(rules, `${P} .chats`, "flex-wrap"), "nowrap");
+  for (const s of [".side", ".pane"]) {
+    assert.equal(valIn(rules, `${P} ${s}`, "position"), "absolute", s);
+    assert.equal(valIn(rules, `${P} ${s}`, "inset"), "0", s);
+    assert.equal(valIn(rules, `${P} ${s}`, "max-width"), "none", s);
+    assert.equal(valIn(rules, `${P} ${s}`, "min-width"), "0", s);
+  }
+  // The conversation slides in from the right.
+  assert.equal(valIn(rules, `${P} .pane`, "transform"), "translateX(100%)");
+  assert.equal(valIn(rules, `${P} .pane`, "visibility"), "hidden");
+  assert.equal(valIn(rules, `${P} .pane`, "transition"), "transform 200ms ease-out, visibility 0s 200ms");
+  assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "transform"), "none");
+  assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "visibility"), "visible");
+  assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "transition"), "transform 200ms ease-out");
+  // Reduced motion: no slide.
+  const reduced = rulesOf(reducedMotionBlock());
+  assert.equal(valIn(reduced, `${P} .pane`, "transition"), "none");
+  // Tablet: two panes side by side, the list about 360 px (40% below 900 px).
+  assert.equal(valIn(rules, `${T} .chats`, "flex-wrap"), "nowrap");
+  assert.equal(valIn(rules, `${T} .side`, "flex"), "0 0 min(360px, 40%)");
+  assert.equal(valIn(rules, `${T} .side`, "max-width"), "none");
+  assert.equal(valIn(rules, `${T} .side`, "min-width"), "0");
+  assert.equal(valIn(rules, `${T} .pane`, "flex"), "1 1 0");
+  // Phone paddings.
+  assert.equal(valIn(rules, `${P} .messages`, "padding-left"), "12px");
+  assert.equal(valIn(rules, `${P} .messages`, "padding-right"), "12px");
+  assert.equal(valIn(rules, `${P} .composer`, "padding-left"), "12px");
+  assert.equal(valIn(rules, `${P} .composer`, "padding-right"), "12px");
+});
+
+test("renderer_overlays_are_bottom_sheets_in_phone_and_tablet_and_the_viewer_stays_full_screen", () => {
+  const rules = sectionRules();
+  const L = ":root[data-layout]";
+  for (const s of [".action-menu", ".react-picker", ".delete-confirm", ".media-dialog", ".emoji-overlay", ".overflow-menu"]) {
+    assert.equal(valIn(rules, `${L} ${s}`, "align-items"), "flex-end", s);
+    assert.equal(valIn(rules, `${L} ${s}`, "padding"), "0", s);
+  }
+  for (const s of [".action-box", ".react-box", ".delete-box", ".emoji-picker"]) {
+    assert.equal(valIn(rules, `${L} ${s}`, "width"), "100%", s);
+    assert.equal(valIn(rules, `${L} ${s}`, "max-width"), "none", s);
+    assert.equal(valIn(rules, `${L} ${s}`, "border-radius"), "16px 16px 0 0", s);
+  }
+  assert.equal(valIn(rules, `${L} .media-box`, "width"), "100%");
+  assert.equal(valIn(rules, `${L} .media-box`, "max-width"), "600px");
+  assert.equal(valIn(rules, `${L} .media-box`, "border-radius"), "16px 16px 0 0");
+  assert.ok(!rules.some(([sels]) => sels.some((s) => /\.viewer\b/.test(s))), "the viewer is not changed");
+});
+
+test("shell_frame_is_inset_by_the_safe_areas", () => {
+  const rules = rulesOf(readFileSync(new URL("../src/shell.css", import.meta.url), "utf8"));
+  const v = (name) => valIn(rules, "iframe.renderer", name);
+  assert.equal(v("display"), "block");
+  assert.equal(v("border"), "0");
+  assert.equal(v("margin"),
+    "env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)");
+  assert.equal(v("width"), "calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))");
+  assert.equal(v("height"), "calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))");
+});

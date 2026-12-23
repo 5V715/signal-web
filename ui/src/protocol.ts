@@ -338,6 +338,8 @@ export type MessageAction =
 
 export type RendererAction =
   | { t: "openConversation"; id: string }
+  /** Phone and tablet back: close whatever chat is open (no id: the shell knows which). */
+  | { t: "closeConversation" }
   | SendText
   | MessageAction
   /** The members of the open group a mention can name (answered with a "members" update). */
@@ -835,6 +837,8 @@ export type ShellCommand =
   | { t: "markRead"; convId: string }
   | { t: "cancelAttachment"; msgId: string; index: number }
   | { t: "openConversation"; convId: string }
+  /** The open chat was closed (phone and tablet back): nothing is open any more. */
+  | { t: "closeConversation" }
   | { t: "loadMore"; convId: string; before: number }
   /** A text (SendText): `replyTo` a shown message of the chat, mentions with handles the shell got. */
   | SendText
@@ -2165,6 +2169,8 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const id = str(o, "id", LIMITS.id);
       return id ? { t, id } : null;
     }
+    case "closeConversation":
+      return exactKeys(o, []) ? { t } : null;
     case "sendText":
       return parseSendText(o);
     case "react":
@@ -2572,6 +2578,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const convId = str(o, "convId", LIMITS.id);
       return convId ? { t, convId } : null;
     }
+    case "closeConversation":
+      return exactKeys(o, []) ? { t } : null;
     case "loadMore": {
       const convId = str(o, "convId", LIMITS.id);
       const before = ts(o, "before");

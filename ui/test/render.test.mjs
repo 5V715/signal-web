@@ -2,6 +2,7 @@
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
@@ -1837,6 +1838,123 @@ test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
   assert.ok(d.querySelector(".media-dialog"));
   r.click(listOverflow(d));
   assert.ok(overflowMenu(d) === null);
+});
+
+// ---- phone single pane, tablet two panes, closing a chat ----
+
+const chatsBox = (document) => document.querySelector(".chats");
+const navBack = (document) => document.querySelector(".nav-back");
+
+test("phone_shows_one_screen_and_back_closes_the_chat", async () => {
+  const u = trackUrls();
+  try {
+    const r = draftChat();
+    const d = r.document;
+    r.h.apply({ t: "layout", mode: "phone", touch: true });
+    // The list alone: no chat open.
+    assert.equal(chatsBox(d).hasAttribute("data-open"), false);
+    assert.equal(d.querySelector(".side").inert, false);
+    assert.equal(d.querySelector(".pane").inert, true, "the hidden conversation screen is inert");
+    r.click(r.row("Lena"));
+    assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+    assert.equal(d.querySelector(".side").inert, true, "the hidden list is inert");
+    assert.equal(d.querySelector(".pane").inert, false);
+    const back = navBack(d);
+    assert.ok(back, "a ← button");
+    assert.ok(back.parentElement === d.querySelector(".pane-head") && back === back.parentElement.firstElementChild,
+      "first in the header");
+    assert.equal(back.tagName, "BUTTON");
+    assert.equal(back.getAttribute("type"), "button");
+    assert.equal(back.getAttribute("aria-label"), "Back");
+    assert.equal(back.textContent, "\u2190");
+    // A draft in the open chat goes with it.
+    const photo = fileOf("IMG_1.jpg", JPEG_FILE());
+    r.paste([photo]);
+    await settle();
+    assert.equal(r.draftEls().length, 1);
+    const before = r.sent().length;
+    r.click(back);
+    assert.deepEqual(r.sent().slice(before).filter((a) => a.t === "closeConversation"), [{ t: "closeConversation" }]);
+    assert.equal(chatsBox(d).hasAttribute("data-open"), false);
+    assert.ok(d.querySelector(".pane .empty"), "the pane shows its placeholder");
+    assert.equal(d.querySelector(".pane").inert, true);
+    assert.equal(d.querySelector(".side").inert, false);
+    assert.deepEqual(u.revoked, [u.made[0].url], "the draft's URL is revoked");
+    assert.ok(new Uint8Array(photo.buf).every((x) => x === 0), "its bytes are zero-filled");
+    assert.equal(d.querySelectorAll(".conv.sel").length, 0, "no row is selected");
+    // Open again: the draft is not back; a second close with nothing open sends nothing.
+    r.click(r.row("Lena"));
+    assert.equal(r.draftEls().length, 0);
+    r.click(navBack(d));
+    assert.equal(navBack(d), null, "no header with no chat");
+    assert.equal(r.sent().filter((a) => a.t === "closeConversation").length, 2, "one per close");
+  } finally { u.restore(); }
+});
+
+test("close_conversation_closes_its_overlays", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  r.click(chatOverflow(d));
+  assert.ok(overflowMenu(d));
+  // The ← sits under the menu (inert app); a script click still closes everything.
+  r.click(navBack(d));
+  assert.ok(overflowMenu(d) === null, "the ⋮ menu goes with the chat");
+  assert.equal(d.querySelector(".app").inert, false);
+  assert.deepEqual(r.sent.filter((a) => a.t === "closeConversation"), [{ t: "closeConversation" }]);
+});
+
+test("tablet_shows_two_panes_with_a_placeholder_and_no_back_arrow", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.equal(d.querySelector(".side").inert, false);
+  assert.equal(d.querySelector(".pane").inert, false);
+  assert.equal(d.querySelector(".pane .empty")?.textContent, "Select a chat to start messaging.");
+  r.click(button(d, "Lena") ?? elements(d.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+  assert.equal(d.querySelector(".side").inert, false, "both panes stay usable");
+  assert.equal(d.querySelector(".pane").inert, false);
+  // The ← is in the DOM but only the phone's CSS shows it.
+  assert.ok(navBack(d));
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.match(css, /(^|\})\s*\.nav-back\s*\{[^}]*display:\s*none/, "hidden by default");
+  assert.match(css, /:root\[data-layout="phone"\] \.nav-back\s*\{[^}]*display:\s*inline-flex/, "shown in phone");
+  assert.doesNotMatch(css, /:root\[data-layout="tablet"\] \.nav-back/);
+  // Desktop: never inert, whatever is open.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.equal(d.querySelector(".side").inert, false);
+  assert.equal(d.querySelector(".pane").inert, false);
+});
+
+test("rotation_between_phone_and_tablet_keeps_the_open_chat", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  const n = r.sent.length;
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+  assert.equal(d.querySelector(".pane-head .title").textContent, "Lena");
+  assert.equal(d.querySelectorAll(".messages .msg").length, 1, "its messages are still shown");
+  assert.equal(d.querySelector(".side").inert, false);
+  assert.equal(d.querySelector(".pane").inert, false);
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+  assert.equal(d.querySelector(".side").inert, true);
+  assert.equal(d.querySelector(".pane").inert, false);
+  assert.equal(d.querySelectorAll(".messages .msg").length, 1);
+  assert.equal(r.sent.length, n, "a rotation sends nothing");
+});
+
+test("messages_for_a_closed_chat_are_ignored", () => {
+  const r = chatWith([]);
+  const d = r.document;
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  r.click(navBack(d));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m2")] });
+  assert.equal(d.querySelectorAll(".msg").length, 0);
+  assert.ok(d.querySelector(".pane .empty"));
+  assert.equal(chatsBox(d).hasAttribute("data-open"), false);
 });
 
 test("reset_button_asks_the_shell_and_reset_notices_have_fixed_text", () => {

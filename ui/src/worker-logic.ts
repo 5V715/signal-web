@@ -1507,6 +1507,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen === generation) await goOnline(c, gen);
         return;
       }
+      case "closeConversation":
+        // Nothing is open: no reloads for it, and the notifier shows it again (R9).
+        openConv = null;
+        return;
       case "openConversation":
       case "loadMore": {
         const c = client;

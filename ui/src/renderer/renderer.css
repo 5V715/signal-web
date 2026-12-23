@@ -195,6 +195,8 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .pane-head .col { display: flex; flex-direction: column; min-width: 0; }
+/* The phone's ← (shown only in the phone layout, below). */
+.nav-back { display: none; }
 .pane-head .title { font-weight: 600; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .banner {
   margin: 16px 24px 0; padding: 12px 16px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-text);
@@ -679,3 +681,40 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
   padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
 }
+/* Phone: the list and the conversation are two full screens on top of each other; opening a chat
+   slides the conversation in from the right (main.ts refreshPanes: data-open, the hidden one inert). */
+:root[data-layout="phone"] .chats { position: relative; flex-wrap: nowrap; }
+:root[data-layout="phone"] .side,
+:root[data-layout="phone"] .pane { position: absolute; inset: 0; max-width: none; min-width: 0; }
+:root[data-layout="phone"] .pane {
+  transform: translateX(100%); visibility: hidden; transition: transform 200ms ease-out, visibility 0s 200ms;
+}
+:root[data-layout="phone"] .chats[data-open] .pane { transform: none; visibility: visible; transition: transform 200ms ease-out; }
+:root[data-layout="phone"] .nav-back {
+  display: inline-flex; flex: none; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0;
+  margin-left: -12px; border-color: transparent; background: transparent; color: var(--text-2); font-size: 22px; line-height: 1;
+}
+:root[data-layout="phone"] .nav-back:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-layout="phone"] .messages { padding-left: 12px; padding-right: 12px; }
+:root[data-layout="phone"] .composer { padding-left: 12px; padding-right: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-layout="phone"] .pane { transition: none; }
+}
+/* Tablet: two panes side by side, the list about 360 px (40% below 900 px); with no chat the
+   pane shows its placeholder (.empty). */
+:root[data-layout="tablet"] .chats { flex-wrap: nowrap; }
+:root[data-layout="tablet"] .side { flex: 0 0 min(360px, 40%); max-width: none; min-width: 0; }
+:root[data-layout="tablet"] .pane { flex: 1 1 0; }
+/* The renderer's overlays are bottom sheets, full width (the media picker at most 600 px); the
+   viewer stays full screen. */
+:root[data-layout] .action-menu,
+:root[data-layout] .react-picker,
+:root[data-layout] .delete-confirm,
+:root[data-layout] .media-dialog,
+:root[data-layout] .emoji-overlay,
+:root[data-layout] .overflow-menu { align-items: flex-end; padding: 0; }
+:root[data-layout] .action-box,
+:root[data-layout] .react-box,
+:root[data-layout] .delete-box,
+:root[data-layout] .emoji-picker { width: 100%; max-width: none; border-radius: 16px 16px 0 0; }
+:root[data-layout] .media-box { width: 100%; max-width: 600px; border-radius: 16px 16px 0 0; }

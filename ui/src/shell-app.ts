@@ -1072,6 +1072,20 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
         return;
+      case "closeConversation":
+        // Phone and tablet back: nothing is open any more (its messages are no targets, the
+        // notifier shows it again, the worker stops reloading it).
+        if (screen !== "chats" || openConv === null) return;
+        openConv = null;
+        refreshAllowed = false;
+        membersAsked = false;
+        membersWaiting = null;
+        shownMsgs.clear();
+        shownFailed.clear();
+        for (const k of [...pendingSaves.keys()]) dropSave(k);
+        if (saveOffer !== null) closeDialog();
+        toWorker({ t: "closeConversation" });
+        return;
       case "refreshGroup":
         if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || !refreshAllowed) return;
         refreshAllowed = false;

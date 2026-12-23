@@ -218,3 +218,14 @@ test("renderer_creates_no_forms", async () => {
     r.close();
   }
 });
+
+test("index_pages_allow_cover_and_resize_content_for_the_keyboard", () => {
+  const want = "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content";
+  const metas = (html) => [...html.matchAll(/<meta\s+name="viewport"\s+content="([^"]*)"\s*\/?>/g)].map((m) => m[1]);
+  const app = readFileSync(join(BUILD, "index-app.html"), "utf8");
+  const web = readFileSync(join(BUILD, "..", "..", "web", "index.html"), "utf8");
+  assert.deepEqual(metas(app), [want], "index-app.html");
+  assert.deepEqual(metas(web), [want], "web/index.html");
+  // The renderer's own document keeps its viewport.
+  assert.deepEqual(metas(RENDERER_SRCDOC), ["width=device-width, initial-scale=1"]);
+});

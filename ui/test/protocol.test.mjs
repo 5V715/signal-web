@@ -427,6 +427,19 @@ test("layout_update_is_validated_exactly", () => {
   assert.equal(parseRendererAction({ t: "layout", mode: "phone", touch: true }), null);
 });
 
+test("close_conversation_carries_nothing", () => {
+  assert.deepEqual(parseRendererAction({ t: "closeConversation" }), { t: "closeConversation" });
+  assert.deepEqual(parseShellCommand({ t: "closeConversation" }), { t: "closeConversation" });
+  for (const bad of [{ t: "closeConversation", id: "aci:1" }, { t: "closeConversation", convId: "aci:1" },
+    { t: "closeConversation", x: 1 }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+  // Not a worker event or a view update.
+  assert.equal(parseWorkerEvent({ t: "closeConversation" }), null);
+  assert.equal(parseViewUpdate({ t: "closeConversation" }), null);
+});
+
 // ---- history import, reset, read, cancel: strict shapes ----
 
 const hp = (over = {}) => ({ t: "historyProgress", phase: "importing", done: 3, total: 5, detail: null, ...over });
