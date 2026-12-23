@@ -1,16 +1,15 @@
-# Phone and tablet layout, Android navigation, installable app Implementation Plan
+# Phone and tablet layout, Android navigation Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** signal-web works on a Pixel 9a (Chrome, Android) and on tablets like Signal Android. It has single-pane phone screens, two-pane tablet screens, a back chain owned by the shell's history, long-press and swipe gestures, and an installable PWA whose manifest and icons are signed bundle files. Desktop stays as it is.
+**Goal:** signal-web works on a Pixel 9a (Chrome, Android) and on tablets like Signal Android. It has single-pane phone screens, two-pane tablet screens, a back chain owned by the shell's history, and long-press and swipe gestures. Desktop stays as it is. (Owner 2026-12-24: layout and navigation only, independent of the vault and link flows; the installable app is a separate later step.)
 
 **Architecture:**
 - **Layout.** The trusted shell page computes the layout (`phone` / `tablet` / `desktop`) and `touch` with `matchMedia` on the top window. It tells the renderer with one fixed `layout` update. The renderer switches its CSS through `:root[data-layout=…]` and `:root[data-touch]` attributes, so a rule without that prefix is a desktop rule, as today.
 - **History.** The shell owns `history`/`popstate` through a small `NavHistory` (new `ui/src/nav.ts`). The renderer reports the levels it has open (`navPush`/`navBack`, no ids), and the shell tells it the level a user back landed on (`navLevel`).
 - **Closing a chat.** A new id-less `closeConversation` (renderer → shell → worker) gives phone and tablet a "no chat open" state after back.
-- **PWA.** `manifest.webmanifest` and three PNG icons are generated deterministically from `scripts/make-icons.mjs`. They are copied into the bundle by `scripts/bundle.sh`, and so are signed and served by the service worker like every file.
 
-**Tech Stack:** TypeScript (shell, renderer, worker), CSS, Node (build, icon generator, tests with linkedom, headless Chrome over CDP for e2e), Rust (relay content-type table only).
+**Tech Stack:** TypeScript (shell, renderer, worker), CSS, Node (build, tests with linkedom, headless Chrome over CDP for e2e).
 
 **Spec:** `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md` (owner-approved, binding).
 
@@ -19,18 +18,14 @@
 - **Security:** maximum security. The renderer is untrusted.
   - It gets no access to `history`, the URL, `window.top` or `parent` beyond today's port.
   - New messages carry no ids or content. Every new message is validated on both sides (`parseRendererAction` in the shell, `parseViewUpdate` in the renderer, `parseShellCommand` in the worker), each with `exactKeys`.
-- **No data leaks:** no chat id, name or content in the URL, the history state, `document.title` (stays `signal-web`), the manifest, or the app switcher. A history state is exactly `{ nav: "base" | "chat" | "viewer" | "sheet" | "dialog", n: <integer counter> }`.
-- **Signed bundle:** `manifest.webmanifest` and `icons/*.png` are signed bundle files, never relay-only extras.
-  - Content types: `webmanifest` → `application/manifest+json`, `png` → `image/png`, in both `web/release.mjs` `CONTENT_TYPES` and `relay/src/static_files.rs` `content_type`.
-- **CSP:** it only gains `manifest-src 'self'`. Trusted Types policies are unchanged. The renderer uses `textContent` and CSSOM custom properties only (`style.setProperty`, as render.ts already does). It sets no `style` attributes and no new sinks (`scripts/check-sinks.sh`).
+- **No data leaks:** no chat id, name or content in the URL, the history state, `document.title` (stays `signal-web`), or the app switcher. A history state is exactly `{ nav: "base" | "chat" | "viewer" | "sheet" | "dialog", n: <integer counter> }`.
+- **CSP:** unchanged. Trusted Types policies are unchanged. The renderer uses `textContent` and CSSOM custom properties only (`style.setProperty`, as render.ts already does). It sets no `style` attributes and no new sinks (`scripts/check-sinks.sh`).
 - **Desktop unchanged:** a fine pointer or hover gives the desktop layout and behaviour at every width > 600 px, including today's stacked layout between 600 and 880 px. It has no history entries and back leaves the page. The phone layout (≤ 600 px) also applies to a narrow desktop window. With a fine pointer that window keeps the "…" menus and gets no gestures.
 - **Layout queries**, exact, defined once in `ui/src/nav.ts`:
   - `PHONE_QUERY = "(max-width: 600px)"`
   - `TABLET_QUERY = "(min-width: 600.02px) and (pointer: coarse) and (hover: none)"`
   - `COARSE_QUERY = "(pointer: coarse)"`
 - **Touch interactions** only with `touch === true`, which means a coarse pointer and the phone or tablet layout. History entries only in the phone and tablet layouts.
-- **Install:** offered only through Chrome's own install menu. There is no `beforeinstallprompt` handler and no install UI of the app's own.
-- **Icon:** an original icon, not Signal's logo or a look-alike: no circle, no dashed ring, no blue Signal bubble. App name "Signal Web".
 - **Reduced motion:** with `prefers-reduced-motion: reduce` there is no slide and no swipe translation animation.
 - **Commits:**
   - Test first, then commit (the controller pushes). Never amend or force-push.
@@ -55,7 +50,7 @@
 - **R5 Unknown history entries** are treated as the base: the chat list, and the entry is replaced by a base state. This covers an entry from before a reload, or a forward step onto a popped entry. They never reopen anything. Cost: after a reload mid-chat, leaving the app can take one extra back.
 - **R6 No "Copy" or "Info" action:** neither exists in signal-web ("info if present"). Copy would need clipboard access for the renderer, which would widen its reach. The long-press sheet offers exactly `entriesOf(m)`, with React replaced by the reaction row.
 - **R7 Search** stays as the field directly under the list's top bar (always visible), not an icon that expands.
-- **R8 Theme colours:** `theme_color`, `background_color` and `<meta name="theme-color">` are `#121417`, the dark `--bg` of `ui/src/palette.css`.
+- **R8 Theme colour:** `<meta name="theme-color">` is `#121417`, the dark `--bg` of `ui/src/palette.css`.
 - **R9 `closeConversation` goes to the worker too**, so a closed chat is no longer "open". Otherwise its notifications stay suppressed and the worker keeps reloading its page. The command carries no id: it closes whatever is open.
 
 ## Review Focus
@@ -71,11 +66,6 @@
 - Create:
   - `ui/src/nav.ts` (shell only): the queries, `layoutOf`, `LayoutEnv`, `browserLayoutEnv`, `HistoryEnv`, `browserHistoryEnv`, `NavHistory`;
   - `ui/test/nav.test.mjs`;
-  - `scripts/make-icons.mjs`: deterministic PNG generator, no dependencies;
-  - `scripts/test/icons.test.mjs`;
-  - `scripts/test/pwa-install.test.mjs`: BUNDLE_E2E, the signed dist under the SW in Chrome;
-  - `web/manifest.webmanifest`;
-  - `web/icons/icon-192.png`, `web/icons/icon-512.png`, `web/icons/icon-maskable-512.png`.
 - Modify:
   - `ui/src/protocol.ts`: `Layout`, `NavLevel`, the new messages and validators;
   - `ui/src/shell-app.ts`, `ui/src/shell.ts`, `ui/src/shell.css`;
@@ -88,7 +78,6 @@
   - `scripts/test/renderer-layout.test.mjs`, `scripts/test/headers.test.mjs`, `scripts/test/bundle.test.mjs`;
   - `web/test/release.test.mjs`;
   - `ui/test/{protocol,shell,render,worker,layout,build}.test.mjs`;
-  - `.github/workflows/ci.yml` (`E2E_DIST` for the install test);
   - `docs/protocol/signal-facts.md` (new §8), `README.md`.
 
 ---
@@ -444,102 +433,15 @@ test("deleted_or_read_only_messages_get_no_swipe_reply", ...) // a tombstone and
 
 ---
 
-### Task 5: Installable app: manifest, icons, CSP, content types, bundle
+### Task 5: End-to-end in Chrome: phone and tablet
 
 **Files:**
-- Create: `web/manifest.webmanifest`, `scripts/make-icons.mjs`, `web/icons/{icon-192,icon-512,icon-maskable-512}.png` (generated), `scripts/test/icons.test.mjs`
-- Modify:
-  - `ui/build.mjs` (`INDEX_APP`), `web/index.html`;
-  - `scripts/bundle-tools.mjs` (`buildHeaders`), `scripts/bundle.sh`, `scripts/image-smoke.mjs`;
-  - `web/release.mjs` (`CONTENT_TYPES`), `relay/src/static_files.rs` (`content_type` L74 and its tests);
-  - `docs/protocol/signal-facts.md` (new `## 8. Phone layout and installed app` before "Design deltas"), `README.md` (install on Android: Chrome menu → Install app).
-- Test:
-  - `scripts/test/{icons,headers,bundle}.test.mjs`;
-  - `web/test/release.test.mjs`;
-  - `ui/test/build.test.mjs`;
-  - the relay `static_files.rs` tests.
-
-**Interfaces:**
-- `web/manifest.webmanifest`, exactly these keys:
-
-  ```json
-  { "name": "Signal Web", "short_name": "Signal Web", "start_url": "/", "scope": "/", "display": "standalone",
-    "background_color": "#121417", "theme_color": "#121417",
-    "icons": [
-      { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-      { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-      { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" } ] }
-  ```
-
-  It has no `orientation`.
-- `scripts/make-icons.mjs`:
-  - `export function iconPng(size: number, maskable: boolean): Buffer`;
-  - `main()` writes the three files into `web/icons/`.
-  - PNG: RGBA 8-bit, one IDAT from `zlib.deflateSync(raw, { level: 9 })`, CRCs from `zlib.crc32`, with no time or text chunks. Each pixel is the mean of a 4×4 supersample grid, so the output is deterministic.
-  - Drawing in unit coordinates (S = size). The spec leaves the artwork to the builder, and this is the original design:
-    - background: maskable fills the square with `#121417`; "any" draws a `#121417` rounded square with corner radius 0.18 S on transparency;
-    - a rounded rectangle from (0.22, 0.24) to (0.78, 0.70), radius 0.08, fill `#78a2f5` (dark `--accent`);
-    - a tail triangle (0.30, 0.70), (0.42, 0.70), (0.30, 0.80) in the same fill;
-    - a keyhole cut out in `#121417`: a circle at (0.50, 0.43) with r 0.06, plus a rectangle x 0.475-0.525, y 0.43-0.58.
-
-    All of it lies within 0.40 S of the centre, the maskable safe zone.
-- `index.html` and `INDEX_APP` head gain `<link rel="manifest" href="/manifest.webmanifest">` and `<meta name="theme-color" content="#121417">`. The title stays `signal-web`.
-- `buildHeaders`: `"manifest-src 'self'"` right after `"img-src 'self' blob:"`. Nothing else changes.
-- `CONTENT_TYPES.webmanifest = "application/manifest+json"` (png is already there). Relay: `Some("webmanifest") => "application/manifest+json"`.
-- `bundle.sh`, after the web loop:
-  - `cp "$ROOT/web/manifest.webmanifest" "$OUT/"`;
-  - `mkdir -p "$OUT/icons"` and copy `web/icons/*.png` (the same "differs from ui/build" guard as vendor/);
-  - add `manifest.webmanifest icons/icon-192.png icons/icon-512.png icons/icon-maskable-512.png` to the required-files loop.
-- `image-smoke.mjs`: a check `pwa_files_have_their_content_types`, which wants `/manifest.webmanifest` as `application/manifest+json` and the three icons as `image/png`.
-- facts §8:
-  - 8.1 No notifications while the app is closed or in the background. DIFFERS: Signal Android has FCM, signal-web has no web push. Messages arrive only while the app is open.
-  - 8.2 The back chain mirrors Signal Android (spec goal 2), with R4 and R5.
-  - 8.3 R6 (no Copy or Info).
-
-- [ ] **Step 1: Write the failing tests**
-
-```js
-// icons.test.mjs
-test("committed_icons_are_the_generator_output", ...) // iconPng(192,false), (512,false), (512,true) byte-equal web/icons/*
-test("icons_have_the_declared_sizes_and_are_rgba_png", ...) // signature, IHDR width/height, colour type 6, bit depth 8
-test("maskable_icon_keeps_its_drawing_in_the_safe_zone", ...)
-// decode (inflateSync, filter 0 rows): every pixel farther than 0.40·S from the centre equals #121417 opaque
-test("manifest_names_the_app_and_its_icons", ...) // exact key set and values above; no "orientation"; every icon src exists in web/
-// headers.test.mjs
-test("csp_gains_only_manifest_src_self", ...) // directives(csp).get("manifest-src") deepEqual ["'self'"]; directive count = old + 1
-// release.test.mjs
-test("content_types_cover_the_app_manifest_and_icons", ...) // contentTypeFor("manifest.webmanifest"), ("icons/icon-192.png")
-// build.test.mjs
-test("index_pages_link_the_manifest_and_theme_colour", ...) // INDEX_APP and web/index.html contain both tags; title "signal-web"
-// bundle.test.mjs (BUNDLE_E2E): in bundle_sh_builds_a_signable_dist assert the four PWA files are in dist/ and in manifest.json files
-```
-
-```rust
-#[test]
-fn content_type_covers_the_app_manifest_and_icons() {
-    assert_eq!(content_type(Path::new("manifest.webmanifest")), "application/manifest+json");
-    assert_eq!(content_type(Path::new("icons/icon-512.png")), "image/png");
-}
-```
-
-- [ ] **Step 2: Run** `node --test --test-concurrency=1 scripts/test/icons.test.mjs scripts/test/headers.test.mjs web/test/release.test.mjs` and `cargo test -p relay content_type_covers`. Expected: FAIL.
-- [ ] **Step 3: Implement** the Interfaces. Run `node scripts/make-icons.mjs` once and commit its PNGs.
-- [ ] **Step 4: Run** the step 2 commands and the full checks, Rust included. Expected: PASS.
-- [ ] **Step 5: Commit** `web: installable app (signed manifest and original icons, manifest-src, content types)`, with the trailers.
-
----
-
-### Task 6: End-to-end in Chrome: phone, tablet and installability
-
-**Files:**
-- Modify: `scripts/test/renderer-layout.test.mjs`, `.github/workflows/ci.yml` (wasm job: `E2E_DIST="$RUNNER_TEMP/dist" BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'`)
-- Create: `scripts/test/pwa-install.test.mjs`
+- Modify: `scripts/test/renderer-layout.test.mjs`
 
 **Interfaces:**
 - Consumes:
   - `ui/build/nav.js` (`PHONE_QUERY`, `TABLET_QUERY`, `COARSE_QUERY`, `layoutOf`), imported in node;
-  - Task 1-4 classes: `.chats[data-open]`, `.side`, `.pane`, `.nav-back`, `.overflow`, `.action-sheet`;
-  - Task 5's files.
+  - Task 1-4 classes: `.chats[data-open]`, `.side`, `.pane`, `.nav-back`, `.overflow`, `.action-sheet`.
 - renderer-layout:
   - The loop gets cases `{ width, height, touch }`: `1600×775`, `800×775` (desktop as today), `380×775` with touch (phone), and `1024×768` with touch (tablet).
   - Touch uses `Emulation.setTouchEmulationEnabled({ enabled: true, maxTouchPoints: 5 })` and `mobile: true` for 380. The test first asserts `matchMedia(COARSE_QUERY).matches` in the top page.
@@ -550,15 +452,10 @@ fn content_type_covers_the_app_manifest_and_icons() {
     - tablet: the `.side` width is 360 ± 1 and `.pane` takes the rest;
     - desktop 800: the stacked layout as today, with `.overflow` hidden;
     - phone and tablet: the expected `mode` from `layoutOf`, so `800×775` without touch must give `desktop`.
-- pwa-install, skipped unless `BUNDLE_E2E=1` and `E2E_DIST` is set:
-  - A node `http` server serves `E2E_DIST` files with the `.headers.json` headers and `contentTypeFor` (web/release.mjs). `/` serves `index.html`. It counts requests per path.
-  - Chrome opens `http://127.0.0.1:<port>/`. The test waits up to 120 s for `navigator.serviceWorker.controller` and for `document.querySelector('link[rel=manifest]')` on the app page (`index-app.html` from the SW).
-  - `Page.getAppManifest` → `url === origin + "/manifest.webmanifest"`, `errors` is empty, and the parsed `data.name === "Signal Web"`.
-  - `Page.getInstallabilityErrors` → none. If headless Chrome reports an error only because of its environment, add its id to an explicit `ENV_ONLY` list with a comment. A `manifest-*`, `*-icon-*` or `start-url-*` error id is never allowed.
-  - A page `fetch("/manifest.webmanifest")` returns status 200, `content-type: application/manifest+json`, and a `content-security-policy` equal to `.headers.json`'s. The server's count for that path does not grow during this fetch, so the SW served it from its verified cache.
 
-- [ ] **Step 1: Write the failing tests:** the cases and the `pwa_manifest_is_served_signed_by_the_service_worker_and_installable` test above.
-- [ ] **Step 2: Run** `npm run --prefix ui build && BUNDLE_E2E=1 node --test scripts/test/renderer-layout.test.mjs` (Chrome needed). Tasks 1-5 are in, so the new cases should pass once written. A FAIL is a real layout bug: fix it in the owning task's code, not in the test. The install test runs in CI (it needs the signed dist). Locally it is skipped without `E2E_DIST`.
-- [ ] **Step 3: Implement** the test changes and the ci.yml env.
-- [ ] **Step 4: Run** the step 2 command and the full checks. Expected: PASS. The CI wasm job runs both tests.
-- [ ] **Step 5: Commit** `test: phone, tablet and installability e2e in Chrome`, with the trailers.
+
+- [ ] **Step 1: Write the failing tests:** the cases above.
+- [ ] **Step 2: Run** `npm run --prefix ui build && BUNDLE_E2E=1 node --test scripts/test/renderer-layout.test.mjs` (Chrome needed). Tasks 1-4 are in, so the new cases should pass once written. A FAIL is a real layout bug: fix it in the owning task's code, not in the test.
+- [ ] **Step 3: Implement** the test changes.
+- [ ] **Step 4: Run** the step 2 command and the full checks. Expected: PASS. The CI wasm job runs it.
+- [ ] **Step 5: Commit** `test: phone and tablet e2e in Chrome`, with the trailers.
