@@ -388,12 +388,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   let navTokens = NAV_BURST;
   let navRefilledAt = now();
-  const takeNavToken = (): boolean => {
+  /** `cost`: the history calls it will make (a dialog's entry: its push and its go back). */
+  const takeNavToken = (cost = 1): boolean => {
     const t = now();
     navTokens = Math.min(NAV_BURST, navTokens + ((t - navRefilledAt) / 1000) * NAV_RATE_PER_S);
     navRefilledAt = t;
-    if (navTokens < 1) return false;
-    navTokens -= 1;
+    if (navTokens < cost) return false;
+    navTokens -= cost;
     return true;
   };
 
@@ -517,7 +518,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     dialog = overlay;
     dialogCancel = cancel;
     renderer?.setInert(true);
-    if (layout.mode !== "desktop") nav?.pushDialog();
+    // Every dialog is asked for by the renderer: its entry takes from the nav budget too (over
+    // it, the dialog opens without one, and a back leaves its level instead of cancelling it).
+    if (layout.mode !== "desktop" && nav && takeNavToken(2)) nav.pushDialog();
   }
   let dialogCancel: (() => void) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */

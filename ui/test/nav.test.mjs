@@ -514,3 +514,131 @@ test("counter_starts_at_a_random_base_so_entries_from_before_a_reload_never_matc
   assert.deepEqual(nav.levels(), ["base"]);
   assert.equal(h.state().nav, "base");
 });
+
+// ---- fix round 2 -----------------------------------------------------------------------------
+
+test("a_user_landing_on_a_model_entry_resyncs_after_a_dropped_go", () => {
+  // The browser drops a collapse's go() (its answer never comes); calls then resume.
+  const h = fakeHistory();
+  const levels = [];
+  const nav = new N.NavHistory(h, (l) => levels.push(l), () => {});
+  nav.start();
+  nav.push("chat");
+  nav.push("viewer");
+  const go = h.go;
+  h.go = () => {}; // dropped
+  nav.collapse(); // go(-2) never answered: the browser stays on the viewer's entry
+  h.go = go;
+  nav.push("chat"); // queued behind the missing answer
+  assert.equal(nav.queued(), 1);
+  // The user's back lands on the chat's entry (not the expected base): the model resyncs.
+  h.userBack();
+  h.flush();
+  assert.equal(nav.queued(), 0, "nothing stays wedged");
+  assert.deepEqual(nav.levels(), ["base", "chat"], "the queued push ran from where the user is");
+  assert.equal(h.state().nav, "chat");
+  assert.equal(h.left, 0);
+  // A user back onto a model entry below the top, with an answer missing: dropped down to it.
+  const y = navWith();
+  y.nav.push("chat");
+  y.nav.push("viewer");
+  y.nav.push("sheet");
+  const go3 = y.h.go;
+  y.h.go = () => {};
+  y.nav.back(); // the sheet: go(-1) dropped, expects the viewer's entry
+  y.h.go = go3;
+  y.nav.push("sheet"); // queued
+  y.h.queued.push(-2); // the long-press menu: onto the chat's entry
+  y.h.flush();
+  assert.equal(y.nav.queued(), 0);
+  assert.deepEqual(y.nav.levels(), ["base", "chat"]);
+  assert.deepEqual(y.levels, ["chat"]);
+  // Landing on an unknown entry (the popped sheet's, still held) resyncs to a fresh base.
+  const x = navWith();
+  x.nav.push("chat");
+  x.nav.push("sheet");
+  const go2 = x.h.go;
+  x.h.go = () => {};
+  x.nav.back();
+  x.h.go = go2;
+  x.nav.push("viewer");
+  x.h.fn(structuredClone(x.h.states[2])); // e.g. a forward onto the sheet's entry
+  assert.equal(x.nav.queued(), 0, "the renderer's queued push is void: it follows the level it is told");
+  assert.deepEqual(x.nav.levels(), ["base"], "R5: the base");
+  assert.deepEqual(x.levels, ["list"]);
+});
+
+test("shell_dialog_ops_cancel_in_the_queue_and_are_capped", () => {
+  const { h, nav } = navWith();
+  nav.push("chat");
+  const go = h.go;
+  h.go = () => {}; // a dropped go(): everything queues
+  nav.back();
+  h.go = go;
+  for (let i = 0; i < 100; i++) { nav.pushDialog(); nav.closeDialog(); }
+  assert.equal(nav.queued(), 0, "an open and its close cancel");
+  for (let i = 0; i < 100; i++) nav.pushDialog();
+  assert.equal(nav.queued(), 1, "a second open while one is queued is nothing");
+  nav.collapse();
+  for (let i = 0; i < 100; i++) { nav.closeDialog(); nav.push("viewer"); nav.back(); }
+  assert.ok(nav.queued() <= N.NAV_QUEUE_MAX, `queued ${nav.queued()}`);
+  h.userBack(); // the user's back resyncs: the collapse was kept and runs
+  h.flush();
+  assert.deepEqual(nav.levels(), ["base"]);
+  assert.equal(h.left, 0);
+});
+
+/** The reviewer's drop-then-resume fuzz: calls inside a window are dropped, then resume. */
+function windowHistory(dropFrom, dropTo) {
+  // A prior document sits below the app's first entry (index 0): landing there leaves the app.
+  const h = { states: [{ prev: 1 }, null], index: 1, queued: [], fn: null, left: 0, calls: 0 };
+  const ok = () => { const c = h.calls++; return !(c >= dropFrom && c < dropTo); };
+  h.state = () => h.states[h.index];
+  h.push = (s) => { if (!ok()) return; h.states.splice(h.index + 1); h.states.push(s); h.index++; };
+  h.replace = (s) => { if (!ok()) return; h.states[h.index] = s; };
+  h.go = (d) => { if (!ok()) return; h.queued.push({ d, go: true }); };
+  h.onPop = (fn) => { h.fn = fn; };
+  h.flush = () => {
+    while (h.queued.length) {
+      const q = h.queued.shift();
+      const d = typeof q === "number" ? q : q.d;
+      const i = h.index + d;
+      if (i < 1) { if (typeof q !== "number") h.left++; continue; }
+      if (i >= h.states.length) continue;
+      h.index = i;
+      h.fn(structuredClone(h.states[i]));
+    }
+  };
+  return h;
+}
+
+test("fuzz_dropped_then_resumed_calls_never_leave_the_app_or_wedge", () => {
+  // Deterministic seed. User traversals are applied right away (flushed before and after):
+  // a user back racing a queued go() is the documented M5 race, excluded here.
+  let seed = 1;
+  const rnd = (k) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % k; };
+  let stuck = 0;
+  for (let t = 0; t < 3000; t++) {
+    const a = 1 + rnd(30), b = a + rnd(15);
+    const h = windowHistory(a, b);
+    const nav = new N.NavHistory(h, () => {}, () => {});
+    nav.start();
+    const ops = [() => nav.push("chat"), () => nav.push("viewer"), () => nav.push("sheet"), () => nav.back(),
+      () => nav.pushDialog(), () => nav.closeDialog(), () => nav.collapse(),
+      () => { h.flush(); h.queued.push(-1); h.flush(); }, () => { h.flush(); h.queued.push(1); h.flush(); }, () => h.flush()];
+    for (let i = 0; i < 40; i++) ops[rnd(ops.length)]();
+    h.flush();
+    assert.equal(h.left, 0, `run ${t} (${a}, ${b}): a go() left the app`);
+    h.calls = Math.max(h.calls, b); // calls resume
+    // A model left waiting by a dropped go() resyncs on the user's next back (the browser is
+    // then above the app's first entry: a go() was only issued from above it).
+    if (h.index > 1) { h.queued.push(-1); h.flush(); }
+    nav.collapse();
+    h.flush();
+    nav.push("chat");
+    h.flush();
+    assert.equal(h.left, 0, `run ${t}`);
+    if (!nav.levels().includes("chat")) stuck++;
+  }
+  assert.equal(stuck, 0, `${stuck} runs stayed wedged after calls resumed`);
+});

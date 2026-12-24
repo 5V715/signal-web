@@ -183,16 +183,34 @@ export class NavHistory {
     // With no go() unanswered, only renderer calls wait (behind a dialog): a dialog call
     // runs at once, and may unblock them.
     if (this.expect.length > 0 || (fromRenderer(o) && (this.queue.length > 0 || this.blocked(o)))) {
-      this.queue.push(o);
-      while (this.queue.length > NAV_QUEUE_MAX) {
-        const i = this.queue.findIndex(fromRenderer);
-        if (i < 0) break;
-        this.queue.splice(i, 1);
-      }
+      this.enqueue(o);
       return;
     }
     this.run(o);
     this.drain();
+  }
+
+  /**
+   * Queue `o`. Dialog calls coalesce (a close cancels the open queued right before it; the same
+   * call twice is one); beyond NAV_QUEUE_MAX the oldest renderer call goes, then the oldest
+   * dialog call, never a collapse.
+   */
+  private enqueue(o: Op): void {
+    if (o.op === "pushDialog" || o.op === "closeDialog") {
+      const last = [...this.queue].reverse().find((x) => x.op === "pushDialog" || x.op === "closeDialog");
+      if (last?.op === o.op) return;
+      if (o.op === "closeDialog" && this.queue[this.queue.length - 1]?.op === "pushDialog") {
+        this.queue.pop();
+        return;
+      }
+    }
+    this.queue.push(o);
+    while (this.queue.length > NAV_QUEUE_MAX) {
+      let i = this.queue.findIndex(fromRenderer);
+      if (i < 0) i = this.queue.findIndex((x) => x.op !== "collapse");
+      if (i < 0) break;
+      this.queue.splice(i, 1);
+    }
   }
 
   /** Run the queued calls in order, as far as nothing blocks them; a shell call passes a waiting renderer call. */
@@ -273,6 +291,8 @@ export class NavHistory {
     if (dropped.some((e) => e.nav === "dialog")) this.onDialogBack();
     if (dropped.some((e) => e.nav !== "dialog")) {
       const lvl = [...this.entries].reverse().find((e) => e.nav !== "base" && e.nav !== "dialog");
+      // The renderer follows this level: what it asked for before it was told is void.
+      this.queue = this.queue.filter((o) => !fromRenderer(o));
       this.onLevel(lvl ? (lvl.nav as NavLevel) : "list");
     }
   }
@@ -286,7 +306,9 @@ export class NavHistory {
       this.drain();
       return;
     }
-    // The user's back (or forward).
+    // The user's back (or forward). A go() still unanswered then was dropped by the browser
+    // (or races this traversal, the known limit): the model resyncs on where the user landed.
+    this.expect = [];
     const i = s === null ? -1 : this.entries.findIndex((e) => e.n === s.n && e.nav === s.nav);
     if (i === this.entries.length - 1) {
       this.drain();

@@ -4433,3 +4433,31 @@ test("a_dialog_open_across_desktop_gets_its_entry_back", async () => {
   assert.deepEqual(history.navs(), ["base", "chat"]);
   assert.deepEqual(env.opened, []);
 });
+
+// ---- fix round 2 -----------------------------------------------------------------------------
+
+test("a_renderer_looping_the_save_dialog_stays_within_the_nav_budget", async () => {
+  const { env, w, r, history } = await navChats("phone");
+  const calls = () => history.pushes.length + history.gos.length;
+  let opened = 0;
+  for (let i = 0; i < 60; i++) {
+    r.act({ t: "openConversation", id: "a" });
+    w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "x.txt"))], append: false });
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    w.emit(bytesEvent("save"));
+    if (saveDialog(env)) opened++;
+    r.act({ t: "openConversation", id: "b" }); // drops the offer with its dialog
+    assert.equal(saveDialog(env), null);
+    history.flush();
+  }
+  assert.equal(opened, 60, "the dialog itself still opens");
+  assert.ok(calls() <= S.NAV_BURST, `history calls ${calls()} within the burst`);
+  assert.deepEqual(history.navs(), ["base"], "no ghost dialog entry");
+  assert.equal(history.left, 0);
+  env.clock += 1000;
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "x.txt"))], append: false });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  assert.deepEqual(history.navs(), ["base", "dialog"], "refilled: an entry again");
+});
