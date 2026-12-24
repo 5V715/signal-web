@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The installable app's manifest and icons: the committed PNGs are exactly the
-// generator's output, well-formed RGBA PNGs of the declared sizes, and the
+// The installable app's manifest and icons: the committed PNGs hold the
+// generator's image (IHDR, chunk list and inflated scanlines; the deflate bytes
+// may differ between zlib builds), well-formed RGBA PNGs of the declared sizes, and the
 // maskable icon draws nothing outside its safe zone.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -45,9 +46,16 @@ function decode(png) {
   } };
 }
 
+const scanlines = (cs) => inflateSync(Buffer.concat(cs.filter((c) => c.type === "IDAT").map((c) => c.data)));
+
 test("committed_icons_are_the_generator_output", () => {
   for (const [name, size, maskable] of ICONS) {
-    assert.ok(iconPng(size, maskable).equals(readFileSync(join(WEB, "icons", name))), name);
+    const want = chunks(iconPng(size, maskable));
+    const got = chunks(readFileSync(join(WEB, "icons", name)));
+    assert.deepEqual(got.map((c) => c.type), ["IHDR", "IDAT", "IEND"], `${name} chunks`);
+    assert.deepEqual(got.map((c) => c.type), want.map((c) => c.type), `${name} chunks`);
+    assert.ok(got[0].data.equals(want[0].data), `${name} IHDR`);
+    assert.ok(scanlines(got).equals(scanlines(want)), `${name} scanlines`);
   }
 });
 

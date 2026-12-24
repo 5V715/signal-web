@@ -3910,10 +3910,11 @@ signal-web: `ui/src/nav.ts` (`NavHistory`), `web/manifest.webmanifest`, `web/ico
 - **Unknown entries (R5)** (before a reload, a forward step onto a popped entry, after a lock)
   are the chat list and are replaced by a base state; they never reopen anything. Cost: after a
   reload mid-chat, leaving the app can take one extra back.
-- **Known limits** (`ui/src/nav.ts`): a renderer report crossing a shell message in flight can
-  cause one dead back, or one back closing two levels (M3); so can a user back within
-  milliseconds of a lock (M5 residual). A go() the browser dropped waits for the user's next
-  back. Nothing ever reopens.
+- **Known limits** (the `NavHistory` doc comment in `ui/src/nav.ts`): a renderer report that
+  crosses a shell message in flight can leave the history one entry off, so one back does
+  nothing or closes two levels; so can a user back within milliseconds of a lock (the lock's
+  step back to the base entry is relative). A traversal the browser dropped waits for the
+  user's next back. Nothing ever reopens.
 
 ### 8.3 The message actions on touch
 

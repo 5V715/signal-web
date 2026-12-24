@@ -39,7 +39,10 @@ function server(rel, { overrides = {} } = {}) {
   fn.log = log;
   return fn;
 }
-const CONTENT = { "index.html": "<boot>", "index-app.html": "<app>", "sw.js": "sw", "app.js": "js", "sub/x.css": "css" };
+const CONTENT = {
+  "index.html": "<boot>", "index-app.html": "<app>", "sw.js": "sw", "app.js": "js", "sub/x.css": "css",
+  "manifest.webmanifest": '{"name":"Signal Web"}', "icons/icon-192.png": "png",
+};
 
 async function setup(version = 1) {
   const { priv, pub } = await newKeypair();
@@ -217,6 +220,21 @@ test("manifest_served_from_verified_cache_never_navigation", async () => {
   for (const p of ["/manifest.json", "/manifest.sig"]) {
     assert.equal((await h(p, "GET", ORIGIN, { mode: "navigate" })).status, 404);
     assert.equal((await h(p, "GET", ORIGIN, { destination: "iframe" })).status, 404);
+  }
+});
+
+test("pwa_files_are_served_with_their_content_types_never_as_documents", async () => {
+  const { h, rel } = await serving();
+  for (const [p, type, req] of [
+    ["manifest.webmanifest", "application/manifest+json", { mode: "cors", destination: "manifest" }],
+    ["icons/icon-192.png", "image/png", { mode: "no-cors", destination: "image" }],
+  ]) {
+    const r = await h("/" + p, "GET", ORIGIN, req);
+    assert.equal(r.status, 200, p);
+    assert.equal(r.headers.get("content-type"), type, p);
+    // The signed file itself, not the app entry a navigation to "/" gets.
+    assert.deepEqual(new Uint8Array(await r.arrayBuffer()), rel.bodies[p], p);
+    assert.equal(r.headers.get("content-security-policy"), HEADERS["Content-Security-Policy"], p);
   }
 });
 
