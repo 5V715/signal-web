@@ -713,6 +713,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
+    endGesture();
+    endRowPress();
     quietly(() => {
       closeOverflow(false);
       closeReactions("drop");
@@ -1032,6 +1034,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
+    rowGestures(list);
     const foot = el("div", "side-foot", footerText(), doc);
     aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
     const pane = el("main", "pane", "", doc);
@@ -1764,7 +1767,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     requestPictures(orderedConvs().map((c) => c.id));
     rowEls.clear();
     const rows: HTMLElement[] = convs.map((c) => {
-      const row = renderConversationRow(c, c.id === st.current, openConversation, doc,
+      // The click after a long press opens nothing (a capture listener takes it first in a browser).
+      const row = renderConversationRow(c, c.id === st.current, (id) => { if (!takeSwallowedClick()) openConversation(id); }, doc,
         pictures.url(c.id), (url) => brokenPicture(c.id, url));
       rowEls.set(c.id, row);
       return row;
@@ -1848,6 +1852,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       parts.push(banner);
     }
     msgSection = el("section", "messages", "", doc);
+    messageGestures(msgSection);
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
@@ -2478,6 +2483,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // The open chat's message nodes by id (the jump target lookup; ids never reach the DOM).
   const msgEls = new Map<string, HTMLElement>();
+  // The message id of each node drawn with its actions (the touch gestures' target; never in the DOM).
+  const msgIdOf = new WeakMap<HTMLElement, string>();
   // The open chat's pending text bubbles by token (focus kept across a re-render; never in the DOM).
   const pendingEls = new Map<string, HTMLElement>();
   let flashTimer: number | null = null;
@@ -2917,7 +2924,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const current = ourReaction(m);
     const box = renderReactionPicker(current, (emoji, remove) => {
       doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
-    }, doc, () => openMoreEmoji(msgId, current));
+    }, doc, () => openMoreEmoji(msgId, current, () => openPicker(msgId)));
     const o = openOverlay("picker", msgId, box, "react-picker");
     const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
     (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
@@ -2925,13 +2932,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /**
    * The reaction picker's "More" (Desktop's FunEmojiPicker with closeOnSelect and This
-   * Message): the emoji picker in the picker's place; a pick reacts with any emoji of the
-   * table (the one that is ours already takes it back), Escape goes back to the six.
+   * Message): the emoji picker in the picker's (or the touch sheet's) place; a pick reacts with
+   * any emoji of the table (the one that is ours already takes it back), Escape goes `back` (to
+   * the six, or to the sheet).
    */
-  function openMoreEmoji(msgId: string, current: string | null): void {
+  function openMoreEmoji(msgId: string, current: string | null, back: () => void): void {
     const v = action;
     const m = st.msgs.get(msgId);
-    if (!v || v.kind !== "picker" || v.msgId !== msgId || !m) return;
+    if (!v || (v.kind !== "picker" && v.kind !== "menu") || v.msgId !== msgId || !m) return;
     const p = renderEmojiPicker({
       label: EMOJI_TEXT.more,
       skinTone: st.emoji.skinTone,
@@ -2946,13 +2954,209 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
       onClose: () => {
         if (action !== v) return;
-        openPicker(msgId);
+        back();
         action?.node.querySelector<HTMLElement>(".react-more")?.focus?.();
       },
     }, doc);
     v.node.setAttribute("aria-label", EMOJI_TEXT.more);
     v.node.replaceChildren(p.node);
     p.focus();
+  }
+
+  // ---- touch: long press, the action sheet, swipe to reply ------------------------------
+  // Only with the shell's `touch` (a coarse pointer in phone or tablet) and a touch pointer;
+  // a desktop or fine-pointer window keeps the "…" menu (renderer.css hides it on touch).
+  // A long press opens the sheet (Signal Android's: the reaction row over the actions), a
+  // swipe right replies. One finger at a time; a re-render of the messages, a lock, a screen
+  // or chat change ends a gesture with nothing done. Memory only, never in the DOM.
+
+  const LONG_PRESS_MS = 500;
+  const MOVE_SLOP_PX = 10;
+  const SWIPE_REPLY_PX = 64;
+  const SWIPE_MAX_PX = 96;
+  /** A press closer to the left edge starts nothing: that zone is the system's back gesture. */
+  const EDGE_PX = 24;
+
+  type Pointer = Event & { pointerId: number; pointerType: string; clientX: number; clientY: number; isPrimary?: boolean };
+  /** A touch pointer's event while touch interactions are on. */
+  const touchPointer = (e: Event): e is Pointer => layout.touch && (e as Partial<Pointer>).pointerType === "touch";
+
+  let gesture: {
+    id: string; node: HTMLElement; pointerId: number; x0: number; y0: number; timer: number | null;
+    mode: "pending" | "swipe" | "scroll" | "pressed";
+  } | null = null;
+  /** A press on a chat row (a long press opens nothing; it only swallows its click). */
+  let rowPress: { pointerId: number; x0: number; y0: number; timer: number | null } | null = null;
+  /** A long press fired: the click that follows its release is not a tap. */
+  let swallowClick = false;
+
+  /** End the message gesture: its timer and translation go, nothing is done. */
+  function endGesture(): void {
+    const g = gesture;
+    if (!g) return;
+    gesture = null;
+    if (g.timer !== null) win.clearTimeout?.(g.timer);
+    g.node.style.removeProperty("--swipe");
+    g.node.classList.remove("swiping");
+  }
+
+  function endRowPress(): void {
+    const p = rowPress;
+    rowPress = null;
+    if (p && p.timer !== null) win.clearTimeout?.(p.timer);
+  }
+
+  /** The click after a long press: swallowed once (true). */
+  function takeSwallowedClick(): boolean {
+    const was = swallowClick;
+    swallowClick = false;
+    return was;
+  }
+
+  /** The message node (drawn now, with its actions) that `t` is in, inside `section`. */
+  function gestureNode(t: EventTarget | null, section: HTMLElement): HTMLElement | null {
+    for (let n = t as HTMLElement | null; n && n !== section; n = n.parentElement) {
+      const id = msgIdOf.get(n);
+      if (id !== undefined) return msgEls.get(id) === n ? n : null;
+    }
+    return null;
+  }
+
+  /** A swipe right replies only where the menu offers Reply. */
+  function canSwipeReply(msgId: string): boolean {
+    const m = st.msgs.get(msgId);
+    return m !== undefined && entriesOf(m).some((e) => e.label === ACTION_TEXT.reply);
+  }
+
+  /**
+   * A new press: any open one ends (one whose end was lost too), the swallowed click is
+   * forgotten. A second finger (not the primary pointer) starts nothing; nor does a press in
+   * the system's back zone.
+   */
+  function newPress(e: Pointer): boolean {
+    swallowClick = false;
+    endGesture();
+    endRowPress();
+    return e.isPrimary !== false && e.clientX >= EDGE_PX;
+  }
+
+  /** The gestures of the open chat's message list. */
+  function messageGestures(section: HTMLElement): void {
+    section.addEventListener("pointerdown", (e) => {
+      if (!touchPointer(e) || !newPress(e)) return;
+      const node = gestureNode(e.target, section);
+      const id = node ? msgIdOf.get(node) : undefined;
+      if (!node || id === undefined) return;
+      const g: NonNullable<typeof gesture> = { id, node, pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null, mode: "pending" };
+      gesture = g;
+      g.timer = win.setTimeout?.(() => {
+        g.timer = null;
+        if (gesture !== g || g.mode !== "pending") return;
+        g.mode = "pressed";
+        swallowClick = true;
+        // The sheet takes over (the list goes inert, its pointerup may never come here).
+        endGesture();
+        openSheet(id);
+      }, LONG_PRESS_MS) ?? null;
+    });
+    section.addEventListener("pointermove", (e) => {
+      const g = gesture;
+      if (!g || !touchPointer(e) || e.pointerId !== g.pointerId) return;
+      const dx = e.clientX - g.x0;
+      const dy = e.clientY - g.y0;
+      if (g.mode === "pending") {
+        if (Math.abs(dx) <= MOVE_SLOP_PX && Math.abs(dy) <= MOVE_SLOP_PX) return;
+        // Sideways and clearly more than down: a swipe; anything else is a scroll (the browser's).
+        if (!(dx > MOVE_SLOP_PX && Math.abs(dx) > 2 * Math.abs(dy) && canSwipeReply(g.id))) {
+          g.mode = "scroll";
+          endGesture();
+          return;
+        }
+        g.mode = "swipe";
+        if (g.timer !== null) win.clearTimeout?.(g.timer);
+        g.timer = null;
+        g.node.classList.add("swiping");
+      }
+      if (g.mode === "swipe") g.node.style.setProperty("--swipe", `${Math.min(Math.max(dx, 0), SWIPE_MAX_PX)}px`);
+    });
+    section.addEventListener("pointerup", (e) => {
+      const g = gesture;
+      if (!g || !touchPointer(e) || e.pointerId !== g.pointerId) return;
+      const reply = g.mode === "swipe" && e.clientX - g.x0 >= SWIPE_REPLY_PX;
+      endGesture();
+      if (reply && msgEls.get(g.id) === g.node && canSwipeReply(g.id)) startReply(g.id);
+    });
+    section.addEventListener("pointercancel", (e) => {
+      if (gesture && (e as Partial<Pointer>).pointerId === gesture.pointerId) endGesture();
+    });
+    section.addEventListener("contextmenu", (e) => { if (layout.touch) e.preventDefault(); });
+  }
+
+  /** The chat list's long press: it swallows the click that follows, so the chat does not open. */
+  function rowGestures(list: HTMLElement): void {
+    list.addEventListener("pointerdown", (e) => {
+      if (!touchPointer(e) || !newPress(e)) return;
+      if (!(e.target as HTMLElement | null)?.closest?.(".conv")) return;
+      const p: NonNullable<typeof rowPress> = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null };
+      rowPress = p;
+      p.timer = win.setTimeout?.(() => {
+        p.timer = null;
+        if (rowPress === p) swallowClick = true;
+      }, LONG_PRESS_MS) ?? null;
+    });
+    list.addEventListener("pointermove", (e) => {
+      const p = rowPress;
+      if (!p || !touchPointer(e) || e.pointerId !== p.pointerId) return;
+      if (Math.abs(e.clientX - p.x0) > MOVE_SLOP_PX || Math.abs(e.clientY - p.y0) > MOVE_SLOP_PX) endRowPress();
+    });
+    for (const t of ["pointerup", "pointercancel"]) {
+      list.addEventListener(t, (e) => { if (rowPress && (e as Partial<Pointer>).pointerId === rowPress.pointerId) endRowPress(); });
+    }
+    list.addEventListener("contextmenu", (e) => { if (layout.touch) e.preventDefault(); });
+  }
+
+  // The click a long press ends with (on the message, or on the sheet now under the finger) is
+  // not a tap. Any key, or the next press, forgets it.
+  doc.addEventListener("click", (e) => {
+    if (!takeSwallowedClick()) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  doc.addEventListener("keydown", () => { swallowClick = false; }, true);
+
+  /**
+   * The touch action sheet of `msgId` (Signal Android's long press): the reaction row (when
+   * React is offered) over the menu's other entries, as one bottom sheet at the sheet level.
+   * Nothing to offer: nothing opens.
+   */
+  function openSheet(msgId: string): void {
+    quietly(() => openSheetNow(msgId));
+  }
+
+  function openSheetNow(msgId: string): void {
+    const m = st.msgs.get(msgId);
+    if (!m || busy()) return;
+    const all = entriesOf(m);
+    const reacts = all.some((e) => e.label === ACTION_TEXT.react);
+    const entries = all.filter((e) => e.label !== ACTION_TEXT.react);
+    if (!reacts && entries.length === 0) return;
+    const box = el("div", "sheet-box", "", doc);
+    if (reacts) {
+      const current = ourReaction(m);
+      box.appendChild(renderReactionPicker(current, (emoji, remove) => {
+        doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
+      }, doc, () => openMoreEmoji(msgId, current, () => quietly(() => {
+        closeAction("drop");
+        openSheetNow(msgId);
+      }))));
+    }
+    if (entries.length > 0) box.appendChild(renderActionMenu(entries, doc));
+    const o = openOverlay("menu", msgId, box, "action-sheet");
+    o.setAttribute("role", "dialog");
+    o.setAttribute("aria-modal", "true");
+    o.setAttribute("aria-label", ACTION_TEXT.more);
+    const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
+    (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0] ?? o.querySelector<HTMLElement>("[role=menuitem]"))?.focus?.();
   }
 
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
@@ -3000,7 +3204,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
     reportNav();
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
-    const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
+    // On touch the "…" is not shown (renderer.css): the message list instead.
+    const hidden = layout.touch && v.returnTo === "msg-actions";
+    const b = how === "user" && !hidden ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
     if (!msgSection || !doc.body.contains(msgSection)) return;
     msgSection.setAttribute("tabindex", "-1");
@@ -3521,6 +3727,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // The control focused in a message (its id, the control's class and position among those of
     // its message), to be focused again in the rebuilt node; replaceChildren destroys it.
     const was = focusedControl();
+    // Every node is replaced: a long press or swipe on one of them ends with nothing done.
+    endGesture();
     tileEls.clear();
     msgEls.clear();
     pendingEls.clear();
@@ -3544,6 +3752,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           richFor(m), actionsFor(m));
       }
       msgEls.set(m.id, node);
+      // The sending bubble has no actions (no "…"): no gestures either.
+      if (run === null || m.id !== run.messageId || m.deleted === true) msgIdOf.set(node, m.id);
       if (st.flash === m.id) node.classList.add("flash");
       nodes.push(node);
     }
@@ -3946,6 +4156,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         else doc.documentElement.dataset.layout = u.mode;
         if (u.touch) doc.documentElement.dataset.touch = "true";
         else delete doc.documentElement.dataset.touch;
+        if (!u.touch) {
+          endGesture();
+          endRowPress();
+          swallowClick = false;
+          // The touch sheet has no style without touch (renderer.css): it closes as by the user.
+          if (action?.node.classList.contains("action-sheet")) closeAction("user");
+        }
         refreshLayout();
         if (was === "desktop" && u.mode !== "desktop") reportNav();
         return;

@@ -727,3 +727,26 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout] .emoji-picker,
 :root[data-layout] .reactions-box { width: 100%; max-width: none; border-radius: 16px 16px 0 0; }
 :root[data-layout] .media-box { width: 100%; max-width: 600px; border-radius: 16px 16px 0 0; }
+/* Touch (a coarse pointer in phone or tablet, main.ts "layout"): a long press opens the action
+   sheet and a swipe right replies, so the "…" goes (out of the tab order too). Vertical panning
+   stays the browser's; the bubble follows the finger by --swipe (CSSOM, main.ts) and snaps back. */
+:root[data-touch] .msg-actions { display: none; }
+:root[data-touch] .msg { touch-action: pan-y; user-select: none; -webkit-touch-callout: none; transform: translateX(var(--swipe, 0px)); }
+:root[data-touch] .msg:not(.swiping) { transition: transform 150ms ease-out; }
+:root[data-touch] .conv { user-select: none; -webkit-touch-callout: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-touch] .msg:not(.swiping) { transition: none; }
+}
+/* The action sheet: a bottom sheet (as the other overlays here), the reaction row on top and
+   the entries the full width under it. Touch only: main.ts closes it when touch ends. */
+:root[data-touch] .action-sheet {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: flex-end; justify-content: center;
+  padding: 0; box-sizing: border-box; background: var(--overlay); outline: none;
+}
+:root[data-touch] .sheet-box {
+  width: 100%; box-sizing: border-box; padding: 8px 0 0; border-radius: 16px 16px 0 0;
+  border: 1px solid var(--border); border-bottom: 0; background: var(--surface); display: flex; flex-direction: column; gap: 4px;
+}
+:root[data-touch] .sheet-box .react-box { width: 100%; max-width: none; border: 0; border-radius: 0; flex-wrap: nowrap; justify-content: space-around; }
+:root[data-touch] .sheet-box .action-box { width: 100%; max-width: none; border: 0; border-radius: 0; }
+:root[data-touch] .sheet-box .emoji-picker { width: 100%; max-width: none; }
