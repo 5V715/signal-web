@@ -15,7 +15,7 @@ import {
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
-import { DESKTOP_LAYOUT_ENV, layoutOf, type LayoutEnv } from "./nav.js";
+import { DESKTOP_LAYOUT_ENV, NavHistory, layoutOf, type HistoryEnv, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
@@ -57,6 +57,11 @@ export interface ShellEnv {
   notify?: NotifyEnv;
   /** The top window's layout queries (default: DESKTOP_LAYOUT_ENV, the desktop layout). */
   layout?: LayoutEnv;
+  /**
+   * The top window's session history (default: none, so no entries ever, as on desktop). Used
+   * in the phone and tablet layouts on the chats screen only; its states never hold chat data.
+   */
+  history?: HistoryEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */
@@ -408,8 +413,25 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (next.mode === layout.mode && next.touch === layout.touch) return;
     layout = next;
     markLayout();
+    // Desktop has no entries: back to the base (the renderer keeps its chat open). Phone <->
+    // tablet keeps them.
+    if (layout.mode === "desktop") nav?.collapse();
     renderer?.post({ t: "layout", ...layout });
   });
+
+  // ---- history: the back chain (phone and tablet) ---------------------------------------
+  // The shell owns `history` (nav.ts): the renderer reports the levels it opens and closes, a
+  // shell dialog adds its own entry on top, and a user back tells the renderer the level it
+  // landed on. Only on the chats screen in phone and tablet; collapsed to the base entry on
+  // lock, on desktop and when the chats screen goes.
+  const nav = env.history
+    ? new NavHistory(env.history, (level) => {
+      if (screen === "chats" && !stopped) renderer?.post({ t: "navLevel", level });
+    }, () => cancelDialog())
+    : null;
+  nav?.start();
+  /** The renderer's nav reports count only where history is used. */
+  const navInUse = (): boolean => screen === "chats" && !stopped && layout.mode !== "desktop";
 
   /** Locked (or never unlocked): dark. */
   function themeToDefault(): void {
@@ -466,15 +488,37 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let terminateOnLocked: (() => void) | null = null;
 
   // ---- link confirmation ---------------------------------------------------
-  /** Show `overlay` as the one shell dialog; the renderer is inert until it closes. */
-  function openDialog(overlay: HTMLElement): void {
+  /**
+   * Show `overlay` as the one shell dialog; the renderer is inert until it closes. `cancel`:
+   * what a back does to it (default: closeDialog, its Cancel). Phone and tablet: its own entry.
+   */
+  function openDialog(overlay: HTMLElement, cancel: (() => void) | null = null): void {
     doc.body.appendChild(overlay);
     dialog = overlay;
+    dialogCancel = cancel;
     renderer?.setInert(true);
+    if (layout.mode !== "desktop") nav?.pushDialog();
+  }
+  let dialogCancel: (() => void) | null = null;
+  /** A back is closing the dialog: its entry is gone already (no second history step). */
+  let closingFromHistory = false;
+
+  /** A user back removed the dialog's entry: its Cancel ("Not now" for notifications). */
+  function cancelDialog(): void {
+    if (!dialog) return;
+    closingFromHistory = true;
+    try {
+      (dialogCancel ?? closeDialog)();
+      if (dialog) closeDialog();
+    } finally {
+      closingFromHistory = false;
+    }
   }
 
-  // Every close path (Cancel, Escape, Open/Save, a lock, a stop) comes through here.
+  // Every close path (Cancel, Escape, Open/Save, a back, a lock, a stop) comes through here.
   function closeDialog(): void {
+    if (dialog && !closingFromHistory) nav?.closeDialog();
+    dialogCancel = null;
     if (dialog) renderer?.setInert(false);
     dialog?.remove();
     const closed = dialog;
@@ -676,7 +720,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     row.append(cancel, allow);
     box.append(h, row);
     overlay.appendChild(box);
-    openDialog(overlay);
+    openDialog(overlay, notNow);
     cancel.focus?.();
   }
 
@@ -857,6 +901,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * task so the wipe can run first. Its pagehide handler wipes too (best effort).
    */
   function retire(): void {
+    nav?.collapse(); // nothing of its levels stays in the history
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
     textTokens.clear(); // a later answer is for a renderer that is gone
     const old = renderer;
@@ -1071,6 +1116,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         for (const k of [...pendingSaves.keys()]) dropSave(k);
         if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
+        return;
+      case "navPush":
+        if (navInUse()) nav?.push(a.level);
+        return;
+      case "navBack":
+        if (navInUse()) nav?.back();
         return;
       case "closeConversation":
         // Phone and tablet back: nothing is open any more (its messages are no targets, the
@@ -1398,6 +1449,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       awaitResetAnswer(); // a new session: an earlier reset still unanswered is awaited a while
     }
     if (state !== "chats") {
+      nav?.collapse(); // lock, unlink, reset: the chats screen's entries go
       closeDialog();
       forgetSession();
     }
@@ -1808,6 +1860,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     worker.post({ t: "lock" });
+    nav?.collapse();
     clearForLock();
   }
 
@@ -1820,6 +1873,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function clearForLock(): void {
     if (screen !== "chats" && screen !== "link") return;
     armLockTimer();
+    nav?.collapse();
     closeDialog();
     forgetSession();
     theme = "dark"; // the account's setting goes with it

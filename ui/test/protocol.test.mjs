@@ -2048,3 +2048,30 @@ test("conversationRemoved_parses_only_known_shape", () => {
     assert.equal(parseViewUpdate({ t: "conversations", items: [{ ...conv, hidden }] }), null, String(hidden));
   }
 });
+
+test("nav_messages_carry_only_a_level", () => {
+  for (const level of ["chat", "viewer", "sheet"]) {
+    assert.deepEqual(parseRendererAction({ t: "navPush", level }), { t: "navPush", level });
+  }
+  for (const bad of [{ t: "navPush", level: "dialog" }, { t: "navPush", level: "list" }, { t: "navPush", level: "base" },
+    { t: "navPush" }, { t: "navPush", level: "chat", id: "aci:1" }, { t: "navPush", level: "Chat" }, { t: "navPush", level: 1 }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseRendererAction(Object.assign(Object.create({ level: "chat" }), { t: "navPush" })), null, "inherited level");
+  assert.deepEqual(parseRendererAction({ t: "navBack" }), { t: "navBack" });
+  assert.equal(parseRendererAction({ t: "navBack", level: "chat" }), null);
+  assert.equal(parseRendererAction({ t: "navBack", convId: "aci:1" }), null);
+  for (const level of ["list", "chat", "viewer", "sheet"]) {
+    assert.deepEqual(parseViewUpdate({ t: "navLevel", level }), { t: "navLevel", level });
+  }
+  for (const bad of [{ t: "navLevel", level: "dialog" }, { t: "navLevel", level: "base" }, { t: "navLevel" },
+    { t: "navLevel", level: "chat", n: 2 }]) {
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  }
+  // Each in its own direction only.
+  assert.equal(parseViewUpdate({ t: "navPush", level: "chat" }), null);
+  assert.equal(parseViewUpdate({ t: "navBack" }), null);
+  assert.equal(parseRendererAction({ t: "navLevel", level: "list" }), null);
+  assert.equal(parseWorkerEvent({ t: "navLevel", level: "list" }), null);
+  assert.equal(parseShellCommand({ t: "navPush", level: "chat" }), null);
+});

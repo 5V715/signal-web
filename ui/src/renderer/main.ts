@@ -13,7 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
-  type Layout,
+  type Layout, type NavLevel, NAV_LEVELS,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -478,6 +478,70 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** The open ⋮ menu (phone and tablet), or null. */
   let overflow: { kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement } | null = null;
 
+  // ---- the back chain (phone and tablet) --------------------------------------------------
+  // The shell owns the history; this renderer only says which levels it has open (navPush,
+  // navBack: no ids) and follows a user back (navLevel). No history or URL access here.
+
+  /** The levels the shell was told, in rank order. */
+  let reported: NavLevel[] = [];
+  /** Inside a change of several overlays at once: reported once, at its end (quietly). */
+  let navQuiet = 0;
+
+  /** The levels open now, in rank order. */
+  function navLevels(): NavLevel[] {
+    const out: NavLevel[] = [];
+    if (st.current !== null) out.push("chat");
+    if (viewer) out.push("viewer");
+    if (action || reactors || mediaDialog || emojiDialog || overflow) out.push("sheet");
+    return out;
+  }
+
+  /**
+   * Tell the shell what changed since it was last told (phone and tablet, chats screen): one
+   * navBack per level that closed (the top first), then one navPush per level that opened.
+   */
+  function reportNav(): void {
+    if (navQuiet > 0 || layout.mode === "desktop" || st.screen !== "chats") return;
+    const now = navLevels();
+    let k = 0;
+    while (k < reported.length && k < now.length && reported[k] === now[k]) k++;
+    for (let i = reported.length - 1; i >= k; i--) send({ t: "navBack" });
+    for (const level of now.slice(k)) send({ t: "navPush", level });
+    reported = now;
+  }
+
+  /** Run `fn`, which may open and close several levels, and report only the end result. */
+  function quietly(fn: () => void): void {
+    navQuiet++;
+    try {
+      fn();
+    } finally {
+      navQuiet--;
+      reportNav();
+    }
+  }
+
+  /**
+   * A user back landed on `level` (the shell's history moved already): every level above it
+   * closes as by the user, and nothing of it is reported back.
+   */
+  function followNavLevel(level: "list" | NavLevel): void {
+    if (layout.mode === "desktop" || st.screen !== "chats") return;
+    const rank = (l: "list" | NavLevel): number => l === "list" ? 0 : NAV_LEVELS.indexOf(l) + 1;
+    reported = reported.filter((l) => rank(l) <= rank(level));
+    quietly(() => {
+      if (rank(level) < rank("sheet")) {
+        closeOverflow(true);
+        closeReactions("user");
+        closeAction("user");
+        closeEmojiDialog(true);
+        closeMediaDialog(true);
+      }
+      if (rank(level) < rank("viewer")) closeViewer(true);
+      if (level === "list") closeConversation();
+    });
+  }
+
   /** The page is shown (not a background tab): only then is a conversation "seen". */
   const visible = (): boolean => (doc as { visibilityState?: string }).visibilityState !== "hidden";
 
@@ -590,6 +654,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     viewer = { key, node: overlay };
     root.inert = true;
     close.focus?.();
+    reportNav();
   }
 
   /**
@@ -609,6 +674,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = false;
     if (refocus) focusAfterViewer(v.key, ".att-full");
     else if (hadFocus) refocusKey = v.key;
+    reportNav();
   }
 
   /**
@@ -647,12 +713,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
-    closeOverflow(false);
-    closeReactions("drop");
-    closeAction("drop");
-    closeEmojiDialog(false);
-    for (const key of [...st.tiles.keys()]) dropTile(key);
-    refocusKey = null;
+    quietly(() => {
+      closeOverflow(false);
+      closeReactions("drop");
+      closeAction("drop");
+      closeEmojiDialog(false);
+      for (const key of [...st.tiles.keys()]) dropTile(key);
+      refocusKey = null;
+    });
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
@@ -1241,6 +1309,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     renderMediaDialog();
     notNow.focus?.();
     askBacklog();
+    reportNav();
   }
 
   /** Close the dialog; `refocus`: the user closed it (focus back to the settings entry). */
@@ -1251,6 +1320,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     stopMediaTimer();
     d.node.remove();
     if (!viewer && !emojiDialog) root.inert = false;
+    reportNav();
     // Phone and tablet: the settings entry is in the ⋮ menu (its button is not shown).
     if (refocus) (layout.mode === "desktop" ? ui.mediaEntry : ui.listOverflow)?.focus?.();
   }
@@ -1557,6 +1627,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function openConversation(id: string): void {
+    quietly(() => openConversationNow(id));
+  }
+
+  function openConversationNow(id: string): void {
     if (st.current === id) return;
     // The removed chat that stayed open goes for good once it is left.
     if (st.removedOpen !== null) {
@@ -1614,6 +1688,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * the tablet's pane. The same teardown as a switch to another chat; nothing is open after it.
    */
   function closeConversation(): void {
+    quietly(closeConversationNow);
+  }
+
+  function closeConversationNow(): void {
     const id = st.current;
     if (id === null) return;
     // The removed chat that stayed open goes for good once it is left.
@@ -2486,6 +2564,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = true;
     reactors = { msgId, chip, tab: -1, emoji: null, node: overlay, view: null, drawn: "" };
     drawReactions({ to: "selected" });
+    reportNav();
   }
 
   /**
@@ -2568,6 +2647,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     reactors = null;
     v.node.remove();
     if (!viewer && !mediaDialog && !emojiDialog) root.inert = false;
+    reportNav();
     if (how === "drop" || (how === "gone" && !had)) return;
     const chips = msgEls.get(v.msgId)?.querySelectorAll<HTMLElement>(".reaction");
     const chip = how === "user" ? (chips?.[v.chip] ?? chips?.[0]) : undefined;
@@ -2702,6 +2782,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     doc.body.appendChild(overlay);
     root.inert = true;
     action = { kind, msgId, node: overlay, deleted: st.msgs.get(msgId)?.deleted === true, returnTo };
+    reportNav();
     return overlay;
   }
 
@@ -2756,7 +2837,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           closeOverflow(true);
           send({ t: "setTheme", mode: toLight ? "light" : "dark" });
         } },
-        { label: MEDIA_TEXT.entry, act: () => { closeOverflow(false); openMediaDialog(); } },
+        { label: MEDIA_TEXT.entry, act: () => quietly(() => { closeOverflow(false); openMediaDialog(); }) },
         // The shell asks for the confirmation in its own dialog.
         { label: "Reset", act: () => { closeOverflow(true); send({ t: "resetData" }); } },
       ];
@@ -2790,6 +2871,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overflow = { kind, node: overlay, opener };
     opener.setAttribute("aria-expanded", "true");
     box.querySelector<HTMLElement>("button")?.focus?.();
+    reportNav();
   }
 
   /** Close the ⋮ menu; `refocus` (a user close): focus back on its ⋮ (the one now shown). */
@@ -2800,6 +2882,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     o.node.remove();
     o.opener.setAttribute("aria-expanded", "false");
     if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action) root.inert = false;
+    reportNav();
     if (!refocus) return;
     // The chat's header may have been drawn again meanwhile: its current ⋮.
     const back = doc.body.contains(o.opener) ? o.opener : o.kind === "list" ? ui.listOverflow : ui.chatOverflow;
@@ -2824,6 +2907,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function openPicker(msgId: string): void {
+    quietly(() => openPickerNow(msgId));
+  }
+
+  function openPickerNow(msgId: string): void {
     closeAction("drop");
     const m = st.msgs.get(msgId);
     if (!m || m.deleted === true || busy()) return;
@@ -2870,11 +2957,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
   function confirm(msgId: string, v: ConfirmView, act: () => void, returnTo = "msg-actions"): void {
-    closeAction("drop");
-    if (!st.msgs.has(msgId) || busy()) return;
-    const box = renderConfirm(v, () => closeAction("user"), act, doc);
-    const o = openOverlay("confirm", msgId, box, "delete-confirm", returnTo);
-    o.querySelector<HTMLElement>("button")?.focus?.();
+    quietly(() => {
+      closeAction("drop");
+      if (!st.msgs.has(msgId) || busy()) return;
+      const box = renderConfirm(v, () => closeAction("user"), act, doc);
+      const o = openOverlay("confirm", msgId, box, "delete-confirm", returnTo);
+      o.querySelector<HTMLElement>("button")?.focus?.();
+    });
   }
 
   /** Delete for everyone (DeleteMessagesModal with one message). */
@@ -2909,6 +2998,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     action = null;
     v.node.remove();
     if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
+    reportNav();
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
     const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
@@ -3357,6 +3447,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = true;
     emojiDialog = { node: overlay, picker: p, convId };
     p.focus();
+    reportNav();
   }
 
   /** Close the composer's picker; `refocus`: back to the composer (Desktop's setComposerFocus). */
@@ -3366,6 +3457,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     emojiDialog = null;
     d.node.remove();
     if (!viewer && !mediaDialog && !reactors && !action) root.inert = false;
+    reportNav();
     if (refocus && st.current === d.convId) ui.composerText?.focus?.();
   }
 
@@ -3590,6 +3682,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "wipe":
         // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
+        reported = [];
         startup.remove();
         st.listLoaded = true;
         st.msgsLoading = false;
@@ -3601,7 +3694,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "screen":
         // integrityAlert is final: nothing can leave it.
         if (st.screen === "integrityAlert") return;
-        show(u.screen);
+        // The shell collapses its history when the chats screen goes: nothing is reported.
+        navQuiet++;
+        try {
+          show(u.screen);
+        } finally {
+          navQuiet--;
+        }
+        reported = [];
+        // The chats screen drawn again with a chat open: the shell's entry for it is kept
+        // (a push of a level it has is refused).
+        reportNav();
         return;
       case "notice":
         if (ui.notice) {
@@ -3828,15 +3931,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         }
         if (pictures.set(u.convId, u.bytes)) repaintPicture(u.convId);
         return;
-      case "layout":
+      case "navLevel":
+        followNavLevel(u.level);
+        return;
+      case "layout": {
         // Only the attributes: renderer.css switches on them (no inline style).
+        const was = layout.mode;
         layout = { mode: u.mode, touch: u.touch };
+        // The shell has no entries on desktop (it collapsed them); from desktop, the open
+        // levels get theirs. Phone <-> tablet keeps them.
+        if (u.mode === "desktop" || was === "desktop") reported = [];
         if (u.mode === "desktop") delete doc.documentElement.dataset.layout;
         else doc.documentElement.dataset.layout = u.mode;
         if (u.touch) doc.documentElement.dataset.touch = "true";
         else delete doc.documentElement.dataset.touch;
         refreshLayout();
+        if (was === "desktop" && u.mode !== "desktop") reportNav();
         return;
+      }
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).
         doc.documentElement.setAttribute("data-theme", u.mode);

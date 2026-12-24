@@ -8,7 +8,7 @@ import { RENDERER_SRCDOC } from "./renderer-bundle.js";
 import type { BuildRefusal, Channel, ShellCommand, ViewUpdate } from "./protocol.js";
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
 import { browserNotifyEnv } from "./notifier.js";
-import { browserLayoutEnv } from "./nav.js";
+import { browserHistoryEnv, browserLayoutEnv } from "./nav.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
 interface TrustedScriptUrlPolicy { createScriptURL(s: string): unknown }
@@ -145,6 +145,8 @@ const env: ShellEnv = {
   deviceName: `signal-web (${browserName(navigator.userAgent)})`,
   // The top window's media queries decide the layout (the renderer's frame is inset by the safe areas).
   layout: browserLayoutEnv(window),
+  // The top window's history: the back chain in phone and tablet (states { nav, n }, no URL).
+  history: browserHistoryEnv(window),
   // The Notification API of this (top) page; absent in some browsers (then "unsupported").
   notify: browserNotifyEnv({
     Notification: (globalThis as { Notification?: unknown }).Notification, doc: document, win: window,

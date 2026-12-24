@@ -1892,16 +1892,19 @@ test("phone_shows_one_screen_and_back_closes_the_chat", async () => {
 });
 
 test("close_conversation_closes_its_overlays", () => {
+  // A user back (the shell's navLevel "list") with the ⋮ menu open over the chat.
   const r = chatWith([]);
   const d = r.document;
   r.h.apply({ t: "layout", mode: "phone", touch: true });
   r.click(chatOverflow(d));
   assert.ok(overflowMenu(d));
-  // The ← sits under the menu (inert app); a script click still closes everything.
-  r.click(navBack(d));
+  r.sent.length = 0;
+  r.h.apply({ t: "navLevel", level: "list" });
   assert.ok(overflowMenu(d) === null, "the ⋮ menu goes with the chat");
   assert.equal(d.querySelector(".app").inert, false);
+  assert.equal(chatsBox(d).hasAttribute("data-open"), false);
   assert.deepEqual(r.sent.filter((a) => a.t === "closeConversation"), [{ t: "closeConversation" }]);
+  assert.deepEqual(r.sent.filter((a) => a.t === "navBack" || a.t === "navPush"), [], "the shell's history moved already");
 });
 
 test("tablet_shows_two_panes_with_a_placeholder_and_no_back_arrow", () => {
@@ -7361,4 +7364,165 @@ test("conversation_removed_empties_open_chat", () => {
   r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
   assert.deepEqual(convRows(r.document).filter((t) => t.includes("Lena")), []);
   assert.equal(convRows(r.document).length, 1);
+});
+
+
+// ---- the back chain: levels reported to the shell, a user back followed ---------------------
+
+const navOf = (sent) => sent.filter((a) => a.t === "navPush" || a.t === "navBack");
+
+/** `mode` layout, chats screen, CONV open with an image (m1, its bytes shown) and our message me.1. */
+function navChat(mode = "phone") {
+  const r = rendererWithPort();
+  r.h.apply({ t: "layout", mode, touch: mode !== "desktop" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  r.row = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.className.startsWith("conv") && e.textContent.includes(title));
+  r.click(r.row("Lena"));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([att()]), mine()] });
+  r.click(button(r.document, "Show"));
+  r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+  r.full = () => r.click(r.document.querySelector(".att-full"));
+  return r;
+}
+
+test("renderer_reports_levels_and_follows_nav_level", () => {
+  const r = navChat("phone");
+  const d = r.document;
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "chat" }], "the chat's open");
+  r.sent.length = 0;
+  r.full();
+  assert.ok(viewerOf(d));
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "viewer" }]);
+  key(d, viewerOf(d), "Escape");
+  assert.equal(viewerOf(d), null);
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "viewer" }, { t: "navBack" }], "its own close: one back");
+  r.sent.length = 0;
+  r.click(actionsBtn(d, "my text"));
+  assert.ok(menuOf(d));
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }]);
+  // A user back to the list: the menu and the chat close, no navBack (the shell moved already).
+  r.sent.length = 0;
+  r.h.apply({ t: "navLevel", level: "list" });
+  assert.equal(menuOf(d), null);
+  assert.equal(chatsBox(d).hasAttribute("data-open"), false);
+  assert.deepEqual(navOf(r.sent), []);
+  assert.deepEqual(sentOf(r, "closeConversation"), [{ t: "closeConversation" }]);
+  // A user back to the chat closes the viewer only.
+  r.click(r.row("Lena"));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([att()])] });
+  r.click(button(d, "Show"));
+  r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+  r.full();
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "chat" }, { t: "navPush", level: "viewer" }]);
+  r.sent.length = 0;
+  r.h.apply({ t: "navLevel", level: "chat" });
+  assert.equal(viewerOf(d), null);
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+  assert.deepEqual(r.sent, [], "nothing sent: no navBack, no close");
+  // At or below the open levels: nothing closes.
+  r.h.apply({ t: "navLevel", level: "sheet" });
+  r.h.apply({ t: "navLevel", level: "viewer" });
+  r.h.apply({ t: "navLevel", level: "chat" });
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+  assert.deepEqual(r.sent, []);
+  // The ⋮ menu is a sheet; its own close sends one back.
+  r.click(chatOverflow(d));
+  key(d, overflowMenu(d), "Escape");
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }, { t: "navBack" }]);
+  // The ←: the chat's back.
+  r.sent.length = 0;
+  r.click(navBack(d));
+  assert.deepEqual(navOf(r.sent), [{ t: "navBack" }]);
+  assert.deepEqual(sentOf(r, "closeConversation"), [{ t: "closeConversation" }]);
+  // Reopened, then a screen change (lock) and a wipe: nothing is reported for what goes.
+  r.click(r.row("Lena"));
+  r.sent.length = 0;
+  r.h.apply({ t: "wipe" });
+  r.h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(navOf(r.sent), []);
+});
+
+test("nav_level_closes_every_sheet_kind_with_its_user_close", () => {
+  const r = navChat("tablet");
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    r.sent.length = 0;
+    r.click(actionsBtn(d, "my text"));
+    r.h.apply({ t: "navLevel", level: "chat" });
+    assert.equal(menuOf(d), null);
+    assert.equal(f.last, actionsBtn(d, "my text"), "the user close: focus back on its button");
+    r.click(chatOverflow(d));
+    r.h.apply({ t: "navLevel", level: "chat" });
+    assert.equal(overflowMenu(d), null);
+    assert.equal(f.last, chatOverflow(d));
+    assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }, { t: "navPush", level: "sheet" }]);
+    assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+    // Off the chats screen a navLevel does nothing.
+    r.h.apply({ t: "screen", screen: "pair" });
+    r.h.apply({ t: "navLevel", level: "list" });
+  } finally { f.restore(); }
+});
+
+test("notification_open_adds_the_chat_level_once", () => {
+  const r = rendererWithPort();
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  r.h.apply({ t: "openChat", convId: CONV.id });
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "chat" }]);
+  r.h.apply({ t: "openChat", convId: CONV.id });
+  assert.equal(navOf(r.sent).length, 1, "the same chat again: nothing");
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([att()])] });
+  r.click(button(r.document, "Show"));
+  r.h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "image/jpeg", bytes: bytes() });
+  r.click(r.document.querySelector(".att-full"));
+  assert.ok(viewerOf(r.document));
+  r.sent.length = 0;
+  // Another chat while viewing: the viewer's level goes, the chat level stays (no new entry).
+  r.h.apply({ t: "openChat", convId: CONV2.id });
+  assert.equal(viewerOf(r.document), null);
+  assert.deepEqual(navOf(r.sent), [{ t: "navBack" }]);
+});
+
+test("desktop_renderer_sends_no_nav_messages", () => {
+  const r = navChat("desktop");
+  const d = r.document;
+  r.full();
+  key(d, viewerOf(d), "Escape");
+  r.click(actionsBtn(d, "my text"));
+  key(d, menuOf(d), "Escape");
+  r.h.apply({ t: "navLevel", level: "list" });
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true, "a navLevel is ignored on desktop");
+  r.h.apply({ t: "openChat", convId: CONV2.id });
+  assert.deepEqual(navOf(r.sent), []);
+  assert.deepEqual(sentOf(r, "closeConversation"), []);
+});
+
+test("switch_from_desktop_to_phone_pushes_the_open_levels", () => {
+  const r = navChat("desktop");
+  const d = r.document;
+  r.full();
+  assert.deepEqual(navOf(r.sent), []);
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "chat" }, { t: "navPush", level: "viewer" }]);
+  r.sent.length = 0;
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.deepEqual(navOf(r.sent), [], "phone <-> tablet: the entries stay");
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.deepEqual(navOf(r.sent), [], "to desktop: the shell collapses, nothing is sent");
+  assert.ok(viewerOf(d), "the viewer stays open");
+  key(d, viewerOf(d), "Escape");
+  assert.deepEqual(navOf(r.sent), []);
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "chat" }], "the open chat gets its entry again");
+});
+
+test("renderer_bundle_has_no_history_access", () => {
+  // The shell owns history (nav.ts); the sandboxed renderer only posts navPush/navBack.
+  for (const api of ["pushState", "replaceState", "popstate", "history.go", "history.back", "history.forward", "window.top"]) {
+    assert.ok(!B.RENDERER_SRCDOC.includes(api), api);
+  }
 });
