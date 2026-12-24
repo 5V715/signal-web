@@ -7452,8 +7452,8 @@ test("nav_level_closes_every_sheet_kind_with_its_user_close", () => {
     r.click(actionsBtn(d, "my text"));
     r.h.apply({ t: "navLevel", level: "chat" });
     assert.equal(menuOf(d), null);
-    // The user close: focus back where it came from; on touch the "…" is not shown (Task 4), so the list.
-    assert.ok(f.last === d.querySelector(".messages"), "the user close: focus on the message list");
+    // The user close: focus back on the "…" that opened it (focusable on touch too, fix round 1 I1).
+    assert.ok(f.last === actionsBtn(d, "my text"), "the user close: focus back on its button");
     r.click(chatOverflow(d));
     r.h.apply({ t: "navLevel", level: "chat" });
     assert.equal(overflowMenu(d), null);
@@ -7576,7 +7576,11 @@ function touchChat(items = [rich({ id: "a.1", body: "hello", ts: Date.now() })],
     for (const t of timers.filter((x) => x.fn && x.ms === 500)) { const f = t.fn; t.fn = null; f(); }
   };
   const live = () => timers.filter((x) => x.fn && x.ms === 500).length;
-  return { h, document, window, sent, fire, live, row };
+  /** Run the pending timers of `ms` (the swallow window after a long press's release: 100). */
+  const run = (ms) => {
+    for (const t of timers.filter((x) => x.fn && x.ms === ms)) { const f = t.fn; t.fn = null; f(); }
+  };
+  return { h, document, window, sent, fire, live, run, row };
 }
 /** Dispatch a pointer event of `type` on `node` (bubbling, cancelable) with those properties. */
 function pointer(node, type, { x, y, id = 1, pointerType = "touch" }) {
@@ -7838,8 +7842,11 @@ test("deleted_or_read_only_messages_get_no_swipe_reply", () => {
 
 test("touch_hides_the_more_actions_button_in_css", () => {
   const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8");
-  assert.match(css, /:root\[data-touch\] \.msg-actions \{ display: none; \}/);
-  assert.match(css, /:root\[data-touch\] \.msg \{[^}]*touch-action: pan-y;[^}]*transform: translateX\(var\(--swipe, 0px\)\)/);
+  // Visually hidden but focusable and in the accessibility tree; shown while keyboard-focused (fix round 1 I1).
+  assert.ok(!/:root\[data-touch\] \.msg-actions[^{]*\{[^}]*display: none/.test(css), "never display: none");
+  assert.match(css, /:root\[data-touch\] \.msg-actions:not\(:focus-visible\) \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\);/);
+  // Pinch-zoom stays the browser's on the timeline (I3).
+  assert.match(css, /:root\[data-touch\] \.msg \{[^}]*touch-action: pan-y pinch-zoom;[^}]*transform: translateX\(var\(--swipe, 0px\)\)/);
   assert.match(css, /:root\[data-touch\] \.conv \{ user-select: none; -webkit-touch-callout: none; \}/);
 });
 
@@ -7879,4 +7886,179 @@ test("the_sheet_closes_when_touch_ends", () => {
   r.h.apply({ t: "layout", mode: "tablet", touch: true });
   r.h.apply({ t: "layout", mode: "phone", touch: false });
   assert.ok(menuOf(d));
+});
+
+
+// ---- fix round 1 ----
+
+test("touch_keeps_the_more_actions_button_reachable_by_keyboard", () => {
+  // I1: on touch the "…" is visually hidden (CSS), not removed: it is in the DOM, focusable and opens the actions.
+  const r = touchChat([rich({ id: "a.1", body: "hello", ts: Date.now() })]);
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    const b = msgNode(d, "hello").querySelector(".msg-actions");
+    assert.ok(b, "the … is there on touch");
+    assert.notEqual(b.getAttribute("tabindex"), "-1", "in the tab order");
+    assert.equal(b.hidden, false);
+    assert.equal(b.getAttribute("aria-label"), "More actions");
+    click(d, b);
+    assert.deepEqual(menuItems(d).map((i) => i.textContent), ["Reply", "React"], "the actions open");
+    assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }]);
+    key(d, menuItems(d)[0], "Escape");
+    assert.equal(menuOf(d), null);
+    assert.ok(f.last === msgNode(d, "hello").querySelector(".msg-actions"), "focus back on the …");
+    // A sheet from a long press closes to the message list (the … was not used).
+    pointer(msgNode(d, "hello"), "pointerdown", { x: 100, y: 10 });
+    r.fire();
+    key(d, sheetOf(d), "Escape");
+    assert.equal(sheetOf(d), null);
+    assert.ok(f.last === d.querySelector(".messages"), "focus on the message list");
+  } finally { f.restore(); }
+});
+
+test("contextmenu_on_touch_opens_the_sheet_once", () => {
+  // I1: a right click or an accessibility long-click arrives as contextmenu: the sheet opens.
+  const r = touchChat();
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  const cm = new r.window.Event("contextmenu", { bubbles: true, cancelable: true });
+  node.querySelector(".bubble").dispatchEvent(cm);
+  assert.equal(cm.defaultPrevented, true);
+  assert.ok(sheetOf(d), "the sheet opens");
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }]);
+  key(d, sheetOf(d), "Escape");
+  r.sent.length = 0;
+  // With a touch press under way (Android sends contextmenu before our timer): one sheet only.
+  pointer(node, "pointerdown", { x: 100, y: 10, id: 5 });
+  node.dispatchEvent(new r.window.Event("contextmenu", { bubbles: true, cancelable: true }));
+  r.fire();
+  assert.equal(d.querySelectorAll(".action-sheet").length, 1, "one sheet");
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }], "one level");
+  // Its release's click on the backdrop is swallowed as after a long press.
+  pointer(node, "pointerup", { x: 100, y: 10, id: 5 });
+  click(d, sheetOf(d));
+  assert.ok(sheetOf(d), "still open");
+  // Outside a message: prevented, nothing opens.
+  key(d, sheetOf(d), "Escape");
+  const cm2 = new r.window.Event("contextmenu", { bubbles: true, cancelable: true });
+  d.querySelector(".messages").dispatchEvent(cm2);
+  assert.equal(cm2.defaultPrevented, true);
+  assert.equal(sheetOf(d), null);
+});
+
+test("desktop_keeps_contextmenu_and_the_visible_more_button", () => {
+  const r = touchChat(undefined, { mode: "desktop", touch: false });
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  const cm = new r.window.Event("contextmenu", { bubbles: true, cancelable: true });
+  node.dispatchEvent(cm);
+  assert.equal(cm.defaultPrevented, false, "the browser's own menu");
+  assert.equal(sheetOf(d), null);
+  assert.equal(d.documentElement.dataset.touch, undefined, "no touch CSS");
+  click(d, node.querySelector(".msg-actions"));
+  assert.deepEqual(menuItems(d).map((i) => i.textContent), ["Reply", "React"]);
+  assert.deepEqual(navOf(r.sent), [], "no history on desktop");
+});
+
+test("the_swallow_ends_with_the_release_window", () => {
+  // I2: only the release's own click is eaten; a later bare click (a screen reader's) acts.
+  const r = touchChat();
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  pointer(node, "pointerdown", { x: 100, y: 10 });
+  r.fire();
+  pointer(node, "pointerup", { x: 100, y: 10 });
+  r.run(100);
+  // (linkedom has no capture phase: the backdrop shows whether the flag is still armed.)
+  click(d, sheetOf(d));
+  assert.ok(sheetOf(d) === null, "a bare click after the window is not swallowed");
+  pointer(node, "pointerdown", { x: 100, y: 10, id: 7 });
+  r.fire();
+  pointer(node, "pointerup", { x: 100, y: 10, id: 7 });
+  r.run(100);
+  click(d, [...sheetOf(d).querySelectorAll("[role=menuitem]")].find((i) => i.textContent === "Reply"));
+  assert.equal(sheetOf(d), null, "the item acted");
+  assert.ok(replyBar(d), "a reply starts");
+  // A pointercancel ends it the same way (backdrop click after the window closes the sheet).
+  click(d, d.querySelector(".reply-close"));
+  pointer(node, "pointerdown", { x: 100, y: 10, id: 2 });
+  r.fire();
+  pointer(node, "pointercancel", { x: 100, y: 10, id: 2 });
+  r.run(100);
+  click(d, sheetOf(d));
+  assert.equal(sheetOf(d), null);
+});
+
+test("backdrop_click_right_after_the_long_press_keeps_the_sheet", () => {
+  // M2: Chrome sends the release's click to the sheet's backdrop now under the finger.
+  const r = touchChat();
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  pointer(node, "pointerdown", { x: 100, y: 10 });
+  r.fire();
+  pointer(node, "pointerup", { x: 100, y: 10 });
+  const ev = new r.window.Event("click", { bubbles: true, cancelable: true });
+  sheetOf(d).dispatchEvent(ev);
+  assert.ok(sheetOf(d), "the sheet stays open");
+  // The next backdrop click is a real one.
+  click(d, sheetOf(d));
+  assert.equal(sheetOf(d), null);
+});
+
+test("a_key_clears_the_swallow", () => {
+  const r = touchChat();
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  pointer(node, "pointerdown", { x: 100, y: 10 });
+  r.fire();
+  key(d, sheetOf(d), "Tab");
+  click(d, sheetOf(d));
+  assert.equal(sheetOf(d), null, "the click after a key is not swallowed");
+});
+
+test("a_second_finger_anywhere_ends_the_gesture", () => {
+  // M3: the second finger on the composer, outside the message list.
+  const r = touchChat();
+  const d = r.document;
+  const node = msgNode(d, "hello");
+  pointer(node, "pointerdown", { x: 100, y: 10 });
+  const ev = new r.window.Event("pointerdown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { clientX: 150, clientY: 700, pointerId: 2, pointerType: "touch", isPrimary: false });
+  ta(d).dispatchEvent(ev);
+  r.fire();
+  assert.equal(sheetOf(d), null, "no long press");
+  assert.equal(r.live(), 0);
+  // On a chat row press too.
+  r.h.apply({ t: "navLevel", level: "list" });
+  const row = r.row("Max");
+  pointer(row, "pointerdown", { x: 100, y: 10, id: 3 });
+  const ev2 = new r.window.Event("pointerdown", { bubbles: true, cancelable: true });
+  Object.assign(ev2, { clientX: 150, clientY: 700, pointerId: 4, pointerType: "touch", isPrimary: false });
+  d.body.dispatchEvent(ev2);
+  r.fire();
+  pointer(row, "pointerup", { x: 100, y: 10, id: 3 });
+  click(d, row);
+  assert.deepEqual(sentOf(r, "openConversation").map((a) => a.id), [CONV2.id], "no long press: the tap opens it");
+});
+
+test("release_moves_focus_to_the_sheets_first_control", () => {
+  // M4: Chrome's compat mousedown focuses the overlay; the release (and its swallowed click) puts it back.
+  const reactions = { chips: [{ emoji: UP, count: 1, mine: true }], by: [{ name: "You", emoji: UP, group: 0 }], tabs: [0] };
+  const r = touchChat([rich({ id: "a.1", body: "hello", ts: Date.now(), reactions })]);
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    const node = msgNode(d, "hello");
+    pointer(node, "pointerdown", { x: 100, y: 10 });
+    r.fire();
+    const ours = [...sheetOf(d).querySelectorAll(".react-emoji")][1];
+    assert.ok(f.last === ours, "on open: our reaction");
+    f.last = null;
+    pointer(node, "pointerup", { x: 100, y: 10 });
+    assert.ok(f.last === ours, "on release");
+    f.last = sheetOf(d);
+    click(d, sheetOf(d));
+    assert.ok(f.last === ours, "after the swallowed click");
+  } finally { f.restore(); }
 });

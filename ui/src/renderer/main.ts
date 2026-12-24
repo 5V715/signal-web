@@ -2783,7 +2783,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       overlay.setAttribute("aria-labelledby", box.querySelector("#delete-title") ? "delete-title" : "delete-text");
       overlay.setAttribute("aria-describedby", "delete-text");
     }
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeAction("user"); });
+    // The click a long press's release sends to the backdrop now under the finger closes nothing.
+    overlay.addEventListener("click", (e) => {
+      if (e.target !== overlay) return;
+      if (takeSwallowedClick()) focusSheetStart();
+      else closeAction("user");
+    });
     modalKeys(overlay, () => closeAction("user"));
     overlay.appendChild(box);
     doc.body.appendChild(overlay);
@@ -2989,6 +2994,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let rowPress: { pointerId: number; x0: number; y0: number; timer: number | null } | null = null;
   /** A long press fired: the click that follows its release is not a tap. */
   let swallowClick = false;
+  /** The pointer of that long press, until its release (then the swallow lasts SWALLOW_MS). */
+  let swallowPointer: number | null = null;
+  /** How long after the long press's release its own click may still come. */
+  const SWALLOW_MS = 100;
 
   /** End the message gesture: its timer and translation go, nothing is done. */
   function endGesture(): void {
@@ -3009,8 +3018,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** The click after a long press: swallowed once (true). */
   function takeSwallowedClick(): boolean {
     const was = swallowClick;
-    swallowClick = false;
+    clearSwallow();
     return was;
+  }
+
+  function clearSwallow(): void {
+    swallowClick = false;
+    swallowPointer = null;
+  }
+
+  /** A long press of `pointerId` fired: its release's click is swallowed. */
+  function armSwallow(pointerId: number): void {
+    swallowClick = true;
+    swallowPointer = pointerId;
+  }
+
+  /** The touch sheet's first control: our reaction, the first emoji, else the first entry. */
+  function focusSheetStart(): void {
+    const o = action?.node;
+    if (!o || !o.classList.contains("action-sheet")) return;
+    const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
+    (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0] ?? o.querySelector<HTMLElement>("[role=menuitem]"))?.focus?.();
   }
 
   /** The message node (drawn now, with its actions) that `t` is in, inside `section`. */
@@ -3034,7 +3062,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * the system's back zone.
    */
   function newPress(e: Pointer): boolean {
-    swallowClick = false;
+    clearSwallow();
     endGesture();
     endRowPress();
     return e.isPrimary !== false && e.clientX >= EDGE_PX;
@@ -3052,11 +3080,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       g.timer = win.setTimeout?.(() => {
         g.timer = null;
         if (gesture !== g || g.mode !== "pending") return;
-        g.mode = "pressed";
-        swallowClick = true;
-        // The sheet takes over (the list goes inert, its pointerup may never come here).
-        endGesture();
-        openSheet(id);
+        longPress(g);
       }, LONG_PRESS_MS) ?? null;
     });
     section.addEventListener("pointermove", (e) => {
@@ -3089,7 +3113,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     section.addEventListener("pointercancel", (e) => {
       if (gesture && (e as Partial<Pointer>).pointerId === gesture.pointerId) endGesture();
     });
-    section.addEventListener("contextmenu", (e) => { if (layout.touch) e.preventDefault(); });
+    // A right click or an accessibility long-click (and Android's own long press, before our
+    // timer): the sheet of that message, once (busy() keeps a second one out).
+    section.addEventListener("contextmenu", (e) => {
+      if (!layout.touch) return;
+      e.preventDefault();
+      const g = gesture;
+      if (g && g.mode === "pending" && gestureNode(e.target, section) === g.node) { longPress(g); return; }
+      const node = gestureNode(e.target, section);
+      const id = node ? msgIdOf.get(node) : undefined;
+      if (id !== undefined) openSheet(id);
+    });
+  }
+
+  /** The press `g` became a long press: the sheet opens, the click of its release is swallowed. */
+  function longPress(g: NonNullable<typeof gesture>): void {
+    g.mode = "pressed";
+    armSwallow(g.pointerId);
+    // The sheet takes over (the list goes inert, its pointerup may never come here).
+    endGesture();
+    openSheet(g.id);
   }
 
   /** The chat list's long press: it swallows the click that follows, so the chat does not open. */
@@ -3101,7 +3144,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       rowPress = p;
       p.timer = win.setTimeout?.(() => {
         p.timer = null;
-        if (rowPress === p) swallowClick = true;
+        if (rowPress === p) armSwallow(p.pointerId);
       }, LONG_PRESS_MS) ?? null;
     });
     list.addEventListener("pointermove", (e) => {
@@ -3121,8 +3164,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!takeSwallowedClick()) return;
     e.preventDefault();
     e.stopPropagation();
+    // Its mousedown focused the overlay: back to the sheet's first control.
+    focusSheetStart();
   }, true);
-  doc.addEventListener("keydown", () => { swallowClick = false; }, true);
+  doc.addEventListener("keydown", () => clearSwallow(), true);
+  // Only the release's own click is swallowed: a short window after that pointer's up or cancel.
+  // Focus goes to the sheet's first control (the finger was still down when it opened).
+  const released = (e: Event): void => {
+    if (swallowPointer === null || (e as Partial<Pointer>).pointerId !== swallowPointer) return;
+    swallowPointer = null;
+    focusSheetStart();
+    if (!win.setTimeout) { swallowClick = false; return; }
+    win.setTimeout(() => { if (swallowPointer === null) swallowClick = false; }, SWALLOW_MS);
+  };
+  doc.addEventListener("pointerup", released, true);
+  doc.addEventListener("pointercancel", released, true);
+  // A second finger anywhere ends a press (a pinch is no long press, no swipe).
+  doc.addEventListener("pointerdown", (e) => {
+    if (!touchPointer(e) || e.isPrimary !== false) return;
+    endGesture();
+    endRowPress();
+  }, true);
 
   /**
    * The touch action sheet of `msgId` (Signal Android's long press): the reaction row (when
@@ -3155,8 +3217,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     o.setAttribute("role", "dialog");
     o.setAttribute("aria-modal", "true");
     o.setAttribute("aria-label", ACTION_TEXT.more);
-    const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
-    (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0] ?? o.querySelector<HTMLElement>("[role=menuitem]"))?.focus?.();
+    focusSheetStart();
   }
 
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
@@ -3204,8 +3265,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
     reportNav();
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
-    // On touch the "…" is not shown (renderer.css): the message list instead.
-    const hidden = layout.touch && v.returnTo === "msg-actions";
+    // A touch sheet was opened by a long press, not by the "…": the message list instead.
+    const hidden = v.returnTo === "msg-actions" && v.node.classList.contains("action-sheet");
     const b = how === "user" && !hidden ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
     if (!msgSection || !doc.body.contains(msgSection)) return;
@@ -4159,7 +4220,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (!u.touch) {
           endGesture();
           endRowPress();
-          swallowClick = false;
+          clearSwallow();
           // The touch sheet has no style without touch (renderer.css): it closes as by the user.
           if (action?.node.classList.contains("action-sheet")) closeAction("user");
         }

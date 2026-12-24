@@ -266,3 +266,94 @@ test("phone_layout_shows_one_screen_and_nothing_scrolls_sideways", { skip, timeo
     srv.close();
   }
 });
+
+// Touch gestures in real Chrome (Task 4), 380 x 775, layout phone + touch, touch emulation with
+// Input.dispatchTouchEvent: a long press opens the action sheet and it stays open after the
+// release, whose click Chrome sends to the sheet's backdrop right then (so a backdrop click right
+// after the release leaves it open), while a later tap on the backdrop closes it; a real vertical scroll that starts on a message gets pointercancel and opens no
+// sheet, even held past the long-press time; a swipe right starts a reply.
+test("touch_long_press_sheet_scroll_and_swipe", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome);
+    await b.send("Emulation.setDeviceMetricsOverride", { width: 380, height: 775, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+    await b.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, b.sessionId);
+    b.resetChild();
+    await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+    for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+    assert.ok(b.hasChild(), "renderer frame not attached");
+    const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+    await post({ t: "layout", mode: "phone", touch: true });
+    await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+    await post({ t: "screen", screen: "chats" });
+    await post({ t: "conversations", items: CONVS, complete: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+    await b.ev(`document.querySelector(".conv").click()`, true);
+    await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+    await sleep(500); // the slide in
+    await b.ev(`(() => { window.L = []; for (const t of ["pointercancel", "click"]) document.addEventListener(t, (e) => L.push(t + ":" + e.target.className), true); })()`, true);
+    // The centre of a message's bubble that is on screen (the list is scrolled to its end).
+    const at = (text) => b.ev(`(() => { const m = [...document.querySelectorAll(".msg")].find((n) => n.textContent.includes(${JSON.stringify(text)}));
+      const r = m.querySelector(".bubble").getBoundingClientRect(); return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`, true);
+    const touch = (type, x, y) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] }, b.sessionId);
+    const state = () => b.ev(`({ sheet: document.querySelectorAll(".action-sheet").length, reply: document.querySelector(".reply-bar .quote-text")?.textContent ?? null,
+      scroll: document.querySelector(".messages").scrollTop, focus: document.activeElement?.className ?? null, L: L.splice(0) })`, true);
+
+    // The "…" is visually hidden on touch but still rendered (a tab stop, named for screen readers).
+    const dots = await b.ev(`(() => { const d = document.querySelector(".msg-actions"); const r = d.getBoundingClientRect();
+      return { display: getComputedStyle(d).display, w: r.width, h: r.height }; })()`, true);
+    assert.notEqual(dots.display, "none");
+    assert.ok(dots.w <= 1 && dots.h <= 1, `visually hidden: ${JSON.stringify(dots)}`);
+    // Long press: open while held, still open after the release.
+    let [x, y] = await at("message 57");
+    await touch("touchStart", x, y);
+    await sleep(700);
+    assert.equal((await state()).sheet, 1, "the sheet opens while the finger is down");
+    await touch("touchEnd", x, y);
+    await sleep(300);
+    const released = await state();
+    assert.equal(released.sheet, 1, "still open after the release");
+    // Chrome sent the release's click to the sheet's backdrop, now under the finger: swallowed.
+    assert.ok(released.L.includes("click:action-sheet"), "the release's click hit the backdrop: " + released.L.join());
+    assert.equal(released.focus, "react-emoji", "focus on the reaction row's first emoji, not the overlay");
+    await touch("touchStart", 190, 40);
+    await touch("touchEnd", 190, 40);
+    await sleep(300);
+    assert.equal((await state()).sheet, 0, "a tap on the backdrop closes it");
+
+    // A real scroll from a message, slow with a sideways drift, held past the long-press time.
+    [x, y] = await at("message 53");
+    const before = (await state()).scroll;
+    await touch("touchStart", x, y);
+    for (let i = 1; i <= 20; i++) { await touch("touchMove", x + i * 0.6, y + i * 12); await sleep(30); }
+    await sleep(700);
+    const held = await state();
+    await touch("touchEnd", x + 12, y + 240);
+    await sleep(300);
+    assert.ok(held.L.some((e) => e.startsWith("pointercancel")), "the browser took the scroll: " + held.L.join());
+    assert.notEqual(held.scroll, before, "it scrolled");
+    assert.equal(held.sheet, 0, "no sheet");
+    assert.equal(held.reply, null, "no reply");
+
+    // A swipe right starts a reply (the list back at its end first).
+    await b.ev(`(() => { const m = document.querySelector(".messages"); m.scrollTop = m.scrollHeight; })()`, true);
+    await sleep(300);
+    [x, y] = await at("message 57");
+    await touch("touchStart", 60, y);
+    for (let i = 1; i <= 10; i++) { await touch("touchMove", 60 + i * 10, y + 1); await sleep(16); }
+    const mid = await b.ev(`getComputedStyle([...document.querySelectorAll(".msg")].find((n) => n.textContent.includes("message 57"))).transform`, true);
+    await touch("touchEnd", 160, y + 1);
+    await sleep(300);
+    assert.equal(mid, "matrix(1, 0, 0, 1, 96, 0)", "the bubble follows the finger, capped");
+    assert.equal((await state()).reply, "message 57", "a reply starts");
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});
