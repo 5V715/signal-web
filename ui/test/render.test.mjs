@@ -1886,7 +1886,7 @@ test("phone_shows_one_screen_and_back_closes_the_chat", async () => {
     r.click(r.row("Lena"));
     assert.equal(r.draftEls().length, 0);
     r.click(navBack(d));
-    assert.equal(navBack(d), null, "no header with no chat");
+    assert.ok(navBack(d) === null, "no header with no chat");
     assert.equal(r.sent().filter((a) => a.t === "closeConversation").length, 2, "one per close");
   } finally { u.restore(); }
 });
@@ -1955,6 +1955,119 @@ test("messages_for_a_closed_chat_are_ignored", () => {
   assert.equal(d.querySelectorAll(".msg").length, 0);
   assert.ok(d.querySelector(".pane .empty"));
   assert.equal(chatsBox(d).hasAttribute("data-open"), false);
+});
+
+// ---- fix round 1: the back slide, focus ----
+
+/**
+ * A phone renderer with fake timers and the pane's computed transition (`slide`: the CSS slides,
+ * "0s": reduced motion), CONV and CONV2 listed and CONV open with one message.
+ */
+function phoneChat({ slide = true, layout = "phone", timers: withTimers = true, focus = false } = {}) {
+  const { document, window } = installDom();
+  const f = focus ? trackFocus(document) : null;
+  const parent = {};
+  let onMsg = null;
+  const timers = [];
+  const win = {
+    parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; },
+    getComputedStyle: () => ({ transitionDuration: slide ? "0.2s, 0s" : "0s" }),
+    ...(withTimers ? {
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; },
+    } : {}),
+  };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  const run = (ms) => {
+    for (const t of timers.filter((x) => x.ms === ms && x.fn)) { const f = t.fn; t.fn = null; f(); }
+  };
+  const live = (ms) => timers.filter((x) => x.ms === ms && x.fn).length;
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  const row = (title) => elements(document.body).find((e) => e.tagName === "BUTTON" && e.className.startsWith("conv") && e.textContent.includes(title));
+  h.apply({ t: "layout", mode: layout, touch: layout !== "desktop" });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV, CONV2] });
+  click(row("Lena"));
+  h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([], "m1")] });
+  return { h, document, sent, run, live, click, row, f };
+}
+
+test("phone_back_keeps_the_chat_on_screen_until_the_slide_out_ends", () => {
+  const r = phoneChat();
+  const d = r.document;
+  r.click(navBack(d));
+  // Closed at once: nothing open, the shell told, the list usable; the old screen slides out.
+  assert.deepEqual(r.sent.filter((a) => a.t === "closeConversation"), [{ t: "closeConversation" }]);
+  assert.equal(chatsBox(d).hasAttribute("data-open"), false);
+  assert.equal(d.querySelector(".pane").inert, true);
+  assert.equal(d.querySelector(".side").inert, false);
+  assert.ok(d.querySelector(".pane .empty") === null, "no placeholder during the slide");
+  assert.equal(d.querySelector(".pane-head .title")?.textContent, "Lena", "the chat slides out");
+  assert.equal(r.live(200), 1);
+  // A late message of the closed chat is not drawn into the leaving screen.
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m2")] });
+  assert.equal(d.querySelectorAll(".msg").length, 1);
+  r.run(200);
+  assert.ok(d.querySelector(".pane .empty"), "torn down once the slide is over");
+  assert.ok(d.querySelector(".pane-head") === null);
+});
+
+test("a_chat_opened_during_the_slide_out_cancels_the_teardown", () => {
+  const r = phoneChat();
+  const d = r.document;
+  r.click(navBack(d));
+  r.click(r.row("Max"));
+  assert.equal(r.live(200), 0, "the deferred teardown is cancelled");
+  r.run(200);
+  assert.equal(d.querySelector(".pane-head .title").textContent, "Max");
+  assert.equal(chatsBox(d).hasAttribute("data-open"), true);
+});
+
+test("back_tears_down_at_once_without_a_slide", () => {
+  // Reduced motion (no transition), tablet (no slide) and no timers: the placeholder at once.
+  for (const opts of [{ slide: false }, { layout: "tablet" }, { timers: false }]) {
+    const r = phoneChat(opts);
+    const d = r.document;
+    r.click(navBack(d));
+    const tag = JSON.stringify(opts);
+    assert.ok(d.querySelector(".pane .empty"), tag);
+    assert.equal(r.live(200), 0, tag);
+  }
+});
+
+test("focus_after_close_goes_to_the_row_or_the_search_field", () => {
+  const r = phoneChat({ focus: true });
+  const f = r.f;
+  try {
+    const d = r.document;
+    r.click(navBack(d));
+    assert.ok(f.last === r.row("Lena"), "the closed chat's row");
+    // Its row is filtered out by the search: the search field.
+    r.click(r.row("Lena"));
+    const search = d.querySelector("input.search");
+    search.value = "Max";
+    search.dispatchEvent(new d.defaultView.Event("input"));
+    assert.ok(r.row("Lena") === undefined);
+    f.last = null;
+    r.click(navBack(d));
+    assert.ok(f.last === search, "the search field");
+  } finally { f.restore(); }
+});
+
+test("opening_a_chat_on_phone_moves_focus_to_the_back_arrow", () => {
+  const r = phoneChat({ focus: true });
+  try {
+    assert.ok(r.f.last === navBack(r.document), "the ← of the opened chat");
+  } finally { r.f.restore(); }
+  // Tablet and desktop: focus is not moved to it.
+  for (const layout of ["tablet", "desktop"]) {
+    const t = phoneChat({ layout, focus: true });
+    try {
+      assert.ok(t.f.last === null || !t.f.last.classList.contains("nav-back"), layout);
+    } finally { t.f.restore(); }
+  }
 });
 
 test("reset_button_asks_the_shell_and_reset_notices_have_fixed_text", () => {

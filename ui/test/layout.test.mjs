@@ -203,9 +203,19 @@ test("phone_slide_honours_reduced_motion_and_tablet_side_width", () => {
   assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "transform"), "none");
   assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "visibility"), "visible");
   assert.equal(valIn(rules, `${P} .chats[data-open] .pane`, "transition"), "transform 200ms ease-out");
-  // Reduced motion: no slide.
+  // Reduced motion: no slide, opening or closing (the open rule is the more specific one).
   const reduced = rulesOf(reducedMotionBlock());
-  assert.equal(valIn(reduced, `${P} .pane`, "transition"), "none");
+  for (const s of [".pane", ".chats[data-open] .pane", ".chats[data-open] .side"]) {
+    assert.equal(valIn(reduced, `${P} ${s}`, "transition"), "none", s);
+  }
+  // The conversation is opaque over the list, and the list is not painted under an open chat
+  // once the slide is over (shown again at once on back).
+  assert.equal(valIn(rules, `${P} .pane`, "background"), "var(--bg)");
+  assert.equal(valIn(rules, `${P} .chats[data-open] .side`, "visibility"), "hidden");
+  assert.equal(valIn(rules, `${P} .chats[data-open] .side`, "transition"), "visibility 0s 200ms");
+  assert.equal(valIn(rules, `${P} .side`, "visibility"), undefined, "the closed list has no delay to show");
+  // The off-screen conversation makes nothing scroll sideways.
+  assert.equal(valIn(rules, `${P} .chats`, "overflow"), "hidden");
   // Tablet: two panes side by side, the list about 360 px (40% below 900 px).
   assert.equal(valIn(rules, `${T} .chats`, "flex-wrap"), "nowrap");
   assert.equal(valIn(rules, `${T} .side`, "flex"), "0 0 min(360px, 40%)");
@@ -222,11 +232,11 @@ test("phone_slide_honours_reduced_motion_and_tablet_side_width", () => {
 test("renderer_overlays_are_bottom_sheets_in_phone_and_tablet_and_the_viewer_stays_full_screen", () => {
   const rules = sectionRules();
   const L = ":root[data-layout]";
-  for (const s of [".action-menu", ".react-picker", ".delete-confirm", ".media-dialog", ".emoji-overlay", ".overflow-menu"]) {
+  for (const s of [".action-menu", ".react-picker", ".delete-confirm", ".media-dialog", ".emoji-overlay", ".overflow-menu", ".reactions-dialog"]) {
     assert.equal(valIn(rules, `${L} ${s}`, "align-items"), "flex-end", s);
     assert.equal(valIn(rules, `${L} ${s}`, "padding"), "0", s);
   }
-  for (const s of [".action-box", ".react-box", ".delete-box", ".emoji-picker"]) {
+  for (const s of [".action-box", ".react-box", ".delete-box", ".emoji-picker", ".reactions-box"]) {
     assert.equal(valIn(rules, `${L} ${s}`, "width"), "100%", s);
     assert.equal(valIn(rules, `${L} ${s}`, "max-width"), "none", s);
     assert.equal(valIn(rules, `${L} ${s}`, "border-radius"), "16px 16px 0 0", s);
@@ -246,4 +256,12 @@ test("shell_frame_is_inset_by_the_safe_areas", () => {
     "env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)");
   assert.equal(v("width"), "calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))");
   assert.equal(v("height"), "calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))");
+  // A browser without dvh drops that declaration: today's 100vh height comes first.
+  const raw = readFileSync(new URL("../src/shell.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const body = /iframe\.renderer\s*\{([^}]*)\}/.exec(raw)[1];
+  const heights = [...body.matchAll(/(?:^|;)\s*height:\s*([^;]+)/g)].map((m) => m[1].trim());
+  assert.deepEqual(heights, [
+    "calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))",
+    "calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))",
+  ]);
 });

@@ -222,6 +222,8 @@ export interface RendererWindow {
    */
   setTimeout?(fn: () => void, ms: number): number;
   clearTimeout?(id: number): void;
+  /** Whether the phone's back slides (the pane's transition; none with reduced motion). Absent in tests: it does not. */
+  getComputedStyle?(el: Element): { transitionDuration: string };
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -465,6 +467,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     side?: HTMLElement; listTitle?: HTMLElement; lockLabel?: HTMLElement;
     /** The chats screen (the list and the pane): `data-open` while a chat is open. */
     chats?: HTMLElement;
+    /** The list's search field and the open chat's ← (phone only). */
+    search?: HTMLInputElement; navBack?: HTMLButtonElement;
     /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
     listOverflow?: HTMLButtonElement; chatOverflow?: HTMLButtonElement;
   } = {};
@@ -980,7 +984,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     shell.append(aside, pane);
     ui = {
       list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
-      side: aside, listTitle, lockLabel, listOverflow, chats: shell,
+      side: aside, listTitle, lockLabel, listOverflow, chats: shell, search,
     };
     refreshLayout();
     refreshTheme();
@@ -1584,6 +1588,25 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (c) st.convs.set(id, { ...c, unread: 0 });
     refreshList();
     refreshPane();
+    // Phone: the list is inert now; focus to the conversation's top bar (Signal's ←).
+    if (layout.mode === "phone") ui.navBack?.focus?.();
+  }
+
+  /** The phone's slide of the conversation (renderer.css). */
+  const PANE_SLIDE_MS = 200;
+  /** The closed chat's pane, kept on screen while it slides out: its redraw, pending. */
+  let paneTeardown: { timer: number } | null = null;
+
+  function cancelPaneTeardown(): void {
+    if (paneTeardown === null) return;
+    win.clearTimeout?.(paneTeardown.timer);
+    paneTeardown = null;
+  }
+
+  /** Does the pane slide out now (phone, a transition: none with reduced motion)? */
+  function paneSlidesOut(): boolean {
+    if (layout.mode !== "phone" || !win.setTimeout || !ui.pane) return false;
+    return /[1-9]/.test(win.getComputedStyle?.(ui.pane).transitionDuration ?? "0s");
   }
 
   /**
@@ -1616,9 +1639,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     st.current = null;
     send({ t: "closeConversation" });
     refreshList();
-    refreshPane();
-    // Focus back on the closed chat's row (the pane it was in is gone or hidden).
-    rowEls.get(id)?.focus?.();
+    // The list first (data-open goes, the pane is inert), then the pane: while it slides out it
+    // keeps the closed chat's nodes (nothing more is drawn into them), then shows the placeholder.
+    // A redraw meanwhile (a chat opened) cancels that.
+    refreshPanes();
+    if (paneSlidesOut()) {
+      msgSection = null;
+      cancelPaneTeardown();
+      const job = { timer: 0 };
+      job.timer = win.setTimeout?.(() => {
+        if (paneTeardown !== job) return;
+        paneTeardown = null;
+        refreshPane();
+      }, PANE_SLIDE_MS) ?? 0;
+      paneTeardown = job;
+    } else {
+      refreshPane();
+    }
+    // Focus back on the closed chat's row (the pane it was in is hidden or gone), else on the
+    // search field (the row is filtered out, or the chat was removed).
+    const row = rowEls.get(id);
+    if (row) row.focus?.();
+    else ui.search?.focus?.();
   }
 
   /**
@@ -1663,10 +1705,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let msgSection: HTMLElement | null = null;
 
   function refreshPane(): void {
+    cancelPaneTeardown();
     if (!ui.pane) return;
     refreshPanes();
     msgSection = null;
     delete ui.headAv;
+    delete ui.navBack;
     delete ui.chatOverflow;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
@@ -1680,6 +1724,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     back.setAttribute("type", "button");
     back.setAttribute("aria-label", LAYOUT_TEXT.back);
     back.addEventListener("click", () => closeConversation());
+    ui.navBack = back;
     const title = c ? displayTitle(c.title) : "Unknown";
     const titleEl = safeText(title, doc);
     titleEl.className = "title";

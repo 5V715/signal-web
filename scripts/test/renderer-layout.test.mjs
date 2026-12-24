@@ -11,7 +11,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -193,3 +193,67 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 240
   assert.deepEqual(failures, []);
 });
 
+
+// The phone layout as the shell posts it on a phone-sized window (380 x 775, layout phone + touch): the list
+// alone does not scroll sideways; an open chat covers the window, opaque, the list not shown;
+// back shows the list again. A screenshot of the open chat goes to $LAYOUT_SHOT (if set).
+test("phone_layout_shows_one_screen_and_nothing_scrolls_sideways", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome);
+    await b.send("Emulation.setDeviceMetricsOverride", { width: 380, height: 775, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+    b.resetChild();
+    await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+    for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+    assert.ok(b.hasChild(), "renderer frame not attached");
+    const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+    await post({ t: "layout", mode: "phone", touch: true });
+    await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+    await post({ t: "screen", screen: "chats" });
+    await post({ t: "conversations", items: CONVS, complete: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+    const geom = `(() => {
+      const app = document.querySelector(".app"), pane = document.querySelector(".pane"), side = document.querySelector(".side");
+      const p = pane.getBoundingClientRect();
+      const at = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+      return { sw: app.scrollWidth, cw: app.clientWidth, iw: innerWidth, ih: innerHeight,
+        pane: [p.left, p.top, p.width, p.height], paneVis: getComputedStyle(pane).visibility,
+        paneBg: getComputedStyle(pane).backgroundColor, sideVis: getComputedStyle(side).visibility,
+        centreInPane: pane.contains(at), centreInSide: side.contains(at) };
+    })()`;
+    const list = await b.ev(geom, true);
+    assert.equal(list.sw, list.cw, "the chat list does not scroll sideways");
+    assert.equal(list.paneVis, "hidden", "no chat: the conversation screen is hidden");
+    assert.equal(list.centreInSide, true, "the list is shown");
+    await b.ev(`document.querySelector(".conv").click()`, true);
+    await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+    await sleep(500); // the 200 ms slide, and the list hidden after it
+    const open = await b.ev(geom, true);
+    assert.deepEqual(open.pane, [0, 0, open.iw, open.ih], "the conversation covers the window");
+    assert.equal(open.paneVis, "visible");
+    assert.notEqual(open.paneBg, "rgba(0, 0, 0, 0)", "the conversation is opaque");
+    assert.equal(open.sideVis, "hidden", "the list is not shown under it");
+    assert.equal(open.centreInPane, true);
+    assert.equal(open.sw, open.cw, "an open chat does not scroll sideways");
+    if (process.env.LAYOUT_SHOT) {
+      const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+      writeFileSync(process.env.LAYOUT_SHOT, Buffer.from(shot.data, "base64"));
+    }
+    await b.ev(`document.querySelector(".nav-back").click()`, true);
+    await sleep(500);
+    const back = await b.ev(geom, true);
+    assert.equal(back.paneVis, "hidden", "back: the conversation screen is hidden");
+    assert.equal(back.sideVis, "visible");
+    assert.equal(back.centreInSide, true, "back: the list is shown");
+    assert.equal(back.sw, back.cw);
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

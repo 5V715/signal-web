@@ -682,14 +682,18 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
 }
 /* Phone: the list and the conversation are two full screens on top of each other; opening a chat
-   slides the conversation in from the right (main.ts refreshPanes: data-open, the hidden one inert). */
-:root[data-layout="phone"] .chats { position: relative; flex-wrap: nowrap; }
+   slides the conversation in from the right (main.ts refreshPanes: data-open, the hidden one inert).
+   overflow: hidden: the off-screen conversation never makes the list scroll sideways. The
+   conversation is opaque; the list is hidden once it is covered, and shown at once on back. */
+:root[data-layout="phone"] .chats { position: relative; flex-wrap: nowrap; overflow: hidden; }
 :root[data-layout="phone"] .side,
 :root[data-layout="phone"] .pane { position: absolute; inset: 0; max-width: none; min-width: 0; }
 :root[data-layout="phone"] .pane {
+  background: var(--bg);
   transform: translateX(100%); visibility: hidden; transition: transform 200ms ease-out, visibility 0s 200ms;
 }
 :root[data-layout="phone"] .chats[data-open] .pane { transform: none; visibility: visible; transition: transform 200ms ease-out; }
+:root[data-layout="phone"] .chats[data-open] .side { visibility: hidden; transition: visibility 0s 200ms; }
 :root[data-layout="phone"] .nav-back {
   display: inline-flex; flex: none; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0;
   margin-left: -12px; border-color: transparent; background: transparent; color: var(--text-2); font-size: 22px; line-height: 1;
@@ -697,8 +701,11 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout="phone"] .nav-back:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 :root[data-layout="phone"] .messages { padding-left: 12px; padding-right: 12px; }
 :root[data-layout="phone"] .composer { padding-left: 12px; padding-right: 12px; }
+/* No slide either way (the open rules are the more specific ones). */
 @media (prefers-reduced-motion: reduce) {
-  :root[data-layout="phone"] .pane { transition: none; }
+  :root[data-layout="phone"] .pane,
+  :root[data-layout="phone"] .chats[data-open] .pane,
+  :root[data-layout="phone"] .chats[data-open] .side { transition: none; }
 }
 /* Tablet: two panes side by side, the list about 360 px (40% below 900 px); with no chat the
    pane shows its placeholder (.empty). */
@@ -712,9 +719,11 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout] .delete-confirm,
 :root[data-layout] .media-dialog,
 :root[data-layout] .emoji-overlay,
-:root[data-layout] .overflow-menu { align-items: flex-end; padding: 0; }
+:root[data-layout] .overflow-menu,
+:root[data-layout] .reactions-dialog { align-items: flex-end; padding: 0; }
 :root[data-layout] .action-box,
 :root[data-layout] .react-box,
 :root[data-layout] .delete-box,
-:root[data-layout] .emoji-picker { width: 100%; max-width: none; border-radius: 16px 16px 0 0; }
+:root[data-layout] .emoji-picker,
+:root[data-layout] .reactions-box { width: 100%; max-width: none; border-radius: 16px 16px 0 0; }
 :root[data-layout] .media-box { width: 100%; max-width: 600px; border-radius: 16px 16px 0 0; }

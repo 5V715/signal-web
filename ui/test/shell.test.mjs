@@ -4120,9 +4120,23 @@ test("close_conversation_only_on_the_chats_screen", async () => {
   const env = fakeEnv();
   await S.startShell(env);
   const [w] = env.workers;
-  const [r] = env.renderers;
-  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  env.renderers.at(-1).act({ t: "openConversation", id: "c" });
+  // The screen changes with the chat open (a lock): a close from the renderer goes nowhere.
+  for (const state of ["pair", "link"]) {
+    w.emit({ t: "state", state });
+    w.sent.length = 0;
+    env.renderers.at(-1).act({ t: "closeConversation" });
+    assert.deepEqual(w.sent, [], state);
+  }
+  // Back on the chats screen, with that chat not reopened: still nothing open, nothing sent.
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
   w.sent.length = 0;
-  r.act({ t: "closeConversation" });
+  env.renderers.at(-1).act({ t: "closeConversation" });
   assert.deepEqual(w.sent, []);
+  env.renderers.at(-1).act({ t: "openConversation", id: "c" });
+  env.renderers.at(-1).act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, [{ t: "openConversation", convId: "c" }, { t: "closeConversation" }]);
 });
