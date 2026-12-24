@@ -11,6 +11,7 @@
 //  - every file of the signed manifest, byte for byte, and the manifest's
 //    signature, verified with the service worker's own code (web/verify.mjs)
 //    against the key pinned in the served sw.js,
+//  - the installable app's manifest and icons, signed and with their content types,
 //  - br / gzip / identity representations (decoded, each equals the signed
 //    file), ETag + 304, Vary, and no sibling served under its own name,
 //  - no dotfiles or traversal, GET/HEAD only,
@@ -160,6 +161,17 @@ await check("every manifest file is served byte for byte", async () => {
     eq(await checkFile(p, await bytes(r), manifest), true, `hash of /${p}`);
     if (p.endsWith(".wasm")) eq(r.headers.get("content-type"), "application/wasm", `content-type of /${p}`);
     if (p.endsWith(".js")) eq(r.headers.get("content-type"), "text/javascript; charset=utf-8", `content-type of /${p}`);
+  }
+});
+
+await check("pwa_files_have_their_content_types", async () => {
+  for (const [p, want] of [["manifest.webmanifest", "application/manifest+json"], ["icons/icon-192.png", "image/png"],
+    ["icons/icon-512.png", "image/png"], ["icons/icon-maskable-512.png", "image/png"]]) {
+    if (!Object.hasOwn(manifest.files, p)) throw new Error(`/${p} is not a signed bundle file`);
+    const r = await get(`/${p}`);
+    eq(r.status, 200, `status of /${p}`);
+    eq(r.headers.get("content-type"), want, `content-type of /${p}`);
+    eq(await checkFile(p, await bytes(r), manifest), true, `hash of /${p}`);
   }
 });
 

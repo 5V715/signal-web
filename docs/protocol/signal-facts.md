@@ -3888,6 +3888,42 @@ frame's batch.
   group's adder, 7.6) stays; a recipient without flags writes no record, and a second import of
   the same archive writes nothing.
 
+## 8. Phone layout and installed app
+
+Spec: `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md`; plan rulings R4-R6.
+signal-web: `ui/src/nav.ts` (`NavHistory`), `web/manifest.webmanifest`, `web/icons/`.
+
+### 8.1 Notifications while closed
+
+- **DIFFERS: no notifications while the app is closed or in the background.** Signal Android
+  wakes on FCM; signal-web has no web push. Messages arrive only while the app is open (the
+  installed app is the same page, signed bundle and service worker included).
+
+### 8.2 The back chain
+
+- **Mirrors Signal Android (spec goal 2):** back (system gesture, button or ←) steps one level:
+  sheet/menu/picker → viewer → conversation → chat list → leaves the app. The shell owns
+  `history`; a state is only `{ nav, n }`, with no chat id, name or content.
+- **Levels (R4):** `chat` < `viewer` < `sheet` (renderer), `dialog` (shell, on top). `sheet` is
+  every renderer overlay but the viewer; the inline mention list and the `:emoji` completion are
+  not levels; a second chat opened over one adds no entry.
+- **Unknown entries (R5)** (before a reload, a forward step onto a popped entry, after a lock)
+  are the chat list and are replaced by a base state; they never reopen anything. Cost: after a
+  reload mid-chat, leaving the app can take one extra back.
+- **Known limits** (`ui/src/nav.ts`): a renderer report crossing a shell message in flight can
+  cause one dead back, or one back closing two levels (M3); so can a user back within
+  milliseconds of a lock (M5 residual). A go() the browser dropped waits for the user's next
+  back. Nothing ever reopens.
+
+### 8.3 The message actions on touch
+
+- **No "Copy" or "Info" action (R6).** Neither exists in signal-web; Copy would need clipboard
+  access for the renderer. The long-press sheet offers the "…" menu's entries, with React
+  replaced by the reaction row.
+- **Touch accessibility:** on touch the message "…" is visually hidden but focusable (shown on
+  focus), and a contextmenu or accessibility long-click on a message opens the action sheet.
+- **DIFFERS: text selection is off on touch** (no Copy, R6). Signal Android offers copy.
+
 ---
 
 ## Design deltas

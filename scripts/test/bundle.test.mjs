@@ -107,6 +107,12 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
   assert.doesNotThrow(() => new vm.Script(sw));
 
   const manifest = parseManifest(new Uint8Array(readFileSync(join(out, "manifest.json"))));
+  // The installable app's files are signed bundle files, byte for byte the committed ones.
+  for (const f of ["manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-maskable-512.png"]) {
+    assert.ok(files.includes(f), `missing ${f}`);
+    assert.ok(Object.hasOwn(manifest.files, f), `${f} not in manifest.json files`);
+    assert.ok(readFileSync(join(out, f)).equals(readFileSync(join(ROOT, "web", f))), `${f} differs from web/${f}`);
+  }
   assert.equal(manifest.version, 42);
   assert.equal(manifest.channel, "release");
   assert.equal(manifest.signer, createHash("sha256").update(readFileSync(join(t, "release.pub"))).digest("hex"));

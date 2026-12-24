@@ -65,6 +65,17 @@ test("generated_headers_pass_manifest_rules_and_are_served", async () => {
   assert.ok(!res.headers.get("content-security-policy").includes("unsafe-inline"));
 });
 
+test("csp_gains_only_manifest_src_self", () => {
+  const d = directives(buildHeaders(FAKE_CSP)["Content-Security-Policy"]);
+  assert.deepEqual(d.get("manifest-src"), ["'self'"]);
+  // The directives before this change, in order, with manifest-src right after img-src.
+  const before = ["default-src", "script-src", "style-src", "img-src", "connect-src", "worker-src", "frame-src",
+    "child-src", "form-action", "base-uri", "object-src", "frame-ancestors", "require-trusted-types-for",
+    "trusted-types", "webrtc"];
+  assert.equal(d.size, before.length + 1);
+  assert.deepEqual([...d.keys()], [...before.slice(0, 4), "manifest-src", ...before.slice(4)]);
+});
+
 test("headers_reject_bad_renderer_hashes", () => {
   assert.throws(() => buildHeaders({ ...FAKE_CSP, scriptHash: "'unsafe-inline'" }), /scriptHash/);
   assert.throws(() => buildHeaders({ ...FAKE_CSP, styleHash: "'sha256-x'; script-src *" }), /styleHash/);

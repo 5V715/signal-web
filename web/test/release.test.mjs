@@ -163,6 +163,12 @@ test("responses_carry_signed_headers_only", async () => {
   assert.equal(contentTypeFor("index.html"), "text/html; charset=utf-8");
 });
 
+test("content_types_cover_the_app_manifest_and_icons", () => {
+  assert.equal(contentTypeFor("manifest.webmanifest"), "application/manifest+json");
+  assert.equal(contentTypeFor("icons/icon-192.png"), "image/png");
+  assert.equal(contentTypeFor("icons/icon-maskable-512.png"), "image/png");
+});
+
 async function serving() {
   const { rel, pubB64 } = await setup(1);
   const caches = new FakeCaches(), meta = memoryMeta();
