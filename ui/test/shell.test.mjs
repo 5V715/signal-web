@@ -4194,7 +4194,8 @@ async function navChats(mode = "phone", { notify } = {}) {
 
 test("desktop_never_touches_history", async () => {
   const { env, w, r, history } = await navChats("desktop");
-  assert.deepEqual(history.states, [{ nav: "base", n: 1 }], "only the page's own entry, as the base");
+  assert.equal(history.states.length, 1, "only the page's own entry,");
+  assert.equal(history.states[0].nav, "base", "as the base");
   r.act({ t: "openConversation", id: "a" });
   r.act({ t: "navPush", level: "chat" });
   r.act({ t: "navPush", level: "viewer" });
@@ -4388,4 +4389,47 @@ test("history_state_and_title_hold_no_chat_data", async () => {
   for (const st of all) assert.match(JSON.stringify(st), /^\{"nav":"[a-z]+","n":\d+\}$/);
   assert.equal(env.doc.title, "signal-web");
   assert.ok(!JSON.stringify(all).includes("secret"));
+});
+
+// ---- fix round 1 -----------------------------------------------------------------------------
+
+test("nav_messages_are_rate_limited", async () => {
+  const { env, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  const calls = () => history.pushes.length + history.gos.length;
+  for (let i = 0; i < 100; i++) {
+    r.act(i % 2 ? { t: "navBack" } : { t: "navPush", level: "chat" });
+    history.flush();
+  }
+  assert.equal(calls(), S.NAV_BURST, "a burst, then dropped");
+  assert.equal(S.NAV_BURST, 20);
+  assert.equal(S.NAV_RATE_PER_S, 10);
+  env.clock += 1000;
+  for (let i = 0; i < 100; i++) {
+    r.act(i % 2 ? { t: "navBack" } : { t: "navPush", level: "chat" });
+    history.flush();
+  }
+  assert.equal(calls(), S.NAV_BURST + S.NAV_RATE_PER_S, "refilled at its rate");
+  assert.equal(history.left, 0);
+});
+
+test("a_dialog_open_across_desktop_gets_its_entry_back", async () => {
+  const { env, r, history, layout, queries } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.deepEqual(history.navs(), ["base", "chat", "dialog"]);
+  layout.set(queries.desktop);
+  history.flush();
+  assert.deepEqual(history.navs(), ["base"]);
+  assert.ok(linkDialog(env), "the dialog stays open");
+  layout.set(queries.tablet);
+  r.act({ t: "navPush", level: "chat" }); // the renderer's re-push waits behind the dialog
+  history.flush();
+  assert.deepEqual(history.navs(), ["base", "dialog"]);
+  history.userBack();
+  history.flush();
+  assert.equal(linkDialog(env), null, "back cancels it again");
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+  assert.deepEqual(env.opened, []);
 });

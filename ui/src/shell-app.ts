@@ -96,6 +96,12 @@ export const NOTIFY_NOT_NOW_COOLDOWN_MS = 10_000;
 export const SEND_RATE_PER_S = 5;
 export const SEND_BURST = 5;
 /**
+ * navPush/navBack token bucket: far above a user's taps (the renderer reports net changes),
+ * and well below the browser's own history-call budget, so it never drops calls silently.
+ */
+export const NAV_RATE_PER_S = 10;
+export const NAV_BURST = 20;
+/**
  * Chats whose shown message ids (reply targets) and member handles (mention targets) the shell
  * remembers, most recent first: an attachment reply or mention queued in one chat may be sent
  * after another was opened (the send queue survives a chat switch).
@@ -380,6 +386,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     return true;
   };
 
+  let navTokens = NAV_BURST;
+  let navRefilledAt = now();
+  const takeNavToken = (): boolean => {
+    const t = now();
+    navTokens = Math.min(NAV_BURST, navTokens + ((t - navRefilledAt) / 1000) * NAV_RATE_PER_S);
+    navRefilledAt = t;
+    if (navTokens < 1) return false;
+    navTokens -= 1;
+    return true;
+  };
+
   const handle: ShellHandle = { get screen() { return screen; } };
 
   // ---- theme ---------------------------------------------------------------------
@@ -411,8 +428,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   layoutEnv.onChange(() => {
     const next = layoutOf((q) => layoutEnv.matches(q));
     if (next.mode === layout.mode && next.touch === layout.touch) return;
+    const wasDesktop = layout.mode === "desktop";
     layout = next;
     markLayout();
+    // An open shell dialog gets its entry again (the switch to desktop dropped it).
+    if (wasDesktop && layout.mode !== "desktop" && dialog) nav?.pushDialog();
     // Desktop has no entries: back to the base (the renderer keeps its chat open). Phone <->
     // tablet keeps them.
     if (layout.mode === "desktop") nav?.collapse();
@@ -1118,10 +1138,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         toWorker({ t: "openConversation", convId: a.id });
         return;
       case "navPush":
-        if (navInUse()) nav?.push(a.level);
+        if (navInUse() && takeNavToken()) nav?.push(a.level);
         return;
       case "navBack":
-        if (navInUse()) nav?.back();
+        if (navInUse() && takeNavToken()) nav?.back();
         return;
       case "closeConversation":
         // Phone and tablet back: nothing is open any more (its messages are no targets, the

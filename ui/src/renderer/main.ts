@@ -3691,21 +3691,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         refreshDrafts();
         refreshMessages(false);
         return;
-      case "screen":
+      case "screen": {
         // integrityAlert is final: nothing can leave it.
         if (st.screen === "integrityAlert") return;
         // The shell collapses its history when the chats screen goes: nothing is reported.
+        // Drawn again on chats: what closed is reported (the shell keeps its entries).
+        const again = st.screen === "chats" && u.screen === "chats";
         navQuiet++;
         try {
           show(u.screen);
         } finally {
           navQuiet--;
         }
-        reported = [];
-        // The chats screen drawn again with a chat open: the shell's entry for it is kept
-        // (a push of a level it has is refused).
+        if (!again) reported = [];
         reportNav();
         return;
+      }
       case "notice":
         if (ui.notice) {
           ui.notice.textContent = NOTICES[u.notice];

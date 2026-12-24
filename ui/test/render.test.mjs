@@ -7526,3 +7526,20 @@ test("renderer_bundle_has_no_history_access", () => {
     assert.ok(!B.RENDERER_SRCDOC.includes(api), api);
   }
 });
+
+test("chats_redrawn_on_chats_reports_the_closed_sheets", () => {
+  // Fix round 1 (M4): a "screen: chats" while on chats closes the sheets: the shell is told.
+  const r = navChat("phone");
+  const d = r.document;
+  r.click(chatOverflow(d));
+  assert.ok(overflowMenu(d));
+  r.sent.length = 0;
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.equal(overflowMenu(d), null);
+  assert.deepEqual(navOf(r.sent), [{ t: "navBack" }], "the sheet's entry goes, the chat's stays");
+  // From another screen (a lock) nothing is reported for what went.
+  r.h.apply({ t: "screen", screen: "pair" });
+  r.sent.length = 0;
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.deepEqual(navOf(r.sent), []);
+});

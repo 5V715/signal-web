@@ -124,7 +124,8 @@ const STATE = /^\{"nav":"(base|chat|viewer|sheet|dialog)","n":\d+\}$/;
 
 test("push_back_and_user_back_walk_the_levels", () => {
   const { h, nav, levels } = navWith();
-  assert.deepEqual(h.states, [{ nav: "base", n: 1 }], "start replaces the page's entry by the base");
+  assert.equal(h.states.length, 1);
+  assert.equal(h.states[0].nav, "base", "start replaces the page's entry by the base");
   assert.deepEqual(nav.levels(), ["base"]);
   nav.push("chat");
   nav.push("viewer");
@@ -132,7 +133,7 @@ test("push_back_and_user_back_walk_the_levels", () => {
   assert.deepEqual(h.navs(), ["base", "chat", "viewer", "sheet"]);
   assert.deepEqual(nav.levels(), ["base", "chat", "viewer", "sheet"]);
   const ns = h.states.map((s) => s.n);
-  assert.deepEqual(ns, [1, 2, 3, 4], "a counter per page load, from 1");
+  assert.deepEqual(ns, [0, 1, 2, 3].map((i) => ns[0] + i), "a counter per page load");
   for (const s of h.states) assert.match(JSON.stringify(s), STATE, "only { nav, n }");
   h.userBack();
   h.flush();
@@ -313,7 +314,7 @@ test("stale_or_forward_entry_never_reopens_a_chat", () => {
     assert.equal(h.replaces.length, replaces + 1, "replaced by a base state");
     assert.equal(h.replaces.at(-1).nav, "base");
     assert.match(JSON.stringify(h.replaces.at(-1)), STATE);
-    assert.ok(h.replaces.at(-1).n > 2, "a fresh counter value");
+    assert.ok(!h.pushes.concat(h.replaces.slice(0, -1)).some((x) => x.n === h.replaces.at(-1).n), "a fresh counter value");
   }
   // After a back, a forward lands on the popped chat entry: the list stays.
   const { h, nav, levels } = navWith();
@@ -361,4 +362,155 @@ test("browser_history_env_never_passes_a_url", () => {
   env.onPop((s) => got.push(s));
   listener({ state: { nav: "viewer", n: 4 } });
   assert.deepEqual(got, [{ nav: "viewer", n: 4 }]);
+});
+
+// ---- fix round 1 -----------------------------------------------------------------------------
+
+/**
+ * A fake history that silently drops every call after `limit` (as Chrome's flooding guard
+ * does): a dropped push changes nothing, a dropped go() never traverses. `badGo` counts the
+ * traversals that would have gone below the page's first entry (leaving the app).
+ */
+function throttledHistory(limit) {
+  const h = fakeHistory();
+  let calls = 0;
+  const ok = () => ++calls <= limit;
+  const push = h.push, replace = h.replace, go = h.go;
+  h.push = (s) => { if (ok()) push(s); };
+  h.replace = (s) => { if (ok()) replace(s); };
+  h.go = (d) => { h.issued = (h.issued ?? 0) + 1; if (ok()) go(d); };
+  return h;
+}
+
+test("dropped_history_calls_never_go_past_the_held_entries", () => {
+  for (let limit = 0; limit < 24; limit++) {
+    const h = throttledHistory(limit);
+    const levels = [];
+    const nav = new N.NavHistory(h, (l) => levels.push(l), () => {});
+    nav.start();
+    const ops = [() => nav.push("chat"), () => nav.push("viewer"), () => nav.push("sheet"), () => nav.back(),
+      () => nav.back(), () => nav.pushDialog(), () => nav.closeDialog(), () => nav.push("viewer"), () => nav.back()];
+    for (let round = 0; round < 3; round++) {
+      for (const op of ops) { op(); h.flush(); }
+    }
+    nav.push("chat");
+    nav.push("viewer");
+    h.flush();
+    // The model never holds an entry the browser does not.
+    assert.ok(nav.levels().length - 1 <= h.index, `limit ${limit}: model ${nav.levels()} at index ${h.index}`);
+    nav.collapse(); // the lock
+    h.flush();
+    assert.equal(h.left, 0, `limit ${limit}: a lock never leaves the app`);
+    // A user back from wherever the browser is stays in the app until the page's first entry.
+    for (let i = h.index; i > 0; i--) { h.userBack(); h.flush(); }
+    assert.equal(h.left, 0, `limit ${limit}`);
+  }
+});
+
+test("a_push_counts_only_if_the_browser_took_it", () => {
+  const h = fakeHistory();
+  const nav = new N.NavHistory(h, () => {}, () => {});
+  nav.start();
+  const push = h.push;
+  h.push = () => {}; // dropped silently
+  nav.push("chat");
+  assert.deepEqual(nav.levels(), ["base"]);
+  nav.back();
+  nav.collapse();
+  h.flush();
+  assert.deepEqual(h.gos, [], "nothing to go back over");
+  h.push = push;
+  nav.push("chat");
+  assert.deepEqual(nav.levels(), ["base", "chat"]);
+});
+
+test("the_queue_is_capped_and_keeps_dialog_ops", () => {
+  const { h, nav } = navWith();
+  nav.push("chat");
+  nav.pushDialog();
+  for (let i = 0; i < 50; i++) { nav.push("viewer"); nav.back(); }
+  assert.ok(nav.queued() <= N.NAV_QUEUE_MAX, `queued ${nav.queued()}`);
+  assert.equal(N.NAV_QUEUE_MAX, 8);
+  nav.back(); // the newest renderer op is kept, the oldest go
+  nav.closeDialog();
+  h.flush();
+  assert.equal(nav.levels().includes("dialog"), false, "the dialog's close is never dropped");
+  // With a go() unanswered, a flood keeps the dialog ops too.
+  const x = navWith();
+  x.nav.push("chat");
+  x.nav.back();
+  x.nav.pushDialog();
+  for (let i = 0; i < 50; i++) x.nav.push("sheet");
+  x.nav.closeDialog();
+  assert.ok(x.nav.queued() <= N.NAV_QUEUE_MAX);
+  x.h.flush();
+  assert.equal(x.nav.levels().includes("dialog"), false);
+  assert.deepEqual(x.h.navs().filter((n) => n === "dialog"), []);
+});
+
+test("drain_runs_a_dialog_op_past_a_blocked_renderer_op", () => {
+  const { h, nav, levels } = navWith();
+  nav.push("chat");
+  nav.push("viewer");
+  nav.back(); // the viewer closed itself: go(-1) unanswered
+  nav.pushDialog(); // a dialog opens,
+  nav.back(); // the renderer closes its chat under it,
+  nav.closeDialog(); // the dialog is closed: all before the popstate
+  h.flush();
+  assert.deepEqual(nav.levels(), ["base"]);
+  assert.deepEqual(h.navs(), ["base"]);
+  assert.equal(nav.queued(), 0);
+  assert.deepEqual(levels, []);
+});
+
+test("collapse_waits_for_outstanding_answers", () => {
+  const { h, nav } = navWith();
+  nav.push("chat");
+  nav.push("viewer");
+  nav.push("sheet");
+  nav.back();
+  nav.collapse();
+  assert.deepEqual(h.gos, [-1], "the collapse waits for the back's answer");
+  h.flush();
+  assert.deepEqual(h.gos, [-1, -2]);
+  assert.equal(h.index, 0);
+  assert.equal(h.left, 0);
+  assert.deepEqual(nav.levels(), ["base"]);
+  // A user back after the collapse was asked for but before its go(): settled from where it lands.
+  const x = navWith();
+  x.nav.push("chat");
+  x.nav.push("viewer");
+  x.nav.back();
+  x.nav.collapse();
+  x.h.flush();
+  x.h.userBack();
+  x.h.flush();
+  assert.equal(x.h.left, 1, "at the base: a back leaves, as it should");
+  assert.deepEqual(x.nav.levels(), ["base"]);
+});
+
+test("counter_starts_at_a_random_base_so_entries_from_before_a_reload_never_match", () => {
+  const a = navWith();
+  const b = navWith();
+  const n0 = a.h.states[0].n;
+  assert.ok(Number.isSafeInteger(n0) && n0 >= 0 && n0 < 2 ** 31);
+  assert.notEqual(n0, b.h.states[0].n, "a random base per page load");
+  a.nav.push("chat");
+  assert.equal(a.h.states[1].n, n0 + 1, "then a counter");
+  // A reload: the old load's entries stay in the session history.
+  const h = fakeHistory();
+  const old = new N.NavHistory(h, () => {}, () => {});
+  old.start();
+  old.push("chat");
+  old.push("viewer");
+  const levels = [];
+  const nav = new N.NavHistory(h, (l) => levels.push(l), () => {});
+  nav.start();
+  nav.push("chat");
+  // The long-press history menu: two entries back, onto the old load's chat entry.
+  h.queued.push(-2);
+  h.flush();
+  assert.deepEqual(levels, ["list"], "unknown: the list, not 'back to chat'");
+  assert.deepEqual(nav.levels(), ["base"]);
+  assert.equal(h.state().nav, "base");
 });

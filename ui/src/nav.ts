@@ -74,8 +74,11 @@ export function browserHistoryEnv(win: Window): HistoryEnv {
 }
 
 const RANK: Readonly<Record<NavLevel, number>> = Object.freeze({ chat: 1, viewer: 2, sheet: 3 });
+/** Calls kept waiting at most; beyond it the oldest renderer call goes (never a shell one). */
+export const NAV_QUEUE_MAX = 8;
 type Entry = { nav: NavState["nav"]; n: number };
-type Op = { op: "push"; level: NavLevel } | { op: "back" } | { op: "pushDialog" } | { op: "closeDialog" };
+type Op = { op: "push"; level: NavLevel } | { op: "back" } | { op: "pushDialog" } | { op: "closeDialog" } | { op: "collapse" };
+const fromRenderer = (o: Op): boolean => o.op === "push" || o.op === "back";
 
 /** A state this page made: exactly { nav, n } with a known level and an integer counter. */
 function navStateOf(x: unknown): NavState | null {
@@ -88,17 +91,32 @@ function navStateOf(x: unknown): NavState | null {
   return ok && Number.isSafeInteger(o.n) ? { nav: nav as NavState["nav"], n: o.n as number } : null;
 }
 
+/** A random counter base per page load (< 2^31): an entry of an earlier load never matches. */
+function randomBase(): number {
+  return globalThis.crypto.getRandomValues(new Uint32Array(1))[0]! >>> 1;
+}
+
 /**
  * The entries this page pushed (the base first) and the traversals it is waiting for.
- * Every go() is answered by one popstate, so a popstate while some are unanswered is one of
- * those; anything else is the user's back (or forward). Calls made while a go() is
- * unanswered, and renderer calls while a shell dialog is on top, wait in a queue.
+ *
+ * - Each go() expects to land on a known entry (`expect`): a popstate there answers it (and
+ *   any older one a browser dropped); any other popstate is the user's back (or forward).
+ * - Calls made while a go() is unanswered, and renderer calls while a shell dialog is on top,
+ *   wait in a queue of at most NAV_QUEUE_MAX (the oldest renderer call goes first).
+ * - The browser may drop history calls silently (Chrome's flooding guard): a push counts only
+ *   once the browser holds it, and a go() is only issued from the entry the model is on, so
+ *   no go() ever reaches past the entries the browser holds (never out of the app).
+ *
+ * Known limit: a renderer report crossing a shell message in flight (a navLevel, or a quick
+ * desktop -> phone -> desktop) can leave the history one entry off the renderer: one back
+ * then does nothing, or closes two levels; nothing ever reopens. So can a user back racing a
+ * collapse's go() within a few ms (go() is relative).
  */
 export class NavHistory {
   private entries: Entry[] = [];
-  private pending = 0;
+  private expect: number[] = [];
   private queue: Op[] = [];
-  private next = 1;
+  private next = randomBase();
 
   constructor(
     private readonly h: HistoryEnv,
@@ -123,20 +141,24 @@ export class NavHistory {
   /** The shell dialog was closed by its own buttons (or by the shell). */
   closeDialog(): void { this.call({ op: "closeDialog" }); }
 
-  /** Back to the base entry (lock, desktop, the chats screen left); nobody is told. */
+  /**
+   * Back to the base entry (lock, desktop, the chats screen left); nobody is told. What was
+   * queued goes; with a go() unanswered it waits for the answers first.
+   */
   collapse(): void {
     this.queue = [];
-    const d = this.entries.length - 1;
-    this.entries = this.entries.slice(0, 1);
-    if (d > 0) {
-      this.h.go(-d);
-      this.pending++;
-    }
+    if (this.expect.length > 0) this.queue.push({ op: "collapse" });
+    else this.run({ op: "collapse" });
   }
 
   /** For tests: the entries' levels, the base first. */
   levels(): NavState["nav"][] {
     return this.entries.map((e) => e.nav);
+  }
+
+  /** For tests: how many calls wait. */
+  queued(): number {
+    return this.queue.length;
   }
 
   private fresh(nav: NavState["nav"]): Entry {
@@ -151,27 +173,53 @@ export class NavHistory {
     return this.entries[this.entries.length - 1]!;
   }
 
+  /** Waits: a go() is unanswered, or a renderer call meets a dialog on top. */
   private blocked(o: Op): boolean {
-    if (this.pending > 0) return true;
-    const renderer = o.op === "push" || o.op === "back";
-    return renderer && this.top().nav === "dialog";
+    if (this.expect.length > 0) return true;
+    return fromRenderer(o) && this.top().nav === "dialog";
   }
 
   private call(o: Op): void {
     // With no go() unanswered, only renderer calls wait (behind a dialog): a dialog call
     // runs at once, and may unblock them.
-    const dialogOp = o.op === "pushDialog" || o.op === "closeDialog";
-    if (this.pending > 0 || (!dialogOp && (this.queue.length > 0 || this.blocked(o)))) {
+    if (this.expect.length > 0 || (fromRenderer(o) && (this.queue.length > 0 || this.blocked(o)))) {
       this.queue.push(o);
+      while (this.queue.length > NAV_QUEUE_MAX) {
+        const i = this.queue.findIndex(fromRenderer);
+        if (i < 0) break;
+        this.queue.splice(i, 1);
+      }
       return;
     }
     this.run(o);
     this.drain();
   }
 
-  /** Run the queued calls in order, as far as nothing blocks them. */
+  /** Run the queued calls in order, as far as nothing blocks them; a shell call passes a waiting renderer call. */
   private drain(): void {
-    while (this.queue.length > 0 && !this.blocked(this.queue[0]!)) this.run(this.queue.shift()!);
+    while (this.queue.length > 0 && this.expect.length === 0) {
+      const i = this.blocked(this.queue[0]!) ? this.queue.findIndex((o) => !fromRenderer(o)) : 0;
+      if (i < 0) return;
+      this.run(this.queue.splice(i, 1)[0]!);
+    }
+  }
+
+  /**
+   * Is the browser on the model's top entry? If it is on a lower one (a traversal the model
+   * missed), the model drops what is above it. False: it is elsewhere, so no go() now.
+   */
+  private onTop(): boolean {
+    const s = navStateOf(this.h.state());
+    const i = s === null ? -1 : this.entries.findIndex((e) => e.n === s.n && e.nav === s.nav);
+    if (i < 0) return false;
+    if (i < this.entries.length - 1) this.drop(i);
+    return true;
+  }
+
+  /** Go back `d` entries, to the model's top (already popped to it). */
+  private goBack(d: number): void {
+    this.h.go(-d);
+    this.expect.push(this.top().n);
   }
 
   private run(o: Op): void {
@@ -188,11 +236,19 @@ export class NavHistory {
         return;
       case "back":
       case "closeDialog": {
-        const want = o.op === "back" ? top.nav !== "base" && top.nav !== "dialog" : top.nav === "dialog";
-        if (!want) return;
+        const want = (t: Entry): boolean => o.op === "back" ? t.nav !== "base" && t.nav !== "dialog" : t.nav === "dialog";
+        if (!want(top)) return;
+        const synced = this.onTop();
+        if (!want(this.top())) return; // the browser is below it already
         this.entries.pop();
-        this.h.go(-1);
-        this.pending++;
+        if (synced) this.goBack(1);
+        return;
+      }
+      case "collapse": {
+        const synced = this.onTop();
+        const d = this.entries.length - 1;
+        this.entries = this.entries.slice(0, 1);
+        if (synced && d > 0) this.goBack(d);
         return;
       }
     }
@@ -200,35 +256,50 @@ export class NavHistory {
 
   private add(nav: NavState["nav"]): void {
     const e = this.fresh(nav);
-    this.entries.push(e);
     this.h.push(this.state(e));
+    // Counted only if the browser took it (it may drop calls silently).
+    const now = navStateOf(this.h.state());
+    if (now !== null && now.n === e.n && now.nav === e.nav) this.entries.push(e);
+  }
+
+  /** Keep the entries up to `i`; tell whoever owned what was dropped. */
+  private drop(i: number): void {
+    const dropped = this.entries.slice(i + 1);
+    this.entries = this.entries.slice(0, i + 1);
+    this.told(dropped);
+  }
+
+  private told(dropped: readonly Entry[]): void {
+    if (dropped.some((e) => e.nav === "dialog")) this.onDialogBack();
+    if (dropped.some((e) => e.nav !== "dialog")) {
+      const lvl = [...this.entries].reverse().find((e) => e.nav !== "base" && e.nav !== "dialog");
+      this.onLevel(lvl ? (lvl.nav as NavLevel) : "list");
+    }
   }
 
   private popped(raw: unknown): void {
-    if (this.pending > 0) {
-      this.pending--;
+    const s = navStateOf(raw);
+    // An answer: the entry a go() was to land on (older ones the browser dropped go with it).
+    const j = s === null ? -1 : this.expect.indexOf(s.n);
+    if (j >= 0) {
+      this.expect.splice(0, j + 1);
       this.drain();
       return;
     }
     // The user's back (or forward).
-    const s = navStateOf(raw);
     const i = s === null ? -1 : this.entries.findIndex((e) => e.n === s.n && e.nav === s.nav);
     if (i === this.entries.length - 1) {
       this.drain();
       return;
     }
-    const dropped = this.entries.slice(i < 0 ? 1 : i + 1);
     if (i < 0) {
-      // Unknown (before a reload, or a popped entry stepped onto): the base, never a reopen.
+      // Unknown (an earlier load, or a popped entry stepped onto): the base, never a reopen.
+      const dropped = this.entries.slice(1);
       this.entries = [this.fresh("base")];
       this.h.replace(this.state(this.entries[0]!));
+      this.told(dropped);
     } else {
-      this.entries = this.entries.slice(0, i + 1);
-    }
-    if (dropped.some((e) => e.nav === "dialog")) this.onDialogBack();
-    if (dropped.some((e) => e.nav !== "dialog")) {
-      const lvl = [...this.entries].reverse().find((e) => e.nav !== "base" && e.nav !== "dialog");
-      this.onLevel(lvl ? (lvl.nav as NavLevel) : "list");
+      this.drop(i);
     }
     this.drain();
   }
