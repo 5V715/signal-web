@@ -2740,6 +2740,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // Desktop has no ⋮: a menu that is open goes (its buttons are shown again).
     if (desktop) closeOverflow(false);
     refreshPanes();
+    // A closed chat sliding out stays usable outside phone (no inert pane): drawn away at once.
+    if (paneTeardown !== null && layout.mode !== "phone") refreshPane();
   }
 
   /** Open the ⋮ menu of the list's top bar or of the open chat's header. */

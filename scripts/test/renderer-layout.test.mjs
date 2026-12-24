@@ -245,8 +245,17 @@ test("phone_layout_shows_one_screen_and_nothing_scrolls_sideways", { skip, timeo
       const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
       writeFileSync(process.env.LAYOUT_SHOT, Buffer.from(shot.data, "base64"));
     }
-    await b.ev(`document.querySelector(".nav-back").click()`, true);
+    // Mid-slide (the 200 ms slide-out): the closed chat is still painted, not the placeholder.
+    const mid = await b.ev(`(() => {
+      document.querySelector(".nav-back").click();
+      return new Promise((res) => setTimeout(() => res({
+        head: !!document.querySelector(".pane .pane-head"), empty: !!document.querySelector(".pane .empty"),
+        vis: getComputedStyle(document.querySelector(".pane")).visibility }), 80));
+    })()`, true);
+    assert.deepEqual(mid, { head: true, empty: false, vis: "visible" }, "the chat slides out");
     await sleep(500);
+    const after = await b.ev(`({ head: !!document.querySelector(".pane .pane-head"), empty: !!document.querySelector(".pane .empty") })`, true);
+    assert.deepEqual(after, { head: false, empty: true }, "torn down after the slide");
     const back = await b.ev(geom, true);
     assert.equal(back.paneVis, "hidden", "back: the conversation screen is hidden");
     assert.equal(back.sideVis, "visible");

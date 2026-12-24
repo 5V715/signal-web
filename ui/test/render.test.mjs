@@ -2025,6 +2025,49 @@ test("a_chat_opened_during_the_slide_out_cancels_the_teardown", () => {
   assert.equal(chatsBox(d).hasAttribute("data-open"), true);
 });
 
+test("a_layout_change_during_the_slide_out_tears_down_at_once", () => {
+  for (const layout of ["tablet", "desktop"]) {
+    const r = phoneChat();
+    const d = r.document;
+    r.click(navBack(d));
+    assert.equal(r.live(200), 1, layout);
+    r.h.apply({ t: "layout", mode: layout, touch: layout !== "desktop" });
+    assert.ok(d.querySelector(".pane .empty") !== null, `${layout}: the placeholder at once (the pane is usable there)`);
+    assert.ok(d.querySelector(".pane-head") === null, layout);
+    assert.equal(r.live(200), 0, `${layout}: the timer is cancelled`);
+  }
+  // Phone to phone (a touch change only): the slide goes on.
+  const r = phoneChat();
+  r.click(navBack(r.document));
+  r.h.apply({ t: "layout", mode: "phone", touch: false });
+  assert.ok(r.document.querySelector(".pane-head") !== null);
+  assert.equal(r.live(200), 1);
+});
+
+test("a_lock_during_the_slide_out_draws_nothing_stale", () => {
+  const r = phoneChat();
+  const d = r.document;
+  r.click(navBack(d));
+  assert.equal(r.live(200), 1);
+  // Locked mid-slide: the pair screen; the timer finds no pane and draws nothing.
+  r.h.apply({ t: "screen", screen: "pair" });
+  assert.doesNotThrow(() => r.run(200));
+  assert.ok(d.querySelector(".chats") === null, "the pair screen stays");
+  // Unlocked again (before or after the timer): a clean chats screen with the placeholder.
+  const q = phoneChat();
+  q.click(navBack(q.document));
+  q.h.apply({ t: "screen", screen: "pair" });
+  q.h.apply({ t: "screen", screen: "chats" });
+  q.h.apply({ t: "conversations", items: [CONV, CONV2] });
+  assert.equal(q.live(200), 0, "the rebuilt chats screen cancelled the old teardown");
+  assert.equal(q.document.querySelectorAll(".pane").length, 1);
+  assert.ok(q.document.querySelector(".pane .empty") !== null);
+  assert.ok(q.document.querySelector(".pane-head") === null, "nothing of the closed chat");
+  assert.equal(q.document.querySelector(".chats").hasAttribute("data-open"), false);
+  assert.doesNotThrow(() => q.run(200));
+  assert.ok(q.document.querySelector(".pane .empty") !== null);
+});
+
 test("back_tears_down_at_once_without_a_slide", () => {
   // Reduced motion (no transition), tablet (no slide) and no timers: the placeholder at once.
   for (const opts of [{ slide: false }, { layout: "tablet" }, { timers: false }]) {
