@@ -221,6 +221,8 @@ test("phone_slide_honours_reduced_motion_and_tablet_side_width", () => {
   assert.equal(valIn(rules, `${T} .side`, "flex"), "0 0 min(360px, 40%)");
   assert.equal(valIn(rules, `${T} .side`, "max-width"), "none");
   assert.equal(valIn(rules, `${T} .side`, "min-width"), "0");
+  // The column is the whole list, its border-right included (exactly 360 px wide at 1024).
+  assert.equal(valIn(rules, `${T} .side`, "box-sizing"), "border-box");
   assert.equal(valIn(rules, `${T} .pane`, "flex"), "1 1 0");
   // Phone paddings.
   assert.equal(valIn(rules, `${P} .messages`, "padding-left"), "12px");

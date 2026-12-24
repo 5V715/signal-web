@@ -145,8 +145,12 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 360
         const shown = await b.ev(`({ banner: !document.querySelector(".build-banner").hidden, reactions: document.querySelectorAll(".messages .reactions").length })`, true);
         assert.equal(shown.reactions, 20, `${label}: the chat with reactions is open`);
         assert.equal(shown.banner, channel === "ci-ephemeral", `${label}: build banner shown exactly for a CI build`);
-        if (mode === "phone") await sleep(500); // the 200 ms slide in, and the list hidden after it
-        const g = await b.ev(PANES, true);
+        // Phone: the 200 ms slide in, and the list inert under it (polled: CI runs Chromes in parallel).
+        let g = await b.ev(PANES, true);
+        for (const end = Date.now() + 5000; mode === "phone" && !(g.sideInert && g.pane.left === 0) && Date.now() < end;) {
+          await sleep(50);
+          g = await b.ev(PANES, true);
+        }
         trace(label, JSON.stringify(g));
         const near = (a, e) => Math.abs(a - e) <= 1;
         if (g.layout !== (mode === "desktop" ? null : mode)) failures.push(`${label}: data-layout ${g.layout}`);
@@ -156,7 +160,8 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 360
           if (!g.sideInert) failures.push(`${label}: .side is not inert under the open chat`);
           if (!g.back) failures.push(`${label}: .nav-back is not shown`);
         } else if (mode === "tablet") {
-          if (!near(g.side.width, 360)) failures.push(`${label}: .side width ${g.side.width}, not 360 \u00b1 1`);
+          // The whole list column, its border included (min(360px, 40%) at 1024 px).
+          if (g.side.width !== 360) failures.push(`${label}: .side width ${g.side.width}, not 360`);
           if (!near(g.pane.left, g.side.right) || !near(g.pane.right, g.iw) || !near(g.pane.top, g.side.top)) {
             failures.push(`${label}: .pane ${JSON.stringify(g.pane)} does not take the rest beside .side ${JSON.stringify(g.side)}`);
           }

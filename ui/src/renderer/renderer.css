@@ -707,10 +707,10 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   :root[data-layout="phone"] .chats[data-open] .pane,
   :root[data-layout="phone"] .chats[data-open] .side { transition: none; }
 }
-/* Tablet: two panes side by side, the list about 360 px (40% below 900 px); with no chat the
-   pane shows its placeholder (.empty). */
+/* Tablet: two panes side by side, the list about 360 px (40% below 900 px), its border-right
+   included (border-box); with no chat the pane shows its placeholder (.empty). */
 :root[data-layout="tablet"] .chats { flex-wrap: nowrap; }
-:root[data-layout="tablet"] .side { flex: 0 0 min(360px, 40%); max-width: none; min-width: 0; }
+:root[data-layout="tablet"] .side { flex: 0 0 min(360px, 40%); max-width: none; min-width: 0; box-sizing: border-box; }
 :root[data-layout="tablet"] .pane { flex: 1 1 0; }
 /* The renderer's overlays are bottom sheets, full width (the media picker at most 600 px); the
    viewer stays full screen. */
