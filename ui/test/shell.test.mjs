@@ -407,6 +407,27 @@ test("send_text_is_rate_limited", async () => {
   assert.equal(sends(), 11);
 });
 
+test("the_send_budget_tolerates_a_clock_jumping_back", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const sends = () => w.sent.filter((c) => c.t === "sendText").length;
+  const flood = () => { for (let i = 0; i < 20; i++) r.act({ t: "sendText", convId: "c", text: "m" + i }); };
+  r.act({ t: "sendText", convId: "c", text: "before" });
+  env.clock -= 3_600_000; // the clock was set back an hour
+  r.act({ t: "sendText", convId: "c", text: "after" });
+  assert.equal(sends(), 2, "still within the burst");
+  flood();
+  assert.equal(sends(), S.SEND_BURST, "and no more than the burst");
+  env.clock += 1000;
+  flood();
+  assert.equal(sends(), S.SEND_BURST + S.SEND_RATE_PER_S, "refills from the new time");
+});
+
 test("rate_limited_send_is_reported_to_the_renderer", async () => {
   const env = fakeEnv();
   await S.startShell(env);
@@ -4460,4 +4481,59 @@ test("a_renderer_looping_the_save_dialog_stays_within_the_nav_budget", async () 
   r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
   w.emit(bytesEvent("save"));
   assert.deepEqual(history.navs(), ["base", "dialog"], "refilled: an entry again");
+});
+
+test("the_nav_budget_tolerates_a_clock_jumping_back", async () => {
+  const { env, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  const calls = () => history.pushes.length + history.gos.length;
+  const taps = (n) => {
+    for (let i = 0; i < n; i++) {
+      r.act(history.state().nav === "base" ? { t: "navPush", level: "chat" } : { t: "navBack" });
+      history.flush();
+    }
+  };
+  taps(1);
+  env.clock -= 3_600_000; // the clock was set back an hour
+  taps(1);
+  assert.equal(calls(), 2, "still within the burst");
+  taps(100);
+  assert.equal(calls(), S.NAV_BURST, "and no more than the burst");
+  env.clock += 1000;
+  taps(100);
+  assert.equal(calls(), S.NAV_BURST + S.NAV_RATE_PER_S, "refills from the new time");
+});
+
+test("the_default_rate_limit_clock_ignores_wall_clock_jumps", async () => {
+  const N = await import("../build/nav.js");
+  const history = fakeHistory();
+  const env = fakeEnv({ layout: fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]), history });
+  delete env.now;
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const sends = () => w.sent.filter((c) => c.t === "sendText").length;
+  const calls = () => history.pushes.length + history.gos.length;
+  const flood = () => {
+    for (let i = 0; i < 50; i++) {
+      r.act({ t: "sendText", convId: "c", text: "m" + i });
+      r.act(history.state().nav === "base" ? { t: "navPush", level: "chat" } : { t: "navBack" });
+      history.flush();
+    }
+  };
+  flood();
+  const before = { sends: sends(), calls: calls() };
+  const real = Date.now;
+  Date.now = () => real() + 3_600_000;
+  try {
+    flood();
+  } finally {
+    Date.now = real;
+  }
+  // At most what the real time passed in between refills, never a fresh burst.
+  assert.ok(sends() - before.sends < S.SEND_BURST, `sends ${sends() - before.sends}`);
+  assert.ok(calls() - before.calls < S.NAV_BURST, `history calls ${calls() - before.calls}`);
 });

@@ -109,8 +109,10 @@ function randomBase(): number {
  *
  * Known limit: a renderer report crossing a shell message in flight (a navLevel, or a quick
  * desktop -> phone -> desktop) can leave the history one entry off the renderer: one back
- * then does nothing, or closes two levels; nothing ever reopens. So can a user back racing a
- * collapse's go() within a few ms (go() is relative).
+ * then does nothing, or closes two levels. Worse, a user back within milliseconds of a lock
+ * (or any collapse) can land first: the relative go(-d) then steps from that lower entry, past
+ * the base entry, so the browser leaves the app (or closes the installed one). Nothing leaks
+ * and the lock still holds; nothing ever reopens.
  */
 export class NavHistory {
   private entries: Entry[] = [];

@@ -3912,9 +3912,11 @@ signal-web: `ui/src/nav.ts` (`NavHistory`), `web/manifest.webmanifest`, `web/ico
   reload mid-chat, leaving the app can take one extra back.
 - **Known limits** (the `NavHistory` doc comment in `ui/src/nav.ts`): a renderer report that
   crosses a shell message in flight can leave the history one entry off, so one back does
-  nothing or closes two levels; so can a user back within milliseconds of a lock (the lock's
-  step back to the base entry is relative). A traversal the browser dropped waits for the
-  user's next back. Nothing ever reopens.
+  nothing or closes two levels. A user back within milliseconds of a lock can land first; the
+  lock's step back to the base entry is relative (`go(-d)`), so it then steps past the base
+  entry and the browser leaves the app (or closes the installed one). Nothing leaks: the lock
+  still holds. A traversal the browser dropped waits for the user's next back. Nothing ever
+  reopens.
 
 ### 8.3 The message actions on touch
 

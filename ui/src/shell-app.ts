@@ -49,7 +49,7 @@ export interface ShellEnv {
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
   openWindow(url: string): void;
   deviceName: string;
-  /** Clock for the sendText rate limit (default Date.now). */
+  /** Monotonic ms clock for the sendText and nav rate limits (default performance.now). */
   now?: () => number;
   /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
@@ -374,12 +374,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (picturesTimer !== null) clearTimeout(picturesTimer);
     picturesTimer = null;
   };
-  const now = env.now ?? (() => Date.now());
+  const now = env.now ?? (() => performance.now());
   let tokens = SEND_BURST;
   let refilledAt = now();
   const takeSendToken = (): boolean => {
     const t = now();
-    tokens = Math.min(SEND_BURST, tokens + ((t - refilledAt) / 1000) * SEND_RATE_PER_S);
+    tokens = Math.min(SEND_BURST, tokens + (Math.max(0, t - refilledAt) / 1000) * SEND_RATE_PER_S);
     refilledAt = t;
     if (tokens < 1) return false;
     tokens -= 1;
@@ -391,7 +391,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /** `cost`: the history calls it will make (a dialog's entry: its push and its go back). */
   const takeNavToken = (cost = 1): boolean => {
     const t = now();
-    navTokens = Math.min(NAV_BURST, navTokens + ((t - navRefilledAt) / 1000) * NAV_RATE_PER_S);
+    navTokens = Math.min(NAV_BURST, navTokens + (Math.max(0, t - navRefilledAt) / 1000) * NAV_RATE_PER_S);
     navRefilledAt = t;
     if (navTokens < cost) return false;
     navTokens -= cost;
