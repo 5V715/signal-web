@@ -96,9 +96,10 @@ gestures.
   persistent data only in the vault.
 - CSP otherwise unchanged; Trusted Types stay; the renderer gets textContent only.
 - Threat note: Chrome's install service (e.g. WebAPK minting) may fetch the manifest and icons
-  straight from the relay, without the service worker: the same signed bytes and content types,
-  but not SW-verified there. That affects only the home-screen name and icon, never app code,
-  and is the same trust-on-first-use as `index.html` from the relay.
+  straight from the relay, without the service worker, so nothing verifies them there: a
+  dishonest relay could swap the home-screen name and icon at install time. It can never swap
+  app code, which the SW still verifies; this is the relay's trust-on-first-use, as for
+  `index.html`.
 - Existing tests stay green, including the renderer-layout e2e. Extend it to the phone layout at
   380 px, with no page taller than the window.
 
