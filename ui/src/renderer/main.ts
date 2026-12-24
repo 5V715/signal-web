@@ -2998,6 +2998,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let swallowPointer: number | null = null;
   /** How long after the long press's release its own click may still come. */
   const SWALLOW_MS = 100;
+  /** The primary touch pointer that is down now (any press, a gesture or not), or null. */
+  let touchDown: number | null = null;
 
   /** End the message gesture: its timer and translation go, nothing is done. */
   function endGesture(): void {
@@ -3119,10 +3121,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (!layout.touch) return;
       e.preventDefault();
       const g = gesture;
-      if (g && g.mode === "pending" && gestureNode(e.target, section) === g.node) { longPress(g); return; }
       const node = gestureNode(e.target, section);
+      if (g && g.mode === "pending" && node === g.node) { longPress(g); return; }
       const id = node ? msgIdOf.get(node) : undefined;
-      if (id !== undefined) openSheet(id);
+      if (id === undefined) return;
+      // Any other gesture is over (a swipe's translation, a press pending elsewhere): its
+      // release starts nothing.
+      endGesture();
+      // A finger still down (a press that started no gesture, as in the edge zone): the click
+      // of its release is swallowed as after a long press.
+      if (touchDown !== null) armSwallow(touchDown);
+      openSheet(id);
     });
   }
 
@@ -3177,11 +3186,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!win.setTimeout) { swallowClick = false; return; }
     win.setTimeout(() => { if (swallowPointer === null) swallowClick = false; }, SWALLOW_MS);
   };
-  doc.addEventListener("pointerup", released, true);
-  doc.addEventListener("pointercancel", released, true);
+  const lifted = (e: Event): void => {
+    if ((e as Partial<Pointer>).pointerId === touchDown) touchDown = null;
+  };
+  for (const t of ["pointerup", "pointercancel"]) {
+    doc.addEventListener(t, released, true);
+    doc.addEventListener(t, lifted, true);
+  }
   // A second finger anywhere ends a press (a pinch is no long press, no swipe).
   doc.addEventListener("pointerdown", (e) => {
-    if (!touchPointer(e) || e.isPrimary !== false) return;
+    if (!touchPointer(e)) return;
+    if (e.isPrimary !== false) { touchDown = e.pointerId; return; }
     endGesture();
     endRowPress();
   }, true);
@@ -4221,6 +4236,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           endGesture();
           endRowPress();
           clearSwallow();
+          touchDown = null;
           // The touch sheet has no style without touch (renderer.css): it closes as by the user.
           if (action?.node.classList.contains("action-sheet")) closeAction("user");
         }
