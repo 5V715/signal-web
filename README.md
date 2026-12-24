@@ -124,6 +124,12 @@ owner-signed; `main` builds are not), digest pinning, the reverse proxy
 examples, every environment variable and the step-by-step pairing with the
 vault app.
 
+**Install on Android:** in Chrome, open the origin, then *⋮ menu → Install app*
+(or *Add to Home screen*). The installed app opens full screen, with the phone
+layout and Android back navigation; its manifest and icons are signed bundle
+files like the rest of the app. It gets no notifications while it is closed or
+in the background (no web push).
+
 ## Build locally
 
 Requirements: Rust (stable, with the `wasm32-unknown-unknown` target), `wasm-pack`,

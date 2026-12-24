@@ -12,10 +12,51 @@ before(async () => {
 });
 
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify } = {}) {
+/** A fake LayoutEnv: `set(list)` makes exactly those queries match and fires onChange. */
+function fakeLayout(on = []) {
+  const l = {
+    on, fns: [],
+    matches: (q) => l.on.includes(q),
+    onChange: (fn) => { l.fns.push(fn); return () => { l.fns = l.fns.filter((x) => x !== fn); }; },
+    set(list) { l.on = list; for (const fn of l.fns) fn(); },
+  };
+  return l;
+}
+
+/**
+ * A fake HistoryEnv (as in nav.test.mjs): states and an index; go() and a user back are
+ * traversals applied on flush(), each firing onPop with a clone of the state landed on.
+ */
+function fakeHistory() {
+  const h = {
+    states: [null], index: 0, gos: [], pushes: [], replaces: [], queued: [], fn: null, left: 0,
+    state: () => h.states[h.index],
+    push(s) { h.states.splice(h.index + 1); h.states.push(s); h.index++; h.pushes.push(s); },
+    replace(s) { h.states[h.index] = s; h.replaces.push(s); },
+    go(d) { h.gos.push(d); h.queued.push(d); },
+    onPop(fn) { h.fn = fn; },
+    userBack() { h.queued.push(-1); },
+    flush() {
+      while (h.queued.length) {
+        const d = h.queued.shift();
+        const i = h.index + d;
+        if (i < 0) { h.left++; continue; }
+        if (i >= h.states.length) continue;
+        h.index = i;
+        h.fn?.(structuredClone(h.states[i]));
+      }
+    },
+    navs: () => h.states.slice(0, h.index + 1).map((x) => x?.nav),
+  };
+  return h;
+}
+
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout, history } = {}) {
   const { document } = installDom();
   const env = {
     ...(notify ? { notify } : {}),
+    ...(layout ? { layout } : {}),
+    ...(history ? { history } : {}),
     doc: document,
     deviceName: "signal-web (Test)",
     clock: 0,
@@ -76,6 +117,8 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
 }
 
 const screens = (r) => r.got.filter((u) => u.t === "screen").map((u) => u.screen);
+/** The layout every renderer is told first when ShellEnv.layout is absent. */
+const DESKTOP = Object.freeze({ t: "layout", mode: "desktop", touch: false });
 
 test("second_tab_gets_other_tab_screen", async () => {
   const env = fakeEnv({ lock: false });
@@ -99,7 +142,7 @@ test("integrity_alert_locks_and_refuses_unlock", async () => {
   const h = await S.startShell(env);
   const [w] = env.workers;
   const [r] = env.renderers;
-  assert.deepEqual(r.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.deepEqual(r.got.slice(0, 2), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }]);
   w.emit({ t: "state", state: "pair" });
   assert.deepEqual(screens(r), ["pair"]);
   env.alertCb({ type: "integrity-alert" });
@@ -187,7 +230,7 @@ test("pair_events_reach_the_renderer_only_on_the_pair_screen", async () => {
   w.emit({ t: "pairSas", sas: "123456" });
   w.emit({ t: "pairSas", sas: "12345x" }); // invalid: dropped
   w.emit({ t: "pairState", state: "awaitingApproval" });
-  assert.deepEqual(r.got.slice(1).filter((u) => u.t !== "theme").map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
+  assert.deepEqual(r.got.slice(2).filter((u) => u.t !== "theme").map((u) => u.t === "screen" ? "screen:" + u.screen : u.t === "pairState" ? "pairState:" + u.state : u.t), [
     "screen:pair", "pairState:pairing", "pairOffer", "pairSas", "pairState:awaitingApproval",
   ]);
   w.emit({ t: "state", state: "chats" });
@@ -263,7 +306,7 @@ test("lock_remounts_a_fresh_renderer", async () => {
   assert.ok(first.destroyed, "renderer that showed messages is discarded before the pair screen");
   const second = env.renderers[1];
   assert.deepEqual(screens(second), ["pair"]);
-  assert.deepEqual(second.got[0], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.deepEqual(second.got.slice(0, 2), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }]);
 });
 
 test("open_link_is_confirmed_with_punycode", async () => {
@@ -364,6 +407,27 @@ test("send_text_is_rate_limited", async () => {
   assert.equal(sends(), 11);
 });
 
+test("the_send_budget_tolerates_a_clock_jumping_back", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const sends = () => w.sent.filter((c) => c.t === "sendText").length;
+  const flood = () => { for (let i = 0; i < 20; i++) r.act({ t: "sendText", convId: "c", text: "m" + i }); };
+  r.act({ t: "sendText", convId: "c", text: "before" });
+  env.clock -= 3_600_000; // the clock was set back an hour
+  r.act({ t: "sendText", convId: "c", text: "after" });
+  assert.equal(sends(), 2, "still within the burst");
+  flood();
+  assert.equal(sends(), S.SEND_BURST, "and no more than the burst");
+  env.clock += 1000;
+  flood();
+  assert.equal(sends(), S.SEND_BURST + S.SEND_RATE_PER_S, "refills from the new time");
+});
+
 test("rate_limited_send_is_reported_to_the_renderer", async () => {
   const env = fakeEnv();
   await S.startShell(env);
@@ -387,6 +451,7 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.ok(env.renderers[0].destroyed);
   const fresh = env.renderers[1];
   assert.deepEqual(fresh.got, [
+    DESKTOP,
     { t: "release", version: 7, channel: "release", signer: SIG },
     { t: "theme", mode: "dark" },
     { t: "screen", screen: "pair" },
@@ -532,7 +597,7 @@ test("disconnect_returns_to_pair_screen_and_clears_state_in_the_shell", async ()
   await sleep(0); // destroyed a task after its "wipe"
   assert.ok(env.renderers[0].destroyed, "the renderer that held the chats is discarded");
   const fresh = env.renderers.at(-1);
-  assert.deepEqual(fresh.got.slice(2), [
+  assert.deepEqual(fresh.got.slice(3), [
     { t: "screen", screen: "pair" }, { t: "pairState", state: "closed", reason: "terminated" },
   ]);
   // nothing from the old session is addressable any more
@@ -547,7 +612,7 @@ test("channel_signer_and_refusal_reach_the_renderer_and_survive_a_remount", asyn
   await S.startShell(env);
   const [w] = env.workers;
   const rel = { t: "release", version: 0, channel: "ci-ephemeral", signer: SIG };
-  assert.deepEqual(env.renderers[0].got[0], rel);
+  assert.deepEqual(env.renderers[0].got.slice(0, 2), [DESKTOP, rel]);
   const why = { kind: "mismatch", channel: "ci-ephemeral", signer: OTHER };
   env.refusedCb(why);
   assert.deepEqual(env.renderers[0].got.at(-1), { t: "buildRefused", ...why });
@@ -557,7 +622,7 @@ test("channel_signer_and_refusal_reach_the_renderer_and_survive_a_remount", asyn
   w.emit({ t: "unlinked" });
   w.emit({ t: "state", state: "pair" });
   const last = env.renderers.at(-1);
-  assert.deepEqual(last.got.slice(0, 2), [rel, { t: "buildRefused", ...why }]);
+  assert.deepEqual(last.got.slice(0, 3), [DESKTOP, rel, { t: "buildRefused", ...why }]);
 });
 
 test("a_plain_install_failure_reaches_the_renderer_as_failed_not_as_a_mismatch", async () => {
@@ -571,7 +636,54 @@ test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", a
   const why = { kind: "mismatch", channel: "release", signer: OTHER };
   const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
   await S.startShell(env);
-  assert.deepEqual(env.renderers[0].got.slice(0, 2), [{ t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+  assert.deepEqual(env.renderers[0].got.slice(0, 3), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+});
+
+test("shell_posts_the_layout_first_on_mount_and_on_change_only", async () => {
+  const N = await import("../build/nav.js");
+  // No env.layout: the desktop layout, posted first, and no attribute on the shell's <html>.
+  const plain = fakeEnv();
+  await S.startShell(plain);
+  assert.deepEqual(plain.renderers[0].got[0], { t: "layout", mode: "desktop", touch: false });
+  assert.deepEqual(plain.renderers[0].got[1], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.equal(plain.doc.documentElement.hasAttribute("data-layout"), false);
+
+  const layout = fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]);
+  const env = fakeEnv({ layout });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  assert.deepEqual(r.got[0], { t: "layout", mode: "phone", touch: true });
+  assert.deepEqual(r.got[1], { t: "release", version: 7, channel: "release", signer: SIG });
+  assert.equal(env.doc.documentElement.dataset.layout, "phone");
+  const layouts = (x) => x.got.filter((u) => u.t === "layout");
+  // A change of the queries with the same result posts nothing.
+  layout.set([N.COARSE_QUERY, N.PHONE_QUERY]);
+  assert.equal(layouts(r).length, 1);
+  // Rotated to a tablet: one update.
+  layout.set([N.TABLET_QUERY, N.COARSE_QUERY]);
+  assert.deepEqual(layouts(r), [{ t: "layout", mode: "phone", touch: true }, { t: "layout", mode: "tablet", touch: true }]);
+  assert.equal(env.doc.documentElement.dataset.layout, "tablet");
+  // A desktop window: the attribute goes.
+  layout.set([]);
+  assert.deepEqual(layouts(r).at(-1), { t: "layout", mode: "desktop", touch: false });
+  assert.equal(env.doc.documentElement.hasAttribute("data-layout"), false);
+  assert.equal(layouts(r).length, 3);
+  // A new renderer (lock, then the pair screen) is told the layout in effect first.
+  layout.set([N.PHONE_QUERY]);
+  w.emit({ t: "state", state: "chats" });
+  r.act({ t: "lock" });
+  w.emit({ t: "state", state: "pair" });
+  const second = env.renderers.at(-1);
+  assert.notEqual(second, r);
+  assert.deepEqual(second.got[0], { t: "layout", mode: "phone", touch: false });
+  assert.equal(layouts(second).length, 1);
+  await sleep(0);
+  // Only the current renderer hears a change.
+  const before = layouts(r).length;
+  layout.set([N.TABLET_QUERY, N.COARSE_QUERY]);
+  assert.equal(layouts(r).length, before, "a retired renderer is not told");
+  assert.deepEqual(layouts(second).at(-1), { t: "layout", mode: "tablet", touch: true });
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3126,7 +3238,7 @@ test("reset_clears_screen_before_lock_completes", async () => {
 
 // ---- Task 2 fix round 4 ------------------------------------------------------------------
 /** Everything a renderer got beyond the shell's own mount posts (release, theme, refusal). */
-const beyondMount = (r) => r.got.filter((u) => u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
+const beyondMount = (r) => r.got.filter((u) => u.t !== "layout" && u.t !== "release" && u.t !== "theme" && u.t !== "buildRefused");
 
 test("no_session_data_reaches_a_renderer_before_a_screen", async () => {
   // (a) A lock is pending (no screen): the worker's late session events (sent before it
@@ -4000,4 +4112,428 @@ test("conversation_removed_of_an_unknown_chat_is_not_forwarded", async () => {
   const n = r.got.length;
   w.emit({ t: "conversationRemoved", convId: "aci:never-listed" });
   assert.deepEqual(r.got.slice(n), []);
+});
+
+// ---- closing a chat (phone and tablet back) ----
+
+test("close_conversation_forgets_the_open_chat_in_shell_and_worker", async () => {
+  const { w, r } = await openGroup();
+  r.act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, [{ t: "closeConversation" }]);
+  w.sent.length = 0;
+  // The closed chat's shown messages are no targets any more.
+  const a = { t: "react", convId: "g:abc", msgId: "a.1", emoji: "\u{1F44D}", remove: false };
+  const n = r.got.length;
+  r.act(a);
+  assert.deepEqual(w.sent, []);
+  assert.deepEqual(r.got.slice(n), [failedAnswer(a, "bad target")]);
+  r.act({ t: "members", convId: "g:abc" });
+  r.act({ t: "refreshGroup", convId: "g:abc" });
+  r.act({ t: "loadMore", convId: "g:abc", before: 5 });
+  assert.deepEqual(w.sent, [], "nothing for the closed chat");
+  // Its live messages no longer become targets.
+  w.emit({ t: "messages", convId: "g:abc", append: true, items: [gmsg("a.2")] });
+  r.act({ ...a, msgId: "a.2" });
+  assert.deepEqual(w.sent, []);
+  // Nothing open: a second close sends nothing; extra keys are dropped by the parser.
+  r.act({ t: "closeConversation" });
+  r.act({ t: "closeConversation", convId: "g:abc" });
+  assert.deepEqual(w.sent, []);
+  // Opened again: everything works as before.
+  r.act({ t: "openConversation", id: "g:abc" });
+  assert.deepEqual(w.sent[0], { t: "openConversation", convId: "g:abc" });
+});
+
+test("close_conversation_lets_the_notifier_show_the_closed_chat", async () => {
+  const v = await notifyChats("granted");
+  v.w.emit({ t: "notifySetting", on: true });
+  v.r.act({ t: "openConversation", id: "a" });
+  v.notify.isHidden = false;
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 0, "the open chat on screen: no notification");
+  v.r.act({ t: "closeConversation" });
+  v.w.emit(incoming("a"));
+  assert.equal(v.notify.shown.length, 1, "closed: it notifies again");
+});
+
+test("close_conversation_drops_saves_in_flight", async () => {
+  const { env, w, r } = await chatWithAttachments("a.png");
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "closeConversation" });
+  const a = bytesOf(0, 2);
+  w.emit(a);
+  assert.ok(saveDialog(env) === null);
+  assert.ok(new Uint8Array(a.bytes).every((x) => x === 0), "the late bytes are wiped");
+});
+
+test("close_conversation_only_on_the_chats_screen", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  env.renderers.at(-1).act({ t: "openConversation", id: "c" });
+  // The screen changes with the chat open (a lock): a close from the renderer goes nowhere.
+  for (const state of ["pair", "link"]) {
+    w.emit({ t: "state", state });
+    w.sent.length = 0;
+    env.renderers.at(-1).act({ t: "closeConversation" });
+    assert.deepEqual(w.sent, [], state);
+  }
+  // Back on the chats screen, with that chat not reopened: still nothing open, nothing sent.
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  w.sent.length = 0;
+  env.renderers.at(-1).act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, []);
+  env.renderers.at(-1).act({ t: "openConversation", id: "c" });
+  env.renderers.at(-1).act({ t: "closeConversation" });
+  assert.deepEqual(w.sent, [{ t: "openConversation", convId: "c" }, { t: "closeConversation" }]);
+});
+
+
+// ---- the back chain: shell-owned history (phone and tablet) ----------------------------------
+
+const navLevels = (r) => r.got.filter((u) => u.t === "navLevel");
+const linkDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=link-title]");
+
+/** Chats screen in `mode` (phone, tablet or desktop) with a history, chats a and b known. */
+async function navChats(mode = "phone", { notify } = {}) {
+  const N = await import("../build/nav.js");
+  const queries = { phone: [N.PHONE_QUERY, N.COARSE_QUERY], tablet: [N.TABLET_QUERY, N.COARSE_QUERY], desktop: [] };
+  const layout = fakeLayout(queries[mode]);
+  const history = fakeHistory();
+  const env = fakeEnv({ layout, history, ...(notify ? { notify } : {}) });
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a", "b"));
+  w.sent.length = 0;
+  return { env, h, w, r, history, layout, queries };
+}
+
+test("desktop_never_touches_history", async () => {
+  const { env, w, r, history } = await navChats("desktop");
+  assert.equal(history.states.length, 1, "only the page's own entry,");
+  assert.equal(history.states[0].nav, "base", "as the base");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "navPush", level: "viewer" });
+  r.act({ t: "navBack" });
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.ok(linkDialog(env));
+  linkDialog(env).querySelector("button.cancel").click();
+  history.flush();
+  assert.deepEqual(history.pushes, []);
+  assert.deepEqual(history.gos, []);
+  assert.equal(history.index, 0);
+  assert.deepEqual(navLevels(r), []);
+  assert.ok(!w.sent.some((c) => c.t.startsWith("nav")), "nothing of it reaches the worker");
+  // A malformed one is dropped by the parser anyway; and without env.history nothing breaks.
+  const plain = fakeEnv();
+  await S.startShell(plain);
+  plain.workers[0].emit({ t: "state", state: "chats" });
+  plain.renderers[0].act({ t: "navPush", level: "chat" });
+  plain.renderers[0].act({ t: "navBack" });
+});
+
+test("nav_messages_only_on_the_chats_screen", async () => {
+  const N = await import("../build/nav.js");
+  const history = fakeHistory();
+  const env = fakeEnv({ layout: fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]), history });
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  r.act({ t: "navPush", level: "chat" }); // no screen yet
+  w.emit({ t: "state", state: "pair" });
+  r.act({ t: "navPush", level: "chat" });
+  w.emit({ t: "state", state: "link" });
+  r.act({ t: "navPush", level: "chat" });
+  assert.deepEqual(history.pushes, []);
+  w.emit({ t: "state", state: "chats" });
+  r.act({ t: "navPush", level: "chat" });
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+});
+
+test("lock_collapses_history_to_the_base_entry", async () => {
+  const { env, w, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "navPush", level: "viewer" });
+  assert.deepEqual(history.navs(), ["base", "chat", "viewer"]);
+  r.act({ t: "lock" });
+  assert.deepEqual(history.gos, [-2]);
+  history.flush();
+  assert.equal(history.index, 0);
+  const fresh = env.renderers.at(-1);
+  assert.notEqual(fresh, r);
+  w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(navLevels(fresh), [], "the remounted renderer is told no level");
+  assert.deepEqual(navLevels(r), []);
+  // The fresh renderer cannot push before the chats screen is back.
+  fresh.act({ t: "navPush", level: "chat" });
+  assert.deepEqual(history.navs(), ["base"]);
+  // A user back now leaves the page.
+  history.userBack();
+  history.flush();
+  assert.equal(history.left, 1);
+  // Unlink and other ways off the chats screen collapse too.
+  const x = await navChats("tablet");
+  x.r.act({ t: "openConversation", id: "a" });
+  x.r.act({ t: "navPush", level: "chat" });
+  x.w.emit({ t: "state", state: "pair" });
+  assert.deepEqual(x.history.gos, [-1]);
+  x.history.flush();
+  assert.deepEqual(navLevels(x.r), []);
+});
+
+test("layout_changes_keep_levels_and_desktop_collapses", async () => {
+  // Review Focus 2.
+  const { w, r, history, layout, queries } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "navPush", level: "viewer" });
+  w.sent.length = 0;
+  layout.set(queries.tablet);
+  history.flush();
+  assert.deepEqual(history.navs(), ["base", "chat", "viewer"], "rotation keeps the entries");
+  assert.deepEqual(history.gos, []);
+  layout.set(queries.phone);
+  history.flush();
+  assert.deepEqual(history.navs(), ["base", "chat", "viewer"]);
+  layout.set(queries.desktop);
+  assert.deepEqual(history.gos, [-2], "desktop: back to the base entry");
+  history.flush();
+  assert.deepEqual(history.navs(), ["base"]);
+  assert.deepEqual(navLevels(r), [], "the renderer is not told to close anything");
+  assert.deepEqual(w.sent, [], "the chat stays open (no closeConversation)");
+  // Desktop: the renderer's reports are dropped.
+  r.act({ t: "navPush", level: "chat" });
+  assert.deepEqual(history.navs(), ["base"]);
+  // Phone again: the renderer re-pushes what it has open.
+  layout.set(queries.phone);
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "navPush", level: "viewer" });
+  assert.deepEqual(history.navs(), ["base", "chat", "viewer"]);
+  history.userBack();
+  history.flush();
+  assert.deepEqual(navLevels(r), [{ t: "navLevel", level: "chat" }]);
+});
+
+test("back_on_a_shell_dialog_is_cancel", async () => {
+  const { env, w, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.ok(linkDialog(env));
+  assert.deepEqual(history.navs(), ["base", "chat", "dialog"]);
+  history.userBack();
+  history.flush();
+  assert.equal(linkDialog(env), null, "back is the dialog's Cancel");
+  assert.ok(!r.inert);
+  assert.deepEqual(env.opened, []);
+  assert.deepEqual(history.gos, [], "no second history step");
+  assert.deepEqual(navLevels(r), [], "the chat stays open");
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+  // Cancel: its entry goes with one go(-1).
+  r.act({ t: "openLink", url: "https://example.org/" });
+  linkDialog(env).querySelector("button.cancel").click();
+  assert.deepEqual(history.gos, [-1]);
+  history.flush();
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+  // Escape too; and "Open": the window opens and the entry goes.
+  r.act({ t: "openLink", url: "https://example.org/" });
+  const esc = new env.doc.defaultView.Event("keydown", { bubbles: true });
+  Object.defineProperty(esc, "key", { value: "Escape" });
+  linkDialog(env).dispatchEvent(esc);
+  history.flush();
+  r.act({ t: "openLink", url: "https://example.org/" });
+  await sleep(S.LINK_OPEN_DELAY_MS + 20);
+  linkDialog(env).querySelector("button.open").click();
+  history.flush();
+  assert.deepEqual(env.opened, ["https://example.org/"]);
+  assert.deepEqual(history.gos, [-1, -1, -1]);
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+  // The reset dialog: back cancels it, nothing reaches the worker.
+  w.sent.length = 0;
+  r.act({ t: "resetData" });
+  assert.deepEqual(history.navs(), ["base", "chat", "dialog"]);
+  history.userBack();
+  history.flush();
+  assert.equal(env.doc.querySelector("[aria-labelledby=reset-title]"), null);
+  assert.deepEqual(w.sent, []);
+  // The renderer's back while a dialog is on top waits for it.
+  r.act({ t: "openLink", url: "https://example.org/" });
+  r.act({ t: "navBack" });
+  assert.deepEqual(history.navs(), ["base", "chat", "dialog"]);
+  linkDialog(env).querySelector("button.cancel").click();
+  history.flush();
+
+  assert.deepEqual(history.navs(), ["base"]);
+
+  // The notifications dialog: back is "Not now" (its cooldown is set).
+  const notify = fakeNotify("default", ["default"]);
+  const x = await navChats("phone", { notify });
+  x.r.act({ t: "setNotify", on: true });
+  await tick();
+  assert.ok(notifyDialog(x.env));
+  assert.deepEqual(x.history.navs(), ["base", "dialog"]);
+  x.history.userBack();
+  x.history.flush();
+  assert.equal(notifyDialog(x.env), null);
+  assert.deepEqual(x.history.gos, []);
+  x.r.act({ t: "setNotify", on: true });
+  await tick();
+  assert.equal(notify.requests, 1, "Not now's cooldown: no new ask");
+  assert.equal(notifyDialog(x.env), null);
+});
+
+test("history_state_and_title_hold_no_chat_data", async () => {
+  const N = await import("../build/nav.js");
+  const history = fakeHistory();
+  const env = fakeEnv({ layout: fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]), history });
+  env.doc.title = "signal-web";
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit({ t: "conversations", items: [{ id: "aci:secret-id", kind: "direct", title: "Lena Secret", lastTs: 1, unread: 0, autoKeep: false }] });
+  r.act({ t: "openConversation", id: "aci:secret-id" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "navPush", level: "viewer" });
+  r.act({ t: "navPush", level: "sheet" });
+  r.act({ t: "openLink", url: "https://example.org/secret" });
+  r.act({ t: "navPush", level: "chat", id: "aci:secret-id" }); // refused by the parser
+  const all = [...history.pushes, ...history.replaces, ...history.states];
+  assert.ok(all.length >= 6);
+  for (const st of all) assert.match(JSON.stringify(st), /^\{"nav":"[a-z]+","n":\d+\}$/);
+  assert.equal(env.doc.title, "signal-web");
+  assert.ok(!JSON.stringify(all).includes("secret"));
+});
+
+// ---- fix round 1 -----------------------------------------------------------------------------
+
+test("nav_messages_are_rate_limited", async () => {
+  const { env, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  const calls = () => history.pushes.length + history.gos.length;
+  for (let i = 0; i < 100; i++) {
+    r.act(i % 2 ? { t: "navBack" } : { t: "navPush", level: "chat" });
+    history.flush();
+  }
+  assert.equal(calls(), S.NAV_BURST, "a burst, then dropped");
+  assert.equal(S.NAV_BURST, 20);
+  assert.equal(S.NAV_RATE_PER_S, 10);
+  env.clock += 1000;
+  for (let i = 0; i < 100; i++) {
+    r.act(i % 2 ? { t: "navBack" } : { t: "navPush", level: "chat" });
+    history.flush();
+  }
+  assert.equal(calls(), S.NAV_BURST + S.NAV_RATE_PER_S, "refilled at its rate");
+  assert.equal(history.left, 0);
+});
+
+test("a_dialog_open_across_desktop_gets_its_entry_back", async () => {
+  const { env, r, history, layout, queries } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  r.act({ t: "navPush", level: "chat" });
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.deepEqual(history.navs(), ["base", "chat", "dialog"]);
+  layout.set(queries.desktop);
+  history.flush();
+  assert.deepEqual(history.navs(), ["base"]);
+  assert.ok(linkDialog(env), "the dialog stays open");
+  layout.set(queries.tablet);
+  r.act({ t: "navPush", level: "chat" }); // the renderer's re-push waits behind the dialog
+  history.flush();
+  assert.deepEqual(history.navs(), ["base", "dialog"]);
+  history.userBack();
+  history.flush();
+  assert.equal(linkDialog(env), null, "back cancels it again");
+  assert.deepEqual(history.navs(), ["base", "chat"]);
+  assert.deepEqual(env.opened, []);
+});
+
+// ---- fix round 2 -----------------------------------------------------------------------------
+
+test("a_renderer_looping_the_save_dialog_stays_within_the_nav_budget", async () => {
+  const { env, w, r, history } = await navChats("phone");
+  const calls = () => history.pushes.length + history.gos.length;
+  let opened = 0;
+  for (let i = 0; i < 60; i++) {
+    r.act({ t: "openConversation", id: "a" });
+    w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "x.txt"))], append: false });
+    r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+    w.emit(bytesEvent("save"));
+    if (saveDialog(env)) opened++;
+    r.act({ t: "openConversation", id: "b" }); // drops the offer with its dialog
+    assert.equal(saveDialog(env), null);
+    history.flush();
+  }
+  assert.equal(opened, 60, "the dialog itself still opens");
+  assert.ok(calls() <= S.NAV_BURST, `history calls ${calls()} within the burst`);
+  assert.deepEqual(history.navs(), ["base"], "no ghost dialog entry");
+  assert.equal(history.left, 0);
+  env.clock += 1000;
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "x.txt"))], append: false });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 0 });
+  w.emit(bytesEvent("save"));
+  assert.deepEqual(history.navs(), ["base", "dialog"], "refilled: an entry again");
+});
+
+test("the_nav_budget_tolerates_a_clock_jumping_back", async () => {
+  const { env, r, history } = await navChats("phone");
+  r.act({ t: "openConversation", id: "a" });
+  const calls = () => history.pushes.length + history.gos.length;
+  const taps = (n) => {
+    for (let i = 0; i < n; i++) {
+      r.act(history.state().nav === "base" ? { t: "navPush", level: "chat" } : { t: "navBack" });
+      history.flush();
+    }
+  };
+  taps(1);
+  env.clock -= 3_600_000; // the clock was set back an hour
+  taps(1);
+  assert.equal(calls(), 2, "still within the burst");
+  taps(100);
+  assert.equal(calls(), S.NAV_BURST, "and no more than the burst");
+  env.clock += 1000;
+  taps(100);
+  assert.equal(calls(), S.NAV_BURST + S.NAV_RATE_PER_S, "refills from the new time");
+});
+
+test("the_default_rate_limit_clock_ignores_wall_clock_jumps", async () => {
+  const N = await import("../build/nav.js");
+  const history = fakeHistory();
+  const env = fakeEnv({ layout: fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]), history });
+  delete env.now;
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  r.act({ t: "openConversation", id: "c" });
+  const sends = () => w.sent.filter((c) => c.t === "sendText").length;
+  const calls = () => history.pushes.length + history.gos.length;
+  const flood = () => {
+    for (let i = 0; i < 50; i++) {
+      r.act({ t: "sendText", convId: "c", text: "m" + i });
+      r.act(history.state().nav === "base" ? { t: "navPush", level: "chat" } : { t: "navBack" });
+      history.flush();
+    }
+  };
+  flood();
+  const before = { sends: sends(), calls: calls() };
+  const real = Date.now;
+  Date.now = () => real() + 3_600_000;
+  try {
+    flood();
+  } finally {
+    Date.now = real;
+  }
+  // At most what the real time passed in between refills, never a fresh burst.
+  assert.ok(sends() - before.sends < S.SEND_BURST, `sends ${sends() - before.sends}`);
+  assert.ok(calls() - before.calls < S.NAV_BURST, `history calls ${calls() - before.calls}`);
 });

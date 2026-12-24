@@ -29,6 +29,18 @@ export type MessageStatus = "received" | "sent" | "delivered" | "read" | "failed
 export type ThemeMode = "light" | "dark";
 
 /**
+ * The layout the shell computed from its top window's media queries (ui/src/nav.ts):
+ * single-pane phone, two-pane tablet, or desktop (today's layout).
+ */
+export type Layout = "phone" | "tablet" | "desktop";
+export const LAYOUTS: readonly Layout[] = Object.freeze(["phone", "tablet", "desktop"] as const);
+/** The levels the renderer opens over the chat list, lowest first (rank = index). */
+export type NavLevel = "chat" | "viewer" | "sheet";
+export const NAV_LEVELS: readonly NavLevel[] = Object.freeze(["chat", "viewer", "sheet"] as const);
+/** What a user back can land on: the chat list, or a level. */
+const NAV_TOPS: readonly ("list" | NavLevel)[] = Object.freeze(["list", ...NAV_LEVELS]);
+
+/**
  * What a notification shows (facts 6.13): Desktop's stored `NotificationSetting` values
  * (`services/notifications.dom.ts` L125-130): "count" No name or content (the default),
  * "name" Name only, "message" Name, content, and actions.
@@ -328,6 +340,14 @@ export type MessageAction =
 
 export type RendererAction =
   | { t: "openConversation"; id: string }
+  /** Phone and tablet back: close whatever chat is open (no id: the shell knows which). */
+  | { t: "closeConversation" }
+  /**
+   * Phone and tablet history (the shell owns it): the renderer opened `level` (navPush) or
+   * closed its top level itself (navBack). No ids: only the level.
+   */
+  | { t: "navPush"; level: NavLevel }
+  | { t: "navBack" }
   | SendText
   | MessageAction
   /** The members of the open group a mention can name (answered with a "members" update). */
@@ -642,6 +662,13 @@ export type ViewUpdate =
   | { t: "keepCapReached" }
   /** Shell-issued: the theme in effect. Sent on mount and on every change; never worker data. */
   | { t: "theme"; mode: ThemeMode }
+  /**
+   * Shell-issued: the layout in effect, posted first on mount and on every change; never
+   * worker data. `touch` (a coarse pointer) only with phone or tablet.
+   */
+  | { t: "layout"; mode: Layout; touch: boolean }
+  /** Shell-issued (phone and tablet): a user back landed here; every level above it closes. */
+  | { t: "navLevel"; level: "list" | NavLevel }
   /** Shell-issued: the stored notifications setting of this session (chats screen). */
   | { t: "notifySetting"; on: boolean }
   /** Shell-issued: what notifications show, as stored in this session (chats screen). */
@@ -820,6 +847,8 @@ export type ShellCommand =
   | { t: "markRead"; convId: string }
   | { t: "cancelAttachment"; msgId: string; index: number }
   | { t: "openConversation"; convId: string }
+  /** The open chat was closed (phone and tablet back): nothing is open any more. */
+  | { t: "closeConversation" }
   | { t: "loadMore"; convId: string; before: number }
   /** A text (SendText): `replyTo` a shown message of the chat, mentions with handles the shell got. */
   | SendText
@@ -2150,6 +2179,14 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const id = str(o, "id", LIMITS.id);
       return id ? { t, id } : null;
     }
+    case "closeConversation":
+    case "navBack":
+      return exactKeys(o, []) ? { t } : null;
+    case "navPush": {
+      if (!exactKeys(o, ["level"])) return null;
+      const level = oneOf(o, "level", NAV_LEVELS);
+      return level ? { t, level } : null;
+    }
     case "sendText":
       return parseSendText(o);
     case "react":
@@ -2493,6 +2530,18 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     return mode ? { t, mode } : null;
   }
   if (t === "wipe" || t === "notifyBlocked" || t === "notifyUnsupported" || t === "coreFailed") return exactKeys(o, []) ? { t } : null;
+  if (t === "layout") {
+    if (!exactKeys(o, ["mode", "touch"])) return null;
+    const mode = oneOf(o, "mode", LAYOUTS);
+    const touch = bool(o, "touch");
+    // Desktop is never touch (nav.ts layoutOf).
+    return mode && touch !== null && !(mode === "desktop" && touch) ? { t, mode, touch } : null;
+  }
+  if (t === "navLevel") {
+    if (!exactKeys(o, ["level"])) return null;
+    const level = oneOf(o, "level", NAV_TOPS);
+    return level ? { t, level } : null;
+  }
   if (t === "notifySetting") {
     if (!exactKeys(o, ["on"])) return null;
     const on = bool(o, "on");
@@ -2550,6 +2599,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       const convId = str(o, "convId", LIMITS.id);
       return convId ? { t, convId } : null;
     }
+    case "closeConversation":
+      return exactKeys(o, []) ? { t } : null;
     case "loadMore": {
       const convId = str(o, "convId", LIMITS.id);
       const before = ts(o, "before");

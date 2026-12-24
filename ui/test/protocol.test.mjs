@@ -411,6 +411,35 @@ test("theme_messages_validate", () => {
   assert.equal(parseRendererAction({ t: "theme", mode: "dark" }), null);
 });
 
+test("layout_update_is_validated_exactly", () => {
+  assert.deepEqual(parseViewUpdate({ t: "layout", mode: "phone", touch: true }), { t: "layout", mode: "phone", touch: true });
+  for (const mode of ["phone", "tablet"]) for (const touch of [true, false]) {
+    assert.deepEqual(parseViewUpdate({ t: "layout", mode, touch }), { t: "layout", mode, touch });
+  }
+  assert.deepEqual(parseViewUpdate({ t: "layout", mode: "desktop", touch: false }), { t: "layout", mode: "desktop", touch: false });
+  for (const bad of [{ t: "layout", mode: "watch", touch: false }, { t: "layout", mode: "phone" },
+    { t: "layout", mode: "phone", touch: 1 }, { t: "layout", mode: "desktop", touch: true },
+    { t: "layout", mode: "phone", touch: false, convId: "x" }, { t: "layout", touch: false },
+    { t: "layout", mode: "Phone", touch: false }]) assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  assert.equal(parseViewUpdate(Object.assign(Object.create({ touch: true }), { t: "layout", mode: "phone" })), null, "inherited touch");
+  // The shell alone issues it: no worker event or renderer action of that name.
+  assert.equal(parseWorkerEvent({ t: "layout", mode: "phone", touch: true }), null);
+  assert.equal(parseRendererAction({ t: "layout", mode: "phone", touch: true }), null);
+});
+
+test("close_conversation_carries_nothing", () => {
+  assert.deepEqual(parseRendererAction({ t: "closeConversation" }), { t: "closeConversation" });
+  assert.deepEqual(parseShellCommand({ t: "closeConversation" }), { t: "closeConversation" });
+  for (const bad of [{ t: "closeConversation", id: "aci:1" }, { t: "closeConversation", convId: "aci:1" },
+    { t: "closeConversation", x: 1 }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+    assert.equal(parseShellCommand(bad), null, JSON.stringify(bad));
+  }
+  // Not a worker event or a view update.
+  assert.equal(parseWorkerEvent({ t: "closeConversation" }), null);
+  assert.equal(parseViewUpdate({ t: "closeConversation" }), null);
+});
+
 // ---- history import, reset, read, cancel: strict shapes ----
 
 const hp = (over = {}) => ({ t: "historyProgress", phase: "importing", done: 3, total: 5, detail: null, ...over });
@@ -2018,4 +2047,31 @@ test("conversationRemoved_parses_only_known_shape", () => {
   for (const hidden of [true, false, null, undefined]) {
     assert.equal(parseViewUpdate({ t: "conversations", items: [{ ...conv, hidden }] }), null, String(hidden));
   }
+});
+
+test("nav_messages_carry_only_a_level", () => {
+  for (const level of ["chat", "viewer", "sheet"]) {
+    assert.deepEqual(parseRendererAction({ t: "navPush", level }), { t: "navPush", level });
+  }
+  for (const bad of [{ t: "navPush", level: "dialog" }, { t: "navPush", level: "list" }, { t: "navPush", level: "base" },
+    { t: "navPush" }, { t: "navPush", level: "chat", id: "aci:1" }, { t: "navPush", level: "Chat" }, { t: "navPush", level: 1 }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseRendererAction(Object.assign(Object.create({ level: "chat" }), { t: "navPush" })), null, "inherited level");
+  assert.deepEqual(parseRendererAction({ t: "navBack" }), { t: "navBack" });
+  assert.equal(parseRendererAction({ t: "navBack", level: "chat" }), null);
+  assert.equal(parseRendererAction({ t: "navBack", convId: "aci:1" }), null);
+  for (const level of ["list", "chat", "viewer", "sheet"]) {
+    assert.deepEqual(parseViewUpdate({ t: "navLevel", level }), { t: "navLevel", level });
+  }
+  for (const bad of [{ t: "navLevel", level: "dialog" }, { t: "navLevel", level: "base" }, { t: "navLevel" },
+    { t: "navLevel", level: "chat", n: 2 }]) {
+    assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  }
+  // Each in its own direction only.
+  assert.equal(parseViewUpdate({ t: "navPush", level: "chat" }), null);
+  assert.equal(parseViewUpdate({ t: "navBack" }), null);
+  assert.equal(parseRendererAction({ t: "navLevel", level: "list" }), null);
+  assert.equal(parseWorkerEvent({ t: "navLevel", level: "list" }), null);
+  assert.equal(parseShellCommand({ t: "navPush", level: "chat" }), null);
 });

@@ -218,3 +218,24 @@ test("renderer_creates_no_forms", async () => {
     r.close();
   }
 });
+
+test("index_pages_allow_cover_and_resize_content_for_the_keyboard", () => {
+  const want = "width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content";
+  const metas = (html) => [...html.matchAll(/<meta\s+name="viewport"\s+content="([^"]*)"\s*\/?>/g)].map((m) => m[1]);
+  const app = readFileSync(join(BUILD, "index-app.html"), "utf8");
+  const web = readFileSync(join(BUILD, "..", "..", "web", "index.html"), "utf8");
+  assert.deepEqual(metas(app), [want], "index-app.html");
+  assert.deepEqual(metas(web), [want], "web/index.html");
+  // The renderer's own document keeps its viewport.
+  assert.deepEqual(metas(RENDERER_SRCDOC), ["width=device-width, initial-scale=1"]);
+});
+
+test("index_pages_link_the_manifest_and_theme_colour", () => {
+  const app = readFileSync(join(BUILD, "index-app.html"), "utf8");
+  const web = readFileSync(join(BUILD, "..", "..", "web", "index.html"), "utf8");
+  for (const [name, html] of [["index-app.html", app], ["web/index.html", web]]) {
+    assert.equal([...html.matchAll(/<link\s+rel="manifest"\s+href="\/manifest\.webmanifest">/g)].length, 1, name);
+    assert.equal([...html.matchAll(/<meta\s+name="theme-color"\s+content="#121417">/g)].length, 1, name);
+    assert.deepEqual([...html.matchAll(/<title>([^<]*)<\/title>/g)].map((m) => m[1]), ["signal-web"], name);
+  }
+});

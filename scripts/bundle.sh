@@ -12,6 +12,7 @@
 #   index-app.html shell.js shell.css  the app (ui/build), served by the SW for "/"
 #   worker.js protocol.js ... renderer-bundle.js
 #   verify.mjs lock.mjs vendor/        shell runtime helpers (web/)
+#   manifest.webmanifest icons/        installable app: web manifest and icons (web/)
 #   core/                              wasm-pack output (js glue, snippets/, _bg.wasm)
 #   .headers.json                      signed response headers (scripts/bundle-tools.mjs)
 #   manifest.json                      written by `signer manifest`; sign it offline
@@ -97,13 +98,25 @@ for f in "$ROOT"/web/vendor/*; do
   if [ -e "$OUT/vendor/$b" ] && ! cmp -s "$f" "$OUT/vendor/$b"; then die "ui/build/vendor/$b differs from web/vendor/$b"; fi
   cp "$f" "$OUT/vendor/$b"
 done
+# The installable app (web manifest and icons): signed bundle files like every other.
+if [ -e "$OUT/manifest.webmanifest" ] && ! cmp -s "$ROOT/web/manifest.webmanifest" "$OUT/manifest.webmanifest"; then
+  die "ui/build/manifest.webmanifest differs from web/manifest.webmanifest"
+fi
+cp "$ROOT/web/manifest.webmanifest" "$OUT/"
+mkdir -p "$OUT/icons"
+for f in "$ROOT"/web/icons/*.png; do
+  b=$(basename "$f")
+  if [ -e "$OUT/icons/$b" ] && ! cmp -s "$f" "$OUT/icons/$b"; then die "ui/build/icons/$b differs from web/icons/$b"; fi
+  cp "$f" "$OUT/icons/$b"
+done
 node "$ROOT/web/build-sw.mjs" "$OUT/sw.js"
 node "$ROOT/scripts/bundle-tools.mjs" inject-key "$OUT/sw.js" "$PUB"
 
 # --- signed headers, sanity checks, manifest ------------------------------
 node "$ROOT/scripts/bundle-tools.mjs" headers "$ROOT/ui/build/renderer-csp.json" "$OUT/.headers.json"
 for f in index.html bootstrap.js sw.js index-app.html shell.js shell.css worker.js verify.mjs lock.mjs \
-         vendor/noble-ed25519.js core/signal_web_core.js core/signal_web_core_bg.wasm; do
+         vendor/noble-ed25519.js core/signal_web_core.js core/signal_web_core_bg.wasm \
+         manifest.webmanifest icons/icon-192.png icons/icon-512.png icons/icon-maskable-512.png; do
   [ -f "$OUT/$f" ] || die "bundle is missing $f"
 done
 for f in sw-src.mjs release.mjs build-sw.mjs package.json test; do

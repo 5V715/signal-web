@@ -13,6 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
+  type Layout, type NavLevel, NAV_LEVELS,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -32,7 +33,7 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LAYOUT_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
   actionErrorText,
   sendErrorText,
 } from "./texts.js";
@@ -221,6 +222,8 @@ export interface RendererWindow {
    */
   setTimeout?(fn: () => void, ms: number): number;
   clearTimeout?(id: number): void;
+  /** Whether the phone's back slides (the pane's transition; none with reduced motion). Absent in tests: it does not. */
+  getComputedStyle?(el: Element): { transitionDuration: string };
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -460,7 +463,84 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     media?: HTMLElement; mediaEntry?: HTMLButtonElement; headAv?: HTMLElement; toast?: HTMLElement;
     composeBar?: HTMLElement; mentionBox?: HTMLElement; sendBtn?: HTMLButtonElement; attachBtn?: HTMLButtonElement;
     emojiBox?: HTMLElement; emojiBtn?: HTMLButtonElement;
+    /** The chat list's pane, its title and the Lock button's text (an icon only in phone and tablet). */
+    side?: HTMLElement; listTitle?: HTMLElement; lockLabel?: HTMLElement;
+    /** The chats screen (the list and the pane): `data-open` while a chat is open. */
+    chats?: HTMLElement;
+    /** The list's search field and the open chat's ← (phone only). */
+    search?: HTMLInputElement; navBack?: HTMLButtonElement;
+    /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
+    listOverflow?: HTMLButtonElement; chatOverflow?: HTMLButtonElement;
   } = {};
+
+  /** The layout the shell last reported (desktop until it does: today's layout). */
+  let layout: { mode: Layout; touch: boolean } = { mode: "desktop", touch: false };
+  /** The open ⋮ menu (phone and tablet), or null. */
+  let overflow: { kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement } | null = null;
+
+  // ---- the back chain (phone and tablet) --------------------------------------------------
+  // The shell owns the history; this renderer only says which levels it has open (navPush,
+  // navBack: no ids) and follows a user back (navLevel). No history or URL access here.
+
+  /** The levels the shell was told, in rank order. */
+  let reported: NavLevel[] = [];
+  /** Inside a change of several overlays at once: reported once, at its end (quietly). */
+  let navQuiet = 0;
+
+  /** The levels open now, in rank order. */
+  function navLevels(): NavLevel[] {
+    const out: NavLevel[] = [];
+    if (st.current !== null) out.push("chat");
+    if (viewer) out.push("viewer");
+    if (action || reactors || mediaDialog || emojiDialog || overflow) out.push("sheet");
+    return out;
+  }
+
+  /**
+   * Tell the shell what changed since it was last told (phone and tablet, chats screen): one
+   * navBack per level that closed (the top first), then one navPush per level that opened.
+   */
+  function reportNav(): void {
+    if (navQuiet > 0 || layout.mode === "desktop" || st.screen !== "chats") return;
+    const now = navLevels();
+    let k = 0;
+    while (k < reported.length && k < now.length && reported[k] === now[k]) k++;
+    for (let i = reported.length - 1; i >= k; i--) send({ t: "navBack" });
+    for (const level of now.slice(k)) send({ t: "navPush", level });
+    reported = now;
+  }
+
+  /** Run `fn`, which may open and close several levels, and report only the end result. */
+  function quietly(fn: () => void): void {
+    navQuiet++;
+    try {
+      fn();
+    } finally {
+      navQuiet--;
+      reportNav();
+    }
+  }
+
+  /**
+   * A user back landed on `level` (the shell's history moved already): every level above it
+   * closes as by the user, and nothing of it is reported back.
+   */
+  function followNavLevel(level: "list" | NavLevel): void {
+    if (layout.mode === "desktop" || st.screen !== "chats") return;
+    const rank = (l: "list" | NavLevel): number => l === "list" ? 0 : NAV_LEVELS.indexOf(l) + 1;
+    reported = reported.filter((l) => rank(l) <= rank(level));
+    quietly(() => {
+      if (rank(level) < rank("sheet")) {
+        closeOverflow(true);
+        closeReactions("user");
+        closeAction("user");
+        closeEmojiDialog(true);
+        closeMediaDialog(true);
+      }
+      if (rank(level) < rank("viewer")) closeViewer(true);
+      if (level === "list") closeConversation();
+    });
+  }
 
   /** The page is shown (not a background tab): only then is a conversation "seen". */
   const visible = (): boolean => (doc as { visibilityState?: string }).visibilityState !== "hidden";
@@ -574,6 +654,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     viewer = { key, node: overlay };
     root.inert = true;
     close.focus?.();
+    reportNav();
   }
 
   /**
@@ -593,6 +674,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = false;
     if (refocus) focusAfterViewer(v.key, ".att-full");
     else if (hadFocus) refocusKey = v.key;
+    reportNav();
   }
 
   /**
@@ -631,11 +713,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** Lock, screen or conversation change: every URL goes, and no focus is restored. */
   function revokeAll(): void {
-    closeReactions("drop");
-    closeAction("drop");
-    closeEmojiDialog(false);
-    for (const key of [...st.tiles.keys()]) dropTile(key);
-    refocusKey = null;
+    endGesture();
+    endRowPress();
+    quietly(() => {
+      closeOverflow(false);
+      closeReactions("drop");
+      closeAction("drop");
+      closeEmojiDialog(false);
+      for (const key of [...st.tiles.keys()]) dropTile(key);
+      refocusKey = null;
+    });
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
@@ -880,7 +967,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const head = el("div", "side-head", "", doc);
     const lock = el("button", "ghost", "", doc);
     lock.setAttribute("type", "button");
-    lock.append(lockIcon(), doc.createTextNode("Lock"));
+    lock.setAttribute("aria-label", LAYOUT_TEXT.lock);
+    // In phone and tablet the text is visually hidden (refreshLayout): the icon alone shows.
+    const lockLabel = el("span", "", LAYOUT_TEXT.lock, doc);
+    lock.append(lockIcon(), lockLabel);
     lock.addEventListener("click", () => {
       revokeAll();
       wipeSending();
@@ -905,20 +995,23 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // Names the state a click led to (touch has no hover); in the DOM before it is filled.
     const notifyStatus = el("div", "notify-status", "", doc);
     notifyStatus.setAttribute("role", "status");
-    const reset = el("button", "ghost", "Reset", doc);
+    const reset = el("button", "ghost reset-entry", "Reset", doc);
     reset.setAttribute("type", "button");
     reset.setAttribute("aria-label", "Reset signal-web data");
     // The shell asks for the confirmation in its own dialog.
     reset.addEventListener("click", () => send({ t: "resetData" }));
     // The settings entry of the media picker (the same dialog as the card after the import).
-    const mediaEntry = el("button", "ghost", MEDIA_TEXT.entry, doc);
+    const mediaEntry = el("button", "ghost media-entry", MEDIA_TEXT.entry, doc);
     mediaEntry.setAttribute("type", "button");
     mediaEntry.setAttribute("aria-label", MEDIA_TEXT.title);
     mediaEntry.addEventListener("click", () => openMediaDialog());
     const actions = el("div", "side-actions", "", doc);
     // The bell's status line hangs under the buttons as an overlay (renderer.css).
-    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, notifyStatus);
-    head.append(el("h1", "", "Chats", doc), actions, notifyNote);
+    // Phone and tablet: the theme, Media and Reset move into this ⋮ menu (hidden on desktop).
+    const listOverflow = overflowButton(() => openOverflow("list", listOverflow));
+    actions.append(themeToggle, notifyToggle, mediaEntry, reset, lock, listOverflow, notifyStatus);
+    const listTitle = el("h1", "", LAYOUT_TEXT.desktopTitle, doc);
+    head.append(listTitle, actions, notifyNote);
     const search = el("input", "search", "", doc);
     search.type = "search";
     search.placeholder = "Search";
@@ -941,6 +1034,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const listStatus = loadingIndicator(doc, LOAD_TEXT.connecting, "list-status");
     const list = el("nav", "list", "", doc);
     list.setAttribute("aria-label", "Conversations");
+    rowGestures(list);
     const foot = el("div", "side-foot", footerText(), doc);
     aside.append(head, searchWrap, pill, history, media, listStatus, list, foot);
     const pane = el("main", "pane", "", doc);
@@ -959,7 +1053,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (id !== null && canDrop() && e.dataTransfer) addFiles(id, e.dataTransfer.files);
     });
     shell.append(aside, pane);
-    ui = { list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry };
+    ui = {
+      list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
+      side: aside, listTitle, lockLabel, listOverflow, chats: shell, search,
+    };
+    refreshLayout();
     refreshTheme();
     refreshNotify();
     refreshPill();
@@ -1214,6 +1312,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     renderMediaDialog();
     notNow.focus?.();
     askBacklog();
+    reportNav();
   }
 
   /** Close the dialog; `refocus`: the user closed it (focus back to the settings entry). */
@@ -1224,7 +1323,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     stopMediaTimer();
     d.node.remove();
     if (!viewer && !emojiDialog) root.inert = false;
-    if (refocus) ui.mediaEntry?.focus?.();
+    reportNav();
+    // Phone and tablet: the settings entry is in the ⋮ menu (its button is not shown).
+    if (refocus) (layout.mode === "desktop" ? ui.mediaEntry : ui.listOverflow)?.focus?.();
   }
 
   /** Rebuild the dialog body for its phase (slider moves only update the readouts). */
@@ -1529,6 +1630,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function openConversation(id: string): void {
+    quietly(() => openConversationNow(id));
+  }
+
+  function openConversationNow(id: string): void {
     if (st.current === id) return;
     // The removed chat that stayed open goes for good once it is left.
     if (st.removedOpen !== null) {
@@ -1560,6 +1665,98 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (c) st.convs.set(id, { ...c, unread: 0 });
     refreshList();
     refreshPane();
+    // Phone: the list is inert now; focus to the conversation's top bar (Signal's ←).
+    if (layout.mode === "phone") ui.navBack?.focus?.();
+  }
+
+  /** The phone's slide of the conversation (renderer.css). */
+  const PANE_SLIDE_MS = 200;
+  /** The closed chat's pane, kept on screen while it slides out: its redraw, pending. */
+  let paneTeardown: { timer: number } | null = null;
+
+  function cancelPaneTeardown(): void {
+    if (paneTeardown === null) return;
+    win.clearTimeout?.(paneTeardown.timer);
+    paneTeardown = null;
+  }
+
+  /** Does the pane slide out now (phone, a transition: none with reduced motion)? */
+  function paneSlidesOut(): boolean {
+    if (layout.mode !== "phone" || !win.setTimeout || !ui.pane) return false;
+    return /[1-9]/.test(win.getComputedStyle?.(ui.pane).transitionDuration ?? "0s");
+  }
+
+  /**
+   * Close the open chat (phone and tablet back): the list alone in phone, the placeholder in
+   * the tablet's pane. The same teardown as a switch to another chat; nothing is open after it.
+   */
+  function closeConversation(): void {
+    quietly(closeConversationNow);
+  }
+
+  function closeConversationNow(): void {
+    const id = st.current;
+    if (id === null) return;
+    // The removed chat that stayed open goes for good once it is left.
+    if (st.removedOpen !== null) {
+      st.convs.delete(st.removedOpen);
+      st.removedOpen = null;
+    }
+    // Every overlay of the chat goes: the viewer, then (revokeAll) the ⋮ menu, the reaction
+    // picker, the action sheet and the emoji dialog, with every URL and no focus restored.
+    closeViewer(false);
+    revokeAll();
+    queue.dropCopies(id);
+    drafts.clear(id);
+    st.msgs.clear();
+    st.retrying.clear();
+    st.removing.clear();
+    st.ndOpen.clear();
+    st.revealed.clear();
+    st.flash = null;
+    st.openNotes = [];
+    st.msgsLoading = false;
+    forgetCompose();
+    st.current = null;
+    send({ t: "closeConversation" });
+    refreshList();
+    // The list first (data-open goes, the pane is inert), then the pane: while it slides out it
+    // keeps the closed chat's nodes (nothing more is drawn into them), then shows the placeholder.
+    // A redraw meanwhile (a chat opened) cancels that.
+    refreshPanes();
+    if (paneSlidesOut()) {
+      msgSection = null;
+      cancelPaneTeardown();
+      const job = { timer: 0 };
+      job.timer = win.setTimeout?.(() => {
+        if (paneTeardown !== job) return;
+        paneTeardown = null;
+        refreshPane();
+      }, PANE_SLIDE_MS) ?? 0;
+      paneTeardown = job;
+    } else {
+      refreshPane();
+    }
+    // Focus back on the closed chat's row (the pane it was in is hidden or gone), else on the
+    // search field (the row is filtered out, or the chat was removed).
+    const row = rowEls.get(id);
+    if (row) row.focus?.();
+    else ui.search?.focus?.();
+  }
+
+  /**
+   * One screen at a time in phone: the hidden one is inert (out of the tab order and the
+   * accessibility tree). Tablet and desktop show both. `data-open` drives the CSS (renderer.css).
+   */
+  function refreshPanes(): void {
+    const open = st.current !== null;
+    if (ui.chats) {
+      if (open) ui.chats.setAttribute("data-open", "");
+      else ui.chats.removeAttribute("data-open");
+    }
+    const phone = layout.mode === "phone";
+    if (ui.side) ui.side.inert = phone && open;
+    if (ui.pane) ui.pane.inert = phone && !open;
   }
 
   function refreshList(): void {
@@ -1570,7 +1767,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     requestPictures(orderedConvs().map((c) => c.id));
     rowEls.clear();
     const rows: HTMLElement[] = convs.map((c) => {
-      const row = renderConversationRow(c, c.id === st.current, openConversation, doc,
+      // The click after a long press opens nothing (a capture listener takes it first in a browser).
+      const row = renderConversationRow(c, c.id === st.current, (id) => { if (!takeSwallowedClick()) openConversation(id); }, doc,
         pictures.url(c.id), (url) => brokenPicture(c.id, url));
       rowEls.set(c.id, row);
       return row;
@@ -1589,9 +1787,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let msgSection: HTMLElement | null = null;
 
   function refreshPane(): void {
+    cancelPaneTeardown();
     if (!ui.pane) return;
+    refreshPanes();
     msgSection = null;
     delete ui.headAv;
+    delete ui.navBack;
+    delete ui.chatOverflow;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
       ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
@@ -1599,6 +1801,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     const convId = st.current;
     const header = el("header", "pane-head", "", doc);
+    // Phone only (renderer.css): back to the chat list.
+    const back = el("button", "ghost nav-back", "\u2190", doc);
+    back.setAttribute("type", "button");
+    back.setAttribute("aria-label", LAYOUT_TEXT.back);
+    back.addEventListener("click", () => closeConversation());
+    ui.navBack = back;
     const title = c ? displayTitle(c.title) : "Unknown";
     const titleEl = safeText(title, doc);
     titleEl.className = "title";
@@ -1607,7 +1815,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
     const headAv = avatarFor(convId, title);
     ui.headAv = headAv;
-    const autoKeep = el("button", "toggle", "Keep media automatically", doc);
+    const autoKeep = el("button", "toggle", LAYOUT_TEXT.keepMedia, doc);
     autoKeep.setAttribute("type", "button");
     autoKeep.addEventListener("click", () => {
       const cur = st.convs.get(convId);
@@ -1615,7 +1823,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ui.autoKeep = autoKeep;
     refreshAutoKeep();
-    header.append(headAv, col, autoKeep);
+    // Phone and tablet: the toggle moves into this ⋮ menu (hidden on desktop).
+    const chatOverflow = overflowButton(() => openOverflow("chat", chatOverflow));
+    chatOverflow.hidden = layout.mode === "desktop";
+    ui.chatOverflow = chatOverflow;
+    // Its menu is open (the header was drawn again for the same chat): the new ⋮ owns it.
+    if (overflow?.kind === "chat") {
+      overflow.opener = chatOverflow;
+      chatOverflow.setAttribute("aria-expanded", "true");
+    }
+    header.append(back, headAv, col, autoKeep, chatOverflow);
     const parts: HTMLElement[] = [header];
     const capNotice = el("div", "note warn cap", "", doc);
     capNotice.setAttribute("role", "status");
@@ -1635,6 +1852,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       parts.push(banner);
     }
     msgSection = el("section", "messages", "", doc);
+    messageGestures(msgSection);
     msgSection.setAttribute("aria-label", "Messages");
     msgSection.setAttribute("aria-live", "polite");
     parts.push(msgSection);
@@ -1942,6 +2160,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const on = c?.autoKeep === true;
     ui.autoKeep.setAttribute("aria-pressed", on ? "true" : "false");
     ui.autoKeep.className = on ? "toggle on" : "toggle";
+    if (overflow?.kind === "chat") {
+      overflow.node.querySelector("[role=menuitemcheckbox]")?.setAttribute("aria-checked", on ? "true" : "false");
+    }
   }
 
   function refreshCapNotice(): void {
@@ -2262,6 +2483,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // The open chat's message nodes by id (the jump target lookup; ids never reach the DOM).
   const msgEls = new Map<string, HTMLElement>();
+  // The message id of each node drawn with its actions (the touch gestures' target; never in the DOM).
+  const msgIdOf = new WeakMap<HTMLElement, string>();
   // The open chat's pending text bubbles by token (focus kept across a re-render; never in the DOM).
   const pendingEls = new Map<string, HTMLElement>();
   let flashTimer: number | null = null;
@@ -2348,6 +2571,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = true;
     reactors = { msgId, chip, tab: -1, emoji: null, node: overlay, view: null, drawn: "" };
     drawReactions({ to: "selected" });
+    reportNav();
   }
 
   /**
@@ -2430,6 +2654,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     reactors = null;
     v.node.remove();
     if (!viewer && !mediaDialog && !emojiDialog) root.inert = false;
+    reportNav();
     if (how === "drop" || (how === "gone" && !had)) return;
     const chips = msgEls.get(v.msgId)?.querySelectorAll<HTMLElement>(".reaction");
     const chip = how === "user" ? (chips?.[v.chip] ?? chips?.[0]) : undefined;
@@ -2558,17 +2783,122 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       overlay.setAttribute("aria-labelledby", box.querySelector("#delete-title") ? "delete-title" : "delete-text");
       overlay.setAttribute("aria-describedby", "delete-text");
     }
-    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeAction("user"); });
+    // The click a long press's release sends to the backdrop now under the finger closes nothing.
+    overlay.addEventListener("click", (e) => {
+      if (e.target !== overlay) return;
+      if (takeSwallowedClick()) focusSheetStart();
+      else closeAction("user");
+    });
     modalKeys(overlay, () => closeAction("user"));
     overlay.appendChild(box);
     doc.body.appendChild(overlay);
     root.inert = true;
     action = { kind, msgId, node: overlay, deleted: st.msgs.get(msgId)?.deleted === true, returnTo };
+    reportNav();
     return overlay;
   }
 
   function busy(): boolean {
-    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null;
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null || overflow !== null;
+  }
+
+  // ---- phone and tablet top bars: the ⋮ menus ----------------------------------------
+  // Signal Android's overflow menu: the list's holds the theme, Media and Reset, the chat's
+  // "Keep media automatically" (their desktop buttons are not shown in phone and tablet).
+  // One overlay like the message menu, at the sheet level; closed on lock, screen and chat
+  // change (revokeAll) and when the layout becomes desktop.
+
+  /** A ⋮ button (hidden until refreshLayout shows it in phone and tablet). */
+  function overflowButton(onOpen: () => void): HTMLButtonElement {
+    const b = el("button", "ghost overflow", "\u22EE", doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    b.setAttribute("aria-haspopup", "menu");
+    b.setAttribute("aria-expanded", "false");
+    b.hidden = true;
+    b.addEventListener("click", () => onOpen());
+    return b;
+  }
+
+  /**
+   * Draw the chats screen for the layout, in place (idempotent): the list's title, the Lock
+   * button's text and the ⋮ buttons. The CSS does the rest (renderer.css, phone and tablet).
+   */
+  function refreshLayout(): void {
+    const desktop = layout.mode === "desktop";
+    if (ui.listTitle) ui.listTitle.textContent = desktop ? LAYOUT_TEXT.desktopTitle : LAYOUT_TEXT.appTitle;
+    ui.lockLabel?.classList.toggle("vh", !desktop);
+    if (ui.listOverflow) ui.listOverflow.hidden = desktop;
+    if (ui.chatOverflow) ui.chatOverflow.hidden = desktop;
+    // Desktop has no ⋮: a menu that is open goes (its buttons are shown again).
+    if (desktop) closeOverflow(false);
+    refreshPanes();
+    // A closed chat sliding out stays usable outside phone (no inert pane): drawn away at once.
+    if (paneTeardown !== null && layout.mode !== "phone") refreshPane();
+  }
+
+  /** Open the ⋮ menu of the list's top bar or of the open chat's header. */
+  function openOverflow(kind: "list" | "chat", opener: HTMLElement): void {
+    if (st.screen !== "chats" || layout.mode === "desktop" || busy()) return;
+    let entries: ActionEntry[];
+    if (kind === "list") {
+      // Named for the theme it switches to; not optimistic, as the toggle.
+      const toLight = st.theme === "dark";
+      entries = [
+        { label: toLight ? LAYOUT_TEXT.lightTheme : LAYOUT_TEXT.darkTheme, act: () => {
+          closeOverflow(true);
+          send({ t: "setTheme", mode: toLight ? "light" : "dark" });
+        } },
+        { label: MEDIA_TEXT.entry, act: () => quietly(() => { closeOverflow(false); openMediaDialog(); }) },
+        // The shell asks for the confirmation in its own dialog.
+        { label: "Reset", act: () => { closeOverflow(true); send({ t: "resetData" }); } },
+      ];
+    } else {
+      const convId = st.current;
+      if (convId === null) return;
+      entries = [{ label: LAYOUT_TEXT.keepMedia, act: () => {
+        closeOverflow(true);
+        const cur = st.convs.get(convId);
+        if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
+      } }];
+    }
+    const box = renderActionMenu(entries, doc);
+    box.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    // The list's Reset names what it resets, as the desktop button does.
+    if (kind === "list") {
+      [...box.querySelectorAll<HTMLElement>("[role=menuitem]")].find((i) => i.textContent === "Reset")
+        ?.setAttribute("aria-label", "Reset signal-web data");
+    }
+    if (kind === "chat") {
+      const item = box.querySelector<HTMLElement>("[role=menuitem]");
+      item?.setAttribute("role", "menuitemcheckbox");
+      item?.setAttribute("aria-checked", st.convs.get(st.current ?? "")?.autoKeep === true ? "true" : "false");
+    }
+    const overlay = el("div", "overflow-menu", "", doc);
+    overlay.addEventListener("click", (e) => { if (e.target === overlay) closeOverflow(true); });
+    modalKeys(overlay, () => closeOverflow(true));
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    overflow = { kind, node: overlay, opener };
+    opener.setAttribute("aria-expanded", "true");
+    box.querySelector<HTMLElement>("button")?.focus?.();
+    reportNav();
+  }
+
+  /** Close the ⋮ menu; `refocus` (a user close): focus back on its ⋮ (the one now shown). */
+  function closeOverflow(refocus: boolean): void {
+    const o = overflow;
+    if (!o) return;
+    overflow = null;
+    o.node.remove();
+    o.opener.setAttribute("aria-expanded", "false");
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action) root.inert = false;
+    reportNav();
+    if (!refocus) return;
+    // The chat's header may have been drawn again meanwhile: its current ⋮.
+    const back = doc.body.contains(o.opener) ? o.opener : o.kind === "list" ? ui.listOverflow : ui.chatOverflow;
+    back?.focus?.();
   }
 
   function openMenu(msgId: string): void {
@@ -2589,13 +2919,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function openPicker(msgId: string): void {
+    quietly(() => openPickerNow(msgId));
+  }
+
+  function openPickerNow(msgId: string): void {
     closeAction("drop");
     const m = st.msgs.get(msgId);
     if (!m || m.deleted === true || busy()) return;
     const current = ourReaction(m);
     const box = renderReactionPicker(current, (emoji, remove) => {
       doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
-    }, doc, () => openMoreEmoji(msgId, current));
+    }, doc, () => openMoreEmoji(msgId, current, () => openPicker(msgId)));
     const o = openOverlay("picker", msgId, box, "react-picker");
     const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
     (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0])?.focus?.();
@@ -2603,13 +2937,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /**
    * The reaction picker's "More" (Desktop's FunEmojiPicker with closeOnSelect and This
-   * Message): the emoji picker in the picker's place; a pick reacts with any emoji of the
-   * table (the one that is ours already takes it back), Escape goes back to the six.
+   * Message): the emoji picker in the picker's (or the touch sheet's) place; a pick reacts with
+   * any emoji of the table (the one that is ours already takes it back), Escape goes `back` (to
+   * the six, or to the sheet).
    */
-  function openMoreEmoji(msgId: string, current: string | null): void {
+  function openMoreEmoji(msgId: string, current: string | null, back: () => void): void {
     const v = action;
     const m = st.msgs.get(msgId);
-    if (!v || v.kind !== "picker" || v.msgId !== msgId || !m) return;
+    if (!v || (v.kind !== "picker" && v.kind !== "menu") || v.msgId !== msgId || !m) return;
     const p = renderEmojiPicker({
       label: EMOJI_TEXT.more,
       skinTone: st.emoji.skinTone,
@@ -2624,7 +2959,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       onSkinTone: (tone) => send({ t: "setSkinTone", tone }),
       onClose: () => {
         if (action !== v) return;
-        openPicker(msgId);
+        back();
         action?.node.querySelector<HTMLElement>(".react-more")?.focus?.();
       },
     }, doc);
@@ -2633,13 +2968,282 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     p.focus();
   }
 
+  // ---- touch: long press, the action sheet, swipe to reply ------------------------------
+  // Only with the shell's `touch` (a coarse pointer in phone or tablet) and a touch pointer;
+  // a desktop or fine-pointer window keeps the "…" menu (renderer.css hides it on touch).
+  // A long press opens the sheet (Signal Android's: the reaction row over the actions), a
+  // swipe right replies. One finger at a time; a re-render of the messages, a lock, a screen
+  // or chat change ends a gesture with nothing done. Memory only, never in the DOM.
+
+  const LONG_PRESS_MS = 500;
+  const MOVE_SLOP_PX = 10;
+  const SWIPE_REPLY_PX = 64;
+  const SWIPE_MAX_PX = 96;
+  /** A press closer to the left edge starts nothing: that zone is the system's back gesture. */
+  const EDGE_PX = 24;
+
+  type Pointer = Event & { pointerId: number; pointerType: string; clientX: number; clientY: number; isPrimary?: boolean };
+  /** A touch pointer's event while touch interactions are on. */
+  const touchPointer = (e: Event): e is Pointer => layout.touch && (e as Partial<Pointer>).pointerType === "touch";
+
+  let gesture: {
+    id: string; node: HTMLElement; pointerId: number; x0: number; y0: number; timer: number | null;
+    mode: "pending" | "swipe" | "scroll" | "pressed";
+  } | null = null;
+  /** A press on a chat row (a long press opens nothing; it only swallows its click). */
+  let rowPress: { pointerId: number; x0: number; y0: number; timer: number | null } | null = null;
+  /** A long press fired: the click that follows its release is not a tap. */
+  let swallowClick = false;
+  /** The pointer of that long press, until its release (then the swallow lasts SWALLOW_MS). */
+  let swallowPointer: number | null = null;
+  /** How long after the long press's release its own click may still come. */
+  const SWALLOW_MS = 100;
+  /** The primary touch pointer that is down now (any press, a gesture or not), or null. */
+  let touchDown: number | null = null;
+
+  /** End the message gesture: its timer and translation go, nothing is done. */
+  function endGesture(): void {
+    const g = gesture;
+    if (!g) return;
+    gesture = null;
+    if (g.timer !== null) win.clearTimeout?.(g.timer);
+    g.node.style.removeProperty("--swipe");
+    g.node.classList.remove("swiping");
+  }
+
+  function endRowPress(): void {
+    const p = rowPress;
+    rowPress = null;
+    if (p && p.timer !== null) win.clearTimeout?.(p.timer);
+  }
+
+  /** The click after a long press: swallowed once (true). */
+  function takeSwallowedClick(): boolean {
+    const was = swallowClick;
+    clearSwallow();
+    return was;
+  }
+
+  function clearSwallow(): void {
+    swallowClick = false;
+    swallowPointer = null;
+  }
+
+  /** A long press of `pointerId` fired: its release's click is swallowed. */
+  function armSwallow(pointerId: number): void {
+    swallowClick = true;
+    swallowPointer = pointerId;
+  }
+
+  /** The touch sheet's first control: our reaction, the first emoji, else the first entry. */
+  function focusSheetStart(): void {
+    const o = action?.node;
+    if (!o || !o.classList.contains("action-sheet")) return;
+    const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];
+    (buttons.find((b) => b.getAttribute("aria-pressed") === "true") ?? buttons[0] ?? o.querySelector<HTMLElement>("[role=menuitem]"))?.focus?.();
+  }
+
+  /** The message node (drawn now, with its actions) that `t` is in, inside `section`. */
+  function gestureNode(t: EventTarget | null, section: HTMLElement): HTMLElement | null {
+    for (let n = t as HTMLElement | null; n && n !== section; n = n.parentElement) {
+      const id = msgIdOf.get(n);
+      if (id !== undefined) return msgEls.get(id) === n ? n : null;
+    }
+    return null;
+  }
+
+  /** A swipe right replies only where the menu offers Reply. */
+  function canSwipeReply(msgId: string): boolean {
+    const m = st.msgs.get(msgId);
+    return m !== undefined && entriesOf(m).some((e) => e.label === ACTION_TEXT.reply);
+  }
+
+  /**
+   * A new press: any open one ends (one whose end was lost too), the swallowed click is
+   * forgotten. A second finger (not the primary pointer) starts nothing; nor does a press in
+   * the system's back zone.
+   */
+  function newPress(e: Pointer): boolean {
+    clearSwallow();
+    endGesture();
+    endRowPress();
+    return e.isPrimary !== false && e.clientX >= EDGE_PX;
+  }
+
+  /** The gestures of the open chat's message list. */
+  function messageGestures(section: HTMLElement): void {
+    section.addEventListener("pointerdown", (e) => {
+      if (!touchPointer(e) || !newPress(e)) return;
+      const node = gestureNode(e.target, section);
+      const id = node ? msgIdOf.get(node) : undefined;
+      if (!node || id === undefined) return;
+      const g: NonNullable<typeof gesture> = { id, node, pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null, mode: "pending" };
+      gesture = g;
+      g.timer = win.setTimeout?.(() => {
+        g.timer = null;
+        if (gesture !== g || g.mode !== "pending") return;
+        longPress(g);
+      }, LONG_PRESS_MS) ?? null;
+    });
+    section.addEventListener("pointermove", (e) => {
+      const g = gesture;
+      if (!g || !touchPointer(e) || e.pointerId !== g.pointerId) return;
+      const dx = e.clientX - g.x0;
+      const dy = e.clientY - g.y0;
+      if (g.mode === "pending") {
+        if (Math.abs(dx) <= MOVE_SLOP_PX && Math.abs(dy) <= MOVE_SLOP_PX) return;
+        // Sideways and clearly more than down: a swipe; anything else is a scroll (the browser's).
+        if (!(dx > MOVE_SLOP_PX && Math.abs(dx) > 2 * Math.abs(dy) && canSwipeReply(g.id))) {
+          g.mode = "scroll";
+          endGesture();
+          return;
+        }
+        g.mode = "swipe";
+        if (g.timer !== null) win.clearTimeout?.(g.timer);
+        g.timer = null;
+        g.node.classList.add("swiping");
+      }
+      if (g.mode === "swipe") g.node.style.setProperty("--swipe", `${Math.min(Math.max(dx, 0), SWIPE_MAX_PX)}px`);
+    });
+    section.addEventListener("pointerup", (e) => {
+      const g = gesture;
+      if (!g || !touchPointer(e) || e.pointerId !== g.pointerId) return;
+      const reply = g.mode === "swipe" && e.clientX - g.x0 >= SWIPE_REPLY_PX;
+      endGesture();
+      if (reply && msgEls.get(g.id) === g.node && canSwipeReply(g.id)) startReply(g.id);
+    });
+    section.addEventListener("pointercancel", (e) => {
+      if (gesture && (e as Partial<Pointer>).pointerId === gesture.pointerId) endGesture();
+    });
+    // A right click or an accessibility long-click (and Android's own long press, before our
+    // timer): the sheet of that message, once (busy() keeps a second one out).
+    section.addEventListener("contextmenu", (e) => {
+      if (!layout.touch) return;
+      e.preventDefault();
+      const g = gesture;
+      const node = gestureNode(e.target, section);
+      if (g && g.mode === "pending" && node === g.node) { longPress(g); return; }
+      const id = node ? msgIdOf.get(node) : undefined;
+      if (id === undefined) return;
+      // Any other gesture is over (a swipe's translation, a press pending elsewhere): its
+      // release starts nothing.
+      endGesture();
+      // A finger still down (a press that started no gesture, as in the edge zone): the click
+      // of its release is swallowed as after a long press.
+      if (touchDown !== null) armSwallow(touchDown);
+      openSheet(id);
+    });
+  }
+
+  /** The press `g` became a long press: the sheet opens, the click of its release is swallowed. */
+  function longPress(g: NonNullable<typeof gesture>): void {
+    g.mode = "pressed";
+    armSwallow(g.pointerId);
+    // The sheet takes over (the list goes inert, its pointerup may never come here).
+    endGesture();
+    openSheet(g.id);
+  }
+
+  /** The chat list's long press: it swallows the click that follows, so the chat does not open. */
+  function rowGestures(list: HTMLElement): void {
+    list.addEventListener("pointerdown", (e) => {
+      if (!touchPointer(e) || !newPress(e)) return;
+      if (!(e.target as HTMLElement | null)?.closest?.(".conv")) return;
+      const p: NonNullable<typeof rowPress> = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null };
+      rowPress = p;
+      p.timer = win.setTimeout?.(() => {
+        p.timer = null;
+        if (rowPress === p) armSwallow(p.pointerId);
+      }, LONG_PRESS_MS) ?? null;
+    });
+    list.addEventListener("pointermove", (e) => {
+      const p = rowPress;
+      if (!p || !touchPointer(e) || e.pointerId !== p.pointerId) return;
+      if (Math.abs(e.clientX - p.x0) > MOVE_SLOP_PX || Math.abs(e.clientY - p.y0) > MOVE_SLOP_PX) endRowPress();
+    });
+    for (const t of ["pointerup", "pointercancel"]) {
+      list.addEventListener(t, (e) => { if (rowPress && (e as Partial<Pointer>).pointerId === rowPress.pointerId) endRowPress(); });
+    }
+    list.addEventListener("contextmenu", (e) => { if (layout.touch) e.preventDefault(); });
+  }
+
+  // The click a long press ends with (on the message, or on the sheet now under the finger) is
+  // not a tap. Any key, or the next press, forgets it.
+  doc.addEventListener("click", (e) => {
+    if (!takeSwallowedClick()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Its mousedown focused the overlay: back to the sheet's first control.
+    focusSheetStart();
+  }, true);
+  doc.addEventListener("keydown", () => clearSwallow(), true);
+  // Only the release's own click is swallowed: a short window after that pointer's up or cancel.
+  // Focus goes to the sheet's first control (the finger was still down when it opened).
+  const released = (e: Event): void => {
+    if (swallowPointer === null || (e as Partial<Pointer>).pointerId !== swallowPointer) return;
+    swallowPointer = null;
+    focusSheetStart();
+    if (!win.setTimeout) { swallowClick = false; return; }
+    win.setTimeout(() => { if (swallowPointer === null) swallowClick = false; }, SWALLOW_MS);
+  };
+  const lifted = (e: Event): void => {
+    if ((e as Partial<Pointer>).pointerId === touchDown) touchDown = null;
+  };
+  for (const t of ["pointerup", "pointercancel"]) {
+    doc.addEventListener(t, released, true);
+    doc.addEventListener(t, lifted, true);
+  }
+  // A second finger anywhere ends a press (a pinch is no long press, no swipe).
+  doc.addEventListener("pointerdown", (e) => {
+    if (!touchPointer(e)) return;
+    if (e.isPrimary !== false) { touchDown = e.pointerId; return; }
+    endGesture();
+    endRowPress();
+  }, true);
+
+  /**
+   * The touch action sheet of `msgId` (Signal Android's long press): the reaction row (when
+   * React is offered) over the menu's other entries, as one bottom sheet at the sheet level.
+   * Nothing to offer: nothing opens.
+   */
+  function openSheet(msgId: string): void {
+    quietly(() => openSheetNow(msgId));
+  }
+
+  function openSheetNow(msgId: string): void {
+    const m = st.msgs.get(msgId);
+    if (!m || busy()) return;
+    const all = entriesOf(m);
+    const reacts = all.some((e) => e.label === ACTION_TEXT.react);
+    const entries = all.filter((e) => e.label !== ACTION_TEXT.react);
+    if (!reacts && entries.length === 0) return;
+    const box = el("div", "sheet-box", "", doc);
+    if (reacts) {
+      const current = ourReaction(m);
+      box.appendChild(renderReactionPicker(current, (emoji, remove) => {
+        doAction(msgId, (convId) => ({ t: "react", convId, msgId, emoji, remove }));
+      }, doc, () => openMoreEmoji(msgId, current, () => quietly(() => {
+        closeAction("drop");
+        openSheetNow(msgId);
+      }))));
+    }
+    if (entries.length > 0) box.appendChild(renderActionMenu(entries, doc));
+    const o = openOverlay("menu", msgId, box, "action-sheet");
+    o.setAttribute("role", "dialog");
+    o.setAttribute("aria-modal", "true");
+    o.setAttribute("aria-label", ACTION_TEXT.more);
+    focusSheetStart();
+  }
+
   /** A confirmation for `msgId`: Cancel closes it, the action runs `act`; focus starts on Cancel. */
   function confirm(msgId: string, v: ConfirmView, act: () => void, returnTo = "msg-actions"): void {
-    closeAction("drop");
-    if (!st.msgs.has(msgId) || busy()) return;
-    const box = renderConfirm(v, () => closeAction("user"), act, doc);
-    const o = openOverlay("confirm", msgId, box, "delete-confirm", returnTo);
-    o.querySelector<HTMLElement>("button")?.focus?.();
+    quietly(() => {
+      closeAction("drop");
+      if (!st.msgs.has(msgId) || busy()) return;
+      const box = renderConfirm(v, () => closeAction("user"), act, doc);
+      const o = openOverlay("confirm", msgId, box, "delete-confirm", returnTo);
+      o.querySelector<HTMLElement>("button")?.focus?.();
+    });
   }
 
   /** Delete for everyone (DeleteMessagesModal with one message). */
@@ -2674,8 +3278,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     action = null;
     v.node.remove();
     if (!viewer && !mediaDialog && !reactors && !emojiDialog) root.inert = false;
+    reportNav();
     if (how === "drop" || how === "compose" || (how === "gone" && !had)) return;
-    const b = how === "user" ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
+    // A touch sheet was opened by a long press, not by the "…": the message list instead.
+    const hidden = v.returnTo === "msg-actions" && v.node.classList.contains("action-sheet");
+    const b = how === "user" && !hidden ? msgEls.get(v.msgId)?.querySelector<HTMLElement>("." + v.returnTo) : null;
     if (b) { b.focus?.(); return; }
     if (!msgSection || !doc.body.contains(msgSection)) return;
     msgSection.setAttribute("tabindex", "-1");
@@ -3122,6 +3729,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     root.inert = true;
     emojiDialog = { node: overlay, picker: p, convId };
     p.focus();
+    reportNav();
   }
 
   /** Close the composer's picker; `refocus`: back to the composer (Desktop's setComposerFocus). */
@@ -3131,6 +3739,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     emojiDialog = null;
     d.node.remove();
     if (!viewer && !mediaDialog && !reactors && !action) root.inert = false;
+    reportNav();
     if (refocus && st.current === d.convId) ui.composerText?.focus?.();
   }
 
@@ -3194,6 +3803,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // The control focused in a message (its id, the control's class and position among those of
     // its message), to be focused again in the rebuilt node; replaceChildren destroys it.
     const was = focusedControl();
+    // Every node is replaced: a long press or swipe on one of them ends with nothing done.
+    endGesture();
     tileEls.clear();
     msgEls.clear();
     pendingEls.clear();
@@ -3217,6 +3828,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           richFor(m), actionsFor(m));
       }
       msgEls.set(m.id, node);
+      // The sending bubble has no actions (no "…"): no gestures either.
+      if (run === null || m.id !== run.messageId || m.deleted === true) msgIdOf.set(node, m.id);
       if (st.flash === m.id) node.classList.add("flash");
       nodes.push(node);
     }
@@ -3355,6 +3968,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "wipe":
         // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
+        reported = [];
         startup.remove();
         st.listLoaded = true;
         st.msgsLoading = false;
@@ -3363,11 +3977,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         refreshDrafts();
         refreshMessages(false);
         return;
-      case "screen":
+      case "screen": {
         // integrityAlert is final: nothing can leave it.
         if (st.screen === "integrityAlert") return;
-        show(u.screen);
+        // The shell collapses its history when the chats screen goes: nothing is reported.
+        // Drawn again on chats: what closed is reported (the shell keeps its entries).
+        const again = st.screen === "chats" && u.screen === "chats";
+        navQuiet++;
+        try {
+          show(u.screen);
+        } finally {
+          navQuiet--;
+        }
+        if (!again) reported = [];
+        reportNav();
         return;
+      }
       case "notice":
         if (ui.notice) {
           ui.notice.textContent = NOTICES[u.notice];
@@ -3593,6 +4218,32 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         }
         if (pictures.set(u.convId, u.bytes)) repaintPicture(u.convId);
         return;
+      case "navLevel":
+        followNavLevel(u.level);
+        return;
+      case "layout": {
+        // Only the attributes: renderer.css switches on them (no inline style).
+        const was = layout.mode;
+        layout = { mode: u.mode, touch: u.touch };
+        // The shell has no entries on desktop (it collapsed them); from desktop, the open
+        // levels get theirs. Phone <-> tablet keeps them.
+        if (u.mode === "desktop" || was === "desktop") reported = [];
+        if (u.mode === "desktop") delete doc.documentElement.dataset.layout;
+        else doc.documentElement.dataset.layout = u.mode;
+        if (u.touch) doc.documentElement.dataset.touch = "true";
+        else delete doc.documentElement.dataset.touch;
+        if (!u.touch) {
+          endGesture();
+          endRowPress();
+          clearSwallow();
+          touchDown = null;
+          // The touch sheet has no style without touch (renderer.css): it closes as by the user.
+          if (action?.node.classList.contains("action-sheet")) closeAction("user");
+        }
+        refreshLayout();
+        if (was === "desktop" && u.mode !== "desktop") reportNav();
+        return;
+      }
       case "theme":
         // Only the attribute: the colours are in renderer.css (no inline style).
         doc.documentElement.setAttribute("data-theme", u.mode);

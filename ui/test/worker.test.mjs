@@ -904,6 +904,24 @@ test("history_imported_refreshes_the_open_conversation_only", async () => {
   assert.equal(reads().length, 2);
 });
 
+test("close_conversation_stops_reloads_of_the_closed_chat", async () => {
+  const { core, out, h } = await boot();
+  await h({ t: "openConversation", convId: "aci:1" });
+  const reads = () => core.calls.filter((c) => c[0] === "messages");
+  assert.equal(reads().length, 1);
+  const n = out.length;
+  await h({ t: "closeConversation" });
+  assert.equal(out.length, n, "closing posts nothing");
+  core.emit({ type: "historyImported", convIds: ["aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 1, "the closed chat is not reloaded");
+  // Opened again: reloaded as before.
+  await h({ t: "openConversation", convId: "aci:1" });
+  core.emit({ type: "historyImported", convIds: ["aci:1"] });
+  for (let i = 0; i < 3; i++) await tick();
+  assert.equal(reads().length, 3);
+});
+
 test("history_imported_conversations_arrive_as_conversations", async () => {
   const { core, out } = await boot();
   const fresh = { id: "aci:new", kind: "direct", title: "Imported", lastTs: 9, unread: 1, autoKeep: false };

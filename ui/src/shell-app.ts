@@ -9,12 +9,13 @@
 
 import {
   CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
-  type BuildRefusal, type EmojiPrefs, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
+  type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
+import { DESKTOP_LAYOUT_ENV, NavHistory, layoutOf, type HistoryEnv, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
 
 export interface WorkerPort {
@@ -48,12 +49,19 @@ export interface ShellEnv {
   /** Must open with noopener,noreferrer. Only called with http(s) URLs. */
   openWindow(url: string): void;
   deviceName: string;
-  /** Clock for the sendText rate limit (default Date.now). */
+  /** Monotonic ms clock for the sendText and nav rate limits (default performance.now). */
   now?: () => number;
   /** Blob URLs for saving attachments (default URL.createObjectURL / revokeObjectURL). */
   objectUrls?: { create(b: Blob): string; revoke(url: string): void };
   /** The Notification API (default: none, so notifications stay off and show "blocked"). */
   notify?: NotifyEnv;
+  /** The top window's layout queries (default: DESKTOP_LAYOUT_ENV, the desktop layout). */
+  layout?: LayoutEnv;
+  /**
+   * The top window's session history (default: none, so no entries ever, as on desktop). Used
+   * in the phone and tablet layouts on the chats screen only; its states never hold chat data.
+   */
+  history?: HistoryEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */
@@ -87,6 +95,12 @@ export const NOTIFY_NOT_NOW_COOLDOWN_MS = 10_000;
 /** sendText token bucket: a compromised renderer cannot flood the network. */
 export const SEND_RATE_PER_S = 5;
 export const SEND_BURST = 5;
+/**
+ * navPush/navBack token bucket: far above a user's taps (the renderer reports net changes),
+ * and well below the browser's own history-call budget, so it never drops calls silently.
+ */
+export const NAV_RATE_PER_S = 10;
+export const NAV_BURST = 20;
 /**
  * Chats whose shown message ids (reply targets) and member handles (mention targets) the shell
  * remembers, most recent first: an attachment reply or mention queued in one chat may be sent
@@ -360,15 +374,27 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (picturesTimer !== null) clearTimeout(picturesTimer);
     picturesTimer = null;
   };
-  const now = env.now ?? (() => Date.now());
+  const now = env.now ?? (() => performance.now());
   let tokens = SEND_BURST;
   let refilledAt = now();
   const takeSendToken = (): boolean => {
     const t = now();
-    tokens = Math.min(SEND_BURST, tokens + ((t - refilledAt) / 1000) * SEND_RATE_PER_S);
+    tokens = Math.min(SEND_BURST, tokens + (Math.max(0, t - refilledAt) / 1000) * SEND_RATE_PER_S);
     refilledAt = t;
     if (tokens < 1) return false;
     tokens -= 1;
+    return true;
+  };
+
+  let navTokens = NAV_BURST;
+  let navRefilledAt = now();
+  /** `cost`: the history calls it will make (a dialog's entry: its push and its go back). */
+  const takeNavToken = (cost = 1): boolean => {
+    const t = now();
+    navTokens = Math.min(NAV_BURST, navTokens + (Math.max(0, t - navRefilledAt) / 1000) * NAV_RATE_PER_S);
+    navRefilledAt = t;
+    if (navTokens < cost) return false;
+    navTokens -= cost;
     return true;
   };
 
@@ -388,6 +414,46 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     sentTheme = theme;
     renderer.post({ t: "theme", mode: theme });
   }
+  // ---- layout --------------------------------------------------------------------
+  // The shell decides the layout (phone, tablet or desktop) from its own window's queries
+  // and tells the renderer: one source of truth for its CSS and the shell's history rules.
+  const layoutEnv = env.layout ?? DESKTOP_LAYOUT_ENV;
+  let layout: { mode: Layout; touch: boolean } = layoutOf((q) => layoutEnv.matches(q));
+  /** The shell's own page (its dialogs become bottom sheets): the attribute in phone and tablet only. */
+  function markLayout(): void {
+    if (layout.mode === "desktop") delete doc.documentElement.dataset.layout;
+    else doc.documentElement.dataset.layout = layout.mode;
+  }
+  markLayout();
+  // One subscription for the page's lifetime (startShell runs once per page): never unsubscribed.
+  layoutEnv.onChange(() => {
+    const next = layoutOf((q) => layoutEnv.matches(q));
+    if (next.mode === layout.mode && next.touch === layout.touch) return;
+    const wasDesktop = layout.mode === "desktop";
+    layout = next;
+    markLayout();
+    // An open shell dialog gets its entry again (the switch to desktop dropped it).
+    if (wasDesktop && layout.mode !== "desktop" && dialog) nav?.pushDialog();
+    // Desktop has no entries: back to the base (the renderer keeps its chat open). Phone <->
+    // tablet keeps them.
+    if (layout.mode === "desktop") nav?.collapse();
+    renderer?.post({ t: "layout", ...layout });
+  });
+
+  // ---- history: the back chain (phone and tablet) ---------------------------------------
+  // The shell owns `history` (nav.ts): the renderer reports the levels it opens and closes, a
+  // shell dialog adds its own entry on top, and a user back tells the renderer the level it
+  // landed on. Only on the chats screen in phone and tablet; collapsed to the base entry on
+  // lock, on desktop and when the chats screen goes.
+  const nav = env.history
+    ? new NavHistory(env.history, (level) => {
+      if (screen === "chats" && !stopped) renderer?.post({ t: "navLevel", level });
+    }, () => cancelDialog())
+    : null;
+  nav?.start();
+  /** The renderer's nav reports count only where history is used. */
+  const navInUse = (): boolean => screen === "chats" && !stopped && layout.mode !== "desktop";
+
   /** Locked (or never unlocked): dark. */
   function themeToDefault(): void {
     theme = "dark";
@@ -443,15 +509,39 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let terminateOnLocked: (() => void) | null = null;
 
   // ---- link confirmation ---------------------------------------------------
-  /** Show `overlay` as the one shell dialog; the renderer is inert until it closes. */
-  function openDialog(overlay: HTMLElement): void {
+  /**
+   * Show `overlay` as the one shell dialog; the renderer is inert until it closes. `cancel`:
+   * what a back does to it (default: closeDialog, its Cancel). Phone and tablet: its own entry.
+   */
+  function openDialog(overlay: HTMLElement, cancel: (() => void) | null = null): void {
     doc.body.appendChild(overlay);
     dialog = overlay;
+    dialogCancel = cancel;
     renderer?.setInert(true);
+    // Every dialog is asked for by the renderer: its entry takes from the nav budget too (over
+    // it, the dialog opens without one, and a back leaves its level instead of cancelling it).
+    if (layout.mode !== "desktop" && nav && takeNavToken(2)) nav.pushDialog();
+  }
+  let dialogCancel: (() => void) | null = null;
+  /** A back is closing the dialog: its entry is gone already (no second history step). */
+  let closingFromHistory = false;
+
+  /** A user back removed the dialog's entry: its Cancel ("Not now" for notifications). */
+  function cancelDialog(): void {
+    if (!dialog) return;
+    closingFromHistory = true;
+    try {
+      (dialogCancel ?? closeDialog)();
+      if (dialog) closeDialog();
+    } finally {
+      closingFromHistory = false;
+    }
   }
 
-  // Every close path (Cancel, Escape, Open/Save, a lock, a stop) comes through here.
+  // Every close path (Cancel, Escape, Open/Save, a back, a lock, a stop) comes through here.
   function closeDialog(): void {
+    if (dialog && !closingFromHistory) nav?.closeDialog();
+    dialogCancel = null;
     if (dialog) renderer?.setInert(false);
     dialog?.remove();
     const closed = dialog;
@@ -653,7 +743,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     row.append(cancel, allow);
     box.append(h, row);
     overlay.appendChild(box);
-    openDialog(overlay);
+    openDialog(overlay, notNow);
     cancel.focus?.();
   }
 
@@ -834,6 +924,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * task so the wipe can run first. Its pagehide handler wipes too (best effort).
    */
   function retire(): void {
+    nav?.collapse(); // nothing of its levels stays in the history
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
     textTokens.clear(); // a later answer is for a renderer that is gone
     const old = renderer;
@@ -866,6 +957,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     });
     renderer = r;
     shownContent = false;
+    // First: the renderer draws desktop until it knows the layout.
+    renderer.post({ t: "layout", ...layout });
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
     applyTheme(true);
@@ -1046,6 +1139,26 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         for (const k of [...pendingSaves.keys()]) dropSave(k);
         if (saveOffer !== null) closeDialog();
         toWorker({ t: "openConversation", convId: a.id });
+        return;
+      case "navPush":
+        if (navInUse() && takeNavToken()) nav?.push(a.level);
+        return;
+      case "navBack":
+        if (navInUse() && takeNavToken()) nav?.back();
+        return;
+      case "closeConversation":
+        // Phone and tablet back: nothing is open any more (its messages are no targets, the
+        // notifier shows it again, the worker stops reloading it).
+        if (screen !== "chats" || openConv === null) return;
+        openConv = null;
+        refreshAllowed = false;
+        membersAsked = false;
+        membersWaiting = null;
+        shownMsgs.clear();
+        shownFailed.clear();
+        for (const k of [...pendingSaves.keys()]) dropSave(k);
+        if (saveOffer !== null) closeDialog();
+        toWorker({ t: "closeConversation" });
         return;
       case "refreshGroup":
         if (screen !== "chats" || a.convId !== openConv || !groups.has(a.convId) || !refreshAllowed) return;
@@ -1359,6 +1472,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       awaitResetAnswer(); // a new session: an earlier reset still unanswered is awaited a while
     }
     if (state !== "chats") {
+      nav?.collapse(); // lock, unlink, reset: the chats screen's entries go
       closeDialog();
       forgetSession();
     }
@@ -1769,6 +1883,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     worker.post({ t: "lock" });
+    nav?.collapse();
     clearForLock();
   }
 
@@ -1781,6 +1896,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function clearForLock(): void {
     if (screen !== "chats" && screen !== "link") return;
     armLockTimer();
+    nav?.collapse();
     closeDialog();
     forgetSession();
     theme = "dark"; // the account's setting goes with it

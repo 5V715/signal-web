@@ -31,6 +31,8 @@ export function buildHeaders(csp) {
     `script-src 'self' 'wasm-unsafe-eval' ${scriptHash}`,
     `style-src 'self' ${styleHash}`,
     "img-src 'self' blob:",
+    // The installable app's manifest (a signed bundle file, /manifest.webmanifest).
+    "manifest-src 'self'",
     // 'self' also matches ws:/wss: to the same host (CSP Level 3): the relay tunnel.
     "connect-src 'self'",
     "worker-src 'self'",

@@ -105,7 +105,8 @@ jobs:
             shred -u "$RUNNER_TEMP/k/release.key"
             test ! -e "$RUNNER_TEMP/k/release.key"
             find "$RUNNER_TEMP/dist" -type f | sort
-            BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'
+            # pwa-install.test.mjs serves this signed dist to Chrome (the key is gone by now).
+            E2E_DIST="$RUNNER_TEMP/dist" BUNDLE_E2E=1 node --test 'scripts/test/*.test.mjs'
           } 2>&1 | tee logs/wasm.log
       # core/tests/wasm_zkgroup.rs in headless Chrome: zkgroup (group secret
       # params, auth credential presentation, group send endorsements) on
