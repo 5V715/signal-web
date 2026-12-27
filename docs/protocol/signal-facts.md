@@ -3983,11 +3983,20 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
 - **Spoilers in an edit, DIFFERS (fix round 1 ruling):** the edited message's spoiler text is a
   shadow. Shadow text deleted by anything but a Spoiler toggle-off leaves a gap, and text
   inserted at a gap (retyping, undo, a paste or an IME commit over it, at once or later) is a
-  spoiler too, as quill keeps a replaced selection's format and undo restores it. A gap goes
-  when text fills it or on a Spoiler toggle-off there. `build` also refuses (the error toast) an
-  edit whose text holds the whole text of one of the message's spoilers anywhere not under a
-  spoiler or toggled off by the user (e.g. the hidden word cut and pasted elsewhere). Desktop
-  has no such check (its editor moves spoilers with the text).
+  spoiler too, as quill keeps a replaced selection's format and undo restores it. The gap then
+  moves to the end of that text, so a word retyped letter by letter stays hidden; that moved gap
+  ends at the next change anywhere else. A gap left by a deletion stays until text fills it (so
+  an undo after other changes is hidden too), and any gap goes on a Spoiler toggle-off there.
+  `build` also refuses (the error toast) an edit whose text holds the whole text of one of the
+  message's spoilers anywhere not under a spoiler or toggled off by the user (e.g. the hidden
+  word cut and pasted elsewhere). Desktop has no such check (its editor moves spoilers with the
+  text).
+  - **Accepted, fail-closed:** the check is by text, so a very short spoiler (one character, or
+    only a mention's U+FFFC) refuses an edit that shows the same text anywhere else, unless the
+    user toggled that spot out of a spoiler.
+  - **Accepted residual:** one change that undoes several earlier ones at once (not the
+    browser's step-by-step undo) can bring back part of a spoiler's text visible; the content
+    check catches it only when the spoiler's whole text comes back.
 - **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
   toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,

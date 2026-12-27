@@ -858,9 +858,12 @@ function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: 
  * fail-closed; `lostSpoiler` says when a shadow character is not under a spoiler run). Shadow
  * text deleted by anything but a Spoiler toggle-off leaves a gap where it was (fix round 1
  * ruling): a gap follows the text as a zero-width run does, and text inserted at it, in the same
- * change or later, joins the spoiler and the shadow and fills the gap. So retyping, undo, a paste
- * or an IME commit over hidden text keep what comes back hidden. A Spoiler toggle-off is the only
- * way out of the shadow; it also drops the gaps at or inside the selection.
+ * change or later, joins the spoiler and the shadow. The gap then moves to the end of that text
+ * (round 1b), so retyping letter by letter stays hidden; that moved gap ends at the next change
+ * anywhere else. A gap left by a deletion stays until text fills it (undo after other changes).
+ * So retyping, undo, a paste or an IME commit over hidden text keep what comes back hidden. A
+ * Spoiler toggle-off is the only way out of the shadow; it also drops the gaps at or inside the
+ * selection.
  *
  * At most LIMITS.ranges runs of a style after a toggle-on, LIMITS.ranges + 1 after a toggle-off
  * (one split at the cap stays possible; the send then refuses with tooMany).
@@ -868,8 +871,11 @@ function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: 
 export class StyleSpans {
   private runs = new Map<StyleKind, Span[]>();
   private shadow: Span[] = [];
-  /** Where shadow text was deleted (sorted, distinct): an insertion there is hidden. */
-  private gaps: number[] = [];
+  /**
+   * Where an insertion is hidden (sorted, distinct places): `left` where shadow text was deleted
+   * (until filled), else the end of text inserted at a gap (until a change elsewhere).
+   */
+  private gaps: { at: number; left: boolean }[] = [];
   /** Text the user's Spoiler toggle-off uncovered (follows the text; the content check allows it). */
   private freed: Span[] = [];
 
@@ -912,7 +918,7 @@ export class StyleSpans {
     // Only the user's toggle-off uncovers spoiler text: it leaves the shadow, gaps there go (R7).
     if (off && style === "spoiler") {
       this.shadow = cut(this.shadow, lo, hi);
-      this.gaps = this.gaps.filter((g) => g < lo || g > hi);
+      this.gaps = this.gaps.filter((g) => g.at < lo || g.at > hi);
       this.freed = union([...this.freed, { start: lo, end: hi }]);
     }
     return true;
@@ -927,9 +933,9 @@ export class StyleSpans {
       union(xs.map((x) => moved(x, p, oldEnd, inserted)).filter((x): x is Span => x !== null));
     const lostShadow = oldEnd > p && this.shadow.some((x) => x.start < oldEnd && p < x.end);
     const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
-    const gaps = this.gaps.map(at);
-    if (lostShadow) gaps.push(p);
-    const fill = inserted > 0 && gaps.includes(p);
+    const places = this.gaps.map((g) => ({ at: at(g.at), left: g.left }));
+    if (lostShadow) places.push({ at: p, left: true });
+    const fill = inserted > 0 && places.some((g) => g.at === p);
     for (const [style, xs] of [...this.runs]) this.put(style, follow(xs));
     this.shadow = follow(this.shadow);
     this.freed = follow(this.freed);
@@ -938,7 +944,13 @@ export class StyleSpans {
       this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), hidden]));
       this.shadow = union([...this.shadow, hidden]);
     }
-    this.gaps = [...new Set(gaps.filter((g) => !(fill && g === p)).map((g) => (g > p ? g + inserted : g)))].sort((a, b) => a - b);
+    // Filled gaps move to the end of the insertion; a moved gap ends at a change elsewhere.
+    const next = places.filter((g) => !(fill && g.at === p) && (g.left || g.at === p))
+      .map((g) => ({ at: g.at > p ? g.at + inserted : g.at, left: g.left }));
+    if (fill) next.push({ at: p + inserted, left: false });
+    const byAt = new Map<number, boolean>();
+    for (const g of next) byAt.set(g.at, (byAt.get(g.at) ?? false) || g.left);
+    this.gaps = [...byAt].sort((a, b) => a[0] - b[0]).map(([at, left]) => ({ at, left }));
   }
 
   /** Start again with `spans` (merged per style) and the spoiler `shadow` (none outside an edit). */

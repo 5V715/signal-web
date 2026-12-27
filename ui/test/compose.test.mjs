@@ -1282,7 +1282,7 @@ test("a_deleted_spoiler_word_brought_back_is_spoilered_or_refused", () => {
   let b = m.build(SECRET_BODY);
   assert.equal(b.lostSpoiler, false);
   assert.ok(spoilered(b, 4, 10));
-  // Typed back letter by letter: the first letter takes the gap, the content check refuses the rest.
+  // Typed back letter by letter: the gap moves to the end of each letter (fix round 1b), all hidden.
   m = secretEdit();
   m.sync("teh  plan", 4);
   let v = "teh  plan";
@@ -1293,7 +1293,28 @@ test("a_deleted_spoiler_word_brought_back_is_spoilered_or_refused", () => {
   assert.equal(v, SECRET_BODY);
   b = m.build(v);
   neverUncovered(b, "retyped");
-  assert.equal(b.lostSpoiler, true);
+  assert.equal(b.lostSpoiler, false, "sent");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // A change elsewhere ends that gap: typing at the word's end again is plain (R3).
+  v = "Teh secret plan";
+  m.sync(v, 1);
+  v = "Teh secretX plan";
+  m.sync(v, 11);
+  b = m.build(v);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }], "the gap ended");
+  assert.equal(b.lostSpoiler, false);
+});
+
+test("a_gap_left_by_deleted_spoiler_text_outlives_changes_elsewhere", () => {
+  // Undo safety: the gap where hidden text was deleted stays until text fills it or a toggle-off.
+  const m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync("teh  plan!", 10);
+  m.sync("teh  plan", 9); // Ctrl+Z of "!"
+  m.sync(SECRET_BODY, 10); // Ctrl+Z of the deletion
+  const b = m.build(SECRET_BODY);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.lostSpoiler, false);
 });
 
 test("backspace_and_retype_the_last_secret_character_stays_spoilered", () => {
