@@ -301,8 +301,9 @@ pub(crate) struct Source<'a> {
     pub accepted: bool,
     /// The newest body as the views show it.
     pub body: &'a str,
-    /// Its validated mention and spoiler ranges, mentions named
-    /// ([`crate::model::valid_ranges`]: sorted, spoilers merged).
+    /// Its validated ranges, mentions named ([`crate::model::valid_ranges`]:
+    /// sorted, each style merged); only mentions and spoilers change the
+    /// text.
     pub ranges: &'a [RangeView],
     pub attachments: &'a [AttachmentRef],
     /// A view-once message (stored without media).
@@ -466,17 +467,26 @@ fn apply_ranges(body: &str, ranges: &[RangeView]) -> String {
         return body.to_owned();
     }
     let mut units: Vec<u16> = body.encode_utf16().collect();
+    // Formatting other than spoilers does not change the text (Desktop
+    // replaces only spoilers and mentions).
     let spans: Vec<Span<'_>> = ranges
         .iter()
-        .map(|r| Span {
-            start: r.start as usize,
-            end: r.start as usize + r.length as usize,
-            name: match r.kind {
+        .filter_map(|r| {
+            let name = match r.kind {
                 RangeKind::Mention => {
                     Some(r.name.as_deref().unwrap_or(crate::names::UNKNOWN_MEMBER))
                 }
                 RangeKind::Spoiler => None,
-            },
+                RangeKind::Bold
+                | RangeKind::Italic
+                | RangeKind::Strikethrough
+                | RangeKind::Monospace => return None,
+            };
+            Some(Span {
+                start: r.start as usize,
+                end: r.start as usize + r.length as usize,
+                name,
+            })
         })
         .collect();
     let spoiler: Vec<u16> = SPOILER.encode_utf16().collect();
@@ -553,6 +563,27 @@ mod tests {
         );
         // Astral characters count two units.
         assert_eq!(apply_ranges("😀 secret", &[spoiler(3, 6)]), "😀 ■■■■");
+    }
+
+    #[test]
+    fn formatting_leaves_the_notification_text_alone() {
+        let style = |start, length, kind| RangeView {
+            start,
+            length,
+            kind,
+            name: None,
+        };
+        let ranges = [
+            style(0, 4, RangeKind::Bold),
+            style(2, 6, RangeKind::Italic),
+            style(5, 3, RangeKind::Strikethrough),
+            style(9, 3, RangeKind::Monospace),
+            mention(10, 1, "X"),
+        ];
+        assert_eq!(
+            apply_ranges("bold ital \u{FFFC}xy", &ranges),
+            "bold ital @Xxy"
+        );
     }
 
     #[test]

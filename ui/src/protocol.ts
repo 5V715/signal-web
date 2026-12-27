@@ -271,11 +271,13 @@ export interface ReactionsView {
 /**
  * Mirrors core/src/model.rs `RangeView`: `start`/`length` in UTF-16 code units of the text it
  * belongs to. A mention carries the member's display name (never an id) and shows as
- * "@" + name over the covered text; a spoiler carries no name and hides the covered text.
+ * "@" + name over the covered text; a spoiler carries no name and hides the covered text; the
+ * four other styles carry no name and format the covered text (Desktop `MessageTextRenderer`).
  */
 export type RangeView =
   | { start: number; length: number; kind: "mention"; name: string }
-  | { start: number; length: number; kind: "spoiler" };
+  | { start: number; length: number; kind: "spoiler" }
+  | { start: number; length: number; kind: "bold" | "italic" | "strikethrough" | "monospace" };
 
 /** The quoted attachment's label (core `QuoteAttachmentKind`, Desktop's `getTypeLabel`). */
 export type QuoteAttachmentKind = "photo" | "video" | "gif" | "voice" | "audio" | "file";
@@ -1545,13 +1547,14 @@ const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
   "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete", "editAnyTime", "editRanges",
 ] as const;
-const RANGE_KINDS = ["mention", "spoiler"] as const;
+/** Every `RangeView` kind (core `RangeKind`). */
+export const RANGE_KINDS = ["mention", "spoiler", "bold", "italic", "strikethrough", "monospace"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
 const QUOTE_OPTIONAL = ["ranges", "attachment", "fileName", "giftBadge", "targetId", "groupName", "groupMissing"] as const;
 const QUOTE_ATTACHMENTS = ["photo", "video", "gif", "voice", "audio", "file"] as const;
 const QUOTE_STATES = ["normal", "not_found", "deleted"] as const;
 
-/** One range's shape: a mention with a name of 1..LIMITS.memberName, a spoiler without one. */
+/** One range's shape: a mention with a name of 1..LIMITS.memberName, a style without one. */
 function parseRange(x: unknown): RangeView | null {
   const o = rec(x);
   if (!o) return null;
@@ -1562,7 +1565,7 @@ function parseRange(x: unknown): RangeView | null {
   const start = ts(o, "start");
   const length = ts(o, "length");
   if (start === null || length === null) return null;
-  if (kind === "spoiler") return { start, length, kind };
+  if (kind !== "mention") return { start, length, kind };
   const name = str(o, "name", LIMITS.memberName);
   return name === null ? null : { start, length, kind, name };
 }
@@ -1576,46 +1579,50 @@ const splitsPair = (s: string, i: number): boolean => i > 0 && i < s.length && i
   s.charCodeAt(i - 1) >= 0xd800 && s.charCodeAt(i - 1) <= 0xdbff;
 
 /**
- * The ranges of `text` as they are shown (facts 4.7, as the core's `valid_ranges`): spoilers
- * clamped to the text (never failing open; widened over a split surrogate pair) and dropped
- * only when empty; mentions dropped when empty, out of range or splitting a surrogate pair;
- * sorted by start, ties the longer first, then list order; a mention overlapping an earlier kept
- * one is dropped; overlapping spoilers merge into their union (stricter than Desktop: covered text
- * is never shown uncovered; touching ones stay apart). Mentions and spoilers may overlap each other.
+ * The ranges of `text` as they are shown (facts 4.7, as the core's `valid_ranges`): styles
+ * (spoiler, bold, italic, strikethrough, monospace) clamped to the text (a spoiler never failing
+ * open; widened over a split surrogate pair) and dropped only when empty; mentions dropped when
+ * empty, out of range or splitting a surrogate pair; sorted by start, ties the longer first, then
+ * list order; a mention overlapping an earlier kept one is dropped; overlapping ranges of one style
+ * merge into their union (stricter than Desktop: covered text is never shown uncovered; touching
+ * ones stay apart). Ranges of different kinds may overlap each other.
  */
 export function validRanges(text: string, ranges: readonly RangeView[]): RangeView[] {
   const len = text.length;
   const fixed: RangeView[] = [];
   for (const r of ranges) {
-    if (r.kind === "spoiler") {
+    if (r.kind === "mention") {
+      const end = r.start + r.length;
+      if (r.length === 0 || r.start >= len || end > len || splitsPair(text, r.start) || splitsPair(text, end)) continue;
+      fixed.push({ start: r.start, length: r.length, kind: "mention", name: r.name });
+    } else {
       let start = Math.min(r.start, len);
       let end = Math.min(r.start + r.length, len);
       if (end <= start) continue;
       if (splitsPair(text, start)) start -= 1;
       if (splitsPair(text, end)) end += 1;
-      fixed.push({ start, length: end - start, kind: "spoiler" });
-    } else {
-      const end = r.start + r.length;
-      if (r.length === 0 || r.start >= len || end > len || splitsPair(text, r.start) || splitsPair(text, end)) continue;
-      fixed.push({ start: r.start, length: r.length, kind: "mention", name: r.name });
+      fixed.push({ start, length: end - start, kind: r.kind });
     }
   }
   // Array.prototype.sort is stable: equal keys keep list order.
   fixed.sort((a, b) => a.start - b.start || b.length - a.length);
   let mentionEnd = 0;
-  let lastSpoiler: RangeView | null = null;
+  // The last kept range of each style.
+  const lastOf = new Map<RangeView["kind"], RangeView>();
   const out: RangeView[] = [];
   for (const r of fixed) {
     const end = r.start + r.length;
     if (r.kind === "mention") {
       if (r.start < mentionEnd) continue;
       mentionEnd = end;
-    } else if (lastSpoiler !== null && r.start < lastSpoiler.start + lastSpoiler.length) {
-      // Overlapping spoilers: their union.
-      lastSpoiler.length = Math.max(lastSpoiler.length, end - lastSpoiler.start);
-      continue;
     } else {
-      lastSpoiler = r;
+      const last = lastOf.get(r.kind);
+      if (last !== undefined && r.start < last.start + last.length) {
+        // Overlapping ranges of one style: their union.
+        last.length = Math.max(last.length, end - last.start);
+        continue;
+      }
+      lastOf.set(r.kind, r);
     }
     out.push(r);
   }
@@ -1629,7 +1636,7 @@ export function validRanges(text: string, ranges: readonly RangeView[]): RangeVi
  */
 function rangesOf(o: Rec, text: string): RangeView[] | null | undefined {
   if (!Reflect.ownKeys(o).includes("ranges")) return undefined;
-  const list_ = list(o, "ranges", 2 * LIMITS.ranges, parseRange);
+  const list_ = list(o, "ranges", RANGE_KINDS.length * LIMITS.ranges, parseRange);
   if (list_ === null || list_.length === 0) return null;
   for (const k of RANGE_KINDS) if (list_.filter((r) => r.kind === k).length > LIMITS.ranges) return null;
   return validRanges(text, list_);

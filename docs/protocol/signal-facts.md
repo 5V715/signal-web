@@ -1542,9 +1542,13 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   apart): Desktop leaves overlapping spoilers in the list and its "current spoiler"
   bookkeeping lets the later one replace the earlier (`BodyRange.std.ts` L301-302), which can
   leave text of the earlier one uncovered; signal-web never shows covered text uncovered
-  (DIFFERS, stricter). Overlap between kinds is legal: a spoiler may cover a mention. Only
-  mentions and spoilers reach the view; other styles stay in the record and are never
-  shown.
+  (DIFFERS, stricter). Overlap between kinds is legal: a spoiler may cover a mention.
+  **Every style reaches the view** (text styles plan, ruling R1; Desktop shows them): bold,
+  italic, strikethrough and monospace are validated as spoilers are (clamped, dropped when
+  empty, at most 250 per kind in list order, overlapping ranges of one style merged, touching
+  ones apart) and shown as §9.1 says. A style covers a mention when it covers the mention's
+  start. Notifications still replace only mentions and spoilers (the other styles leave the
+  text alone).
 - **Direct chats (DIFFERS, controller ruling).** Desktop drops mention ranges when the
   conversation is not a group (`state/selectors/message.preload.ts` L392-395 `processBodyRanges`,
   used at L869-871 for the body and L1027-1029 for the message), leaving the bare U+FFFC
@@ -3926,6 +3930,26 @@ signal-web: `ui/src/nav.ts` (`NavHistory`), `web/manifest.webmanifest`, `web/ico
 - **Touch accessibility:** on touch the message "…" is visually hidden but focusable (shown on
   focus), and a contextmenu or accessibility long-click on a message opens the action sheet.
 - **DIFFERS: text selection is off on touch** (no Copy, R6). Signal Android offers copy.
+
+## 9. Text styles
+
+Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3). Desktop
+`signalapp/Signal-Desktop` `main` @ `2ad75a9d` (8.42.0-alpha.1).
+
+### 9.1 Received styles
+
+- **Look, CONFIRMED** (`ts/components/conversation/MessageTextRenderer.dom.tsx` L274-282):
+  bold is `<strong>`, italic `<em>`, strikethrough `<s>`, monospace a span of class
+  `MessageTextRenderer__formatting--monospace` in the monospace font
+  (`stylesheets/components/MessageTextRenderer.scss` L13-15). Links stay links inside
+  formatting (L292-306). signal-web: the same elements, monospace as `span.mono` in the
+  monospace stack of `renderer.css`; one node with several styles nests
+  `span.mono > s > em > strong` (strong innermost), and a style shared by consecutive pieces
+  wraps them once, so a range inside another nests in it (`render.ts` `styledNodes`).
+- **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar.
+  A hidden spoiler hides styled text with it (no children until revealed, §4.8); revealed, its
+  pieces carry their styles.
+- **Validation (INFERRED from §4.7, ruling R1):** as spoilers, see §4.7.
 
 ---
 

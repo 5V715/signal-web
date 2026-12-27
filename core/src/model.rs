@@ -963,12 +963,11 @@ pub struct MessageView {
     /// Boxed: a view travels through many (large, debug-built) futures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_ranges: Option<Box<Vec<EditRangeView>>>,
-    /// Mention and spoiler ranges of [`Self::body`], validated, sorted and
-    /// without overlaps within a kind ([`valid_ranges`]); other styles are
-    /// not shown. [`MessageView::from`] names every mention "Unknown
-    /// member"; the views the UI gets fill the names
-    /// ([`crate::receive::with_member_names`]). Left out of the JSON when
-    /// empty. `Debug` redacts the names.
+    /// Mention and style ranges of [`Self::body`], validated, sorted and
+    /// without overlaps within a kind ([`valid_ranges`]).
+    /// [`MessageView::from`] names every mention "Unknown member"; the views
+    /// the UI gets fill the names ([`crate::receive::with_member_names`]).
+    /// Left out of the JSON when empty. `Debug` redacts the names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<RangeView>,
     /// The quote of a reply ([`QuoteView`]); left out of the JSON when
@@ -1190,6 +1189,14 @@ pub enum RangeKind {
     Mention,
     /// The covered text is hidden until revealed.
     Spoiler,
+    /// The covered text is bold (Desktop `<strong>`).
+    Bold,
+    /// The covered text is italic (Desktop `<em>`).
+    Italic,
+    /// The covered text is struck through (Desktop `<s>`).
+    Strikethrough,
+    /// The covered text is in the monospace font.
+    Monospace,
 }
 
 /// A validated range of a displayed text: UTF-16 `start` and `length`
@@ -1396,15 +1403,17 @@ impl fmt::Debug for QuoteView {
 pub(crate) struct ValidRange {
     pub start: u32,
     pub length: u32,
+    pub kind: RangeKind,
     /// A mention's ACI, as the canonical service id string; `None` for a
-    /// spoiler.
+    /// style.
     pub mention: Option<String>,
 }
 
-/// The ranges of `text` that are shown (facts 4.7): spoilers, and mentions
-/// of a well-formed ACI. Formatting other than spoilers is not shown.
+/// The ranges of `text` that are shown (facts 4.7): every style (spoiler,
+/// bold, italic, strikethrough, monospace), and mentions of a well-formed
+/// ACI.
 ///
-/// - A **spoiler** is clamped to the text, as Desktop does
+/// - A **style** is clamped to the text, as Desktop does
 ///   (`[min(start, len), min(start + length, len))`, UTF-16 units) and is
 ///   dropped only if that is empty: a spoiler running past the end still
 ///   hides all of its text.
@@ -1414,10 +1423,11 @@ pub(crate) struct ValidRange {
 ///   after the ACI check, as Desktop's `filterAndClean`.
 /// - A mention overlapping an earlier **kept** one is dropped (sorted by
 ///   start, a longer range first on a tie, then list order), as Desktop.
-///   Overlapping **spoilers** merge into their union (final ruling,
-///   stricter than Desktop, which drops the later one: no covered text is
-///   ever shown uncovered); touching ones stay apart. A spoiler may cover a
-///   mention.
+///   Overlapping ranges of one **style** merge into their union (final
+///   ruling for spoilers, stricter than Desktop, which drops the later one:
+///   no covered text is ever shown uncovered; the other styles follow it);
+///   touching ones stay apart. A style may cover a mention, and ranges of
+///   different styles overlap freely.
 ///
 /// The result is sorted by start (same tie rule).
 pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> {
@@ -1425,25 +1435,40 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
         start: u64,
         length: u64,
         idx: usize,
+        /// [`BodyRange::kind_index`] of the range.
+        idx_kind: usize,
         range: ValidRange,
     }
     let len = text.encode_utf16().count() as u64;
     let mut seen = [0usize; 6];
     let mut cands: Vec<Cand> = Vec::new();
     for (idx, r) in ranges.iter().enumerate() {
-        let (start, length, mention) = match r {
+        let (start, length, kind, mention) = match r {
             BodyRange::Mention { start, length, aci } => {
                 let Some(aci) = Aci::parse_from_service_id_string(aci) else {
                     continue;
                 };
-                (*start, *length, Some(aci.service_id_string()))
+                (
+                    *start,
+                    *length,
+                    RangeKind::Mention,
+                    Some(aci.service_id_string()),
+                )
             }
             BodyRange::Style {
                 start,
                 length,
-                style: Style::Spoiler,
-            } => (*start, *length, None),
-            BodyRange::Style { .. } => continue,
+                style,
+            } => {
+                let kind = match style {
+                    Style::Bold => RangeKind::Bold,
+                    Style::Italic => RangeKind::Italic,
+                    Style::Spoiler => RangeKind::Spoiler,
+                    Style::Strikethrough => RangeKind::Strikethrough,
+                    Style::Monospace => RangeKind::Monospace,
+                };
+                (*start, *length, kind, None)
+            }
         };
         // Desktop's `MAX_PER_TYPE`: the later ranges of a kind are dropped.
         seen[r.kind_index()] += 1;
@@ -1466,11 +1491,13 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             start,
             length: end - start,
             idx,
+            idx_kind: r.kind_index(),
             range: ValidRange {
                 // Both fit: they are at most the text's length, which is
                 // within the original `u32` range after the clamp.
                 start: u32::try_from(start).unwrap_or(u32::MAX),
                 length: u32::try_from(end - start).unwrap_or(u32::MAX),
+                kind,
                 mention,
             },
         });
@@ -1481,10 +1508,10 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             .then(b.length.cmp(&a.length))
             .then(a.idx.cmp(&b.idx))
     });
-    // The end of the last kept mention; the last kept spoiler (its index
-    // in `out` and end).
+    // The end of the last kept mention; per style (by `kind_index`), the
+    // last kept range (its index in `out` and end).
     let mut mention_end = 0u64;
-    let mut spoiler: Option<(usize, u64)> = None;
+    let mut styles: [Option<(usize, u64)>; 6] = [None; 6];
     let mut out: Vec<ValidRange> = Vec::with_capacity(cands.len());
     for c in cands {
         let end = c.start + c.length;
@@ -1494,10 +1521,11 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
             }
             mention_end = end;
         } else {
-            if let Some((i, last)) = spoiler.as_mut()
+            let slot = &mut styles[c.idx_kind];
+            if let Some((i, last)) = slot.as_mut()
                 && c.start < *last
             {
-                // Overlapping spoilers merge into their union.
+                // Overlapping ranges of one style merge into their union.
                 if end > *last {
                     *last = end;
                     out[*i].length =
@@ -1505,7 +1533,7 @@ pub(crate) fn valid_ranges(text: &str, ranges: &[BodyRange]) -> Vec<ValidRange> 
                 }
                 continue;
             }
-            spoiler = Some((out.len(), end));
+            *slot = Some((out.len(), end));
         }
         out.push(c.range);
     }
@@ -1523,11 +1551,7 @@ pub(crate) fn range_views(
         .map(|r| RangeView {
             start: r.start,
             length: r.length,
-            kind: if r.mention.is_some() {
-                RangeKind::Mention
-            } else {
-                RangeKind::Spoiler
-            },
+            kind: r.kind,
             name: r.mention.as_deref().map(&mut name_of),
         })
         .collect()
@@ -5257,6 +5281,10 @@ mod tests {
                     match r.kind {
                         RangeKind::Mention => "mention",
                         RangeKind::Spoiler => "spoiler",
+                        RangeKind::Bold => "bold",
+                        RangeKind::Italic => "italic",
+                        RangeKind::Strikethrough => "strikethrough",
+                        RangeKind::Monospace => "monospace",
                     },
                 )
             })
@@ -5314,7 +5342,7 @@ mod tests {
     }
 
     #[test]
-    fn view_keeps_only_spoiler_styles() {
+    fn view_shows_every_style() {
         let mut m = message(vec![]);
         m.body = "bold italic strike mono spoiler".into();
         m.ranges = vec![
@@ -5325,17 +5353,109 @@ mod tests {
             style(24, 7, Style::Spoiler),
         ];
         let v = MessageView::from(&m);
-        assert_eq!(range_summary(&v), [(24, 7, "spoiler")]);
+        assert_eq!(
+            range_summary(&v),
+            [
+                (0, 4, "bold"),
+                (5, 6, "italic"),
+                (12, 6, "strikethrough"),
+                (19, 4, "monospace"),
+                (24, 7, "spoiler")
+            ]
+        );
         let json = serde_json::to_value(&v).unwrap();
         assert_eq!(
             json["ranges"],
-            json!([{"start": 24, "length": 7, "kind": "spoiler"}])
+            json!([
+                {"start": 0, "length": 4, "kind": "bold"},
+                {"start": 5, "length": 6, "kind": "italic"},
+                {"start": 12, "length": 6, "kind": "strikethrough"},
+                {"start": 19, "length": 4, "kind": "monospace"},
+                {"start": 24, "length": 7, "kind": "spoiler"}
+            ])
         );
         // Nothing to show: the keys are absent.
-        m.ranges = vec![style(0, 4, Style::Bold)];
+        m.ranges = vec![];
         let json = serde_json::to_value(MessageView::from(&m)).unwrap();
         assert!(json.get("ranges").is_none());
         assert!(json.get("quote").is_none());
+        // The quote shows them too.
+        let mut q = quote("ab cd");
+        q.ranges = vec![style(0, 5, Style::Bold), style(3, 2, Style::Italic)];
+        m.quote = Some(q);
+        let qv = MessageView::from(&m).quote.unwrap();
+        let kinds: Vec<_> = qv
+            .ranges
+            .iter()
+            .map(|r| (r.start, r.length, r.kind))
+            .collect();
+        assert_eq!(kinds, [(0, 5, RangeKind::Bold), (3, 2, RangeKind::Italic)]);
+    }
+
+    #[test]
+    fn received_styles_are_clamped_merged_and_bounded() {
+        let mut m = message(vec![]);
+        // Past the end: clamped to the text.
+        m.body = "hello".into();
+        m.ranges = vec![
+            style(2, 100, Style::Bold),
+            style(3, u32::MAX, Style::Italic),
+        ];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(2, 3, "bold"), (3, 2, "italic")]
+        );
+        // Starting at or past the end, or empty: dropped.
+        m.ranges = vec![
+            style(5, 2, Style::Bold),
+            style(u32::MAX, u32::MAX, Style::Monospace),
+            style(1, 0, Style::Strikethrough),
+        ];
+        assert!(MessageView::from(&m).ranges.is_empty());
+        // Overlapping ranges of one style: one union; touching ones stay
+        // apart; other styles overlap freely and keep their own extent.
+        m.body = "0123456789".into();
+        m.ranges = vec![
+            style(0, 4, Style::Bold),
+            style(2, 4, Style::Bold),   // overlaps: merged into [0, 6)
+            style(3, 1, Style::Bold),   // inside: merged
+            style(6, 2, Style::Bold),   // touches: apart
+            style(1, 8, Style::Italic), // overlaps the bolds: kept as is
+            style(4, 2, Style::Italic), // inside the italic: merged
+        ];
+        assert_eq!(
+            range_summary(&MessageView::from(&m)),
+            [(0, 6, "bold"), (1, 8, "italic"), (6, 2, "bold")]
+        );
+        // The 251st of a kind is dropped, in list order; the cap is per
+        // kind.
+        m.body = "x".repeat(600);
+        m.ranges = (0..=MAX_RANGES as u32)
+            .map(|i| style(i * 2, 1, Style::Bold))
+            .chain((0..MAX_RANGES as u32).map(|i| style(i * 2, 1, Style::Monospace)))
+            .collect();
+        let v = MessageView::from(&m);
+        let count = |k| v.ranges.iter().filter(|r| r.kind == k).count();
+        assert_eq!(count(RangeKind::Bold), MAX_RANGES);
+        assert_eq!(count(RangeKind::Monospace), MAX_RANGES);
+        assert!(
+            v.ranges
+                .iter()
+                .filter(|r| r.kind == RangeKind::Bold)
+                .all(|r| r.start < 2 * MAX_RANGES as u32),
+            "the last bold is the one dropped"
+        );
+        // A bold over half a mention: both kept, the mention intact; a
+        // style carries no name.
+        m.body = "hi \u{fffc}\u{fffc} there".into();
+        m.ranges = vec![mention(3, 2, ACI_A), style(1, 3, Style::Bold)];
+        let v = MessageView::from(&m);
+        assert_eq!(range_summary(&v), [(1, 3, "bold"), (3, 2, "mention")]);
+        assert!(v.ranges[0].name.is_none());
+        assert_eq!(v.ranges[1].name.as_deref(), Some("Unknown member"));
+        // Nothing lies outside the text.
+        let len = m.body.encode_utf16().count() as u32;
+        assert!(v.ranges.iter().all(|r| r.start + r.length <= len));
     }
 
     #[test]

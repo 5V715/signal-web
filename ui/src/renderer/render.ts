@@ -428,8 +428,16 @@ export interface RichOptions {
   spoilers?: { revealed: ReadonlySet<number>; reveal(i: number): void };
 }
 
-/** A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler index or -1. */
-interface Piece { shown: string; mention: boolean; spoiler: number }
+/** The styles a piece can carry besides a spoiler (core `RangeKind`). */
+type TextStyle = "bold" | "italic" | "strikethrough" | "monospace";
+/** Innermost first, as Desktop's `MessageTextRenderer` wraps one node (L274-282). */
+const TEXT_STYLES: readonly TextStyle[] = ["bold", "italic", "strikethrough", "monospace"];
+
+/**
+ * A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler
+ * index or -1; `styles` the styles covering its start.
+ */
+interface Piece { shown: string; mention: boolean; spoiler: number; styles: ReadonlySet<TextStyle> }
 
 /** Width classes of a hidden spoiler: w1..w8, by its shown length (a few characters per step). */
 const SPOILER_WIDTHS = 8;
@@ -444,17 +452,66 @@ function pieceNodes(p: Piece, o: RichOptions, doc: Document): Node[] {
   return o.onOpenLink ? linkify(p.shown, o.onOpenLink, doc) : [safeText(p.shown, doc)];
 }
 
+/** The element of one style (Desktop: `<strong>`, `<em>`, `<s>`, the monospace span). */
+function styleElement(style: TextStyle, doc: Document): HTMLElement {
+  if (style === "monospace") {
+    const span = doc.createElement("span");
+    span.className = "mono";
+    return span;
+  }
+  return doc.createElement(style === "bold" ? "strong" : style === "italic" ? "em" : "s");
+}
+
+/**
+ * `pieces` as nodes, each wrapped in the elements of its styles not already `open`. A style
+ * shared by consecutive pieces wraps them once (the longest run opens first; on a tie the
+ * outermost of TEXT_STYLES), so a range inside another nests in it as Desktop's node tree does,
+ * and one piece with every style is span.mono > s > em > strong.
+ */
+function styledNodes(pieces: readonly Piece[], open: ReadonlySet<TextStyle>, o: RichOptions, doc: Document): Node[] {
+  const out: Node[] = [];
+  for (let k = 0; k < pieces.length;) {
+    const p = pieces[k]!;
+    let best: TextStyle | null = null;
+    let bestRun = 0;
+    for (let si = TEXT_STYLES.length - 1; si >= 0; si--) {
+      const st = TEXT_STYLES[si]!;
+      if (open.has(st) || !p.styles.has(st)) continue;
+      let run = 1;
+      while (k + run < pieces.length && pieces[k + run]!.styles.has(st)) run++;
+      if (run > bestRun) {
+        best = st;
+        bestRun = run;
+      }
+    }
+    if (best === null) {
+      out.push(...pieceNodes(p, o, doc));
+      k++;
+      continue;
+    }
+    const wrap = styleElement(best, doc);
+    wrap.append(...styledNodes(pieces.slice(k, k + bestRun), new Set([...open, best]), o, doc));
+    out.push(wrap);
+    k += bestRun;
+  }
+  return out;
+}
+
 /**
  * The pieces of `text` under its (validated) ranges, in order. The text is split at the
  * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
- * covers with "@" + name, and belongs to the spoiler that contains its start (facts 4.8).
- * Everything shown shares one MAX_TEXT_BYTES budget and one combining-mark run, as an
- * unsplit text would.
+ * covers with "@" + name, belongs to the spoiler that contains its start (facts 4.8) and
+ * carries the styles that cover its start; every other piece lies wholly inside or outside
+ * each range. Everything shown shares one MAX_TEXT_BYTES budget and one combining-mark run,
+ * as an unsplit text would.
  */
 function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
   const mentions = ranges.filter((r) => r.kind === "mention");
   const spoilers = ranges.filter((r) => r.kind === "spoiler");
-  const cuts = [...new Set(spoilers.flatMap((r) => [r.start, r.start + r.length]))].sort((a, b) => a - b);
+  // Per style its ranges (sorted, apart: validRanges) and the index of the first not yet passed.
+  const styled = TEXT_STYLES.map((st) => ({ st, list: ranges.filter((r) => r.kind === st), at: 0 }));
+  const cuts = [...new Set(ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]))]
+    .sort((a, b) => a - b);
   const out: Piece[] = [];
   let budget = MAX_TEXT_BYTES;
   let run = 0;
@@ -466,6 +523,15 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
     while (si < spoilers.length && spoilers[si]!.start + spoilers[si]!.length <= i) si++;
     const s = spoilers[si];
     return s && s.start <= i ? si : -1;
+  };
+  const stylesAt = (i: number): ReadonlySet<TextStyle> => {
+    const on = new Set<TextStyle>();
+    for (const s of styled) {
+      while (s.at < s.list.length && s.list[s.at]!.start + s.list[s.at]!.length <= i) s.at++;
+      const r = s.list[s.at];
+      if (r && r.start <= i) on.add(s.st);
+    }
+    return on;
   };
   while (pos < text.length) {
     const m = mentions[mi];
@@ -482,7 +548,7 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
     }
     const c = clampTo(shown, budget, run);
     run = c.run;
-    out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos) });
+    out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos), styles: stylesAt(pos) });
     if (c.cut) break;
     budget -= c.bytes;
     pos = end;
@@ -491,9 +557,10 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
 }
 
 /**
- * `text` with its mention and spoiler ranges (invalid ones dropped, as the parser does), as
- * DOM nodes; every string goes through safeText/linkify. A hidden spoiler is an empty span
- * with the cover look: its text is not in the DOM (so neither in textContent nor in the
+ * `text` with its mention and style ranges (invalid ones dropped, as the parser does), as
+ * DOM nodes; every string goes through safeText/linkify. Bold, italic, strikethrough and
+ * monospace wrap their pieces (styledNodes; links stay links inside). A hidden spoiler is an
+ * empty span with the cover look (styled text in it too): its text is not in the DOM (so neither in textContent nor in the
  * accessibility tree) until revealed. In a body it is a focusable button-like span ("Spoiler",
  * aria-expanded=false) that reveals on click, Enter or Space; in a quote a labelled image that
  * never reveals.
@@ -510,13 +577,13 @@ export function renderRich(text: string, ranges: readonly RangeView[], o: RichOp
     const group = pieces.slice(i, j);
     i = j;
     if (idx < 0) {
-      for (const p of group) nodes.push(...pieceNodes(p, o, doc));
+      nodes.push(...styledNodes(group, new Set(), o, doc));
       continue;
     }
     const fill = (span: HTMLElement): void => {
       span.className = "spoiler revealed";
       for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
-      span.replaceChildren(...group.flatMap((p) => pieceNodes(p, o, doc)));
+      span.replaceChildren(...styledNodes(group, new Set(), o, doc));
     };
     const span = el("span", "", "", doc);
     if (o.spoilers?.revealed.has(idx)) {

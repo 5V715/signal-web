@@ -8108,3 +8108,63 @@ test("edge_zone_long_press_by_contextmenu_keeps_the_sheet_after_release", () => 
   click(d, sheetOf(d));
   assert.ok(sheetOf(d) === null, "a click closes it at once");
 });
+
+// ---- received text styles (text styles, Task 1) ---------------------------------------------
+
+// The element tree of a node: [tag.class, children...] for elements, the text for text nodes
+// and for safeText's bare text spans.
+const tree = (n) => n.nodeType === 3 ? n.textContent
+  : n.tagName === "SPAN" && n.attributes.length === 0 && [...n.childNodes].every((c) => c.nodeType === 3) ? n.textContent
+  : [n.tagName.toLowerCase() + (n.className ? "." + String(n.className).split(" ").join(".") : ""), ...[...n.childNodes].map(tree)];
+
+test("rich_text_nests_styles_like_desktop", () => {
+  const b = R.renderMessage(rich({ body: "ab cd", ranges: [
+    { start: 0, length: 5, kind: "bold" }, { start: 3, length: 2, kind: "italic" },
+  ] }), () => {});
+  assert.deepEqual([...bodyOf(b).childNodes].map(tree), [["strong", "ab ", ["em", "cd"]]]);
+  assert.equal(bodyOf(b).textContent, "ab cd", "the text is unchanged");
+  // All four on one run: strong innermost, then em, s, span.mono outermost.
+  const all = R.renderMessage(rich({ body: "x y", ranges: ["bold", "italic", "strikethrough", "monospace"]
+    .map((kind) => ({ start: 0, length: 1, kind })) }), () => {});
+  assert.deepEqual([...bodyOf(all).childNodes].map(tree), [["span.mono", ["s", ["em", ["strong", "x"]]]], " y"]);
+  // Overlapping styles of different kinds: each piece wrapped by what covers it.
+  const over = R.renderMessage(rich({ body: "abcd", ranges: [
+    { start: 0, length: 3, kind: "bold" }, { start: 1, length: 3, kind: "strikethrough" },
+  ] }), () => {});
+  assert.deepEqual([...bodyOf(over).childNodes].map(tree), [["strong", "a", ["s", "bc"]], ["s", "d"]]);
+  // Names and text are never markup.
+  const evil = R.renderMessage(rich({ body: "<b>x</b>", ranges: [{ start: 0, length: 8, kind: "bold" }] }), () => {});
+  assert.deepEqual([...bodyOf(evil).childNodes].map(tree), [["strong", "<b>x</b>"]]);
+});
+
+test("styled_text_inside_a_hidden_spoiler_stays_hidden_until_revealed", () => {
+  const b = R.renderMessage(rich({ body: "ab cd", ranges: [
+    { start: 0, length: 5, kind: "spoiler" }, { start: 0, length: 2, kind: "bold" },
+  ] }), () => {});
+  const [sp] = byClass(b, "spoiler");
+  assert.equal(sp.childNodes.length, 0, "the hidden span has no children");
+  assert.ok(!b.textContent.includes("ab"));
+  assert.ok(!elements(b).some((e) => e.tagName === "STRONG"), "no styled element while hidden");
+  click(document, sp);
+  assert.ok(classesOf(sp).includes("revealed"));
+  assert.deepEqual([...sp.childNodes].map(tree), [["strong", "ab"], " cd"]);
+});
+
+test("styles_keep_links_and_mentions", () => {
+  let opened = null;
+  const l = R.renderMessage(rich({ body: "see https://signal.org", ranges: [{ start: 0, length: 22, kind: "bold" }] }), (u) => { opened = u; });
+  const [strong] = elements(l).filter((e) => e.tagName === "STRONG");
+  assert.ok(strong, "bold");
+  const link = elements(strong).find((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+  assert.ok(link, "the link stays a link inside the bold");
+  click(document, link);
+  assert.equal(opened, "https://signal.org");
+  const m = R.renderMessage(rich({ body: "hi \uFFFC", ranges: [
+    { start: 3, length: 1, kind: "mention", name: "Ann" }, { start: 3, length: 1, kind: "bold" },
+  ] }), () => {});
+  assert.deepEqual([...bodyOf(m).childNodes].map(tree), ["hi ", ["strong", ["span.mention", "@Ann"]]]);
+  // In a quote too.
+  const q = R.renderMessage(rich({ body: "re", quote: { authorName: "Bea", text: "old news", state: "normal",
+    ranges: [{ start: 4, length: 4, kind: "italic" }] } }), () => {});
+  assert.ok(elements(q).some((e) => e.tagName === "EM" && e.textContent === "news"), "the quote shows the style");
+});
