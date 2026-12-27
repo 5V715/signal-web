@@ -314,7 +314,16 @@ for (const [name, sel] of PALETTES) {
 }
 
 // The composer's selection is a see-through colour over the mirror (text styles Task 5): the
-// selected text (the mirror's --text under it) keeps 4.5:1 on the fills it can sit on.
+// selected text (the mirror's glyphs under it, both blended) keeps 4.5:1 on the fills it sits on.
+// [text colour, fill, minimum ratio while selected]
+const SELECTED = [
+  ["text", "surface", 4.5],
+  ["text", "subtle", 4.5],                    // a monospace stand-in
+  ["primary-soft-text", "primary-soft", 4.5], // a mention
+];
+// Named exception (fix round 1, owner sign-off in the PR): the dark spoiler grey is a mid grey, so
+// any accent tint lowers it below 4.5:1 while selected (about 2.9:1); unselected it has 4.5:1.
+const SELECTED_SPOILER_MIN = { dark: 2.8, light: 4.5 };
 for (const [name, sel] of PALETTES) {
   test(`${name} composer selection keeps the selected text readable`, () => {
     const p = palette(sel);
@@ -324,10 +333,13 @@ for (const [name, sel] of PALETTES) {
     const a = Number(m[4]);
     const blend = (hex) => "#" + [1, 3, 5].map((i, k) => Math.round(over[k] * a + parseInt(hex.slice(i, i + 2), 16) * (1 - a))
       .toString(16).padStart(2, "0")).join("");
-    for (const bg of ["surface", "subtle", "primary-soft"]) {
-      const r = contrast(blend(p.get("text")), blend(p.get(bg)));
-      assert.ok(r >= 4.5, `${name} selected text on ${bg}: ${r.toFixed(2)}:1`);
+    const ratio = (fg, bg) => contrast(blend(p.get(fg)), blend(p.get(bg)));
+    for (const [fg, bg, min] of SELECTED) {
+      assert.ok(ratio(fg, bg) >= min, `${name} selected ${fg} on ${bg}: ${ratio(fg, bg).toFixed(2)}:1`);
     }
+    const sp = ratio("text", "draft-spoiler");
+    assert.ok(sp >= SELECTED_SPOILER_MIN[name], `${name} selected text on draft-spoiler: ${sp.toFixed(2)}:1`);
+    if (name === "dark") assert.ok(sp < 4.5, "the exception is still needed (else drop it)");
   });
 }
 

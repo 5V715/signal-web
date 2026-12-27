@@ -8518,6 +8518,25 @@ test("mirror_is_text_nodes_in_styled_spans_only", () => {
   // A span ending inside a surrogate pair covers the whole pair; no text node splits it.
   const pair = R.renderDraftMirror("a\u{1F600}b", [{ start: 0, end: 2, style: "bold" }], [], ALL_REAL, document);
   assert.deepEqual(pair.map(mirrorTree), [["span", "draft-bold", "a\u{1F600}"], "b"]);
+  // Many overlapping runs and mentions: each piece has exactly the classes covering it.
+  const v = "x".repeat(400);
+  const many = [];
+  for (let i = 0; i < 100; i++) many.push({ start: i * 4, end: i * 4 + 2, style: "bold" }, { start: i * 4 + 1, end: i * 4 + 3, style: "italic" });
+  const ms = Array.from({ length: 50 }, (_, i) => ({ start: i * 8 + 2, end: i * 8 + 4 }));
+  const got = R.renderDraftMirror(v, many, ms, ALL_REAL, document);
+  let at = 0;
+  for (const n of got) {
+    const classes = [];
+    let x = n;
+    while (x.nodeType !== 3) { classes.push(x.className); x = x.firstChild; }
+    const want = [];
+    if (many.some((r) => r.style === "bold" && r.start <= at && at < r.end)) want.push("draft-bold");
+    if (many.some((r) => r.style === "italic" && r.start <= at && at < r.end)) want.push("draft-italic");
+    if (ms.some((r) => r.start <= at && at < r.end)) want.push("mention");
+    assert.deepEqual(classes, want, `at ${at}`);
+    at += x.data.length;
+  }
+  assert.equal(at, 400);
   // Nothing at all for an empty value.
   assert.deepEqual(R.renderDraftMirror("", [], [], ALL_REAL, document), []);
 });
@@ -8528,8 +8547,14 @@ test("neutral_look_when_a_style_changes_widths", () => {
     { bold: "real", italic: "real", monospace: "real" }, "within 0.5 px");
   assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 9 : 20)), { bold: "neutral", italic: "neutral", monospace: "neutral" });
   const asked = [];
-  R.measureStyleLook((c) => { asked.push(c); return 0; });
+  R.measureStyleLook((c) => { asked.push(c); return 9; });
   assert.deepEqual(asked.sort(), ["", "draft-bold", "draft-italic", "draft-mono"]);
+  // Fails closed: a mirror not laid out (zero widths) or a broken measure gives the stand-ins.
+  const NEUTRAL = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+  assert.deepEqual(R.measureStyleLook(() => 0), NEUTRAL, "not laid out");
+  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 0 : 0.3)), NEUTRAL);
+  assert.deepEqual(R.measureStyleLook(() => NaN), NEUTRAL, "not a number");
+  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 9 : NaN)), NEUTRAL);
 });
 
 test("mirror_follows_typing_edits_and_toggles", () => {
@@ -8550,18 +8575,19 @@ test("mirror_follows_typing_edits_and_toggles", () => {
   same();
   select(r.document, 8, 12);
   assert.equal(r.h.formatSelection("bold"), true);
-  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "bold"]]);
+  // linkedom lays nothing out: the measure fails closed to the stand-ins.
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold-n", "bold"]]);
   inputAs(r.document, "make it bold\n", 13, "insertLineBreak");
   same();
   // Typing inside the run joins it (R3).
   inputAs(r.document, "make it boxld\n", 11, "insertText");
-  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "boxld"], "\n", "\u200b"]);
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold-n", "boxld"], "\n", "\u200b"]);
   // A composition end, a paste of a copied bold word.
   select(r.document, 8, 13);
   clipEvent(r.document, "copy", "");
   clipEvent(r.document, "paste", "boxld");
   inputAs(r.document, "make it boxld\nboxld", 19, "insertFromPaste");
-  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "boxld"], "\n", ["span", "draft-bold", "boxld"]]);
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold-n", "boxld"], "\n", ["span", "draft-bold-n", "boxld"]]);
   ta(r.document).value = "make it boxld\nboxld!";
   ta(r.document).selectionStart = ta(r.document).selectionEnd = 20;
   ta(r.document).dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));

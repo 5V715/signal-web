@@ -1873,7 +1873,13 @@ export const STYLE_PROBE = "Wjil0Oa mM";
  */
 export function measureStyleLook(width: (cls: string) => number): StyleLook {
   const base = width("");
-  const look = (k: keyof typeof LOOK_CLASS): "real" | "neutral" => (Math.abs(width(LOOK_CLASS[k]) - base) <= 0.5 ? "real" : "neutral");
+  // Fails closed: a mirror not laid out (zero widths) or a broken measure gives the stand-ins.
+  const ok = Number.isFinite(base) && base > 0;
+  const look = (k: keyof typeof LOOK_CLASS): "real" | "neutral" => {
+    if (!ok) return "neutral";
+    const w = width(LOOK_CLASS[k]);
+    return Number.isFinite(w) && Math.abs(w - base) <= 0.5 ? "real" : "neutral";
+  };
   return { bold: look("bold"), italic: look("italic"), monospace: look("monospace") };
 }
 
@@ -1919,21 +1925,30 @@ export function renderDraftMirror(
     const s = snap(m);
     if (s.start < s.end) marks.push({ ...s, cls: 5 });
   }
-  const cuts = [...new Set([0, value.length, ...marks.flatMap((x) => [x.start, x.end])])].sort((a, b) => a - b);
+  // One sweep over the sorted edges: a count per class of the marks open at each piece.
+  const edges: { at: number; cls: number; d: 1 | -1 }[] = [];
+  for (const x of marks) edges.push({ at: x.start, cls: x.cls, d: 1 }, { at: x.end, cls: x.cls, d: -1 });
+  edges.sort((p, q) => p.at - q.at);
+  const open = new Array<number>(cls.length).fill(0);
   const out: Node[] = [];
-  for (let k = 0; k + 1 < cuts.length; k++) {
-    const a = cuts[k] as number;
-    const b = cuts[k + 1] as number;
-    const on = new Set(marks.filter((x) => x.start <= a && b <= x.end).map((x) => x.cls));
+  let a = 0;
+  let e = 0;
+  while (a < value.length) {
+    while (e < edges.length && (edges[e] as { at: number }).at <= a) {
+      const x = edges[e++] as { cls: number; d: number };
+      open[x.cls] = (open[x.cls] as number) + x.d;
+    }
+    const b = e < edges.length ? Math.min((edges[e] as { at: number }).at, value.length) : value.length;
     let node: Node = doc.createTextNode(value.slice(a, b));
     for (let i = cls.length - 1; i >= 0; i--) {
-      if (!on.has(i)) continue;
+      if ((open[i] as number) <= 0) continue;
       const span = doc.createElement("span");
       span.className = cls[i] as string;
       span.appendChild(node);
       node = span;
     }
     out.push(node);
+    a = b;
   }
   if (value.endsWith("\n")) out.push(doc.createTextNode("\u200b"));
   return out;

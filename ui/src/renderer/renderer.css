@@ -440,13 +440,14 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .msg.out .not-kept { margin: 0 0 4px; color: var(--on-primary-muted); }
 /* The textarea and its styled mirror (text styles plan R5): the textarea's glyphs are transparent
    over the mirror, which draws the same text with the styles. Both boxes lay text out alike
-   (border, padding, font, line-height, wrapping, a stable scrollbar gutter, so a scrollbar never
-   narrows one of them only); the mirror follows the textarea's scroll (main.ts). */
-.compose-input { position: relative; flex: 1; display: flex; }
+   (border, padding, font, line height, wrapping); the textarea's own box is as it was. main.ts
+   gives the mirror the textarea's computed line height, pads it by the textarea's scrollbar while
+   one shows, and follows its scroll. */
+.compose-input { position: relative; flex: 1; display: flex; min-width: 0; }
 .composer textarea {
   flex: 1; min-height: 44px; max-height: 160px; resize: none; box-sizing: border-box;
   border: 1px solid var(--border-strong); border-radius: 12px; padding: 11px 14px;
-  font-size: 15px; line-height: 20px; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable;
+  font-size: 15px; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word;
   color: transparent; caret-color: var(--text); background: transparent; position: relative;
 }
 .composer textarea::placeholder { color: var(--muted); }
@@ -455,8 +456,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .compose-mirror {
   position: absolute; inset: 0; box-sizing: border-box; pointer-events: none;
   border: 1px solid transparent; border-radius: 12px; padding: 11px 14px;
-  font-size: 15px; line-height: 20px; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable;
-  overflow: hidden; color: var(--text); background: var(--surface);
+  font-size: 15px; line-height: normal; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word;
+  overflow: hidden; color: var(--text); background: var(--surface); background-clip: padding-box;
 }
 /* A mention keeps its characters' widths here (no padding, no bidi isolate). */
 .compose-mirror .mention { padding: 0; unicode-bidi: normal; }

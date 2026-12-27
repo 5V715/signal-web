@@ -2078,7 +2078,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mirror.setAttribute("aria-hidden", "true");
     mirror.setAttribute("inert", "");
     inputBox.append(mirror, ta);
-    ta.addEventListener("scroll", () => { mirror.scrollTop = ta.scrollTop; });
+    ta.addEventListener("scroll", () => matchMirror(ta, mirror));
     form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, inputBox, sendBtn);
     ui.composeMirror = mirror;
     ui.draftStrip = strip;
@@ -3584,6 +3584,23 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const value = ta.value;
     const same = mentions.text === value;
     mirror.replaceChildren(...renderDraftMirror(value, same ? mentions.styles.list() : [], same ? mentions.mentionSpans() : [], look, doc));
+    matchMirror(ta, mirror);
+  }
+
+  /**
+   * The mirror takes the textarea's computed line height, and its right padding grows by the
+   * textarea's scrollbar while one shows (the textarea's own box stays as it was; fix round 1),
+   * so both wrap alike; then the textarea's scroll position.
+   */
+  function matchMirror(ta: HTMLTextAreaElement, mirror: HTMLElement): void {
+    const cs = doc.defaultView?.getComputedStyle?.(ta);
+    const px = (v: string | undefined): number => { const n = parseFloat(v ?? ""); return Number.isFinite(n) ? n : 0; };
+    if (cs) {
+      if (cs.lineHeight) mirror.style.setProperty("line-height", cs.lineHeight);
+      const bar = ta.offsetWidth - ta.clientWidth - px(cs.borderLeftWidth) - px(cs.borderRightWidth);
+      if (Number.isFinite(bar) && bar > 0) mirror.style.setProperty("padding-right", `${px(cs.paddingRight) + bar}px`);
+      else mirror.style.removeProperty("padding-right");
+    }
     mirror.scrollTop = ta.scrollTop;
   }
 

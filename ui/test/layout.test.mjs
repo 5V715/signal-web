@@ -271,10 +271,17 @@ test("shell_frame_is_inset_by_the_safe_areas", () => {
 test("mirror_matches_the_textarea_box", () => {
   // The textarea's glyphs are transparent over the mirror (text styles plan R5): both boxes lay
   // their text out alike, or the caret and selection drift from the drawn text.
-  for (const p of ["padding", "font-size", "line-height", "box-sizing", "white-space", "overflow-wrap", "letter-spacing", "scrollbar-gutter", "border-radius"]) {
+  for (const p of ["padding", "font-size", "box-sizing", "white-space", "overflow-wrap", "letter-spacing", "border-radius"]) {
     assert.ok(prop(".composer textarea", p) !== undefined, `.composer textarea sets ${p}`);
     assert.equal(prop(".compose-mirror", p), prop(".composer textarea", p), p);
   }
+  // The textarea's own box stays as before the mirror (fix round 1 ruling): its line height is
+  // the inherited `normal`, no scrollbar gutter. The mirror takes the same line height, and main.ts
+  // pads it by the textarea's scrollbar when one shows.
+  assert.equal(prop(".composer textarea", "line-height"), undefined);
+  assert.equal(prop(".composer textarea", "scrollbar-gutter"), undefined);
+  assert.equal(prop(".compose-mirror", "scrollbar-gutter"), undefined);
+  assert.equal(prop(".compose-mirror", "line-height"), "normal");
   // The same border width, transparent in the mirror (the textarea draws it).
   assert.equal(prop(".composer textarea", "border"), "1px solid var(--border-strong)");
   assert.equal(prop(".compose-mirror", "border"), "1px solid transparent");
@@ -283,6 +290,7 @@ test("mirror_matches_the_textarea_box", () => {
   assert.equal(prop(".compose-mirror", "background"), "var(--surface)", "the mirror holds the textarea's former background");
   assert.equal(prop(".compose-input", "position"), "relative");
   assert.equal(prop(".compose-input", "flex"), "1");
+  assert.equal(prop(".compose-input", "min-width"), "0", "shrinks as the bare textarea did (else the phone composer wraps)");
   assert.equal(prop(".composer textarea", "color"), "transparent");
   assert.equal(prop(".composer textarea", "caret-color"), "var(--text)");
   assert.equal(prop(".composer textarea", "background"), "transparent");

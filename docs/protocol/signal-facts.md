@@ -4043,17 +4043,29 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
 - **A mirror behind the textarea, DIFFERS (plan R5):** signal-web keeps its plain `<textarea>`
   (the untrusted renderer gains no editable HTML). Its glyphs are transparent
   (`caret-color: var(--text)`) over `div.compose-mirror` (`aria-hidden`, `inert`, no pointer
-  events), which draws the same text from text nodes in spans with a class only. Both boxes have
-  the same border width, padding, font size, line height (20 px), wrapping and a stable
-  scrollbar gutter (so a scrollbar never narrows only one of them); the mirror follows the
-  textarea's scroll. A trailing newline gets a zero-width space so the last line keeps its height.
+  events), which draws the same text from text nodes in spans with a class only. The textarea's
+  own box is as before (fix round 1 ruling: line height `normal`, no scrollbar gutter, the same
+  width). The mirror copies it: the same border width, padding, font size and wrapping, the
+  textarea's computed line height, and a right padding grown by the textarea's scrollbar width
+  while one shows (`ta.offsetWidth - ta.clientWidth` minus the borders, set by CSSOM in
+  `refreshMirror`); it follows the textarea's scroll. A trailing newline gets a zero-width space
+  so the last line keeps its height. With no styles, the composer's text and geometry are
+  pixel-identical to before at 1600 and 380 px (one-off headless Chrome comparison against the
+  previous build); only the anti-aliasing of the 12 px rounded corners differs slightly (the
+  mirror's background and the textarea's border are two layers there).
+- **Grapheme clusters, INFERRED (accepted):** style edges are widened to whole surrogate pairs,
+  not to grapheme clusters. A ZWJ emoji sequence (or a base with combining marks) split by a
+  style edge is drawn as separate text nodes in the mirror, so its shaping may differ from the
+  textarea's (the caret can drift within that line). Snapping to clusters would need
+  `Intl.Segmenter`; not done.
 - **Metric-neutral looks, DIFFERS (plan R5):** every mirror style must keep each character's
   advance width, or the caret drifts from the drawn text. Strikethrough (a decoration) and
   spoiler (a background) always do. Bold, italic and monospace use their real look only when
   `measureStyleLook` (once per composer build, probe `"Wjil0Oa mM"`) finds the same width within
   0.5 px; else bold is a 0.035em text stroke, italic a dotted underline, monospace a
   `var(--subtle)` background. With the system UI font (headless Chrome on Linux) all three are
-  the stand-ins. The sent ranges are the same either way.
+  the stand-ins. The measure fails closed: zero or non-finite widths (a mirror not laid out)
+  give the stand-ins. The sent ranges are the same either way.
 - **Mentions in the mirror, INFERRED:** the "@Name" keeps the mention colours but neither the
   bubble's 2 px padding nor its bidi isolate (both would move the glyphs).
 - **Spoiler grey, DIFFERS (dark):** Desktop's `$color-gray-25` (`#b9b9b9`, light) and
@@ -4061,9 +4073,14 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   `#b9b9b9` (text 8.6:1). Dark `#848484` gives the text 3.0:1, so it is darkened to `#686868`
   (4.5:1, `test/contrast.test.mjs`).
 - **Selection, INFERRED:** the textarea's `::selection` is see-through (`--draft-selection`,
-  the accent at 30 % dark / 25 % light), as the textarea lies above the mirror: an opaque one
-  (`var(--primary-soft)`) hid the selected text. The selected text keeps 4.5:1 on the surface,
-  subtle and mention fills; on the dark spoiler grey it is lower while selected.
+  the accent at 28 % dark / 25 % light), as the textarea lies above the mirror: an opaque one
+  (`var(--primary-soft)`) hid the selected text. While selected, the text keeps 4.5:1 on the
+  surface (dark 6.55, light 9.34), the monospace stand-in's subtle fill (5.59 / 8.04) and a
+  mention (`--primary-soft-text` on `--primary-soft`: 4.68 / 4.81). **Named exception:** spoiler
+  text on the dark spoiler grey drops to about **2.98:1** while selected (4.54:1 unselected;
+  light 5.31:1); any accent tint on that mid grey lowers it, and a darker grey no longer reads as a
+  spoiler. Asserted as such in `test/contrast.test.mjs` (`SELECTED_SPOILER_MIN`); owner sign-off
+  in the PR.
 
 ---
 

@@ -35,8 +35,8 @@
   --overlay: rgba(0, 0, 0, 0.6);
   /* The composer's spoiler background: Desktop's $color-gray-45 (#848484) darkened to keep --text at 4.5:1. */
   --draft-spoiler: #686868;
-  /* The composer's selection, see-through: the mirror's text shows under the textarea's (--accent at 30 %). */
-  --draft-selection: rgba(120, 162, 245, 0.3);
+  /* The composer's selection, see-through: the mirror's text shows under the textarea's (--accent at 28 %). */
+  --draft-selection: rgba(120, 162, 245, 0.28);
 }
 :root[data-theme="light"] {
   color-scheme: light;
