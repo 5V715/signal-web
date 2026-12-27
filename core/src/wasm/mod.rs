@@ -369,7 +369,9 @@ impl JsClient {
     /// newest version into the new text (the core copies its own stored
     /// range at `from`: kind, ACI or style, length); `styles` as
     /// `sendText` (the edit's own style ranges in the new text; a kept
-    /// style that is also among them is taken once). Applied locally at
+    /// style that is also among them is taken once). With `styles` given,
+    /// even `[]`, the target's spoilers need not be kept (the UI's own
+    /// guard decides); absent, every spoiler must be kept as before. Applied locally at
     /// once, then sent; resolves like `sendReaction`. Rejects with exactly
     /// one of `ACTION_ERRORS` (`not own message`, `too old`, `too many
     /// edits`, `not editable`, `bad mention`, `bad range`, ...).
@@ -393,12 +395,14 @@ impl JsClient {
                 None => vec![],
                 Some(j) => parse_keeps(j).map_err(err)?,
             };
+            // Absent: the older UI's edit (its spoilers must be kept);
+            // present, even `[]`: the edit's own styles.
             let styles = match styles.as_deref() {
-                None => vec![],
-                Some(j) => parse_styles(j).map_err(err)?,
+                None => None,
+                Some(j) => Some(parse_styles(j).map_err(err)?),
             };
             let json = core
-                .send_edit_keeping(&msg_id, &text, &mentions, &keeps, &styles)
+                .send_edit_keeping(&msg_id, &text, &mentions, &keeps, styles.as_deref())
                 .await
                 .map_err(err)?;
             Ok(JsValue::from_str(&json))

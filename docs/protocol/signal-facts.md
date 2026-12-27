@@ -2543,7 +2543,10 @@ what Desktop **sends** and when.
   (`compose::check_stored_quote`, the resend's check, under the ACI lock; final fix wave), and
   the original's attachment pointers. The core refuses (`bad range`) an edit whose keeps do not
   carry over every stored spoiler of the newest version (final fix wave: backs the renderer's
-  spoiler guard; Desktop's rich editor moves spoilers, ours cannot). An edit that gives
+  spoiler guard; Desktop's rich editor moves spoilers, ours cannot). Text styles plan,
+  controller ruling: only for an edit without explicit `styles` (the older UI's path); an edit
+  that sends its own `styles` (`[]` too) owns its spoilers, and the renderer's shadow guard
+  (plan R7) is the fail-closed check, since the renderer writes the whole text anyway. An edit that gives
   up sets `Message::edit_failed` (V8, its timestamp), apart from the send state, which stays the
   original's (a failed original keeps its own "Not sent" and resend). "Retry Send" of that edit is
   `Client::retry_action`: the same edit timestamp again, the flag cleared, no window or count

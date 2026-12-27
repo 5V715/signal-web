@@ -2139,7 +2139,7 @@ fn a_spoiler_survives_a_typo_edit() {
         "the secret plan!",
         &[],
         &[keep(4, 4)],
-        &[],
+        None,
     ));
     assert_eq!(status(r), "sent");
     // The stored copy is the transcript that went out (`apply_own_sent`).
@@ -2180,7 +2180,7 @@ fn a_kept_mention_names_the_same_member_when_two_share_a_name() {
             "hey \u{FFFC}",
             &[],
             &[keep(4, 3)],
-            &[],
+            None,
         )),
     );
     assert_eq!(
@@ -2222,7 +2222,7 @@ fn a_mention_of_a_member_who_left_is_not_kept_as_desktop() {
         "hi \u{FFFC} and \u{FFFC}!",
         &[],
         &[keep(3, 3), keep(9, 9)],
-        &[],
+        None,
     ));
     assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
     assert_eq!(c.stored(&g), before, "nothing stored");
@@ -2232,7 +2232,7 @@ fn a_mention_of_a_member_who_left_is_not_kept_as_desktop() {
         "hi \u{FFFC} and @M!",
         &[],
         &[keep(3, 3)],
-        &[],
+        None,
     )));
     assert_eq!(
         c.stored(&g).ranges,
@@ -2274,7 +2274,7 @@ fn forged_or_broken_keeps_are_refused_with_a_fixed_code() {
             "the secret plan",
             &[],
             &keeps,
-            &[],
+            None,
         ));
         assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?}: {r:?}");
     }
@@ -2290,7 +2290,7 @@ fn forged_or_broken_keeps_are_refused_with_a_fixed_code() {
     c.put_group_msg(&g);
     let r = c.pool.run_until(
         c.client
-            .send_edit_keeping(&g.id, "hi x", &[], &[keep(3, 3)], &[]),
+            .send_edit_keeping(&g.id, "hi x", &[], &[keep(3, 3)], None),
     );
     assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
     assert_eq!(c.stored(&m), before);
@@ -2362,7 +2362,7 @@ fn a_kept_spoiler_goes_on_the_wire() {
         "the secret plan",
         &[],
         &[keep(4, 4)],
-        &[],
+        None,
     )));
     let all = puts(&c);
     assert_eq!(all.len(), before + 1);
@@ -2423,7 +2423,7 @@ fn a_heavily_formatted_message_just_under_the_limit_edits_with_every_range() {
     let text = format!("{}!", "ab".repeat(MAX_EDIT_STARTS));
     status(
         c.pool
-            .run_until(c.client.send_edit_keeping(&m.id, &text, &[], &keeps, &[])),
+            .run_until(c.client.send_edit_keeping(&m.id, &text, &[], &keeps, None)),
     );
     // 250 bold and 250 italic: counted per style, as the store and Desktop do.
     let s = c.stored(&m);
@@ -2485,7 +2485,7 @@ fn a_kept_mention_compares_member_acis_canonically() {
             "hey \u{FFFC}",
             &[],
             &[keep(4, 3)],
-            &[],
+            None,
         )),
     );
     assert_eq!(
@@ -2651,7 +2651,7 @@ fn the_core_refuses_an_edit_that_drops_a_stored_spoiler() {
             "the secret plan",
             &[],
             &keeps,
-            &[],
+            None,
         ));
         assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?}: {r:?}");
     }
@@ -2663,7 +2663,7 @@ fn the_core_refuses_an_edit_that_drops_a_stored_spoiler() {
         "the secret plan",
         &[],
         &[keep(4, 4)],
-        &[],
+        None,
     )));
     assert_eq!(c.stored(&m).ranges, vec![spoiler(4, 6)]);
     c.pool.run_until(c.client.lock());
@@ -2854,7 +2854,7 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
         "\u{FFFC} old!",
         &[],
         &[keep(0, 0)],
-        &[style_in(2, 3, Style::Spoiler)],
+        Some(&[style_in(2, 3, Style::Spoiler)]),
     )));
     assert_eq!(c.stored(&g).ranges, vec![mention, spoiler(2, 3)]);
 
@@ -2879,11 +2879,13 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
         // Past the end of the new text.
         (vec![], vec![style_in(5, 5, Style::Italic)]),
     ] {
-        let r =
-            c.pool.run_until(
-                c.client
-                    .send_edit_keeping(&m.id, "teh plans", &[], &keeps, &styles),
-            );
+        let r = c.pool.run_until(c.client.send_edit_keeping(
+            &m.id,
+            "teh plans",
+            &[],
+            &keeps,
+            Some(&styles),
+        ));
         assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?} {styles:?}: {r:?}");
     }
     assert_eq!(c.stored(&m), before, "nothing stored");
@@ -2893,7 +2895,7 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
         "teh plans",
         &[],
         &[keep(0, 0)],
-        &[style_in(4, 5, Style::Italic), style_in(0, 3, Style::Bold)],
+        Some(&[style_in(4, 5, Style::Italic), style_in(0, 3, Style::Bold)]),
     )));
     assert_eq!(
         c.stored(&m).ranges,
@@ -2906,5 +2908,86 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
             },
         ]
     );
+    c.pool.run_until(c.client.lock());
+}
+
+// ---------------------------- text styles Task 2 ruling: explicit styles own the spoilers
+
+#[test]
+fn an_edit_with_explicit_styles_widens_a_spoiler_by_typing_inside_it() {
+    use super::compose::style_in;
+    let mut c = connected();
+    let me = c.me();
+    // "teh secret plan": the spoiler covers "secret".
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![spoiler(4, 6)];
+    c.put(&m);
+    // Typed inside the spoiler: "secrets" (no keep could carry it), bold over "ecr".
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &m.id,
+        "teh secrets plan",
+        &[],
+        &[],
+        Some(&[style_in(4, 7, Style::Spoiler), style_in(5, 3, Style::Bold)]),
+    ));
+    assert_eq!(status(r), "sent");
+    assert_eq!(
+        c.stored(&m).ranges,
+        vec![
+            spoiler(4, 7),
+            BodyRange::Style {
+                start: 5,
+                length: 3,
+                style: Style::Bold,
+            },
+        ]
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_edit_with_empty_explicit_styles_may_drop_a_spoiler() {
+    let mut c = connected();
+    let me = c.me();
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![spoiler(4, 6)];
+    c.put(&m);
+    let r =
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, "the secret plan", &[], &[], Some(&[])),
+        );
+    assert_eq!(status(r), "sent");
+    let s = c.stored(&m);
+    assert_eq!(s.body, "the secret plan");
+    assert!(s.ranges.is_empty(), "{:?}", s.ranges);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_edit_without_styles_that_drops_a_spoiler_is_still_refused() {
+    let mut c = offline();
+    let me = c.me();
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh secret plan", true);
+    m.ranges = vec![spoiler(4, 6)];
+    c.put(&m);
+    let before = c.stored(&m);
+    for keeps in [vec![], vec![keep(3, 4)]] {
+        let r = c.pool.run_until(c.client.send_edit_keeping(
+            &m.id,
+            "the secret plan",
+            &[],
+            &keeps,
+            None,
+        ));
+        assert!(is_err(&r, ERR_BAD_RANGE), "{keeps:?}: {r:?}");
+    }
+    // `send_edit` (no keeps, no styles) is the old path too.
+    let r = c
+        .pool
+        .run_until(c.client.send_edit(&m.id, "the secret plan", &[]));
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&m), before, "nothing stored");
+    assert!(c.queue().entries.is_empty(), "nothing queued or sent");
     c.pool.run_until(c.client.lock());
 }
