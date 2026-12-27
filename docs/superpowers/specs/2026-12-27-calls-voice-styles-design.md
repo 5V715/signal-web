@@ -56,7 +56,7 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
   - Ctrl/⌘ Shift X for strikethrough;
   - Ctrl/⌘ E for monospace;
   - Ctrl/⌘ Shift B for spoiler.
-- **The composer shows the styles while typing.** They are sent as Signal body ranges, using the same encoding the receive side already stores.
+- **The composer shows the styles while typing** (a styled mirror layer behind the textarea; see the builder-check answers). They are sent as Signal body ranges, using the same encoding the receive side already stores.
 - **Toggling and overlap.** Applying a style toggles it. Styles combine and overlap as Desktop allows.
 - **Editing** a message keeps and edits its styles. The existing "lost spoiler" guard keeps working.
 
@@ -103,7 +103,8 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
   - Otherwise WebCodecs AudioEncoder (AAC) plus a small MP4 muxer in the shell.
   - Rejected: a WASM AAC encoder (size, licensing). Opus/Ogg is out unless Desktop itself sends that, because phones must play it natively.
 - **Style editing:**
-  - Extend the existing composer, which already tracks style spans when editing. Picked.
+  - Extend the existing composer, which already tracks style spans when editing, with a styled mirror layer behind the textarea. Picked by the owner.
+  - Toolbar and shortcuts only, with styles visible only after sending. Rejected by the owner.
   - Replace it with a rich-text editor library. Rejected: dependency size and the Trusted Types/CSP constraints.
 
 ## Decided by me, open to the owner's correction
@@ -111,6 +112,20 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
 - The call notification text is "Incoming call", with no voice/video distinction.
 - Voice-note recording starts with a click or tap, not hold-to-record.
 - The toolbar shows on selection and shortcuts work. There is no separate "format" button.
+
+## Builder check: answers (my calls unless marked)
+- **Who controls recording and sending.** The shell owns the voice-note controls. The microphone button, the recording strip (timer, level, Cancel, Stop) and the preview's Send/Discard are shell-drawn UI over the composer area, like the shell's existing dialogs. The renderer cannot start, stop or send a recording: it only asks for the strip to open, and only a real user gesture on shell UI records. This follows the standing "maximum security" rule. Cost if wrong: more shell UI code.
+- **Call-history lines** are a new kind of timeline item, stored as a new `MessageRecord` version with full read compatibility, and handled as Desktop handles them:
+  - a missed call counts as unread and moves the chat up; other lines do neither;
+  - delete-for-me removes them;
+  - they cannot be quoted or reacted to;
+  - they page like messages and are subject to the history window;
+  - the builder checks whether Desktop expires them under the disappearing timer and mirrors that.
+- **Calls the phone placed or answered** come from `SyncMessage.CallEvent`, as in Desktop, and are in scope. They are deduplicated with `CallMessage`-derived lines by call id. `CallLogEvent` clearing is handled as Desktop does.
+- **Group calls get the ring bar only,** cleared by ring cancel, ring timeout or a decline, plus the "Group call started" line from `groupCallUpdate`. There is no peek of the calling server: no new endpoint and no new credential use.
+- **Browsers that can't record the required format** show the microphone button disabled, with the tooltip "Your browser can't record voice messages". Playback still works wherever the browser can decode the audio.
+- **Same phone:** the bar and notification stay as specified, because signal-web cannot tell it runs on the primary phone.
+- **(Owner, 2026-12-27: "Go with a") How styles look while typing:** a styled mirror layer behind the textarea renders the draft with its styles. It is built only from text nodes and offsets, never HTML: no new sinks, and Trusted Types unchanged. The textarea stays the input. Its text is transparent and the caret stays visible, so mentions, emoji completion and drafts keep working unchanged.
 
 ## Left to the builder (verify against Desktop's source and report)
 - **Voice notes:** Desktop's exact voice-note content type, container, sample rate, bitrate, maximum duration and the attachment flag; whether Desktop sends a waveform; how Chrome on Android and desktop can produce that format.
