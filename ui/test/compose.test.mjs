@@ -2032,3 +2032,49 @@ test("an_insertion_with_the_caret_at_its_start_is_placed_there", () => {
   t.sync("aaa", 1);
   assert.deepEqual(spans(t), [[2, 3, "bold"]]);
 });
+
+// ---- final re-review residual: freed text never grows over an insertion -------------------
+
+test("hidden_text_pasted_inside_freed_text_is_hidden_or_refused", () => {
+  const m = secretEdit();
+  assert.equal(m.toggleStyle(SECRET_BODY, 6, 8, "spoiler"), true); // the user frees "cr"
+  const v = "teh secsecretret plan"; // "secret" pasted between "c" and "r", no clip (middle-click)
+  m.sync(v, 13);
+  const b = m.build(v);
+  assert.ok(b.lostSpoiler || spoilered(b, 7, 13), JSON.stringify(b));
+  // A whole spoiler pasted into freed text: the same.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler"); // all of "secret" freed
+  const w = "teh secsecretret plan";
+  n.sync(w, 13);
+  const c = n.build(w);
+  assert.ok(c.lostSpoiler || spoilered(c, 7, 13), JSON.stringify(c));
+});
+
+test("freed_text_pasted_inside_freed_text_through_the_clip_stays_freed", () => {
+  const m = secretEdit();
+  m.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  m.keepClip(SECRET_BODY, 4, 10); // copy the freed "secret"
+  const v = "teh secsecretret plan";
+  assert.equal(m.applyClip(v, 13, "secret"), true);
+  const b = m.build(v);
+  assert.deepEqual(b.styles, []);
+  assert.equal(b.lostSpoiler, false);
+});
+
+test("text_typed_inside_freed_text_is_not_freed", () => {
+  // Key by key inside freed text: no freedom, so the whole spoiler text typed there is refused.
+  const m = secretEdit();
+  m.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  let v = SECRET_BODY;
+  let at = 7;
+  for (const ch of "secret") { v = v.slice(0, at) + ch + v.slice(at); at++; m.sync(v, at); }
+  assert.equal(v, "teh secsecretret plan");
+  assert.equal(m.build(v).lostSpoiler, true);
+  // In one input (an IME commit) inside freed text: the pair source hides it.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  const w = "teh sececret plan"; // "ec" committed inside the freed "secret"
+  n.sync(w, 9);
+  assert.ok(spoilered(n.build(w), 7, 9), JSON.stringify(n.build(w).styles));
+});

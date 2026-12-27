@@ -993,7 +993,7 @@ export class StyleSpans {
    * (until a toggle-off there), else the end of text inserted at a gap (until a change elsewhere).
    */
   private gaps: Gap[] = [];
-  /** Text the user's Spoiler toggle-off uncovered (follows the text; the content check allows it). */
+  /** Text the user's Spoiler toggle-off uncovered (follows the text, never grows over an insertion; the content check allows it). */
   private freed: Span[] = [];
   /**
    * Sticky (round 5): original hidden text left the shadow other than by the user's toggle-off
@@ -1072,7 +1072,15 @@ export class StyleSpans {
     const fill = inserted > 0 && places.some((g) => g.at === p);
     for (const [style, xs] of [...this.runs]) this.put(style, follow(xs));
     this.shadow = follow(this.shadow);
-    this.freed = follow(this.freed);
+    // Freed text never grows over an insertion (final re-review): one inside it splits it; only
+    // the clip (`paste`) marks pasted text freed.
+    this.freed = union(this.freed.flatMap((x) => {
+      const start = at(x.start);
+      const end = at(x.end);
+      if (start >= end) return [];
+      if (start < p && p < end) return [{ start, end: p }, { start: p + inserted, end: end + inserted }];
+      return start >= p ? [{ start: start + inserted, end: end + inserted }] : [{ start, end }];
+    }));
     if (fill) {
       const hidden = { start: p, end: p + inserted };
       this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), hidden]));

@@ -3991,8 +3991,10 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   text back puts them back. Any gap goes on a Spoiler toggle-off there.
   `build` also refuses (the error toast) an edit whose text holds the whole text of one of the
   message's spoilers anywhere not under a spoiler or toggled off by the user (e.g. the hidden
-  word cut and pasted elsewhere). Desktop has no such check (its editor moves spoilers with the
-  text).
+  word cut and pasted elsewhere). Text the user toggled off ("freed") follows the text but never
+  grows over an insertion: text typed or pasted into freed text splits it and is not freed (final
+  re-review); only a paste of the composer's own clip of freed text is freed again. Desktop has no
+  such check (its editor moves spoilers with the text).
   - **Accepted, fail-closed:** the check is by text, so a very short spoiler (one character, or
     only a mention's U+FFFC) refuses an edit that shows the same text anywhere else, unless the
     user toggled that spot out of a spoiler.
