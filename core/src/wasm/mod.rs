@@ -21,7 +21,7 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
-    attachment_send_error_text, parse_keeps, parse_mentions, refresh_error_text,
+    attachment_send_error_text, parse_keeps, parse_mentions, parse_styles, refresh_error_text,
     remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
@@ -296,9 +296,13 @@ impl JsClient {
     /// `replyTo`: `null`/absent, or the id of a message of this
     /// conversation (from its view) to quote; `mentions`: `null`/absent,
     /// or JSON `[{"start","length","member"}]` (UTF-16 offsets of a U+FFFC
-    /// placeholder, `length` 1, `member` a handle from `groupMembers`).
+    /// placeholder, `length` 1, `member` a handle from `groupMembers`);
+    /// `styles`: `null`/absent, or JSON `[{"start","length","style"}]`
+    /// (UTF-16 offsets; `style` one of `bold`, `italic`, `spoiler`,
+    /// `strikethrough`, `monospace`; `client::parse_styles`).
     /// A bad target rejects with `bad reply target`, a malformed, forged or
-    /// stale mention with `bad mention`; nothing is stored or sent then.
+    /// stale mention with `bad mention`, a malformed or misplaced style
+    /// with `bad range`; nothing is stored or sent then.
     /// A send that stored a `Failed` record (and emitted it) rejects with
     /// an `Error` that also has `recordId`: that record's message id.
     #[wasm_bindgen(js_name = sendText)]
@@ -308,6 +312,7 @@ impl JsClient {
         text: String,
         reply_to: Option<String>,
         mentions: Option<String>,
+        styles: Option<String>,
     ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
@@ -315,8 +320,12 @@ impl JsClient {
                 None => vec![],
                 Some(j) => parse_mentions(j).map_err(js_err)?,
             };
+            let styles = match styles.as_deref() {
+                None => vec![],
+                Some(j) => parse_styles(j).map_err(js_err)?,
+            };
             let json = core
-                .send_text_with_record(&conv_id, &text, reply_to.as_deref(), &mentions)
+                .send_text_with_record(&conv_id, &text, reply_to.as_deref(), &mentions, &styles)
                 .await
                 .map_err(|e| {
                     // The fixed text as before; the stored record's id (the same
@@ -358,7 +367,9 @@ impl JsClient {
     /// Edit our message `msgId` to `text`; `mentions` as `sendText`;
     /// `keeps` (JSON `[{"start", "from"}]` or null) carries ranges of the
     /// newest version into the new text (the core copies its own stored
-    /// range at `from`: kind, ACI or style, length). Applied locally at
+    /// range at `from`: kind, ACI or style, length); `styles` as
+    /// `sendText` (the edit's own style ranges in the new text; a kept
+    /// style that is also among them is taken once). Applied locally at
     /// once, then sent; resolves like `sendReaction`. Rejects with exactly
     /// one of `ACTION_ERRORS` (`not own message`, `too old`, `too many
     /// edits`, `not editable`, `bad mention`, `bad range`, ...).
@@ -369,6 +380,7 @@ impl JsClient {
         text: String,
         mentions: Option<String>,
         keeps: Option<String>,
+        styles: Option<String>,
     ) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {
@@ -381,8 +393,12 @@ impl JsClient {
                 None => vec![],
                 Some(j) => parse_keeps(j).map_err(err)?,
             };
+            let styles = match styles.as_deref() {
+                None => vec![],
+                Some(j) => parse_styles(j).map_err(err)?,
+            };
             let json = core
-                .send_edit_keeping(&msg_id, &text, &mentions, &keeps)
+                .send_edit_keeping(&msg_id, &text, &mentions, &keeps, &styles)
                 .await
                 .map_err(err)?;
             Ok(JsValue::from_str(&json))
@@ -463,10 +479,10 @@ impl JsClient {
     /// the caller's buffer is zero-filled before this returns, whatever
     /// the outcome. `fileName`: `null` or the name (dropped for images and
     /// videos, cleaned otherwise); `width`/`height`: integers 0..=65535
-    /// (0: unknown). `replyTo` / `mentions`: as `sendText` (ignored with
-    /// `retryOf`: a retry resends the stored quote and mentions; a bad one
-    /// rejects with `bad reply target` / `bad mention` before anything is
-    /// stored or uploaded). `retryOf`: the id of a `Failed` direct message to send
+    /// (0: unknown). `replyTo` / `mentions` / `styles`: as `sendText`, the
+    /// styles over the caption (ignored with `retryOf`: a retry resends the
+    /// stored quote and ranges; a bad one rejects with `bad reply target` /
+    /// `bad mention` / `bad range` before anything is stored or uploaded). `retryOf`: the id of a `Failed` direct message to send
     /// again (a group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
     /// blob's size that left the relay socket's send buffer (`total` only
@@ -502,6 +518,7 @@ impl JsClient {
         on_started: Function,
         reply_to: Option<String>,
         mentions: Option<String>,
+        styles: Option<String>,
     ) -> Promise {
         // Copied and wiped now, before the promise exists.
         let len = bytes.length();
@@ -549,6 +566,10 @@ impl JsClient {
                 None => vec![],
                 Some(j) => parse_mentions(j).map_err(|e| fail(&attachment_send_error_text(&e)))?,
             };
+            let styles = match styles.as_deref() {
+                None => vec![],
+                Some(j) => parse_styles(j).map_err(|e| fail(&attachment_send_error_text(&e)))?,
+            };
             let json = core
                 .send_attachment_json(
                     &conv_id,
@@ -556,6 +577,7 @@ impl JsClient {
                     caption.as_deref(),
                     reply_to.as_deref(),
                     &mentions,
+                    &styles,
                     retry_of.as_deref(),
                     progress,
                     &mut started,

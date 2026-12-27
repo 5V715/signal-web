@@ -229,7 +229,7 @@ use crate::model::{
     AttachmentRef, BodyRange, EmojiRecord, Event, HistoryDetail, HistoryPhase, HistoryProgress,
     HistoryStatus, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_RECENTS, MAX_RANGES, Message,
     MessageStatus, MessageView, NotKept, NotifyContent, NotifyContentRecord, NotifyRecord, Quote,
-    ReadSyncEntry, ReadSyncQueue, SkinTone, ThemeMode, ThemeRecord,
+    ReadSyncEntry, ReadSyncQueue, SkinTone, Style, ThemeMode, ThemeRecord,
 };
 use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
@@ -661,6 +661,152 @@ impl fmt::Debug for MentionIn {
     }
 }
 
+/// A text style of a send or an edit from the UI: the UTF-16 `start` and
+/// `length` of its range in the text, and the style (signal-facts 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleIn {
+    pub start: u32,
+    pub length: u32,
+    pub style: Style,
+}
+
+/// At most this many styles [`parse_styles`] reads: [`MAX_RANGES`] of each
+/// of the five styles, plus one (more are refused by the send).
+const MAX_STYLES: usize = 5 * MAX_RANGES + 1;
+
+/// Longest styles JSON [`parse_styles`] reads (bytes): room for
+/// [`MAX_STYLES`] entries.
+const MAX_STYLES_JSON: usize = MAX_STYLES * 56;
+
+/// The styles of a send or an edit from the UI: JSON `[{"start",
+/// "length", "style"}]`, exactly these keys, `start`/`length` integers
+/// 0..2^32, `style` exactly one of `"bold"`, `"italic"`, `"spoiler"`,
+/// `"strikethrough"`, `"monospace"`, at most `5 * MAX_RANGES + 1` entries
+/// in at most `MAX_STYLES_JSON` bytes. Anything else is
+/// [`ERR_BAD_RANGE`](actions::ERR_BAD_RANGE) (nothing of the input is
+/// echoed); the ranges themselves are checked by [`style_ranges`].
+pub fn parse_styles(json: &str) -> Result<Vec<StyleIn>, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Name {
+        Bold,
+        Italic,
+        Spoiler,
+        Strikethrough,
+        Monospace,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct In {
+        start: u32,
+        length: u32,
+        style: Name,
+    }
+    let bad = || perr(actions::ERR_BAD_RANGE);
+    if json.len() > MAX_STYLES_JSON {
+        return Err(bad());
+    }
+    let list: Vec<In> = serde_json::from_str(json).map_err(|_| bad())?;
+    if list.len() > MAX_STYLES {
+        return Err(bad());
+    }
+    Ok(list
+        .into_iter()
+        .map(|s| StyleIn {
+            start: s.start,
+            length: s.length,
+            style: match s.style {
+                Name::Bold => Style::Bold,
+                Name::Italic => Style::Italic,
+                Name::Spoiler => Style::Spoiler,
+                Name::Strikethrough => Style::Strikethrough,
+                Name::Monospace => Style::Monospace,
+            },
+        })
+        .collect())
+}
+
+/// The order of a message's ranges: by start, then by kind (mention, then
+/// the styles in [`Style`] order; plan R2). Stable, so equal keys keep
+/// their order.
+pub(crate) fn sort_ranges(ranges: &mut [BodyRange]) {
+    ranges.sort_by_key(|r| match r {
+        BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => {
+            (*start, r.kind_index())
+        }
+    });
+}
+
+/// Whether two style ranges of one style overlap in `ranges` (touching is
+/// fine; ranges of different styles may overlap). Mentions are not looked
+/// at.
+pub(crate) fn styles_overlap(ranges: &[BodyRange]) -> bool {
+    let mut spans: Vec<(usize, u64, u64)> = ranges
+        .iter()
+        .filter_map(|r| match r {
+            BodyRange::Style {
+                start,
+                length,
+                style,
+            } => Some((
+                *style as usize,
+                u64::from(*start),
+                u64::from(*start) + u64::from(*length),
+            )),
+            BodyRange::Mention { .. } => None,
+        })
+        .collect();
+    spans.sort_unstable();
+    spans
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[1].1 < w[0].2)
+}
+
+/// The body ranges of `styles` in `text` (plan R2), sorted as
+/// [`sort_ranges`]: each must have `length` >= 1 and end within the UTF-16
+/// length of `text`, start and end on no low surrogate of a pair, overlap
+/// no other range of its style, and be one of at most [`MAX_RANGES`] of
+/// its style. Anything else is [`ERR_BAD_RANGE`](actions::ERR_BAD_RANGE):
+/// nothing is sent or stored.
+pub(crate) fn style_ranges(text: &str, styles: &[StyleIn]) -> Result<Vec<BodyRange>, CoreError> {
+    if styles.is_empty() {
+        return Ok(vec![]);
+    }
+    let bad = || perr(actions::ERR_BAD_RANGE);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // Whether offset `p` (<= len) falls between the two halves of a pair.
+    let splits = |p: usize| {
+        p > 0
+            && p < units.len()
+            && (0xD800..0xDC00).contains(&units[p - 1])
+            && (0xDC00..0xE000).contains(&units[p])
+    };
+    let mut counts = [0usize; 5];
+    let mut out = Vec::with_capacity(styles.len());
+    for s in styles {
+        let start = s.start as usize;
+        let end = start.checked_add(s.length as usize).ok_or_else(bad)?;
+        if s.length == 0 || end > units.len() || splits(start) || splits(end) {
+            return Err(bad());
+        }
+        let n = &mut counts[s.style as usize];
+        *n += 1;
+        if *n > MAX_RANGES {
+            return Err(bad());
+        }
+        out.push(BodyRange::Style {
+            start: s.start,
+            length: s.length,
+            style: s.style,
+        });
+    }
+    if styles_overlap(&out) {
+        return Err(bad());
+    }
+    sort_ranges(&mut out);
+    Ok(out)
+}
+
 /// A range of the edited message kept by an edit (signal-facts 6.4): the
 /// UTF-16 `from` where it starts in the newest version's body, and `start`
 /// where the UI placed it in the new text. The core copies its own stored
@@ -951,7 +1097,7 @@ pub(crate) fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
 
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
-const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
+const ATTACHMENT_SEND_TEXTS: [&str; 9] = [
     ERR_UPLOAD_IN_PROGRESS,
     "retry in progress",
     "nothing to retry",
@@ -960,12 +1106,13 @@ const ATTACHMENT_SEND_TEXTS: [&str; 8] = [
     "empty attachment",
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
+    ERR_BAD_RANGE,
 ];
 
 /// Every text [`attachment_send_error_text`] can give (before the note);
 /// `bad dimensions` is the wasm layer's own. The UI's parser accepts
 /// exactly these.
-pub const ATTACHMENT_SEND_ERRORS: [&str; 18] = [
+pub const ATTACHMENT_SEND_ERRORS: [&str; 19] = [
     "not-member",
     "admins-only",
     "pending",
@@ -980,6 +1127,7 @@ pub const ATTACHMENT_SEND_ERRORS: [&str; 18] = [
     "empty attachment",
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
+    ERR_BAD_RANGE,
     "network",
     "locked",
     "identity changed",
@@ -3597,8 +3745,9 @@ where
         text: &str,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        styles: &[StyleIn],
     ) -> Result<String, CoreError> {
-        self.send_text_with_record(conv_id, text, reply_to, mentions)
+        self.send_text_with_record(conv_id, text, reply_to, mentions, styles)
             .await
             .map_err(|e| e.error)
     }
@@ -3612,12 +3761,14 @@ where
         text: &str,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        styles: &[StyleIn],
     ) -> Result<String, TextSendError> {
         let session = self.session()?;
-        // The reply's quote and the mentions are resolved in the vault
-        // first: a bad target or handle sends and stores nothing.
+        // The reply's quote, the mentions and the styles are resolved and
+        // checked first: a bad target, handle or range sends and stores
+        // nothing.
         let compose = self
-            .compose_in(&session, conv_id, text, reply_to, mentions, false)
+            .compose_in(&session, conv_id, text, reply_to, mentions, styles, false)
             .await?;
         let now_ms = self.inner.clock.now_ms();
         // Groups: always sealed (`crate::send::group`); the members that did
@@ -3655,9 +3806,10 @@ where
         text: &str,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        styles: &[StyleIn],
     ) -> Result<crate::send::compose::Compose, CoreError> {
         let session = self.session()?;
-        self.compose_in(&session, conv_id, text, reply_to, mentions, false)
+        self.compose_in(&session, conv_id, text, reply_to, mentions, styles, false)
             .await
     }
 
@@ -3666,7 +3818,10 @@ where
     /// no lock, no network. [`ERR_BAD_REPLY`]: the target is not a stored
     /// message of this conversation that may be replied to (missing,
     /// deleted for everyone, our own `Failed` message, an author that is
-    /// not an ACI). [`ERR_BAD_MENTION`]: see [`Self::mention_ranges`].
+    /// not an ACI). [`ERR_BAD_MENTION`]: see [`mention_ranges`]; then
+    /// [`ERR_BAD_RANGE`](actions::ERR_BAD_RANGE): see [`style_ranges`]. The
+    /// ranges are the mentions' and the styles', sorted as [`sort_ranges`].
+    #[allow(clippy::too_many_arguments)]
     async fn compose_in(
         &self,
         session: &Session<B>,
@@ -3674,9 +3829,10 @@ where
         text: &str,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        styles: &[StyleIn],
         wipe_gone: bool,
     ) -> Result<crate::send::compose::Compose, CoreError> {
-        if reply_to.is_some() || !mentions.is_empty() {
+        if reply_to.is_some() || !mentions.is_empty() || !styles.is_empty() {
             // A bad conversation id is reported as such, first.
             crate::send::attachment::normalized_conv(conv_id)?;
         }
@@ -3690,7 +3846,9 @@ where
                 Some(reply_target(session, conv_id, id, now, wipe_gone).await?)
             }
         };
-        let ranges = mention_ranges(session, conv_id, text, mentions).await?;
+        let mut ranges = mention_ranges(session, conv_id, text, mentions).await?;
+        ranges.extend(style_ranges(text, styles)?);
+        sort_ranges(&mut ranges);
         Ok(crate::send::compose::Compose { quote, ranges })
     }
 
@@ -4005,6 +4163,7 @@ where
         caption: Option<&str>,
         reply_to: Option<&str>,
         mentions: &[MentionIn],
+        styles: &[StyleIn],
         retry_of: Option<&str>,
         progress: impl Fn(u64, u64),
         started: &mut dyn FnMut(&str),
@@ -4012,8 +4171,9 @@ where
         let key = crate::send::attachment::normalized_conv(conv_id)?;
         let slot = UploadSlot::take(&self.inner.upload_slots, key)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
-        // A retry resends what is stored; a new message resolves its reply
-        // and mentions first (a bad one uploads, stores and sends nothing).
+        // A retry resends what is stored (its own ranges); a new message
+        // resolves its reply, mentions and styles first (a bad one uploads,
+        // stores and sends nothing).
         let compose = match retry_of {
             Some(_) => crate::send::compose::Compose::default(),
             None => {
@@ -4024,6 +4184,7 @@ where
                     caption.unwrap_or_default(),
                     reply_to,
                     mentions,
+                    styles,
                     true,
                 )
                 .await?

@@ -23,7 +23,7 @@ fn a_direct_text_failed_at_the_network_is_committed_and_emitted() {
     let flushes = c.e.backend.flushes.get();
     let err = c
         .pool
-        .run_until(c.client.send_text(&c.bob, "offline", None, &[]))
+        .run_until(c.client.send_text(&c.bob, "offline", None, &[], &[]))
         .unwrap_err();
     assert!(!err.to_string().contains("could not be saved"), "{err}");
     let ev = failed_events(&c.events, before);
@@ -52,7 +52,7 @@ fn a_failed_commit_of_the_record_is_noted_and_emits_nothing() {
     let before = c.events.borrow().len();
     let err = c
         .pool
-        .run_until(c.client.send_text(&c.bob, "offline", None, &[]))
+        .run_until(c.client.send_text(&c.bob, "offline", None, &[], &[]))
         .unwrap_err();
     c.e.backend.fail_flush.set(false);
     assert!(err.to_string().contains(NOTE_NOT_SAVED), "{err}");
@@ -66,7 +66,7 @@ fn a_failed_commit_of_the_record_is_noted_and_emits_nothing() {
     let flushes = c.e.backend.flushes.get();
     assert!(
         c.pool
-            .run_until(c.client.send_text(&c.bob, "later", None, &[]))
+            .run_until(c.client.send_text(&c.bob, "later", None, &[], &[]))
             .is_err()
     );
     assert_eq!(
@@ -81,7 +81,7 @@ fn a_retry_of_a_failed_direct_text_sends_the_same_message_again() {
     let mut c = connected();
     c.e.world.unregistered.borrow_mut().insert(c.bob.clone());
     c.pool
-        .run_until(c.client.send_text(&c.bob, "offline", None, &[]))
+        .run_until(c.client.send_text(&c.bob, "offline", None, &[], &[]))
         .unwrap_err();
     let msgs: Value = serde_json::from_str(
         &c.pool
@@ -125,12 +125,18 @@ fn each_failed_text_names_its_own_record() {
     let before = c.events.borrow().len();
     let a = c
         .pool
-        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .run_until(
+            c.client
+                .send_text_with_record(&c.bob, "same", None, &[], &[]),
+        )
         .unwrap_err();
     let mid = c.events.borrow().len();
     let b = c
         .pool
-        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .run_until(
+            c.client
+                .send_text_with_record(&c.bob, "same", None, &[], &[]),
+        )
         .unwrap_err();
     let ida = a.record_id.clone().expect("first record");
     let idb = b.record_id.clone().expect("second record");
@@ -148,15 +154,115 @@ fn each_failed_text_names_its_own_record() {
     // A refusal stores nothing and names nothing.
     let r = c
         .pool
-        .run_until(c.client.send_text_with_record(&c.bob, "", None, &[]))
+        .run_until(c.client.send_text_with_record(&c.bob, "", None, &[], &[]))
         .unwrap_err();
     assert!(r.record_id.is_none());
     // A failed commit emits nothing, so it names nothing either.
     c.e.backend.fail_flush.set(true);
     let f = c
         .pool
-        .run_until(c.client.send_text_with_record(&c.bob, "same", None, &[]))
+        .run_until(
+            c.client
+                .send_text_with_record(&c.bob, "same", None, &[], &[]),
+        )
         .unwrap_err();
     c.e.backend.fail_flush.set(false);
     assert!(f.record_id.is_none());
+}
+
+#[test]
+fn a_styled_text_is_stored_and_sent_with_its_ranges() {
+    use super::compose::style_in;
+    use crate::model::{BodyRange, Style};
+    use crate::provision::proto::body_range::{AssociatedValue as V, Style as S};
+    let mut c = connected();
+    let me = c.me();
+    let carol = random_aci().service_id_string();
+    let remote = c.pool.run_until(crate::send::tests::Remote::new(&[1]));
+    c.e.world
+        .recipients
+        .borrow_mut()
+        .insert(carol.clone(), remote.keys_json(None));
+    let sent: Value = serde_json::from_str(
+        &c.pool
+            .run_until(c.client.send_text(
+                &carol,
+                "bold and secret",
+                None,
+                &[],
+                &[
+                    style_in(9, 6, Style::Spoiler),
+                    style_in(0, 4, Style::Bold),
+                    style_in(0, 15, Style::Italic),
+                ],
+            ))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent["message"]["status"], "sent");
+    let want = vec![
+        BodyRange::Style {
+            start: 0,
+            length: 4,
+            style: Style::Bold,
+        },
+        BodyRange::Style {
+            start: 0,
+            length: 15,
+            style: Style::Italic,
+        },
+        BodyRange::Style {
+            start: 9,
+            length: 6,
+            style: Style::Spoiler,
+        },
+    ];
+    // Stored as sent.
+    let id = sent["message"]["id"].as_str().unwrap();
+    let store = c.client.store().unwrap();
+    let stored = c
+        .pool
+        .run_until(crate::receive::get_message(&store, &carol, id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.ranges, want);
+    // The view shows them (Task 1).
+    assert_eq!(
+        sent["message"]["ranges"],
+        json!([
+            {"start": 0, "length": 15, "kind": "italic"},
+            {"start": 0, "length": 4, "kind": "bold"},
+            {"start": 9, "length": 6, "kind": "spoiler"},
+        ])
+    );
+    // On the wire: the same ranges, in the same order.
+    let puts =
+        c.e.world
+            .requests_to("PUT", &format!("/v1/messages/{carol}"));
+    assert_eq!(puts.len(), 1);
+    let body: Value = serde_json::from_slice(&puts[0].1).unwrap();
+    let from = libsignal_protocol::ProtocolAddress::new(
+        me.clone(),
+        libsignal_protocol::DeviceId::try_from(OUR_DEVICE).unwrap(),
+    );
+    let content = c.pool.run_until(remote.open_put(&from, &carol, 1, &body));
+    let Some(crate::provision::proto::content::Content::DataMessage(dm)) = content.content else {
+        panic!("not a DataMessage");
+    };
+    assert_eq!(dm.body.as_deref(), Some("bold and secret"));
+    let wire: Vec<_> = dm
+        .body_ranges
+        .iter()
+        .map(|r| (r.start, r.length, r.associated_value.clone()))
+        .collect();
+    assert_eq!(
+        wire,
+        vec![
+            (Some(0), Some(4), Some(V::Style(S::Bold as i32))),
+            (Some(0), Some(15), Some(V::Style(S::Italic as i32))),
+            (Some(9), Some(6), Some(V::Style(S::Spoiler as i32))),
+        ]
+    );
+    assert_eq!(dm.required_protocol_version, Some(6));
+    c.pool.run_until(c.client.lock());
 }

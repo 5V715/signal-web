@@ -1388,7 +1388,7 @@ fn link_flow_end_to_end() {
     let me = phone.aci.service_id_string();
     let sent: Value = serde_json::from_str(
         &pool
-            .run_until(client.send_text(&me, "note", None, &[]))
+            .run_until(client.send_text(&me, "note", None, &[], &[]))
             .unwrap(),
     )
     .unwrap();
@@ -1482,7 +1482,7 @@ fn auth_401_emits_unlinked_and_stops() {
     assert!(!pool.run_until(C::is_initialized(&e.backend)).unwrap());
     assert!(pool.run_until(client.conversations()).is_err());
     assert!(
-        pool.run_until(client.send_text("x", "y", None, &[]))
+        pool.run_until(client.send_text("x", "y", None, &[], &[]))
             .is_err()
     );
     let (sink, _) = events_sink();
@@ -8525,6 +8525,7 @@ fn send_attachment_json_has_the_send_text_shape_and_reports_progress() {
             Some("cap"),
             None,
             &[],
+            &[],
             None,
             |sent, total| progress.borrow_mut().push((sent, total)),
             &mut |_| {},
@@ -8571,6 +8572,7 @@ fn one_attachment_upload_per_conversation() {
             None,
             None,
             &[],
+            &[],
             None,
             |_, _| {},
             &mut |_| {},
@@ -8593,6 +8595,7 @@ fn one_attachment_upload_per_conversation() {
         outgoing(png_file(300, 9)),
         None,
         None,
+        &[],
         &[],
         None,
         |_, _| {},
@@ -8618,6 +8621,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             None,
             None,
             &[],
+            &[],
             None,
             |_, _| client.cancel_attachment_send(other),
             &mut |_| {},
@@ -8631,6 +8635,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             outgoing(png_file(500, 11)),
             None,
             None,
+            &[],
             &[],
             None,
             |_, _| client.cancel_attachment_send(&me.to_uppercase()),
@@ -8650,6 +8655,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
         outgoing(png_file(500, 12)),
         None,
         None,
+        &[],
         &[],
         None,
         |_, _| {},
@@ -8744,6 +8750,7 @@ fn attachment_send_on_a_locked_client_is_locked() {
             outgoing(png_file(100, 1)),
             None,
             None,
+            &[],
             &[],
             None,
             |_, _| {},
@@ -8856,6 +8863,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
         Some("pending"),
         None,
         &[],
+        &[],
         None,
         |_, _| {
             if !progressed.get() {
@@ -8940,6 +8948,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
             outgoing(png_file(700, 21)),
             Some("pending"),
             None,
+            &[],
             &[],
             Some(&id),
             |_, _| {},
@@ -9041,6 +9050,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         None,
         None,
         &[],
+        &[],
         None,
         |_, _| p1.set(true),
         Box::leak(Box::new(|_: &str| {})),
@@ -9065,6 +9075,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         outgoing(png_file(300, 32)),
         None,
         None,
+        &[],
         &[],
         None,
         |_, _| p2.set(true),
@@ -9111,6 +9122,7 @@ fn paused_send<'a>(
             outgoing(png_file(600, 41)),
             None,
             None,
+            &[],
             &[],
             None,
             |_, _| progressed.set(true),
@@ -9211,6 +9223,7 @@ fn a_pending_record_swept_for_its_expiry_shows_nothing() {
                 outgoing(png_file(600, 47)),
                 Some("the caption"),
                 None,
+                &[],
                 &[],
                 None,
                 |_, _| progressed.set(true),
@@ -9338,6 +9351,7 @@ fn started_reports_the_placeholder_before_upload() {
             None,
             None,
             &[],
+            &[],
             None,
             |_, _| {},
             &mut |id| ids.borrow_mut().push(id.to_owned()),
@@ -9411,6 +9425,7 @@ fn started_not_called_when_refused() {
             None,
             None,
             &[],
+            &[],
             None,
             |_, _| {},
             &mut started,
@@ -9448,6 +9463,7 @@ fn started_on_retry_is_the_retried_id() {
             outgoing(png_file(500, 57)),
             None,
             None,
+            &[],
             &[],
             Some(&failed),
             |_, _| {},

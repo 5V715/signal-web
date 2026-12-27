@@ -368,6 +368,7 @@ enum Request<'a> {
         text: &'a str,
         mentions: &'a [MentionIn],
         keeps: &'a [KeepIn],
+        styles: &'a [StyleIn],
     },
     Delete,
 }
@@ -463,7 +464,8 @@ where
         text: &str,
         mentions: &[MentionIn],
     ) -> Result<String, CoreError> {
-        self.send_edit_keeping(msg_id, text, mentions, &[]).await
+        self.send_edit_keeping(msg_id, text, mentions, &[], &[])
+            .await
     }
 
     /// [`Self::send_edit`] that also keeps ranges of the newest version
@@ -475,13 +477,18 @@ where
     /// member who is no longer a full member (a direct chat keeps none, as
     /// Desktop's `processBodyRanges`), or the keeps repeat a `from` or a
     /// `start` or are more than [`MAX_RANGES`], or a spoiler of the newest
-    /// version is not kept. Nothing is stored or sent then.
+    /// version is not kept. `styles` are the edit's own style ranges in
+    /// `text` (plan R7), checked as a send's ([`style_ranges`]); a kept style
+    /// identical to one of them is taken once, and two overlapping ranges
+    /// of one style (kept or not) are [`ERR_BAD_RANGE`]. Nothing is stored
+    /// or sent then.
     pub async fn send_edit_keeping(
         &self,
         msg_id: &str,
         text: &str,
         mentions: &[MentionIn],
         keeps: &[KeepIn],
+        styles: &[StyleIn],
     ) -> Result<String, CoreError> {
         crate::send::check_text(text)?;
         self.act(
@@ -490,6 +497,7 @@ where
                 text,
                 mentions,
                 keeps,
+                styles,
             },
         )
         .await
@@ -863,6 +871,7 @@ where
                 text,
                 mentions,
                 keeps,
+                styles,
             } => {
                 // Desktop's `canEditMessage` and `isWithinMaxEdits`.
                 if target.deleted {
@@ -889,10 +898,14 @@ where
                 }
                 let mut ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
                 let kept = kept_ranges(target, state, text, keeps, &ranges)?;
-                ranges.extend(kept);
-                ranges.sort_by_key(|r| match r {
-                    BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
-                });
+                let explicit = style_ranges(text, styles)?;
+                // A kept style the UI also sends explicitly is taken once.
+                ranges.extend(kept.into_iter().filter(|k| !explicit.contains(k)));
+                ranges.extend(explicit);
+                if styles_overlap(&ranges) {
+                    return Err(perr(ERR_BAD_RANGE));
+                }
+                sort_ranges(&mut ranges);
                 // Per kind (mentions, each style), as the store and Desktop count them.
                 if !crate::model::ranges_in_bounds(&ranges) {
                     return Err(perr(ERR_BAD_RANGE));

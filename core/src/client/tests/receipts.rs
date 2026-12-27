@@ -1072,7 +1072,7 @@ fn synced_delete_drops_queued_actions() {
     // A new message brings it back.
     let _ = c
         .pool
-        .run_until(c.client.send_text(&bob, "again", None, &[]));
+        .run_until(c.client.send_text(&bob, "again", None, &[], &[]));
     c.pool.run_until_stalled();
     assert!(listed(&mut c).contains(&bob));
     c.pool.run_until(c.client.lock());

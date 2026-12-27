@@ -509,7 +509,8 @@ export const MAX_FILE_NAME_BYTES = 255;
 export const ATTACHMENT_SEND_ERRORS = [
   "not-member", "admins-only", "pending", "ended", "too-large", "cancelled", "upload in progress",
   "retry in progress", "nothing to retry", "bad conversation id", "message body too long", "empty attachment",
-  "bad reply target", "bad mention", "network", "locked", "identity changed", "bad dimensions", "send failed",
+  "bad reply target", "bad mention", "bad range", "network", "locked", "identity changed", "bad dimensions",
+  "send failed",
 ] as const;
 export type AttachmentSendError = typeof ATTACHMENT_SEND_ERRORS[number];
 /** Largest pixel width or height of a file to send. */
