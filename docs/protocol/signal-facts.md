@@ -4075,8 +4075,10 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   completion, then the mention completion, then lets the key propagate. signal-web keeps that
   order: Escape goes to the emoji or member list, an edit (left) or a reply (dropped) as before,
   one Escape each, the toolbar going with the text or staying while the selection does. Only
-  when none of them is open does Escape hide the toolbar (signal-web's own addition, also inside
-  the toolbar, focus then back to the textarea); it stays hidden until the selection changes.
+  when none of them is open does Escape in the textarea hide the toolbar (signal-web's own
+  addition). Escape with focus inside the toolbar always hides it, also during an edit or a reply
+  (which it leaves as they are), and focus goes back to the textarea. Either way the toolbar stays
+  hidden until the selection changes.
 - **Toolbar placement, DIFFERS (plan R9):** Desktop centres the menu above the selection
   (`side="top"`). signal-web: centred over the selection's first line, measured from a `Range`
   over the mirror's text (the textarea has no selection rects), 8 px above it; below the line
