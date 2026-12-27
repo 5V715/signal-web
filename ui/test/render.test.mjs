@@ -8195,14 +8195,87 @@ test("a_style_inside_a_url_keeps_one_link_to_the_full_url", () => {
   // A trailing period stays outside the link, styled or not.
   const dot = linksOf("go https://a.example/x.", [{ start: 0, length: 23, kind: "monospace" }]);
   assert.deepEqual(dot.opened, ["https://a.example/x"]);
-  // A link split by a spoiler edge: every part opens the full URL.
-  const sp = R.renderMessage(rich({ body: "https://a.example/secret", ranges: [{ start: 18, length: 6, kind: "spoiler" }] }), (u) => sp.opened.push(u));
-  sp.opened = [];
-  click(document, byClass(sp, "spoiler")[0]);
-  const parts = elements(sp).filter((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
-  assert.equal(parts.length, 2);
-  for (const l of parts) click(document, l);
-  assert.deepEqual(sp.opened, ["https://a.example/secret", "https://a.example/secret"]);
+});
+
+const linkButtons = (n) => elements(n).filter((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+
+test("a_url_over_a_hidden_spoiler_is_no_link_until_revealed", () => {
+  // Controller ruling: neither the visible part nor the confirm dialog may show the hidden text.
+  const opened = [];
+  const b = R.renderMessage(rich({ body: "go https://a.example/secret now", ranges: [{ start: 21, length: 6, kind: "spoiler" }] }),
+    (u) => opened.push(u));
+  assert.equal(linkButtons(b).length, 0, "no link while the spoiler is hidden");
+  assert.ok(bodyOf(b).textContent.startsWith("go https://a.example/"), "the visible part is plain text");
+  assert.ok(!b.textContent.includes("secret"));
+  click(document, byClass(b, "spoiler")[0]);
+  const links = linkButtons(b);
+  assert.equal(links.length, 1, "revealed: one link");
+  assert.equal(links[0].textContent, "https://a.example/secret");
+  click(document, links[0]);
+  assert.deepEqual(opened, ["https://a.example/secret"]);
+  assert.equal(bodyOf(b).textContent, "go https://a.example/secret now");
+  // Already revealed (a re-render): one link at once.
+  const got = [];
+  const nodes = R.renderRich("https://a.example/secret", [{ start: 18, length: 6, kind: "spoiler" }],
+    { onOpenLink: (u) => got.push(u), spoilers: { revealed: new Set([0]), reveal: () => {} } }, document);
+  const wrap = document.createElement("div");
+  wrap.append(...nodes);
+  assert.equal(linkButtons(wrap).length, 1);
+  click(document, linkButtons(wrap)[0]);
+  assert.deepEqual(got, ["https://a.example/secret"]);
+  // Two spoilers in one URL: a link only once both are revealed; other links stay links.
+  const two = R.renderMessage(rich({ body: "https://a.example/ab/cd https://b.example/", ranges: [
+    { start: 18, length: 2, kind: "spoiler" }, { start: 21, length: 2, kind: "spoiler" },
+  ] }), () => {});
+  assert.equal(linkButtons(two).length, 1, "only the other URL");
+  click(document, byClass(two, "spoiler")[0]);
+  assert.equal(linkButtons(two).length, 1, "one spoiler still hidden: still no link");
+  assert.ok(!two.textContent.includes("cd"));
+  click(document, byClass(two, "spoiler").find((e) => !classesOf(e).includes("revealed")));
+  assert.deepEqual(linkButtons(two).map((e) => e.textContent), ["https://a.example/ab/cd", "https://b.example/"]);
+});
+
+test("a_styled_link_opens_what_linkify_opens", () => {
+  const both = (body, ranges) => {
+    const opened = [[], []];
+    const plain = R.renderMessage(rich({ body }), (u) => opened[0].push(u));
+    const styled = R.renderMessage(rich({ body, ranges }), (u) => opened[1].push(u));
+    for (const l of linkButtons(plain)) click(document, l);
+    for (const l of linkButtons(styled)) click(document, l);
+    assert.equal(opened[0].length, 1);
+    assert.deepEqual(opened[1], opened[0]);
+    return { url: opened[0][0], styled };
+  };
+  // Combining marks past MAX_COMBINING_RUN are cut from the URL as from its label.
+  const marks = both("see https://a.example/e" + "\u0301".repeat(12) + "x end", [{ start: 0, length: 3, kind: "bold" }]);
+  assert.equal(marks.url, "https://a.example/e" + "\u0301".repeat(4) + "x");
+  assert.equal(linkButtons(marks.styled)[0].textContent, marks.url);
+  // A URL cut by the byte budget opens only what is shown.
+  const budget = both("x".repeat(64 * 1024 - 30) + " https://a.example/" + "y".repeat(100), [{ start: 0, length: 1, kind: "italic" }]);
+  assert.ok(budget.url.length < 40, budget.url);
+  assert.ok(budget.url.startsWith("https://a.example/"), budget.url);
+});
+
+test("a_huge_styled_message_renders_in_linear_time", () => {
+  // ~1 MiB of URL-like text with a style range (the core's body limit), and a long run of
+  // trailing punctuation: the link scan sees only the shown text and trims in linear time.
+  const huge = "https://a.example/" + ".".repeat(1024 * 1024) + "a";
+  let t = performance.now();
+  const b = R.renderMessage(rich({ body: huge, ranges: [{ start: 0, length: 5, kind: "bold" }] }), () => {});
+  assert.ok(performance.now() - t < 200, `styled: ${performance.now() - t} ms`);
+  // As linkify: the shown URL is cut by the byte budget and too long, so no link either way.
+  assert.equal(linkButtons(b).length, linkButtons(R.renderMessage(rich({ body: huge }), () => {})).length);
+  const punct = "https://a.example/" + ".".repeat(60 * 1024) + "a";
+  t = performance.now();
+  R.renderMessage(rich({ body: punct }), () => {});
+  assert.ok(performance.now() - t < 200, `plain: ${performance.now() - t} ms`);
+  const trailing = "https://a.example/x" + ")".repeat(60 * 1024);
+  t = performance.now();
+  const tb = R.renderMessage(rich({ body: trailing, ranges: [{ start: 0, length: 1, kind: "bold" }] }), () => {});
+  assert.ok(performance.now() - t < 200, `trailing: ${performance.now() - t} ms`);
+  const got = [];
+  for (const l of linkButtons(tb)) { l.addEventListener("click", () => got.push(l.textContent)); click(document, l); }
+  assert.deepEqual(got, ["https://a.example/x"], "the punctuation is trimmed");
 });
 
 test("a_style_crossing_a_hidden_spoiler_edge", () => {

@@ -10,7 +10,7 @@ import {
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
-import { clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
+import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
@@ -524,23 +524,20 @@ function styledNodes(pieces: readonly Piece[], open: ReadonlySet<TextStyle>, o: 
  * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
  * covers with "@" + name, belongs to the spoiler that contains its start (facts 4.8) and
  * carries the styles that cover its start; every other piece lies wholly inside or outside
- * each range. With `links`, the links are found in each text between mentions as linkify finds
- * them, before any cut, and their edges cut too. Everything shown shares one MAX_TEXT_BYTES
+ * each range. With `links`, the links are found in each text between mentions before any cut,
+ * as linkify finds them: in that text as it is shown (clamped to what is left of the budget,
+ * combining marks cut), so a link opens exactly what linkify would open, and the scan is
+ * linear in what is shown. Their edges cut too. Everything shown shares one MAX_TEXT_BYTES
  * budget and one combining-mark run, as an unsplit text would.
  */
 function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): Piece[] {
   const mentions = ranges.filter((r) => r.kind === "mention");
   const spoilers = ranges.filter((r) => r.kind === "spoiler");
+  // The links found so far (in order), and the edges of those of the current segment.
   const found: { start: number; end: number; url: string }[] = [];
-  if (links) {
-    let from = 0;
-    for (const seg of [...mentions.map((m) => [m.start, m.start + m.length] as const), [text.length, text.length] as const]) {
-      for (const l of linkMatches(text.slice(from, seg[0]))) {
-        found.push({ start: from + l.start, end: from + l.start + l.url.length, url: l.url });
-      }
-      from = seg[1];
-    }
-  }
+  let linkCuts: number[] = [];
+  let lc = 0;
+  let segEnd = -1;
   let li = 0;
   const linkAt = (i: number): number => {
     while (li < found.length && found[li]!.end <= i) li++;
@@ -549,10 +546,8 @@ function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): P
   };
   // Per style its ranges (sorted, apart: validRanges) and the index of the first not yet passed.
   const styled = TEXT_STYLES.map((st) => ({ st, list: ranges.filter((r) => r.kind === st), at: 0 }));
-  const cuts = [...new Set([
-    ...ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]),
-    ...found.flatMap((l) => [l.start, l.end]),
-  ])].sort((a, b) => a - b);
+  const cuts = [...new Set(ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]))]
+    .sort((a, b) => a - b);
   const out: Piece[] = [];
   let budget = MAX_TEXT_BYTES;
   let run = 0;
@@ -583,8 +578,26 @@ function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): P
       shown = "@" + (m.kind === "mention" ? m.name : "");
       mi++;
     } else {
+      if (links && pos >= segEnd) {
+        // A new text between mentions: its links, in it as shown from here.
+        segEnd = m ? m.start : text.length;
+        const offsets: number[] = [];
+        const c = clampSpan(text, pos, segEnd, budget, run, offsets);
+        const kept = offsets.length - 1;
+        const at = (k: number): number => offsets[Math.min(k, kept)]!;
+        linkCuts = [];
+        lc = 0;
+        for (const l of linkMatches(c.text)) {
+          const start = at(l.start);
+          const end = at(l.start + l.url.length);
+          if (end <= start) continue;
+          found.push({ start, end, url: l.url });
+          linkCuts.push(start, end);
+        }
+      }
       while (ci < cuts.length && cuts[ci]! <= pos) ci++;
-      end = Math.min(cuts[ci] ?? text.length, m ? m.start : text.length, text.length);
+      while (lc < linkCuts.length && linkCuts[lc]! <= pos) lc++;
+      end = Math.min(cuts[ci] ?? text.length, linkCuts[lc] ?? text.length, m ? m.start : text.length, text.length);
       shown = text.slice(pos, end);
     }
     const c = clampTo(shown, budget, run);
@@ -614,57 +627,141 @@ function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): P
 export function renderRich(text: string, ranges: readonly RangeView[], o: RichOptions, doc: Document = document): Node[] {
   const valid = validRanges(text, ranges);
   if (valid.length === 0) return o.onOpenLink ? linkify(text, o.onOpenLink, doc) : [safeText(text, doc)];
-  const nodes: Node[] = [];
   const pieces = piecesOf(text, valid, o.onOpenLink !== undefined);
+  // Links that cross a spoiler's edge, and the spoilers they overlap, are drawn together
+  // (tiedNodes). A link wholly inside one spoiler stays a link inside it.
+  const spoilerOf = new Map<number, number>();
+  const tiedLinks = new Set<number>();
+  for (const p of pieces) {
+    if (p.link < 0) continue;
+    const was = spoilerOf.get(p.link);
+    if (was === undefined) spoilerOf.set(p.link, p.spoiler);
+    else if (was !== p.spoiler) tiedLinks.add(p.link);
+  }
+  const tiedSpoilers = new Set<number>();
+  for (const p of pieces) if (p.spoiler >= 0 && tiedLinks.has(p.link)) tiedSpoilers.add(p.spoiler);
+  const tied = (p: Piece): boolean => tiedLinks.has(p.link) || tiedSpoilers.has(p.spoiler);
+  const revealed = (i: number): boolean => o.spoilers?.revealed.has(i) ?? false;
+  const nodes: Node[] = [];
+  for (let i = 0; i < pieces.length;) {
+    const t = tied(pieces[i]!);
+    let j = i + 1;
+    while (j < pieces.length && tied(pieces[j]!) === t) j++;
+    const run = pieces.slice(i, j);
+    i = j;
+    if (t) nodes.push(tiedNodes(run, o, doc));
+    else nodes.push(...spoilerGroups(run, o, doc, true, revealed));
+  }
+  return nodes;
+}
+
+/**
+ * `pieces` grouped by spoiler: a group outside any spoiler as linkedNodes (`links`) or
+ * styledNodes; a spoiler group as spoilerSpan, revealed when `revealed(index)`.
+ */
+function spoilerGroups(
+  pieces: readonly Piece[], o: RichOptions, doc: Document, links: boolean, revealed: (i: number) => boolean,
+  onReveal?: (i: number) => void,
+): Node[] {
+  const inner = (g: readonly Piece[]): Node[] => links ? linkedNodes(g, o, doc) : styledNodes(g, new Set(), o, doc);
+  const nodes: Node[] = [];
   for (let i = 0; i < pieces.length;) {
     const idx = pieces[i]!.spoiler;
     let j = i;
     while (j < pieces.length && pieces[j]!.spoiler === idx) j++;
     const group = pieces.slice(i, j);
     i = j;
-    if (idx < 0) {
-      nodes.push(...linkedNodes(group, o, doc));
-      continue;
-    }
-    const fill = (span: HTMLElement): void => {
-      span.className = "spoiler revealed";
-      for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
-      span.replaceChildren(...linkedNodes(group, o, doc));
-    };
-    const span = el("span", "", "", doc);
-    if (o.spoilers?.revealed.has(idx)) {
-      fill(span);
-      nodes.push(span);
-      continue;
-    }
-    const chars = group.reduce((n, p) => n + p.shown.length, 0);
-    span.className = `spoiler w${Math.min(SPOILER_WIDTHS, Math.max(1, Math.ceil(chars / 4)))}`;
-    span.setAttribute("aria-label", SPOILER_LABEL);
-    const sp = o.spoilers;
-    if (sp) {
-      span.setAttribute("role", "button");
-      span.setAttribute("tabindex", "0");
-      span.setAttribute("aria-expanded", "false");
-      const reveal = (): void => {
-        if (span.getAttribute("role") !== "button") return;
-        fill(span);
-        sp.reveal(idx);
-      };
-      span.addEventListener("click", reveal);
-      span.addEventListener("keydown", (e) => {
-        // Only the hidden spoiler itself: once revealed, keys reach what is inside (links).
-        if (e.target !== span || span.getAttribute("role") !== "button") return;
-        const k = (e as KeyboardEvent).key;
-        if (k !== "Enter" && k !== " ") return;
-        e.preventDefault();
-        reveal();
-      });
-    } else {
-      span.setAttribute("role", "img");
-    }
-    nodes.push(span);
+    if (idx < 0) nodes.push(...inner(group));
+    else nodes.push(spoilerSpan(group, idx, o, doc, inner, revealed(idx), onReveal));
   }
   return nodes;
+}
+
+/**
+ * Links crossing spoiler edges, with those spoilers (controller ruling, facts 9.1), in a plain
+ * span that is redrawn on a reveal. While any of the spoilers is hidden no link is a button
+ * (neither the visible part nor the confirm dialog shows the hidden text); once all are
+ * revealed each link is one button holding its (revealed) parts and opening its full URL.
+ */
+function tiedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): HTMLSpanElement {
+  const wrap = doc.createElement("span");
+  const ids = [...new Set(pieces.map((p) => p.spoiler).filter((i) => i >= 0))];
+  const shown = new Set(ids.filter((i) => o.spoilers?.revealed.has(i)));
+  const all = (): boolean => ids.every((i) => shown.has(i));
+  const draw = (): Node[] => {
+    const onOpen = o.onOpenLink;
+    if (!onOpen || !all()) {
+      return spoilerGroups(pieces, o, doc, false, (i) => shown.has(i), (i) => {
+        shown.add(i);
+        if (!all()) return;
+        const refocus = wrap.contains(doc.activeElement);
+        wrap.replaceChildren(...draw());
+        if (refocus) wrap.querySelector<HTMLElement>("button.link")?.focus();
+      });
+    }
+    const out: Node[] = [];
+    for (let i = 0; i < pieces.length;) {
+      const link = pieces[i]!.link;
+      let j = i + 1;
+      while (j < pieces.length && pieces[j]!.link === link) j++;
+      const run = pieces.slice(i, j);
+      i = j;
+      const parts = spoilerGroups(run, o, doc, false, () => true);
+      if (link >= 0) out.push(linkButton(run[0]!.url, parts, onOpen, doc));
+      else out.push(...parts);
+    }
+    return out;
+  };
+  wrap.append(...draw());
+  return wrap;
+}
+
+/**
+ * One spoiler's span: revealed (`spoiler revealed`, `inner(group)` inside), or hidden: an empty
+ * span with the cover look that, in a body, reveals on click, Enter or Space (then tells
+ * `o.spoilers.reveal` and `onReveal`); in a quote a labelled image that never reveals.
+ */
+function spoilerSpan(
+  group: readonly Piece[], idx: number, o: RichOptions, doc: Document, inner: (g: readonly Piece[]) => Node[],
+  revealed: boolean, onReveal?: (i: number) => void,
+): HTMLElement {
+  const fill = (span: HTMLElement): void => {
+    span.className = "spoiler revealed";
+    for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
+    span.replaceChildren(...inner(group));
+  };
+  const span = el("span", "", "", doc);
+  if (revealed) {
+    fill(span);
+    return span;
+  }
+  const chars = group.reduce((n, p) => n + p.shown.length, 0);
+  span.className = `spoiler w${Math.min(SPOILER_WIDTHS, Math.max(1, Math.ceil(chars / 4)))}`;
+  span.setAttribute("aria-label", SPOILER_LABEL);
+  const sp = o.spoilers;
+  if (sp) {
+    span.setAttribute("role", "button");
+    span.setAttribute("tabindex", "0");
+    span.setAttribute("aria-expanded", "false");
+    const reveal = (): void => {
+      if (span.getAttribute("role") !== "button") return;
+      fill(span);
+      sp.reveal(idx);
+      onReveal?.(idx);
+    };
+    span.addEventListener("click", reveal);
+    span.addEventListener("keydown", (e) => {
+      // Only the hidden spoiler itself: once revealed, keys reach what is inside (links).
+      if (e.target !== span || span.getAttribute("role") !== "button") return;
+      const k = (e as KeyboardEvent).key;
+      if (k !== "Enter" && k !== " ") return;
+      e.preventDefault();
+      reveal();
+    });
+  } else {
+    span.setAttribute("role", "img");
+  }
+  return span;
 }
 
 /** A click on the quote does something: a jump target, or a "not found" toast to show. */

@@ -3951,8 +3951,15 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   another, a link or a spoiler edge is split into one wrapper per side (the look is the same).
 - **Links across formatting, INFERRED** (`render.ts` `linkedNodes`): links are found in the
   text between mentions before any style cut, so a style never shortens or splits a link: one
-  link button holds the styled parts and opens the full URL. A spoiler edge inside a URL splits
-  the link into one button per part, each opening the full URL.
+  link button holds the styled parts and opens the full URL. Links are found in the text as it
+  is shown (the byte budget and the combining-mark cut applied first), so a link opens exactly
+  what an unstyled text's link opens, and the scan is linear in the shown text.
+- **A URL crossing a spoiler's edge, DIFFERS (controller ruling, `render.ts` `tiedNodes`):**
+  while any spoiler it overlaps is hidden, the URL is no link at all (plain text and the hidden
+  cover), so neither its visible part nor the confirm dialog shows the hidden text. Once every
+  such spoiler is revealed, it is one link button opening the full URL. Desktop keeps the link
+  around the spoiler. A URL wholly inside one spoiler is hidden with it and is a link inside the
+  revealed spoiler (§4.8, as before).
 - **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar
   (`replyQuoteOf` keeps the body's ranges and `renderReplyBar` renders them through
   `renderQuote`/`renderRich`; test `the_reply_bar_shows_the_styles`).
