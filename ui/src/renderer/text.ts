@@ -88,6 +88,27 @@ export function safeText(s: string, doc: Document = document): HTMLSpanElement {
   return span;
 }
 
+/** The links linkify finds in `s`: each http(s) URL's UTF-16 `start` and the URL itself. */
+export function linkMatches(s: string): { start: number; url: string }[] {
+  const out: { start: number; url: string }[] = [];
+  for (const m of s.matchAll(URL_RE)) {
+    const url = m[0].replace(TRAILING, "");
+    if (url.length <= "https://".length || url.length > LIMITS.url) continue;
+    out.push({ start: m.index ?? 0, url });
+  }
+  return out;
+}
+
+/** A link button showing `content` (nodes built by safeText) that opens `url`. */
+export function linkButton(url: string, content: readonly Node[], onOpen: (url: string) => void, doc: Document = document): HTMLButtonElement {
+  const b = doc.createElement("button");
+  b.setAttribute("type", "button");
+  b.className = "link";
+  b.append(...content);
+  b.addEventListener("click", () => onOpen(url));
+  return b;
+}
+
 /**
  * Split `s` into text spans and link buttons. A link is a <button
  * type="button"> labelled with the URL; clicking calls `onOpen(url)` (the
@@ -97,17 +118,9 @@ export function linkify(s: string, onOpen: (url: string) => void, doc: Document 
   const text = clampText(s);
   const nodes: Node[] = [];
   let last = 0;
-  for (const m of text.matchAll(URL_RE)) {
-    const start = m.index ?? 0;
-    const url = m[0].replace(TRAILING, "");
-    if (url.length <= "https://".length || url.length > LIMITS.url) continue;
+  for (const { start, url } of linkMatches(text)) {
     if (start > last) nodes.push(safeText(text.slice(last, start), doc));
-    const b = doc.createElement("button");
-    b.setAttribute("type", "button");
-    b.className = "link";
-    b.appendChild(safeText(url, doc));
-    b.addEventListener("click", () => onOpen(url));
-    nodes.push(b);
+    nodes.push(linkButton(url, [safeText(url, doc)], onOpen, doc));
     last = start + url.length;
   }
   if (last < text.length || nodes.length === 0) nodes.push(safeText(text.slice(last), doc));

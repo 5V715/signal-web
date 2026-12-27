@@ -10,7 +10,7 @@ import {
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
-import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
+import { clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
@@ -435,9 +435,12 @@ const TEXT_STYLES: readonly TextStyle[] = ["bold", "italic", "strikethrough", "m
 
 /**
  * A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler
- * index or -1; `styles` the styles covering its start.
+ * index or -1; `styles` the styles covering its start; `link` the index of the link it is
+ * part of (or -1) and `url` that link's full URL.
  */
-interface Piece { shown: string; mention: boolean; spoiler: number; styles: ReadonlySet<TextStyle> }
+interface Piece {
+  shown: string; mention: boolean; spoiler: number; styles: ReadonlySet<TextStyle>; link: number; url: string;
+}
 
 /** Width classes of a hidden spoiler: w1..w8, by its shown length (a few characters per step). */
 const SPOILER_WIDTHS = 8;
@@ -449,7 +452,26 @@ function pieceNodes(p: Piece, o: RichOptions, doc: Document): Node[] {
     m.setAttribute("dir", "auto");
     return [m];
   }
-  return o.onOpenLink ? linkify(p.shown, o.onOpenLink, doc) : [safeText(p.shown, doc)];
+  return [safeText(p.shown, doc)];
+}
+
+/**
+ * `pieces` as nodes (styledNodes), each run of pieces of one link inside one link button that
+ * opens the link's full URL, so a style never splits or shortens a link (Desktop L292-306).
+ */
+function linkedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): Node[] {
+  const out: Node[] = [];
+  for (let i = 0; i < pieces.length;) {
+    const link = pieces[i]!.link;
+    let j = i + 1;
+    while (j < pieces.length && pieces[j]!.link === link) j++;
+    const run = pieces.slice(i, j);
+    const nodes = styledNodes(run, new Set(), o, doc);
+    if (link >= 0 && o.onOpenLink) out.push(linkButton(run[0]!.url, nodes, o.onOpenLink, doc));
+    else out.push(...nodes);
+    i = j;
+  }
+  return out;
 }
 
 /** The element of one style (Desktop: `<strong>`, `<em>`, `<s>`, the monospace span). */
@@ -502,16 +524,35 @@ function styledNodes(pieces: readonly Piece[], open: ReadonlySet<TextStyle>, o: 
  * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
  * covers with "@" + name, belongs to the spoiler that contains its start (facts 4.8) and
  * carries the styles that cover its start; every other piece lies wholly inside or outside
- * each range. Everything shown shares one MAX_TEXT_BYTES budget and one combining-mark run,
- * as an unsplit text would.
+ * each range. With `links`, the links are found in each text between mentions as linkify finds
+ * them, before any cut, and their edges cut too. Everything shown shares one MAX_TEXT_BYTES
+ * budget and one combining-mark run, as an unsplit text would.
  */
-function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
+function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): Piece[] {
   const mentions = ranges.filter((r) => r.kind === "mention");
   const spoilers = ranges.filter((r) => r.kind === "spoiler");
+  const found: { start: number; end: number; url: string }[] = [];
+  if (links) {
+    let from = 0;
+    for (const seg of [...mentions.map((m) => [m.start, m.start + m.length] as const), [text.length, text.length] as const]) {
+      for (const l of linkMatches(text.slice(from, seg[0]))) {
+        found.push({ start: from + l.start, end: from + l.start + l.url.length, url: l.url });
+      }
+      from = seg[1];
+    }
+  }
+  let li = 0;
+  const linkAt = (i: number): number => {
+    while (li < found.length && found[li]!.end <= i) li++;
+    const l = found[li];
+    return l && l.start <= i ? li : -1;
+  };
   // Per style its ranges (sorted, apart: validRanges) and the index of the first not yet passed.
   const styled = TEXT_STYLES.map((st) => ({ st, list: ranges.filter((r) => r.kind === st), at: 0 }));
-  const cuts = [...new Set(ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]))]
-    .sort((a, b) => a - b);
+  const cuts = [...new Set([
+    ...ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]),
+    ...found.flatMap((l) => [l.start, l.end]),
+  ])].sort((a, b) => a - b);
   const out: Piece[] = [];
   let budget = MAX_TEXT_BYTES;
   let run = 0;
@@ -548,7 +589,11 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
     }
     const c = clampTo(shown, budget, run);
     run = c.run;
-    out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos), styles: stylesAt(pos) });
+    const isMention = m !== undefined && m.start === pos;
+    const link = isMention ? -1 : linkAt(pos);
+    out.push({
+      shown: c.text, mention: isMention, spoiler: spoilerAt(pos), styles: stylesAt(pos), link, url: found[link]?.url ?? "",
+    });
     if (c.cut) break;
     budget -= c.bytes;
     pos = end;
@@ -558,18 +603,19 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
 
 /**
  * `text` with its mention and style ranges (invalid ones dropped, as the parser does), as
- * DOM nodes; every string goes through safeText/linkify. Bold, italic, strikethrough and
- * monospace wrap their pieces (styledNodes; links stay links inside). A hidden spoiler is an
- * empty span with the cover look (styled text in it too): its text is not in the DOM (so neither in textContent nor in the
- * accessibility tree) until revealed. In a body it is a focusable button-like span ("Spoiler",
- * aria-expanded=false) that reveals on click, Enter or Space; in a quote a labelled image that
- * never reveals.
+ * DOM nodes; every string goes through safeText. Links are found before any cut, and bold,
+ * italic, strikethrough and monospace wrap their pieces inside one link button per link and
+ * spoiler part (linkedNodes, styledNodes). A hidden spoiler is an empty span with the cover
+ * look (styled text in it too): its text is not in the DOM (so neither in textContent nor in
+ * the accessibility tree) until revealed. In a body it is a focusable button-like span
+ * ("Spoiler", aria-expanded=false) that reveals on click, Enter or Space; in a quote a
+ * labelled image that never reveals.
  */
 export function renderRich(text: string, ranges: readonly RangeView[], o: RichOptions, doc: Document = document): Node[] {
   const valid = validRanges(text, ranges);
   if (valid.length === 0) return o.onOpenLink ? linkify(text, o.onOpenLink, doc) : [safeText(text, doc)];
   const nodes: Node[] = [];
-  const pieces = piecesOf(text, valid);
+  const pieces = piecesOf(text, valid, o.onOpenLink !== undefined);
   for (let i = 0; i < pieces.length;) {
     const idx = pieces[i]!.spoiler;
     let j = i;
@@ -577,13 +623,13 @@ export function renderRich(text: string, ranges: readonly RangeView[], o: RichOp
     const group = pieces.slice(i, j);
     i = j;
     if (idx < 0) {
-      nodes.push(...styledNodes(group, new Set(), o, doc));
+      nodes.push(...linkedNodes(group, o, doc));
       continue;
     }
     const fill = (span: HTMLElement): void => {
       span.className = "spoiler revealed";
       for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
-      span.replaceChildren(...styledNodes(group, new Set(), o, doc));
+      span.replaceChildren(...linkedNodes(group, o, doc));
     };
     const span = el("span", "", "", doc);
     if (o.spoilers?.revealed.has(idx)) {

@@ -8153,10 +8153,11 @@ test("styled_text_inside_a_hidden_spoiler_stays_hidden_until_revealed", () => {
 test("styles_keep_links_and_mentions", () => {
   let opened = null;
   const l = R.renderMessage(rich({ body: "see https://signal.org", ranges: [{ start: 0, length: 22, kind: "bold" }] }), (u) => { opened = u; });
-  const [strong] = elements(l).filter((e) => e.tagName === "STRONG");
-  assert.ok(strong, "bold");
-  const link = elements(strong).find((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
-  assert.ok(link, "the link stays a link inside the bold");
+  // The bold is split at the link's edges; the link holds its bold part (linkedNodes).
+  assert.deepEqual(elements(l).filter((e) => e.tagName === "STRONG").map((e) => e.textContent), ["see ", "https://signal.org"]);
+  const link = elements(l).find((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+  assert.ok(link, "the link stays a link in the bold text");
+  assert.deepEqual([...link.childNodes].map(tree), [["strong", "https://signal.org"]]);
   click(document, link);
   assert.equal(opened, "https://signal.org");
   const m = R.renderMessage(rich({ body: "hi \uFFFC", ranges: [
@@ -8167,4 +8168,58 @@ test("styles_keep_links_and_mentions", () => {
   const q = R.renderMessage(rich({ body: "re", quote: { authorName: "Bea", text: "old news", state: "normal",
     ranges: [{ start: 4, length: 4, kind: "italic" }] } }), () => {});
   assert.ok(elements(q).some((e) => e.tagName === "EM" && e.textContent === "news"), "the quote shows the style");
+});
+
+test("a_style_inside_a_url_keeps_one_link_to_the_full_url", () => {
+  // Desktop L292-306: links are found over the whole text and stay one link across formatting.
+  const linksOf = (body, ranges) => {
+    const opened = [];
+    const b = R.renderMessage(rich({ body, ranges }), (u) => opened.push(u));
+    const links = elements(b).filter((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+    for (const l of links) click(document, l);
+    return { b, links, opened };
+  };
+  const path = linksOf("https://example.com/path", [{ start: 20, length: 4, kind: "bold" }]);
+  assert.equal(path.links.length, 1, "one button");
+  assert.deepEqual(path.opened, ["https://example.com/path"], "the full URL");
+  assert.equal(path.links[0].textContent, "https://example.com/path");
+  assert.ok(elements(path.links[0]).some((e) => e.tagName === "STRONG" && e.textContent === "path"), "bold inside the link");
+  const host = linksOf("https://example.com/", [{ start: 8, length: 7, kind: "italic" }]);
+  assert.equal(host.links.length, 1);
+  assert.deepEqual(host.opened, ["https://example.com/"]);
+  assert.ok(elements(host.links[0]).some((e) => e.tagName === "EM" && e.textContent === "example"));
+  const lead = linksOf("see https://signal.org/donate now", [{ start: 0, length: 8, kind: "bold" }]);
+  assert.equal(lead.links.length, 1, "a bold over 'see http' still links the whole URL");
+  assert.deepEqual(lead.opened, ["https://signal.org/donate"]);
+  assert.equal(bodyOf(lead.b).textContent, "see https://signal.org/donate now");
+  // A trailing period stays outside the link, styled or not.
+  const dot = linksOf("go https://a.example/x.", [{ start: 0, length: 23, kind: "monospace" }]);
+  assert.deepEqual(dot.opened, ["https://a.example/x"]);
+  // A link split by a spoiler edge: every part opens the full URL.
+  const sp = R.renderMessage(rich({ body: "https://a.example/secret", ranges: [{ start: 18, length: 6, kind: "spoiler" }] }), (u) => sp.opened.push(u));
+  sp.opened = [];
+  click(document, byClass(sp, "spoiler")[0]);
+  const parts = elements(sp).filter((e) => e.tagName === "BUTTON" && classesOf(e).includes("link"));
+  assert.equal(parts.length, 2);
+  for (const l of parts) click(document, l);
+  assert.deepEqual(sp.opened, ["https://a.example/secret", "https://a.example/secret"]);
+});
+
+test("a_style_crossing_a_hidden_spoiler_edge", () => {
+  const b = R.renderMessage(rich({ body: "abcdef", ranges: [
+    { start: 0, length: 4, kind: "bold" }, { start: 2, length: 4, kind: "spoiler" },
+  ] }), () => {});
+  const [sp] = byClass(b, "spoiler");
+  assert.equal(sp.childNodes.length, 0, "the hidden part shows nothing");
+  assert.deepEqual([...bodyOf(b).childNodes].filter((n) => n !== sp).map(tree), [["strong", "ab"]]);
+  assert.ok(!b.textContent.includes("cd"));
+  click(document, sp);
+  assert.deepEqual([...sp.childNodes].map(tree), [["strong", "cd"], "ef"], "revealed, it shows its styles");
+});
+
+test("the_reply_bar_shows_the_styles", () => {
+  const q = R.replyQuoteOf(rich({ body: "old news", ranges: [{ start: 4, length: 4, kind: "bold" }] }), "Bea");
+  assert.deepEqual(q.ranges, [{ start: 4, length: 4, kind: "bold" }]);
+  const bar = R.renderReplyBar(q, () => {});
+  assert.ok(elements(bar).some((e) => e.tagName === "STRONG" && e.textContent === "news"));
 });

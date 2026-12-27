@@ -3943,10 +3943,19 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   `MessageTextRenderer__formatting--monospace` in the monospace font
   (`stylesheets/components/MessageTextRenderer.scss` L13-15). Links stay links inside
   formatting (L292-306). signal-web: the same elements, monospace as `span.mono` in the
-  monospace stack of `renderer.css`; one node with several styles nests
-  `span.mono > s > em > strong` (strong innermost), and a style shared by consecutive pieces
-  wraps them once, so a range inside another nests in it (`render.ts` `styledNodes`).
-- **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar.
+  monospace stack of `renderer.css`.
+- **Nesting, INFERRED** (signal-web's own rule, `render.ts` `styledNodes`): one piece with
+  several styles nests `span.mono > s > em > strong` (strong innermost, the order of
+  Desktop's wraps at L274-282), and a style shared by consecutive pieces wraps them once, so a
+  range inside another nests in it as in Desktop's node tree. A style that partly overlaps
+  another, a link or a spoiler edge is split into one wrapper per side (the look is the same).
+- **Links across formatting, INFERRED** (`render.ts` `linkedNodes`): links are found in the
+  text between mentions before any style cut, so a style never shortens or splits a link: one
+  link button holds the styled parts and opens the full URL. A spoiler edge inside a URL splits
+  the link into one button per part, each opening the full URL.
+- **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar
+  (`replyQuoteOf` keeps the body's ranges and `renderReplyBar` renders them through
+  `renderQuote`/`renderRich`; test `the_reply_bar_shows_the_styles`).
   A hidden spoiler hides styled text with it (no children until revealed, §4.8); revealed, its
   pieces carry their styles.
 - **Validation (INFERRED from §4.7, ruling R1):** as spoilers, see §4.7.

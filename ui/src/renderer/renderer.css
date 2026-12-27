@@ -267,10 +267,10 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .spoiler.w5 { width: 10ch; } .spoiler.w6 { width: 12ch; } .spoiler.w7 { width: 14ch; } .spoiler.w8 { width: 16ch; }
 .spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; }
 .spoiler[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }
 /* received monospace (Desktop MessageTextRenderer.scss L13-15); bold, italic, strikethrough are
    strong, em and s */
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-.msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }
 /* The original a quote jumped to, briefly. */
 .msg.flash .bubble { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toast { align-self: center; margin: 8px 24px 0; padding: 8px 14px; border-radius: 10px; font-size: 13px; background: var(--subtle); color: var(--text); }
