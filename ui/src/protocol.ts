@@ -350,8 +350,9 @@ export interface SendText {
  * same rules at both hops), each answered with "actionDone" or "actionFailed":
  * - react: `emoji` an emoji of the core's table (facts 6.14), or with `remove` our current emoji (any emoji);
  * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions, keeps and styles
- *   (as SendText's; given, they are the edit's own styles and the core leaves the spoiler check
- *   to the renderer; absent, every spoiler of the target must be kept);
+ *   (as SendText's, but `styles` may also be empty: the edit has no styles). Given, even empty,
+ *   they are the edit's own styles and the core leaves the spoiler check to the renderer;
+ *   absent, every spoiler of the target must be kept;
  * - delete: our message for everyone;
  * - retry: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete.
  */
@@ -1334,14 +1335,15 @@ function mentionsOf(o: Rec, text: string | null): MentionOut[] | null | undefine
 
 /**
  * Own `styles` of `o` for `text` (see StyleOut): undefined when absent; null when invalid (not
- * 1..STYLE_KINDS.length * LIMITS.ranges entries of exactly start, length and style, a length
+ * 1..STYLE_KINDS.length * LIMITS.ranges entries, or 0.. with `allowEmpty` (an edit), of exactly
+ * start, length and style, a length
  * below 1, a range past the end of `text`, more than LIMITS.ranges of one style, two ranges of
  * one style that overlap, or no text); else fresh entries.
  */
-function stylesOf(o: Rec, text: string | null): StyleOut[] | null | undefined {
+function stylesOf(o: Rec, text: string | null, allowEmpty = false): StyleOut[] | null | undefined {
   if (!Reflect.ownKeys(o).includes("styles")) return undefined;
   const v = own(o, "styles");
-  if (!Array.isArray(v) || v.length < 1 || v.length > STYLE_KINDS.length * LIMITS.ranges || text === null) return null;
+  if (!Array.isArray(v) || v.length < (allowEmpty ? 0 : 1) || v.length > STYLE_KINDS.length * LIMITS.ranges || text === null) return null;
   const out: StyleOut[] = [];
   for (let i = 0; i < v.length; i++) {
     const d = Object.getOwnPropertyDescriptor(v, i);
@@ -1459,7 +1461,8 @@ function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; 
       const text = str(o, "text", LIMITS.sendText);
       const mentions = mentionsOf(o, text);
       const keep = keepsOf(o, text);
-      const styles = stylesOf(o, text);
+      // An empty list is the edit's own "no styles" (see MessageAction).
+      const styles = stylesOf(o, text, true);
       if (text === null || mentions === null || keep === null || styles === null) return null;
       const out: Extract<MessageAction, { t: "edit" }> = { t, convId, msgId, text };
       if (mentions !== undefined) out.mentions = mentions;

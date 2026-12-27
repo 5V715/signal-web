@@ -37,7 +37,7 @@ export interface CoreClient {
   /**
    * Edit our message `msgId` (`mentions` and `styles` as sendText); resolves and rejects like
    * sendReaction. `styles` null: every spoiler of the target must be kept (the core checks);
-   * given: the edit's own styles (the renderer's guard checks the spoilers).
+   * given, even "[]": the edit's own styles (the renderer's guard checks the spoilers).
    */
   sendEdit(msgId: string, text: string, mentions: string | null, keeps: string | null, styles: string | null): Promise<string>;
   /** Delete our message `msgId` for everyone; resolves and rejects like sendReaction. */
@@ -245,8 +245,9 @@ function keepsJson(k: readonly EditKeep[] | undefined): string | null {
 }
 
 /**
- * Styles as the core reads them (JSON, exactly start, length, style), or null for none. Never
- * "[]": the parsers refuse an empty list, so an edit without styles keeps the core's spoiler check.
+ * Styles as the core reads them (JSON, exactly start, length, style), or null when absent. "[]"
+ * only for an edit's explicit empty list (the parsers refuse one on sends): the core then leaves
+ * the spoiler check to the renderer; absent (null), it keeps its own.
  */
 function stylesJson(s: readonly StyleOut[] | undefined): string | null {
   return s === undefined ? null : JSON.stringify(s.map(({ start, length, style }) => ({ start, length, style })));

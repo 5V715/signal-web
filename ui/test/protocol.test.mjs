@@ -1619,7 +1619,7 @@ test("styles_are_validated_exactly_at_both_hops", async () => {
       const out = parse(ok);
       assert.notEqual(out.styles[0], ok.styles[0], "fresh objects");
       for (const bad of [
-        { ...base, styles: [] }, { ...base, styles: null }, { ...base, styles: {} }, { ...base, styles: "[]" },
+        ...(base === edit ? [] : [{ ...base, styles: [] }]), { ...base, styles: null }, { ...base, styles: {} }, { ...base, styles: "[]" },
         { ...base, styles: [b(0, 2, "underline")] },
         { ...base, styles: [b(0, 2, "mention")] },
         { ...base, styles: [b(0, 0)] },
@@ -1636,6 +1636,11 @@ test("styles_are_validated_exactly_at_both_hops", async () => {
         { ...base, styles: [null] },
       ]) assert.equal(parse(bad), null, JSON.stringify({ ...bad, bytes: undefined }));
     }
+    // An edit may say "no styles" explicitly (an empty list: the renderer's spoiler guard decides);
+    // a send never carries an empty list.
+    assert.deepEqual(parse({ ...edit, styles: [] }), { ...edit, styles: [] });
+    assert.equal(parse({ ...send, styles: [] }), null);
+    assert.equal(parse({ ...att, styles: [] }), null);
     // At most LIMITS.ranges per style; 250 of each of the five may cross.
     const text = "x".repeat(251);
     const many = (n, style = "bold") => Array.from({ length: n }, (_, i) => b(i, 1, style));

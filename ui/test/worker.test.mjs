@@ -2043,8 +2043,11 @@ test("styles_reach_the_core_as_json", async () => {
   core.client.sendEdit = async (...args) => { edits.push(args); return JSON.stringify({ status: "sent" }); };
   await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "hi there", styles });
   await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "hi there" });
-  // Absent: null (the core's old path, its lost-spoiler guard); never "[]".
-  assert.deepEqual(edits, [["me.1", "hi there", null, null, json], ["me.1", "hi there", null, null, null]]);
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "hi there", styles: [] });
+  // Absent: null (the core's old path, its lost-spoiler guard); an empty list: "[]" (explicitly none).
+  assert.deepEqual(edits, [
+    ["me.1", "hi there", null, null, json], ["me.1", "hi there", null, null, null], ["me.1", "hi there", null, null, "[]"],
+  ]);
   const atts = [];
   core.client.sendAttachment = async (...args) => { atts.push(args.slice(9)); throw new Error("bad range"); };
   await h(sendCmd({ caption: "hi there", styles }));
