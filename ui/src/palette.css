@@ -33,6 +33,10 @@
   --ok-text: #93d9ac;
   --alert-solid: #8f1d14;
   --overlay: rgba(0, 0, 0, 0.6);
+  /* The composer's spoiler background: Desktop's $color-gray-45 (#848484) darkened to keep --text at 4.5:1. */
+  --draft-spoiler: #686868;
+  /* The composer's selection, see-through: the mirror's text shows under the textarea's (--accent at 30 %). */
+  --draft-selection: rgba(120, 162, 245, 0.3);
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -63,4 +67,8 @@
   --ok-text: #1d5c37;
   --alert-solid: #8f1d14;
   --overlay: rgba(27, 29, 34, 0.45);
+  /* The composer's spoiler background: Desktop's $color-gray-25. */
+  --draft-spoiler: #b9b9b9;
+  /* The composer's selection, see-through (--accent at 25 %). */
+  --draft-selection: rgba(31, 91, 214, 0.25);
 }

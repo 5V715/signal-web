@@ -267,3 +267,40 @@ test("shell_frame_is_inset_by_the_safe_areas", () => {
     "calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))",
   ]);
 });
+
+test("mirror_matches_the_textarea_box", () => {
+  // The textarea's glyphs are transparent over the mirror (text styles plan R5): both boxes lay
+  // their text out alike, or the caret and selection drift from the drawn text.
+  for (const p of ["padding", "font-size", "line-height", "box-sizing", "white-space", "overflow-wrap", "letter-spacing", "scrollbar-gutter", "border-radius"]) {
+    assert.ok(prop(".composer textarea", p) !== undefined, `.composer textarea sets ${p}`);
+    assert.equal(prop(".compose-mirror", p), prop(".composer textarea", p), p);
+  }
+  // The same border width, transparent in the mirror (the textarea draws it).
+  assert.equal(prop(".composer textarea", "border"), "1px solid var(--border-strong)");
+  assert.equal(prop(".compose-mirror", "border"), "1px solid transparent");
+  assert.equal(prop(".compose-mirror", "position"), "absolute");
+  assert.equal(prop(".compose-mirror", "inset"), "0");
+  assert.equal(prop(".compose-mirror", "background"), "var(--surface)", "the mirror holds the textarea's former background");
+  assert.equal(prop(".compose-input", "position"), "relative");
+  assert.equal(prop(".compose-input", "flex"), "1");
+  assert.equal(prop(".composer textarea", "color"), "transparent");
+  assert.equal(prop(".composer textarea", "caret-color"), "var(--text)");
+  assert.equal(prop(".composer textarea", "background"), "transparent");
+  assert.equal(prop(".composer textarea", "position"), "relative");
+  assert.equal(prop(".composer textarea::placeholder", "color"), "var(--muted)");
+  assert.equal(prop(".composer textarea::selection", "color"), "transparent");
+  assert.equal(prop(".composer textarea::selection", "background"), "var(--draft-selection)", "see-through (an opaque one hides the text)");
+  assert.equal(prop(".draft-spoiler", "background"), "var(--draft-spoiler)");
+  // A mention in the mirror keeps its characters' widths (no padding, no bidi isolate).
+  assert.equal(prop(".compose-mirror .mention", "padding"), "0");
+  assert.equal(prop(".compose-mirror .mention", "unicode-bidi"), "normal");
+  // The neutral looks keep each character's advance width (R5).
+  assert.equal(prop(".draft-bold-n", "-webkit-text-stroke"), "0.035em currentColor");
+  assert.equal(prop(".draft-italic-n", "text-decoration"), "underline dotted");
+  assert.equal(prop(".draft-mono-n", "background"), "var(--subtle)");
+  for (const s of [".draft-bold-n", ".draft-italic-n", ".draft-mono-n", ".draft-strike", ".draft-spoiler"]) {
+    for (const p of ["font-weight", "font-style", "font-family", "font-size", "letter-spacing", "padding", "margin", "border"]) {
+      assert.equal(prop(s, p), undefined, `${s} changes no width (${p})`);
+    }
+  }
+});

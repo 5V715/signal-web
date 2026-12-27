@@ -438,10 +438,39 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .send-status { font-weight: 600; }
 .send-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .msg.out .not-kept { margin: 0 0 4px; color: var(--on-primary-muted); }
+/* The textarea and its styled mirror (text styles plan R5): the textarea's glyphs are transparent
+   over the mirror, which draws the same text with the styles. Both boxes lay text out alike
+   (border, padding, font, line-height, wrapping, a stable scrollbar gutter, so a scrollbar never
+   narrows one of them only); the mirror follows the textarea's scroll (main.ts). */
+.compose-input { position: relative; flex: 1; display: flex; }
 .composer textarea {
   flex: 1; min-height: 44px; max-height: 160px; resize: none; box-sizing: border-box;
-  border: 1px solid var(--border-strong); border-radius: 12px; padding: 11px 14px; font-size: 15px; background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: 12px; padding: 11px 14px;
+  font-size: 15px; line-height: 20px; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable;
+  color: transparent; caret-color: var(--text); background: transparent; position: relative;
 }
+.composer textarea::placeholder { color: var(--muted); }
+/* See-through: the textarea is above the mirror, so an opaque selection would hide the selected text. */
+.composer textarea::selection { color: transparent; background: var(--draft-selection); }
+.compose-mirror {
+  position: absolute; inset: 0; box-sizing: border-box; pointer-events: none;
+  border: 1px solid transparent; border-radius: 12px; padding: 11px 14px;
+  font-size: 15px; line-height: 20px; letter-spacing: normal; white-space: pre-wrap; overflow-wrap: break-word; scrollbar-gutter: stable;
+  overflow: hidden; color: var(--text); background: var(--surface);
+}
+/* A mention keeps its characters' widths here (no padding, no bidi isolate). */
+.compose-mirror .mention { padding: 0; unicode-bidi: normal; }
+/* Real looks, used only when measured to keep every width (measureStyleLook); else the
+   metric-neutral stand-ins (-n). Strikethrough and spoiler never change a width. */
+.draft-bold { font-weight: 700; }
+.draft-italic { font-style: italic; }
+.draft-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.draft-bold-n { -webkit-text-stroke: 0.035em currentColor; }
+.draft-italic-n { text-decoration: underline dotted; }
+.draft-mono-n { background: var(--subtle); }
+.draft-strike { text-decoration: line-through; }
+/* Desktop's composer spoiler: the text stays visible on a grey (CompositionInput.scss L523-537). */
+.draft-spoiler { background: var(--draft-spoiler); }
 .send {
   width: 44px; height: 44px; border-radius: 50%; border: 0; background: var(--primary); position: relative; flex: none;
 }

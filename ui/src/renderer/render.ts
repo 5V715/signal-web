@@ -15,7 +15,7 @@ import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
-import type { Draft } from "./compose.js";
+import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
 
 /** Element with a class and optional trusted (static) text. */
@@ -1853,4 +1853,88 @@ export function mediaProgressText(p: MediaLoadProgress): string {
 /** The finished media load: "Kept N attachments. K could not be loaded." */
 export function mediaDoneText(kept: number, failed: number): string {
   return `Kept ${plural(kept, "attachment", "attachments")}.` + (failed > 0 ? ` ${failed} could not be loaded.` : "");
+}
+
+// ---- the composer's styled mirror (text styles plan R5) ------------------------------------
+
+/** Per measured style: its real look keeps every advance width ("real"), else a stand-in ("neutral"). */
+export type StyleLook = Readonly<Record<"bold" | "italic" | "monospace", "real" | "neutral">>;
+
+/** The mirror's class of each measured style's real look (its `-n` class is the stand-in). */
+const LOOK_CLASS = { bold: "draft-bold", italic: "draft-italic", monospace: "draft-mono" } as const;
+
+/** The text `measureStyleLook`'s `width` measures (wide, narrow, digit and space glyphs). */
+export const STYLE_PROBE = "Wjil0Oa mM";
+
+/**
+ * Which styles may use their real look in the mirror: `width(cls)` is the width of STYLE_PROBE
+ * in a span of class `cls` in the mirror ("" for none). A style is "real" when its class leaves
+ * that width within 0.5 px, else "neutral" (the textarea's caret would drift from the glyphs).
+ */
+export function measureStyleLook(width: (cls: string) => number): StyleLook {
+  const base = width("");
+  const look = (k: keyof typeof LOOK_CLASS): "real" | "neutral" => (Math.abs(width(LOOK_CLASS[k]) - base) <= 0.5 ? "real" : "neutral");
+  return { bold: look("bold"), italic: look("italic"), monospace: look("monospace") };
+}
+
+const isHighAt = (s: string, i: number): boolean => { const c = s.charCodeAt(i); return c >= 0xd800 && c <= 0xdbff; };
+const isLowAt = (s: string, i: number): boolean => { const c = s.charCodeAt(i); return c >= 0xdc00 && c <= 0xdfff; };
+/** `i` clamped to `value` and, inside a surrogate pair, moved before it (`down`) or after it. */
+function snapIn(value: string, i: number, down: boolean): number {
+  const x = Math.max(0, Math.min(Number.isFinite(i) ? Math.trunc(i) : 0, value.length));
+  if (x > 0 && x < value.length && isHighAt(value, x - 1) && isLowAt(value, x)) return down ? x - 1 : x + 1;
+  return x;
+}
+
+/**
+ * The composer's `value` as mirror nodes (drawn behind the transparent textarea): split at every
+ * edge of `spans` and `mentions` (composer offsets, clamped, widened to whole surrogate pairs),
+ * one text node per piece, inside one span per class it has, outermost first: draft-bold (or
+ * draft-bold-n), draft-italic (-n), draft-strike, draft-mono (-n), draft-spoiler, mention. The
+ * `-n` stand-ins are used where `look` says "neutral". A trailing "\n" gets a zero-width text
+ * node after it so the last line keeps its height. Text nodes and spans with a class only.
+ */
+export function renderDraftMirror(
+  value: string, spans: readonly DraftSpan[], mentions: readonly { start: number; end: number }[], look: StyleLook, doc: Document = document,
+): Node[] {
+  const snap = <T extends { start: number; end: number }>(x: T): { start: number; end: number } =>
+    ({ start: snapIn(value, x.start, true), end: snapIn(value, x.end, false) });
+  const marks: { start: number; end: number; cls: number }[] = [];
+  const cls: string[] = [
+    look.bold === "real" ? "draft-bold" : "draft-bold-n",
+    look.italic === "real" ? "draft-italic" : "draft-italic-n",
+    "draft-strike",
+    look.monospace === "real" ? "draft-mono" : "draft-mono-n",
+    "draft-spoiler",
+    "mention",
+  ];
+  const order: Record<DraftSpan["style"], number> = { bold: 0, italic: 1, strikethrough: 2, monospace: 3, spoiler: 4 };
+  for (const x of spans) {
+    const i = order[x.style];
+    if (i === undefined) continue;
+    const s = snap(x);
+    if (s.start < s.end) marks.push({ ...s, cls: i });
+  }
+  for (const m of mentions) {
+    const s = snap(m);
+    if (s.start < s.end) marks.push({ ...s, cls: 5 });
+  }
+  const cuts = [...new Set([0, value.length, ...marks.flatMap((x) => [x.start, x.end])])].sort((a, b) => a - b);
+  const out: Node[] = [];
+  for (let k = 0; k + 1 < cuts.length; k++) {
+    const a = cuts[k] as number;
+    const b = cuts[k + 1] as number;
+    const on = new Set(marks.filter((x) => x.start <= a && b <= x.end).map((x) => x.cls));
+    let node: Node = doc.createTextNode(value.slice(a, b));
+    for (let i = cls.length - 1; i >= 0; i--) {
+      if (!on.has(i)) continue;
+      const span = doc.createElement("span");
+      span.className = cls[i] as string;
+      span.appendChild(node);
+      node = span;
+    }
+    out.push(node);
+  }
+  if (value.endsWith("\n")) out.push(doc.createTextNode("\u200b"));
+  return out;
 }

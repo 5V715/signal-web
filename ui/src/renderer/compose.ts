@@ -1279,6 +1279,16 @@ export class Mentions {
     return this.list.filter((m) => m.handle !== undefined).length;
   }
 
+  /** The text the mentions and style runs follow (the composer's value as last followed). */
+  get text(): string {
+    return this.value;
+  }
+
+  /** Where each mention's "@Name" is in the composer (for the mirror). */
+  mentionSpans(): { start: number; end: number }[] {
+    return this.list.map((m) => ({ start: m.start, end: m.end }));
+  }
+
   /** Forget everything; the composer now holds `value` (with no mentions). */
   reset(value = ""): void {
     this.list = [];

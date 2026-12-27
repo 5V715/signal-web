@@ -4035,6 +4035,36 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar gives no feedback for a
   refused toggle (Task 6 may add it).
 
+### 9.4 The composer's styled mirror (`render.ts` `renderDraftMirror`, `measureStyleLook`)
+
+- **Composer look, CONFIRMED** (`stylesheets/components/CompositionInput.scss` L523-537):
+  spoiler text stays visible on a grey background, monospace in the monospace font. Desktop's
+  composer is a rich-text editor (quill) that draws the styles itself.
+- **A mirror behind the textarea, DIFFERS (plan R5):** signal-web keeps its plain `<textarea>`
+  (the untrusted renderer gains no editable HTML). Its glyphs are transparent
+  (`caret-color: var(--text)`) over `div.compose-mirror` (`aria-hidden`, `inert`, no pointer
+  events), which draws the same text from text nodes in spans with a class only. Both boxes have
+  the same border width, padding, font size, line height (20 px), wrapping and a stable
+  scrollbar gutter (so a scrollbar never narrows only one of them); the mirror follows the
+  textarea's scroll. A trailing newline gets a zero-width space so the last line keeps its height.
+- **Metric-neutral looks, DIFFERS (plan R5):** every mirror style must keep each character's
+  advance width, or the caret drifts from the drawn text. Strikethrough (a decoration) and
+  spoiler (a background) always do. Bold, italic and monospace use their real look only when
+  `measureStyleLook` (once per composer build, probe `"Wjil0Oa mM"`) finds the same width within
+  0.5 px; else bold is a 0.035em text stroke, italic a dotted underline, monospace a
+  `var(--subtle)` background. With the system UI font (headless Chrome on Linux) all three are
+  the stand-ins. The sent ranges are the same either way.
+- **Mentions in the mirror, INFERRED:** the "@Name" keeps the mention colours but neither the
+  bubble's 2 px padding nor its bidi isolate (both would move the glyphs).
+- **Spoiler grey, DIFFERS (dark):** Desktop's `$color-gray-25` (`#b9b9b9`, light) and
+  `$color-gray-45` (`#848484`, dark; `stylesheets/_variables.scss` L28/L30). Light keeps
+  `#b9b9b9` (text 8.6:1). Dark `#848484` gives the text 3.0:1, so it is darkened to `#686868`
+  (4.5:1, `test/contrast.test.mjs`).
+- **Selection, INFERRED:** the textarea's `::selection` is see-through (`--draft-selection`,
+  the accent at 30 % dark / 25 % light), as the textarea lies above the mirror: an opaque one
+  (`var(--primary-soft)`) hid the selected text. The selected text keeps 4.5:1 on the surface,
+  subtle and mention fills; on the dark spoiler grey it is lower while selected.
+
 ---
 
 ## Design deltas

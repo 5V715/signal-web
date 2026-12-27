@@ -8475,3 +8475,111 @@ test("a_drag_moved_spoiler_stays_spoilered", () => {
   const [a] = sentOf(r, "edit");
   assert.ok(a.styles.some((s) => s.style === "spoiler" && s.start <= 10 && s.start + s.length >= 16), JSON.stringify(a.styles));
 });
+
+// ---- text styles, Task 5: the styled mirror behind the composer textarea (plan R5) --------
+
+const ALL_REAL = { bold: "real", italic: "real", monospace: "real" };
+/** A mirror node as [tag, class, ...children] (text as itself); attributes other than class fail. */
+const mirrorTree = (n) => {
+  if (n.nodeType === 3) return n.data;
+  const attrs = [...n.attributes].map((a) => a.name).filter((a) => a !== "class");
+  assert.deepEqual(attrs, [], "no attribute but class");
+  return [n.tagName.toLowerCase(), n.className, ...[...n.childNodes].map(mirrorTree)];
+};
+const mirrorOf = (document) => document.querySelector(".composer .compose-mirror");
+
+test("mirror_is_text_nodes_in_styled_spans_only", () => {
+  const nodes = R.renderDraftMirror("ab cd\n", [{ start: 0, end: 5, style: "bold" }, { start: 3, end: 5, style: "spoiler" }], [], ALL_REAL, document);
+  assert.deepEqual(nodes.map(mirrorTree), [
+    ["span", "draft-bold", "ab "],
+    ["span", "draft-bold", ["span", "draft-spoiler", "cd"]],
+    "\n",
+    "\u200b",
+  ]);
+  const wrap = document.createElement("div");
+  wrap.append(...nodes);
+  assert.equal(wrap.textContent, "ab cd\n\u200b");
+  // Every class in the fixed order, the neutral looks, a mention innermost.
+  const all = R.renderDraftMirror("@Ann", [
+    { start: 0, end: 4, style: "spoiler" }, { start: 0, end: 4, style: "monospace" }, { start: 0, end: 4, style: "strikethrough" },
+    { start: 0, end: 4, style: "italic" }, { start: 0, end: 4, style: "bold" },
+  ], [{ start: 0, end: 4 }], { bold: "neutral", italic: "neutral", monospace: "neutral" }, document);
+  assert.deepEqual(all.map(mirrorTree), [["span", "draft-bold-n", ["span", "draft-italic-n", ["span", "draft-strike",
+    ["span", "draft-mono-n", ["span", "draft-spoiler", ["span", "mention", "@Ann"]]]]]]]);
+  // Markup in the text stays text; spans past the end, empty or reversed, draw nothing.
+  const evil = "<img src=x onerror=1>";
+  const out = R.renderDraftMirror(evil, [{ start: 3, end: 99, style: "italic" }, { start: 2, end: 2, style: "bold" }, { start: 5, end: 4, style: "bold" }],
+    [{ start: 50, end: 60 }], ALL_REAL, document);
+  const box = document.createElement("div");
+  box.append(...out);
+  assert.equal(box.textContent, evil);
+  assert.ok(elements(box).every((e) => e === box || e.tagName === "SPAN"), "no element but span");
+  assert.deepEqual(out.map(mirrorTree), ["<im", ["span", "draft-italic", "g src=x onerror=1>"]]);
+  // A span ending inside a surrogate pair covers the whole pair; no text node splits it.
+  const pair = R.renderDraftMirror("a\u{1F600}b", [{ start: 0, end: 2, style: "bold" }], [], ALL_REAL, document);
+  assert.deepEqual(pair.map(mirrorTree), [["span", "draft-bold", "a\u{1F600}"], "b"]);
+  // Nothing at all for an empty value.
+  assert.deepEqual(R.renderDraftMirror("", [], [], ALL_REAL, document), []);
+});
+
+test("neutral_look_when_a_style_changes_widths", () => {
+  assert.deepEqual(R.measureStyleLook((c) => (c === "draft-bold" ? 10 : 9)), { bold: "neutral", italic: "real", monospace: "real" });
+  assert.deepEqual(R.measureStyleLook((c) => (c === "draft-mono" ? 9.4 : c === "draft-italic" ? 8.6 : 9)),
+    { bold: "real", italic: "real", monospace: "real" }, "within 0.5 px");
+  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 9 : 20)), { bold: "neutral", italic: "neutral", monospace: "neutral" });
+  const asked = [];
+  R.measureStyleLook((c) => { asked.push(c); return 0; });
+  assert.deepEqual(asked.sort(), ["", "draft-bold", "draft-italic", "draft-mono"]);
+});
+
+test("mirror_follows_typing_edits_and_toggles", () => {
+  const r = actionChat([mine({ body: "teh secret plan", ranges: [{ start: 4, length: 6, kind: "spoiler" }],
+    editRanges: [{ start: 4, length: 6, kind: "spoiler" }] })]);
+  const m = mirrorOf(r.document);
+  assert.ok(m, "the mirror is in the composer");
+  assert.equal(m.getAttribute("aria-hidden"), "true");
+  assert.ok(m.hasAttribute("inert"));
+  const wrap = m.parentNode;
+  assert.equal(wrap.className, "compose-input");
+  assert.equal(wrap.lastChild, ta(r.document), "the textarea after the mirror, in div.compose-input");
+  const same = () => {
+    const v = ta(r.document).value;
+    assert.equal(m.textContent, v.endsWith("\n") ? v + "\u200b" : v);
+  };
+  typeIn(r.document, "make it bold");
+  same();
+  select(r.document, 8, 12);
+  assert.equal(r.h.formatSelection("bold"), true);
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "bold"]]);
+  inputAs(r.document, "make it bold\n", 13, "insertLineBreak");
+  same();
+  // Typing inside the run joins it (R3).
+  inputAs(r.document, "make it boxld\n", 11, "insertText");
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "boxld"], "\n", "\u200b"]);
+  // A composition end, a paste of a copied bold word.
+  select(r.document, 8, 13);
+  clipEvent(r.document, "copy", "");
+  clipEvent(r.document, "paste", "boxld");
+  inputAs(r.document, "make it boxld\nboxld", 19, "insertFromPaste");
+  assert.deepEqual([...m.childNodes].map(mirrorTree), ["make it ", ["span", "draft-bold", "boxld"], "\n", ["span", "draft-bold", "boxld"]]);
+  ta(r.document).value = "make it boxld\nboxld!";
+  ta(r.document).selectionStart = ta(r.document).selectionEnd = 20;
+  ta(r.document).dispatchEvent(new r.document.defaultView.Event("compositionend", { bubbles: true }));
+  same();
+  // The scroll position follows the textarea.
+  ta(r.document).scrollTop = 7;
+  ta(r.document).dispatchEvent(new r.document.defaultView.Event("scroll"));
+  assert.equal(m.scrollTop, 7);
+  // Sent: the mirror is empty with the composer.
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(ta(r.document).value, "");
+  assert.equal(m.childNodes.length, 0);
+  // An edit: the mirror shows the message's spoiler at once.
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  const m2 = mirrorOf(r.document);
+  assert.deepEqual([...m2.childNodes].map(mirrorTree), ["teh ", ["span", "draft-spoiler", "secret"], " plan"]);
+  // Escape leaves the edit: empty again.
+  key(r.document, ta(r.document), "Escape");
+  assert.equal(mirrorOf(r.document).childNodes.length, 0);
+});

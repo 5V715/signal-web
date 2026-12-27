@@ -42,6 +42,7 @@ const TEXT = [
   ["ok-text", "ok-bg", "online pill, ok note"], ["text", "danger-bg", "danger card text"],
   ["text", "warn-bg", "warning card text"], ["muted", "danger-bg", "danger card fine print"],
   ["muted", "warn-bg", "warning card fine print"], ["text", "subtle", "text on subtle fills"],
+  ["text", "draft-spoiler", "spoiler text in the composer"],
 ];
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],
@@ -283,6 +284,10 @@ const RICH_PAIRS = [
   ["button.quote:focus-visible", "outline", "accent", "surface", 3],
   [".msg.out button.quote:focus-visible", "outline-color", "on-primary", "primary", 3],
   [".msg.flash .bubble", "outline", "accent", "bg", 3],
+  // The composer's mirror: its text, a spoiler's grey under it (Desktop's look, text visible).
+  [".compose-mirror", "color", "text", "surface", 4.5],
+  [".draft-spoiler", "background", "draft-spoiler", null, null],
+  [".draft-mono-n", "background", "subtle", null, null],
   [".toast", "background", "subtle", null, null],
   [".toast", "color", "text", "subtle", 4.5],
 ];
@@ -304,6 +309,24 @@ for (const [name, sel] of PALETTES) {
         const r = contrast(p.get(fg), p.get(bg));
         assert.ok(r >= min, `${name} ${rule} ${fg} on ${bg}: ${r.toFixed(2)}:1`);
       }
+    }
+  });
+}
+
+// The composer's selection is a see-through colour over the mirror (text styles Task 5): the
+// selected text (the mirror's --text under it) keeps 4.5:1 on the fills it can sit on.
+for (const [name, sel] of PALETTES) {
+  test(`${name} composer selection keeps the selected text readable`, () => {
+    const p = palette(sel);
+    const m = /^rgba\((\d+), (\d+), (\d+), (0\.\d+)\)$/.exec(p.get("draft-selection") ?? "");
+    assert.ok(m, `--draft-selection is rgba(): ${p.get("draft-selection")}`);
+    const over = [1, 2, 3].map((i) => Number(m[i]));
+    const a = Number(m[4]);
+    const blend = (hex) => "#" + [1, 3, 5].map((i, k) => Math.round(over[k] * a + parseInt(hex.slice(i, i + 2), 16) * (1 - a))
+      .toString(16).padStart(2, "0")).join("");
+    for (const bg of ["surface", "subtle", "primary-soft"]) {
+      const r = contrast(blend(p.get("text")), blend(p.get(bg)));
+      assert.ok(r >= 4.5, `${name} selected text on ${bg}: ${r.toFixed(2)}:1`);
     }
   });
 }

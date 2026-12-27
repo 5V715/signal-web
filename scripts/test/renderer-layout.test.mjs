@@ -353,3 +353,104 @@ test("touch_long_press_sheet_scroll_and_swipe", { skip, timeout: 120000 }, async
     srv.close();
   }
 });
+
+// The styled mirror behind the composer's textarea (text styles Task 5, plan R5): the textarea's
+// transparent glyphs and the mirror's styled ones sit at the same x, so the caret and a selection
+// stay on the drawn text. An own message "Wjil0Oa mM Wjil0Oa" with bold [0,7), italic [8,10) and
+// monospace [11,18) is edited (ArrowUp, fillEdit puts its styles in the composer). At character
+// indices 0, 7, 11 and 18, a collapsed Range in the mirror has the x (±1 px) of the caret, measured
+// with a hidden clone of the textarea (its computed style) holding the text before the index and
+// a marker span. At 1600 x 775 and 380 x 775 (phone, touch).
+test("mirror_glyphs_sit_under_the_textarea_caret", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  const failures = [];
+  const BODY = "Wjil0Oa mM Wjil0Oa";
+  const RANGES = [{ start: 0, length: 7, kind: "bold" }, { start: 8, length: 2, kind: "italic" }, { start: 11, length: 7, kind: "monospace" }];
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, touch, mode } of [{ width: 1600, touch: false, mode: "desktop" }, { width: 380, touch: true, mode: "phone" }]) {
+      const label = `${width}x775`;
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), `${label}: renderer frame not attached`);
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: CONVS, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      await b.ev(`[...document.querySelectorAll(".conv")].find((n) => n.textContent.includes("Chat 0") && !n.textContent.includes("Chat 0", 1 + n.textContent.indexOf("Chat 0"))).click()`, true);
+      await sleep(100);
+      await post({ t: "messages", convId: "c0", append: true, first: true, items: [{
+        id: "own1", convId: "c0", sender: "me", ts: Date.now() - 1000, body: BODY, outgoing: true, status: "sent", attachments: [],
+        ranges: RANGES, canEdit: true, editRanges: RANGES,
+      }] });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".composer .compose-mirror")`, true); i++) await sleep(50);
+      await sleep(touch ? 500 : 100); // the phone's slide in
+      const geom = await b.ev(`(() => {
+        const ta = document.querySelector(".composer textarea");
+        ta.focus();
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+        const mirror = document.querySelector(".composer .compose-mirror");
+        const tr = ta.getBoundingClientRect(), mr = mirror.getBoundingClientRect();
+        // The caret x of the textarea at index i: a clone in its computed style, the text before i, a marker.
+        const clone = document.createElement("div");
+        const cs = getComputedStyle(ta);
+        for (const p of cs) clone.style.setProperty(p, cs.getPropertyValue(p));
+        clone.style.setProperty("position", "fixed");
+        clone.style.setProperty("left", tr.left + "px");
+        clone.style.setProperty("top", tr.top + "px");
+        clone.style.setProperty("visibility", "hidden");
+        document.body.appendChild(clone);
+        const caretX = (i) => {
+          const marker = document.createElement("span");
+          marker.textContent = "\\u200b";
+          clone.replaceChildren(document.createTextNode(ta.value.slice(0, i)), marker);
+          return marker.getBoundingClientRect().left - tr.left;
+        };
+        // The mirror's x at index i: a collapsed Range at the i-th character of its text.
+        const mirrorX = (i) => {
+          const w = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+          let n, at = 0, last = null;
+          while ((n = w.nextNode())) {
+            if (i < at + n.data.length) break;
+            at += n.data.length;
+            last = n;
+          }
+          const r = document.createRange();
+          if (n) r.setStart(n, i - at); else r.setStart(last, last.data.length);
+          r.collapse(true);
+          const rect = r.getClientRects()[0] ?? r.getBoundingClientRect();
+          return rect.left - mr.left;
+        };
+        const at = [0, 7, 11, 18].map((i) => ({ i, caret: caretX(i), mirror: mirrorX(i) }));
+        clone.remove();
+        const spans = [...mirror.querySelectorAll("span")].map((s) => s.className + ":" + s.textContent);
+        return { value: ta.value, text: mirror.textContent, spans, at, ta: [tr.left, tr.top, tr.width, tr.height], mirror: [mr.left, mr.top, mr.width, mr.height] };
+      })()`, true);
+      trace(label, JSON.stringify(geom));
+      if (geom.value !== BODY) failures.push(`${label}: the edit did not fill the composer: ${JSON.stringify(geom.value)}`);
+      if (geom.text !== BODY) failures.push(`${label}: mirror text ${JSON.stringify(geom.text)}`);
+      if (geom.spans.length !== 3 || !/^draft-bold(-n)?:Wjil0Oa$/.test(geom.spans[0]) || !/^draft-italic(-n)?:mM$/.test(geom.spans[1]) ||
+        !/^draft-mono(-n)?:Wjil0Oa$/.test(geom.spans[2])) failures.push(`${label}: mirror spans ${JSON.stringify(geom.spans)}`);
+      if (JSON.stringify(geom.ta) !== JSON.stringify(geom.mirror)) failures.push(`${label}: mirror box ${geom.mirror} != textarea box ${geom.ta}`);
+      if (geom.ta[3] !== 44) failures.push(`${label}: composer textarea height ${geom.ta[3]}, not 44`);
+      for (const { i, caret, mirror } of geom.at) {
+        if (!(Math.abs(caret - mirror) <= 1)) failures.push(`${label}: index ${i}: caret x ${caret} but mirror x ${mirror}`);
+      }
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+  assert.deepEqual(failures, []);
+});

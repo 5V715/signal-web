@@ -24,7 +24,7 @@ import {
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
-  renderEmojiCompletion,
+  renderEmojiCompletion, renderDraftMirror, measureStyleLook, STYLE_PROBE, type StyleLook,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -359,6 +359,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // The reply, edit and mentions of the composer, and the open group's member names, go too.
     forgetCompose();
     if (ui.composerText) ui.composerText.value = "";
+    refreshMirror();
     queue.clearAll();
     drafts.clearAll();
     // Send outcomes of the session go with it, and the text sends still unanswered (their
@@ -458,7 +459,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
-    draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
+    draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement; composeMirror?: HTMLElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
     notifyStatus?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
@@ -1866,6 +1867,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.composer = composerFor(convId, c);
     parts.push(ui.composer);
     ui.pane.replaceChildren(...parts);
+    measureMirror();
     refreshMessages(true);
   }
 
@@ -1878,6 +1880,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.draftStrip;
     delete ui.draftStatus;
     delete ui.composerText;
+    delete ui.composeMirror;
     delete ui.composeBar;
     delete ui.mentionBox;
     delete ui.sendBtn;
@@ -1989,6 +1992,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (ranges.length > 0) p.ranges = ranges;
       ta.value = "";
       mentions.reset("");
+      refreshMirror();
       closePicker();
       resetEmoji();
       if (replyTo !== null) stopReply();
@@ -2037,6 +2041,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         mentions.sync(ta.value, caretOf(ta));
       }
       pastedText = null;
+      refreshMirror();
       pickerDismissed = null;
       // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
       // Not while an IME composes (the text is not final yet): at its end instead.
@@ -2045,6 +2050,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ta.addEventListener("compositionend", () => {
       mentions.sync(ta.value, caretOf(ta));
+      refreshMirror();
       updateEmoji(ta);
       updatePicker();
     });
@@ -2065,7 +2071,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       e.preventDefault();
       addFiles(convId, files);
     });
-    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, ta, sendBtn);
+    // The styled mirror behind the transparent textarea (text styles plan R5): never focused,
+    // never read out, never hit (the textarea is on top).
+    const inputBox = el("div", "compose-input", "", doc);
+    const mirror = el("div", "compose-mirror", "", doc);
+    mirror.setAttribute("aria-hidden", "true");
+    mirror.setAttribute("inert", "");
+    inputBox.append(mirror, ta);
+    ta.addEventListener("scroll", () => { mirror.scrollTop = ta.scrollTop; });
+    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, inputBox, sendBtn);
+    ui.composeMirror = mirror;
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
@@ -2081,6 +2096,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const m = editing !== null ? st.msgs.get(editing) : undefined;
     if (m) fillEdit(m, ta);
     else { editing = null; mentions.reset(""); }
+    refreshMirror();
     refreshBars();
     refreshDrafts();
     askMembers(convId);
@@ -2129,6 +2145,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mentions.reset("");
     closePicker();
     ta.value = "";
+    refreshMirror();
     draftStatus(convId, "");
     refreshDrafts();
     enqueue(convId, out);
@@ -2189,6 +2206,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const next = composerFor(st.current, cur);
     ui.composer.replaceWith(next);
     ui.composer = next;
+    measureMirror();
     refreshMessages(false); // Retry is offered only while the group may send
   }
 
@@ -3435,6 +3453,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     value += m.body.slice(pos);
     ta.value = value;
     mentions.edit(value, m.body, er, shown);
+    refreshMirror();
   }
 
   /** The composer holds something Desktop calls a draft (hasDraft: text, files or a quote). */
@@ -3454,6 +3473,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (convId !== null) drafts.clear(convId);
         if (ui.composerText) ui.composerText.value = "";
         mentions.reset("");
+        refreshMirror();
         replyTo = null;
         refreshDrafts();
         beginEdit(msgId);
@@ -3512,6 +3532,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     closePicker();
     if (ui.composerText) ui.composerText.value = "";
     mentions.reset("");
+    refreshMirror();
     refreshBars();
   }
 
@@ -3543,7 +3564,41 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function formatSelection(style: StyleKind): boolean {
     const ta = ui.composerText;
     if (!ta || typeof ta.selectionStart !== "number" || typeof ta.selectionEnd !== "number") return false;
-    return mentions.toggleStyle(ta.value, ta.selectionStart, ta.selectionEnd, style);
+    const changed = mentions.toggleStyle(ta.value, ta.selectionStart, ta.selectionEnd, style);
+    refreshMirror();
+    return changed;
+  }
+
+  /** How the mirror draws bold, italic and monospace (measured per composer build; neutral until then). */
+  let look: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+
+  /**
+   * Draw the composer's text, its style runs and mentions in the mirror behind the textarea, at
+   * the textarea's scroll position. Runs only for the text they follow: a composer cleared
+   * without its runs (they are reset with it everywhere) is drawn plain.
+   */
+  function refreshMirror(): void {
+    const ta = ui.composerText;
+    const mirror = ui.composeMirror;
+    if (!ta || !mirror) return;
+    const value = ta.value;
+    const same = mentions.text === value;
+    mirror.replaceChildren(...renderDraftMirror(value, same ? mentions.styles.list() : [], same ? mentions.mentionSpans() : [], look, doc));
+    mirror.scrollTop = ta.scrollTop;
+  }
+
+  /** Measure the mirror's looks (R5) once the new composer is in the document, then redraw it. */
+  function measureMirror(): void {
+    const mirror = ui.composeMirror;
+    if (!mirror || !mirror.isConnected) return;
+    const probe = el("span", "", STYLE_PROBE, doc);
+    mirror.appendChild(probe);
+    look = measureStyleLook((cls) => {
+      probe.className = cls;
+      return probe.getBoundingClientRect().width;
+    });
+    probe.remove();
+    refreshMirror();
   }
 
   /** Where the caret is (undefined when the browser does not say). */
@@ -3597,6 +3652,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || !p || !m) return;
     const r = mentions.insert(ta.value, p.at, p.end, m);
     ta.value = r.value;
+    refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     closePicker();
     ta.focus?.();
@@ -3699,6 +3755,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function putEmoji(ta: HTMLTextAreaElement, at: number, end: number, emoji: string, space: boolean): void {
     const r = mentions.replace(ta.value, at, end, space ? emoji + " " : emoji);
     ta.value = r.value;
+    refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     emojiComp = null;
     drawEmoji();
@@ -3765,6 +3822,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (emojiDialog?.node !== overlay || st.current !== convId || ui.composerText !== ta) { closeEmojiDialog(false); return; }
         const r = mentions.replace(ta.value, at, end, emoji);
         ta.value = r.value;
+        refreshMirror();
         at = end = r.caret;
         ta.setSelectionRange?.(r.caret, r.caret);
         if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
