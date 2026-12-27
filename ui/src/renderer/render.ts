@@ -679,36 +679,49 @@ function spoilerGroups(
 
 /**
  * Links crossing spoiler edges, with those spoilers (controller ruling, facts 9.1), in a plain
- * span that is redrawn on a reveal. While any of the spoilers is hidden no link is a button
- * (neither the visible part nor the confirm dialog shows the hidden text); once all are
- * revealed each link is one button holding its (revealed) parts and opening its full URL.
+ * span that is redrawn on a reveal. A link is no button while any spoiler it overlaps is
+ * hidden (neither the visible part nor the confirm dialog shows the hidden text); as soon as
+ * every spoiler it overlaps itself is revealed it is one button holding its (revealed) parts
+ * and opening its full URL, whatever other links of the run still wait for.
  */
 function tiedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): HTMLSpanElement {
   const wrap = doc.createElement("span");
-  const ids = [...new Set(pieces.map((p) => p.spoiler).filter((i) => i >= 0))];
-  const shown = new Set(ids.filter((i) => o.spoilers?.revealed.has(i)));
-  const all = (): boolean => ids.every((i) => shown.has(i));
+  const shown = new Set<number>();
+  // Per link, the spoilers it overlaps.
+  const spoilersOf = new Map<number, Set<number>>();
+  for (const p of pieces) {
+    if (p.spoiler >= 0 && o.spoilers?.revealed.has(p.spoiler)) shown.add(p.spoiler);
+    if (p.link < 0) continue;
+    const set = spoilersOf.get(p.link) ?? new Set<number>();
+    if (p.spoiler >= 0) set.add(p.spoiler);
+    spoilersOf.set(p.link, set);
+  }
+  const ready = (link: number): boolean =>
+    link >= 0 && o.onOpenLink !== undefined && [...(spoilersOf.get(link) ?? [])].every((i) => shown.has(i));
+  const readyCount = (): number => [...spoilersOf.keys()].filter(ready).length;
+  const onReveal = (i: number): void => {
+    const before = readyCount();
+    shown.add(i);
+    if (readyCount() === before) return;
+    const refocus = wrap.contains(doc.activeElement);
+    wrap.replaceChildren(...draw());
+    if (refocus) wrap.querySelector<HTMLElement>("button.link")?.focus();
+  };
   const draw = (): Node[] => {
-    const onOpen = o.onOpenLink;
-    if (!onOpen || !all()) {
-      return spoilerGroups(pieces, o, doc, false, (i) => shown.has(i), (i) => {
-        shown.add(i);
-        if (!all()) return;
-        const refocus = wrap.contains(doc.activeElement);
-        wrap.replaceChildren(...draw());
-        if (refocus) wrap.querySelector<HTMLElement>("button.link")?.focus();
-      });
-    }
     const out: Node[] = [];
     for (let i = 0; i < pieces.length;) {
       const link = pieces[i]!.link;
       let j = i + 1;
-      while (j < pieces.length && pieces[j]!.link === link) j++;
-      const run = pieces.slice(i, j);
+      if (ready(link)) {
+        // A ready link: none of its spoilers is hidden, so no hidden spoiler is split.
+        while (j < pieces.length && pieces[j]!.link === link) j++;
+        out.push(linkButton(pieces[i]!.url, spoilerGroups(pieces.slice(i, j), o, doc, false, () => true), o.onOpenLink!, doc));
+      } else {
+        // Everything up to the next ready link, its hidden spoilers whole.
+        while (j < pieces.length && !ready(pieces[j]!.link)) j++;
+        out.push(...spoilerGroups(pieces.slice(i, j), o, doc, false, (k) => shown.has(k), onReveal));
+      }
       i = j;
-      const parts = spoilerGroups(run, o, doc, false, () => true);
-      if (link >= 0) out.push(linkButton(run[0]!.url, parts, onOpen, doc));
-      else out.push(...parts);
     }
     return out;
   };

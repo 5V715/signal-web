@@ -8235,6 +8235,25 @@ test("a_url_over_a_hidden_spoiler_is_no_link_until_revealed", () => {
   assert.deepEqual(linkButtons(two).map((e) => e.textContent), ["https://a.example/ab/cd", "https://b.example/"]);
 });
 
+test("each_url_links_once_its_own_spoilers_are_revealed", () => {
+  // Spoiler 0 covers the end of the first URL, the gap and the start of the second; spoiler 1
+  // lies inside the second URL only.
+  const body = "https://a.example/xy https://b.example/zw/qq";
+  const opened = [];
+  const b = R.renderMessage(rich({ body, ranges: [
+    { start: 18, length: 11, kind: "spoiler" }, { start: 42, length: 2, kind: "spoiler" },
+  ] }), (u) => opened.push(u));
+  assert.equal(linkButtons(b).length, 0);
+  click(document, byClass(b, "spoiler")[0]);
+  assert.deepEqual(linkButtons(b).map((e) => e.textContent), ["https://a.example/xy"], "the first URL is linked, not the second");
+  assert.ok(!b.textContent.includes("qq"), "the second spoiler is still hidden");
+  click(document, byClass(b, "spoiler").find((e) => !classesOf(e).includes("revealed")));
+  assert.deepEqual(linkButtons(b).map((e) => e.textContent), ["https://a.example/xy", "https://b.example/zw/qq"]);
+  for (const l of linkButtons(b)) click(document, l);
+  assert.deepEqual(opened, ["https://a.example/xy", "https://b.example/zw/qq"]);
+  assert.equal(bodyOf(b).textContent, body);
+});
+
 test("a_styled_link_opens_what_linkify_opens", () => {
   const both = (body, ranges) => {
     const opened = [[], []];

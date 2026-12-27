@@ -3957,7 +3957,9 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
 - **A URL crossing a spoiler's edge, DIFFERS (controller ruling, `render.ts` `tiedNodes`):**
   while any spoiler it overlaps is hidden, the URL is no link at all (plain text and the hidden
   cover), so neither its visible part nor the confirm dialog shows the hidden text. Once every
-  such spoiler is revealed, it is one link button opening the full URL. Desktop keeps the link
+  such spoiler is revealed, it is one link button opening the full URL. The tie is per URL:
+  a URL links as soon as the spoilers it overlaps itself are revealed, even when a spoiler it
+  shares with a neighbouring URL leaves that one waiting for another. Desktop keeps the link
   around the spoiler. A URL wholly inside one spoiler is hidden with it and is a link inside the
   revealed spoiler (§4.8, as before).
 - **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar
