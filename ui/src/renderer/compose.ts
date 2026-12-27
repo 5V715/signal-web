@@ -1125,11 +1125,12 @@ export class StyleSpans {
     return this.shadow.flatMap((x) => (x.end <= a || x.start >= b ? [] : [{ start: Math.max(a, x.start), end: Math.min(b, x.end) }]));
   }
 
-  /** Hide [a, b): it joins the spoiler and the shadow (text matching deleted hidden text, round 5). */
-  hide(a: number, b: number): void {
-    if (a >= b) return;
-    this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), { start: a, end: b }]));
-    this.shadow = union([...this.shadow, { start: a, end: b }]);
+  /** Hide `xs`: they join the spoiler and the shadow (text matching original spoiler text, C1). */
+  hideAll(xs: readonly Span[]): void {
+    const add = xs.filter((x) => x.start < x.end);
+    if (add.length === 0) return;
+    this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), ...add]));
+    this.shadow = union([...this.shadow, ...add]);
   }
 
   /** The runs and freed text of [a, b), relative to `a` (a cut, copy or drag source). */
@@ -1179,6 +1180,13 @@ export class StyleSpans {
 
 /** The placeholder a mention is sent as (Desktop's quill: one U+FFFC per mention). */
 export const MENTION_PLACEHOLDER = "\uFFFC";
+
+/**
+ * At most this many code points of an edited message's original spoiler text are its pair
+ * source (final review C1): the largest text a send may have (an edited body is one). More
+ * (only from a view past the core's bound) refuses the edit: fail-closed.
+ */
+export const LIMITS_SPOILER_SOURCE = LIMITS.sendText;
 
 /** Desktop's trigger before the caret (`quill/mentions/completion.dom.tsx` L37). */
 const MENTION_TRIGGER = /(?:^|\W)@([-+\p{L}\p{M}\p{N}]*)$/u;
@@ -1295,6 +1303,7 @@ export class Mentions {
     this.styles.reset();
     this.clip = null;
     this.hiddenPairs = new Set();
+    this.pairsPast = false;
     this.orig = null;
     this.value = value;
   }
@@ -1320,23 +1329,46 @@ export class Mentions {
       const end = Math.min(at(r.start + r.length), value.length);
       spans.push({ start, end, style: r.kind });
     }
-    this.styles.reset(spans, spans.filter((x) => x.style === "spoiler"));
+    const hidden = spans.filter((x) => x.style === "spoiler");
+    this.styles.reset(spans, hidden);
     this.list.sort((a, b) => a.start - b.start);
+    // The pair source (final review C1): the original spoiler runs' text as the composer shows
+    // it, taken once here; bounded, fail-closed past the bound.
+    let n = 0;
+    for (const x of this.styles.shadowWithin(0, value.length)) {
+      const cps = Array.from(value.slice(x.start, x.end));
+      n += cps.length;
+      if (n > LIMITS_SPOILER_SOURCE) {
+        this.hiddenPairs = new Set();
+        this.pairsPast = true;
+        break;
+      }
+      for (let i = 0; i + 1 < cps.length; i++) this.hiddenPairs.add((cps[i] ?? "") + (cps[i + 1] ?? ""));
+    }
   }
 
   /**
-   * The text changed to `next` (one edit). With `caret` (where the caret is after it) an insertion
-   * or deletion is placed there; else between the common prefix and suffix.
+   * The text changed to `next` (one edit). With `caret` (selectionStart after it) an insertion
+   * or deletion is placed there: an insertion selected as [caret, selEnd) (undo re-selects the
+   * text it restores), else one ending at the caret (typing), else one starting at it (final
+   * review M1); else between the common prefix and suffix.
    */
-  sync(next: string, caret?: number): void {
+  sync(next: string, caret?: number, selEnd?: number): void {
     const old = this.value;
     if (next === old) return;
     const delta = next.length - old.length;
     let p = -1;
     let oldEnd = -1;
     if (caret !== undefined && caret >= 0 && caret <= next.length) {
-      if (delta > 0 && caret - delta >= 0 && next.slice(0, caret - delta) + next.slice(caret) === old) {
+      const startsAt = (at: number): boolean => next.slice(0, at) + next.slice(at + delta) === old;
+      if (delta > 0 && selEnd === caret + delta && startsAt(caret)) {
+        p = caret;
+        oldEnd = p;
+      } else if (delta > 0 && caret - delta >= 0 && next.slice(0, caret - delta) + next.slice(caret) === old) {
         p = caret - delta;
+        oldEnd = p;
+      } else if (delta > 0 && caret + delta <= next.length && startsAt(caret)) {
+        p = caret;
         oldEnd = p;
       } else if (delta < 0 && next.slice(0, caret) === old.slice(0, caret) && old.slice(caret - delta) === next.slice(caret)) {
         p = caret;
@@ -1358,9 +1390,9 @@ export class Mentions {
   private shift(p: number, oldEnd: number, next: string): void {
     const delta = next.length - this.value.length;
     const inserted = oldEnd - p + delta;
-    for (const x of this.styles.shadowWithin(p, oldEnd)) this.rememberHidden(this.value.slice(x.start, x.end));
     this.styles.shift(p, oldEnd, inserted);
-    this.hideRemembered(next, p, p + inserted);
+    this.inserted = { start: p, end: p + inserted };
+    if (!this.holdHide) this.hideRemembered(next, p, p + inserted);
     const move = <T extends { start: number; end: number }>(xs: T[]): T[] => xs.flatMap((m) => {
       if (m.end <= p) return [m];
       if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
@@ -1400,34 +1432,43 @@ export class Mentions {
     return { value: next, caret: at + text.length + 1 };
   }
 
-  /** Deleted hidden text: its adjacent code-point pairs (memory only, for this edit). */
+  /**
+   * The edited message's original spoiler text (final review C1): its adjacent code-point pairs,
+   * taken when the edit starts (memory only, for this edit; none outside an edit). Never grows.
+   */
   private hiddenPairs = new Set<string>();
-
-  private rememberHidden(text: string): void {
-    const cps = Array.from(text);
-    for (let i = 0; i + 1 < cps.length; i++) this.hiddenPairs.add((cps[i] ?? "") + (cps[i + 1] ?? ""));
-  }
+  /** The original spoiler text is past LIMITS_SPOILER_SOURCE: every edit is refused (fail-closed). */
+  private pairsPast = false;
+  /** Where the last change put its text in (composer offsets). */
+  private inserted: Span = { start: 0, end: 0 };
+  /** A paste whose clip is applied after the change: the match waits for the clip's freed text. */
+  private holdHide = false;
 
   /**
-   * One change put [a, b) of `next` in (round 5 ruling): when it is 2 or more code points (a
-   * paste, drop, IME commit, autocorrect or redo; not one key, which the gaps cover), each run
-   * of 2 or more of them that equals a part of deleted hidden text is hidden too. That catches a
-   * paste that misses the clip (a middle-click, clipboard history, a redo without a paste event).
+   * One change put [a, b) of `next` in (round 5 ruling, final review C1): when it is 2 or more
+   * code points (a paste, drop, IME commit, autocorrect or redo; not one key, which the gaps
+   * cover), each run of 2 or more of them that equals a part of the original spoiler text is
+   * hidden too, except text the user freed by a Spoiler toggle-off. That catches hidden text
+   * deleted key by key or in pieces and put back, and a copy without a copy event (X11 PRIMARY).
    */
   private hideRemembered(next: string, a: number, b: number): void {
     if (this.hiddenPairs.size === 0 || b - a < 2) return;
-    const cps: { c: string; at: number }[] = [];
+    // Freed characters of [a, b) (a mark per offset; the freed spans are few and sorted).
+    const free = new Uint8Array(b - a);
+    for (const x of this.styles.freedSpans()) for (let i = Math.max(a, x.start); i < Math.min(b, x.end); i++) free[i - a] = 1;
+    const out: Span[] = [];
+    let prev = -1; // where the code point before i starts (-1: none)
     for (let i = a; i < b;) {
-      const c = String.fromCodePoint(next.codePointAt(i) ?? 0);
-      cps.push({ c, at: i });
-      i += c.length;
+      const n = (next.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+      if (prev >= 0 && free[prev - a] === 0 && free[i - a] === 0 && this.hiddenPairs.has(next.slice(prev, i + n))) {
+        const last = out[out.length - 1];
+        if (last && last.end >= prev) last.end = i + n;
+        else out.push({ start: prev, end: i + n });
+      }
+      prev = i;
+      i += n;
     }
-    if (cps.length < 2) return;
-    for (let i = 0; i + 1 < cps.length; i++) {
-      const x = cps[i] as { c: string; at: number };
-      const y = cps[i + 1] as { c: string; at: number };
-      if (this.hiddenPairs.has(x.c + y.c)) this.styles.hide(x.at, y.at + y.c.length);
-    }
+    if (out.length > 0) this.styles.hideAll(out);
   }
 
   /** A cut, copy or drag of `value`'s [a, b): its text and styles are kept for a paste here. */
@@ -1443,11 +1484,18 @@ export class Mentions {
    * the kept clip's text, its styles go with it. False when nothing was applied.
    */
   applyClip(value: string, caret: number, pasted: string): boolean {
-    this.sync(value, caret);
     const text = pasted.replace(/\r\n?/g, "\n");
     const c = this.clip;
-    if (!c || text !== c.text || caret < text.length || value.slice(caret - text.length, caret) !== text) return false;
+    if (!c || text !== c.text || caret < text.length || value.slice(caret - text.length, caret) !== text) {
+      this.sync(value, caret);
+      return false;
+    }
+    // The clip's styles (its freed text too) go on first, then the match skips freed text.
+    const changed = value !== this.value;
+    this.holdHide = true;
+    try { this.sync(value, caret); } finally { this.holdHide = false; }
     this.styles.paste(caret - text.length, c.styles);
+    if (changed) this.hideRemembered(value, this.inserted.start, this.inserted.end);
     return true;
   }
 
@@ -1457,7 +1505,20 @@ export class Mentions {
    */
   toggleStyle(value: string, a: number, b: number, style: StyleKind): boolean {
     this.sync(value);
-    return this.styles.toggle(style, a, b, value);
+    // A mention is one unit (Desktop's atomic embed, final review I1): a selection reaching into
+    // one snaps outward to all of it, so what the toolbar says is what is sent (R6).
+    let lo = Math.min(a, b);
+    let hi = Math.max(a, b);
+    if (lo < hi) {
+      for (const m of this.list) {
+        if (value.slice(m.start, m.end) !== m.text) continue;
+        if (m.start < hi && lo < m.end) {
+          lo = Math.min(lo, m.start);
+          hi = Math.max(hi, m.end);
+        }
+      }
+    }
+    return this.styles.toggle(style, lo, hi, value);
   }
 
   /** The text to send for `value`, its new mentions, styles and (in an edit) the mentions it keeps. */
@@ -1492,7 +1553,7 @@ export class Mentions {
     const freed = coverOf(text, this.styles.freedSpans(), outOf).get("spoiler");
     // The shadow (with its gaps) keeps hidden text hidden while it is edited; the content check and
     // the history-free diff check are the guard (fix round 3).
-    const lostSpoiler = this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed) ||
+    const lostSpoiler = this.pairsPast || this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed) ||
       keptSpoilerShown(o.body, o.ranges, text, styles, freed, this.styles.holdsHidden());
     // Desktop's dirty check: the same text (trimEnd), every mention where it was, the same styles
     // (both as per-style unions).

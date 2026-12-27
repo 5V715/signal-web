@@ -2059,7 +2059,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if ((kind === "insertFromPaste" || kind === "insertFromDrop") && pastedText !== null) {
         mentions.applyClip(ta.value, caretOf(ta) ?? ta.value.length, pastedText);
       } else {
-        mentions.sync(ta.value, caretOf(ta));
+        mentions.sync(ta.value, caretOf(ta), selEndOf(ta));
       }
       pastedText = null;
       refreshMirror();
@@ -2071,7 +2071,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       updateToolbar();
     });
     ta.addEventListener("compositionend", () => {
-      mentions.sync(ta.value, caretOf(ta));
+      mentions.sync(ta.value, caretOf(ta), selEndOf(ta));
       refreshMirror();
       updateEmoji(ta);
       updatePicker();
@@ -3854,6 +3854,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Where the caret is (undefined when the browser does not say). */
   function caretOf(ta: HTMLTextAreaElement): number | undefined {
     return typeof ta.selectionStart === "number" ? ta.selectionStart : undefined;
+  }
+
+  /** Where the selection ends (undo selects the text it restores; undefined when not said). */
+  function selEndOf(ta: HTMLTextAreaElement): number | undefined {
+    return typeof ta.selectionEnd === "number" ? ta.selectionEnd : undefined;
   }
 
   function closePicker(): void {

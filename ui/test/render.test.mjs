@@ -8395,6 +8395,24 @@ test("submit_sends_styles_and_the_pending_bubble_shows_them", () => {
   assert.equal(r.h.formatSelection("italic"), false);
 });
 
+test("undo_that_selects_the_text_it_restores_keeps_styles_on_their_letters", () => {
+  // Final review M1: undo restores "ab" after the bold "ab" and selects it (caret at its start).
+  const r = actionChat([]);
+  typeIn(r.document, "ab");
+  const t = ta(r.document);
+  t.selectionStart = 0;
+  t.selectionEnd = 2;
+  assert.equal(r.h.formatSelection("bold"), true);
+  t.value = "abab";
+  t.selectionStart = 2;
+  t.selectionEnd = 4;
+  t.dispatchEvent(Object.assign(new r.document.defaultView.Event("input", { bubbles: true }), { inputType: "historyUndo" }));
+  t.selectionStart = t.selectionEnd = 4;
+  key(r.document, t, "Enter");
+  assert.deepEqual(noToken(lastText(r)), { t: "sendText", convId: CONV.id, text: "abab",
+    styles: [{ start: 0, length: 2, style: "bold" }] });
+});
+
 test("a_caption_carries_the_styles_on_the_last_draft", async () => {
   const r = draftChat();
   r.click(r.row("Lena"));
@@ -8539,6 +8557,19 @@ test("mirror_is_text_nodes_in_styled_spans_only", () => {
   assert.equal(at, 400);
   // Nothing at all for an empty value.
   assert.deepEqual(R.renderDraftMirror("", [], [], ALL_REAL, document), []);
+});
+
+test("a_mention_under_a_spoiler_or_monospace_stand_in_shows_their_fill", () => {
+  // Final review I1: the mention is innermost, so its own fill would hide the grey around it.
+  const nodes = R.renderDraftMirror("@Ann x", [{ start: 0, end: 4, style: "spoiler" }, { start: 0, end: 4, style: "monospace" }],
+    [{ start: 0, end: 4 }], { bold: "neutral", italic: "neutral", monospace: "neutral" }, document);
+  assert.deepEqual(nodes.map(mirrorTree), [["span", "draft-mono-n", ["span", "draft-spoiler", ["span", "mention", "@Ann"]]], " x"]);
+  const css = readFileSync(new URL("../src/renderer/renderer.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const m = /(?:^|\n)\.compose-mirror \.draft-spoiler \.mention,\s*\.compose-mirror \.draft-mono-n \.mention \{([^}]*)\}/.exec(css);
+  assert.ok(m, "a rule for a mention inside a spoiler or a monospace stand-in");
+  assert.match(m[1], /background: transparent;/);
+  assert.match(m[1], /color: inherit;/, "the mirror's text colour, measured on both fills");
+  assert.ok(!/padding|margin|border|font|letter-spacing/.test(m[1]), "metric-neutral");
 });
 
 test("neutral_look_when_a_style_changes_widths", () => {

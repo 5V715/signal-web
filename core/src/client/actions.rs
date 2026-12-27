@@ -479,8 +479,9 @@ where
     /// `start` or are more than [`MAX_RANGES`], or a spoiler of the newest
     /// version is not kept (only when `styles` is `None`, see below).
     /// `styles` are the edit's own style ranges in `text` (plan R7), checked
-    /// as a send's ([`style_ranges`]); two overlapping ranges of one style
-    /// are [`ERR_BAD_RANGE`]. With `Some` styles (an empty list too) the UI
+    /// as a send's ([`style_ranges`]); with them, two overlapping ranges of
+    /// one style are [`ERR_BAD_RANGE`] (without them the kept ranges are taken
+    /// as stored, as before). With `Some` styles (an empty list too) the UI
     /// owns the edit's styles: a keep carries only its mention (the styles
     /// starting at its `from` are neither copied nor compared, and a keep
     /// without a mention is refused; Task 4 ruling), the target's spoilers
@@ -909,11 +910,19 @@ where
                 // them there are no explicit ones: no range is taken twice.
                 let kept = kept_ranges(target, state, text, keeps, &ranges, styles.is_some())?;
                 ranges.extend(kept);
-                ranges.extend(style_ranges(text, styles.unwrap_or_default())?);
-                if styles_overlap(&ranges) {
-                    return Err(perr(ERR_BAD_RANGE));
+                if let Some(styles) = styles {
+                    ranges.extend(style_ranges(text, styles)?);
+                    if styles_overlap(&ranges) {
+                        return Err(perr(ERR_BAD_RANGE));
+                    }
+                    sort_ranges(&mut ranges);
+                } else {
+                    // The old path exactly as before (final ruling M3): kept ranges
+                    // as stored, sorted by start only.
+                    ranges.sort_by_key(|r| match r {
+                        BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+                    });
                 }
-                sort_ranges(&mut ranges);
                 // Per kind (mentions, each style), as the store and Desktop count them.
                 if !crate::model::ranges_in_bounds(&ranges) {
                     return Err(perr(ERR_BAD_RANGE));

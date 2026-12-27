@@ -4022,12 +4022,33 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   that text gets the runs back at the insertion point; spoiler runs also join the shadow. Other
   text is plain. The system clipboard is never read beyond the event's own data. A cut or
   drag-move of spoiler text leaves a gap at the source, as a deletion does.
-- **A paste that misses the clip, INFERRED (fix round 5 ruling):** the composer remembers, for
-  the edit, the hidden text deleted from the shadow (as its adjacent code-point pairs, in memory).
-  Any one input that inserts 2 or more code points (a paste, drop, IME commit, autocorrect, an
-  X11 middle-click, clipboard history, a redo without a paste event; not one key) has each run of
-  2 or more of them that equals a part of that text hidden (spoiler and shadow). An unrelated
-  insertion that shares a pair with it gets that pair hidden too (fail-closed).
+- **A paste that misses the clip, INFERRED (fix round 5 ruling, final review C1):** when the
+  edit starts, the composer takes the edited message's original spoiler text (each spoiler run's
+  text as the composer shows it, as its adjacent code-point pairs, in memory, for this edit only;
+  nothing outside an edit, and it never grows). Any one input that inserts 2 or more code points
+  (a paste, drop, IME commit, autocorrect, an X11 middle-click, clipboard history, a redo without
+  a paste event; not one key) has each run of 2 or more of them that equals a part of that text
+  hidden (spoiler and shadow). So hidden text deleted key by key or in pieces and put back, or
+  copied without a copy event (X11 PRIMARY) and pasted, is hidden. Text the user freed by a
+  Spoiler toggle-off is exempt, also when it is cut or copied and pasted back through the clip
+  (the clip's runs and freed text go on first). An unrelated insertion that shares a pair with
+  the original spoiler text (e.g. "re", "ec" in "the record" while editing "secret") gets that
+  pair hidden too (fail-closed; the user can toggle it off).
+  - **Bound, fail-closed:** at most `LIMITS_SPOILER_SOURCE` (= `LIMITS.sendText`, 64 Ki) code
+    points of original spoiler text; past it (only from a view past the core's bound) every edit
+    of that message is refused (error toast).
+  - **Accepted residuals:** hidden letters retyped one key at a time away from their gap, and
+    alignment-ambiguous single letters (see the diff check above); the content check still
+    refuses a spoiler's whole text.
+- **Styles on a mention, INFERRED (Desktop's mention is one atomic embed, final review I1):** a
+  toggle (toolbar or shortcut) on a selection that reaches into a mention snaps outward to the
+  whole "@Name", so a style shown as on is the style sent (R6 maps only the "@" to the mention's
+  U+FFFC). In the mirror the mention's own fill gives way to a spoiler's grey or the monospace
+  stand-in's fill (its text in the mirror's colour).
+- **Where a change was (`Mentions.sync`, final review M1):** an insertion that the textarea
+  leaves selected (undo re-selects the text it restores) is placed at that selection; else one
+  ending at the caret (typing), else one starting at it; else between the common prefix and
+  suffix.
 - **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
   toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,

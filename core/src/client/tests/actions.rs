@@ -3148,6 +3148,38 @@ fn an_edit_without_styles_still_copies_the_style_at_a_kept_mention() {
 }
 
 #[test]
+fn only_an_edit_with_styles_refuses_overlapping_styles() {
+    use super::compose::style_in;
+    let mut c = connected();
+    // Final ruling M3: without styles (the old path) kept styles that overlap within a style (as
+    // stored from another device) are kept as before.
+    let (mut g, mention) = bold_at_a_mention(&mut c, 0xa7);
+    g.ranges = vec![mention.clone(), bold4(0, 4), bold4(2, 4)];
+    c.put_group_msg(&g);
+    status(c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} is here!",
+        &[],
+        &[keep(0, 0), keep(2, 2)],
+        None,
+    )));
+    assert_eq!(c.stored(&g).ranges, vec![mention, bold4(0, 4), bold4(2, 4)]);
+    // With explicit styles an overlap is refused.
+    let (g, _) = bold_at_a_mention(&mut c, 0xa8);
+    let before = c.stored(&g);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} is here!",
+        &[],
+        &[keep(0, 0)],
+        Some(&[style_in(0, 4, Style::Bold), style_in(2, 4, Style::Bold)]),
+    ));
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&g), before, "nothing stored");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
 fn an_edit_with_styles_keeps_a_mention_without_the_spoiler_that_starts_there() {
     use super::compose::style_in;
     let mut c = connected();
