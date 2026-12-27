@@ -787,9 +787,11 @@ function moved(x: Span, p: number, oldEnd: number, n: number): Span | null {
 
 /**
  * A place where an insertion is hidden (see StyleSpans): `left` by a deletion of spoiler text,
- * with `inner` the offsets (in the deleted text) of deletion gaps that deletion swallowed.
+ * with `inner` the deletion gaps that deletion swallowed, each at offset `o` of the deleted text
+ * and with its own swallowed gaps (a tree). A UX aid only: the diff check in `build` is the guard.
  */
-interface Gap { at: number; left: boolean; inner: number[] }
+interface Gap { at: number; left: boolean; inner: Inner[] }
+interface Inner { o: number; inner: Inner[] }
 
 /** A style's index in the core's order (the sort key after the start, R2). */
 const styleOrder = (k: StyleKind): number => STYLE_KINDS.indexOf(k);
@@ -853,6 +855,82 @@ function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: 
     }
   }
   return false;
+}
+
+/** The largest edit distance the diff check aligns (beyond it an edit over hidden text is refused). */
+const MAX_DIFF = 2000;
+
+/**
+ * The pairs (i of `a`, j of `b`) a shortest edit script keeps unchanged (Myers' O((N+M)D)
+ * greedy diff over UTF-16 code units, after the common prefix and suffix): `visit` is called
+ * for each. False when more than `maxD` edits are needed (nothing is visited then).
+ */
+function alignedPairs(a: string, b: string, maxD: number, visit: (i: number, j: number) => void): boolean {
+  let s = 0;
+  while (s < a.length && s < b.length && a.charCodeAt(s) === b.charCodeAt(s)) s++;
+  let e = 0;
+  while (e < a.length - s && e < b.length - s && a.charCodeAt(a.length - 1 - e) === b.charCodeAt(b.length - 1 - e)) e++;
+  const n = a.length - s - e;
+  const m = b.length - s - e;
+  const max = Math.min(n + m, maxD);
+  if (n + m > 0) {
+    const off = max + 1;
+    const v = new Int32Array(2 * max + 3);
+    // trace[d]: v for k in [-d-1, d+1] before step d.
+    const trace: Int32Array[] = [];
+    let found = -1;
+    for (let d = 0; d <= max && found < 0; d++) {
+      trace.push(v.slice(off - d - 1, off + d + 2));
+      for (let k = -d; k <= d; k += 2) {
+        let x = k === -d || (k !== d && (v[off + k - 1] ?? 0) < (v[off + k + 1] ?? 0)) ? v[off + k + 1] ?? 0 : (v[off + k - 1] ?? 0) + 1;
+        let y = x - k;
+        while (x < n && y < m && a.charCodeAt(s + x) === b.charCodeAt(s + y)) { x++; y++; }
+        v[off + k] = x;
+        if (x >= n && y >= m) { found = d; break; }
+      }
+    }
+    if (found < 0) return false;
+    let x = n;
+    let y = m;
+    for (let d = found; d >= 0; d--) {
+      const t = trace[d] as Int32Array;
+      const at = (k: number): number => t[k + d + 1] ?? 0;
+      const k = x - y;
+      const prevK = d === 0 ? 0 : k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+      const prevX = d === 0 ? 0 : at(prevK);
+      const prevY = prevX - prevK;
+      while (x > prevX && y > prevY) { x--; y--; visit(s + x, s + y); }
+      x = prevX;
+      y = prevY;
+    }
+  }
+  for (let i = 0; i < s; i++) visit(i, i);
+  for (let i = 0; i < e; i++) visit(a.length - 1 - i, b.length - 1 - i);
+  return true;
+}
+
+/**
+ * The diff check (fix round 3 ruling, history-free): whether a character of one of `body`'s
+ * spoilers that an alignment of `body` and `text` keeps unchanged would go out neither under a
+ * spoiler of `styles` nor in text the user toggled out of a spoiler (`freed`). Fail-closed: true
+ * also when the texts are too far apart to align (more than MAX_DIFF edits).
+ */
+function keptSpoilerShown(body: string, ranges: readonly EditRangeView[], text: string, styles: readonly StyleOut[],
+  freed: Uint8Array | undefined): boolean {
+  const hidden = new Uint8Array(body.length);
+  let any = false;
+  for (const r of ranges) {
+    if (r.kind !== "spoiler") continue;
+    hidden.fill(1, r.start, Math.min(r.start + r.length, body.length));
+    any = any || r.length > 0;
+  }
+  if (!any) return false;
+  const ok = new Uint8Array(text.length);
+  if (freed) ok.set(freed.subarray(0, text.length));
+  for (const r of styles) if (r.style === "spoiler") ok.fill(1, r.start, r.start + r.length);
+  let shown = false;
+  const aligned = alignedPairs(body, text, MAX_DIFF, (i, j) => { if (hidden[i] === 1 && ok[j] !== 1) shown = true; });
+  return shown || !aligned;
 }
 
 /**
@@ -943,10 +1021,10 @@ export class StyleSpans {
     // Deletion gaps the deletion swallows are kept inside the gap at `p`, by their offset in the
     // deleted text, so an undo that puts that text back puts them back too (fix round 2).
     const places: Gap[] = [];
-    const inner: number[] = [];
+    const inner: Inner[] = [];
     for (const g of this.gaps) {
       if (g.at > p && g.at <= oldEnd) {
-        if (g.left) inner.push(g.at - p, ...g.inner.map((o) => g.at - p + o));
+        if (g.left) inner.push({ o: g.at - p, inner: g.inner });
         continue; // a moved gap there ends (a change not at it)
       }
       places.push({ at: at(g.at), left: g.left, inner: g.inner });
@@ -968,8 +1046,10 @@ export class StyleSpans {
     for (const g of places) {
       if (!g.left && !(g.at === p && !fill)) continue;
       if (fill && g.at === p && g.left) {
-        for (const o of g.inner) if (o > 0 && o <= inserted) next.push({ at: p + o, left: true, inner: [] });
-        next.push({ at: p, left: true, inner: g.inner.filter((o) => o > inserted) });
+        // Each swallowed gap inside the insertion comes back with its own subtree; those past it
+        // stay here, shifted as the deleted text's rest would start after the insertion.
+        for (const e of g.inner) if (e.o <= inserted) next.push({ at: p + e.o, left: true, inner: e.inner });
+        next.push({ at: p, left: true, inner: g.inner.filter((e) => e.o > inserted).map((e) => ({ o: e.o - inserted, inner: e.inner })) });
       } else {
         next.push({ at: g.at > p ? g.at + inserted : g.at, left: g.left, inner: g.inner });
       }
@@ -978,7 +1058,7 @@ export class StyleSpans {
     const byAt = new Map<number, Gap>();
     for (const g of next) {
       const was = byAt.get(g.at);
-      byAt.set(g.at, was ? { at: g.at, left: was.left || g.left, inner: [...new Set([...was.inner, ...g.inner])] } : g);
+      byAt.set(g.at, was ? { at: g.at, left: was.left || g.left, inner: [...was.inner, ...g.inner] } : g);
     }
     this.gaps = [...byAt.values()].sort((a, b) => a.at - b.at);
   }
@@ -1074,7 +1154,10 @@ export interface BuiltText {
    * maximal run per style, sorted by start, then STYLE_KINDS order (R2). Empty when none.
    */
   styles: StyleOut[];
-  /** An edit would uncover text of one of the message's spoilers (R7): it must not be sent. */
+  /**
+   * An edit would uncover text of one of the message's spoilers (R7: the shadow, the content
+   * check, and the diff check of fix round 3): it must not be sent.
+   */
   lostSpoiler: boolean;
   /** An edit that changes nothing (Desktop's dirty check: trimEnd, the same mentions and styles, no new mention). */
   unchanged: boolean;
@@ -1253,7 +1336,10 @@ export class Mentions {
     if (!o) return { text, mentions, keep: [], styles, lostSpoiler: false, unchanged: false, tooMany: styleTooMany };
     const keep: EditKeep[] = [...keptAt].sort((x, y) => x[0] - y[0]).map(([from, start]) => ({ start, from }));
     const freed = coverOf(text, this.styles.freedSpans(), outOf).get("spoiler");
-    const lostSpoiler = this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed);
+    // The shadow (with its gaps) keeps hidden text hidden while it is edited; the content check and
+    // the history-free diff check are the guard (fix round 3).
+    const lostSpoiler = this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed) ||
+      keptSpoilerShown(o.body, o.ranges, text, styles, freed);
     // Desktop's dirty check: the same text (trimEnd), every mention where it was, the same styles
     // (both as per-style unions).
     const was = coverRanges(o.body, coverOf(o.body,

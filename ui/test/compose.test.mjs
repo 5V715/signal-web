@@ -1499,3 +1499,139 @@ test("stepwise_deletes_and_partial_undos_never_show_a_restored_secret_character"
     }
   }
 });
+
+// ---- Task 4 fix round 3: a history-free diff check behind the shadow --------------------
+
+test("nested_deletions_undone_around_an_edit_elsewhere_are_refused_or_covered", () => {
+  // The re-review's repro: delete "s" at 4, Backspace "t" at 8, delete "re" [6,8), delete "c" at
+  // 5; Undo, Undo, "x" at 0, Undo, Undo.
+  const m = secretEdit();
+  const steps = [
+    ["teh ecret plan", 4], ["teh ecre plan", 8], ["teh ec plan", 6], ["teh e plan", 5],
+    ["teh ec plan", 6], ["teh ecre plan", 8], ["xteh ecre plan", 1], ["teh ecre plan", 0], ["teh ecret plan", 9],
+  ];
+  for (const [v, caret] of steps) m.sync(v, caret);
+  const b = m.build("teh ecret plan");
+  assert.ok(b.lostSpoiler || spoilered(b, 4, 9), `refused or covered: ${JSON.stringify(b)}`);
+});
+
+test("the_diff_check_refuses_kept_hidden_text_the_history_lost", () => {
+  // A forged history: the shadow forgot the spoiler, but the text still holds its characters.
+  const m = secretEdit();
+  m.styles.reset([], []);
+  const b = m.build("teh secret plans");
+  assert.equal(b.lostSpoiler, true);
+  // Freed by a toggle-off: allowed.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  assert.equal(n.build("teh secret plans").lostSpoiler, false);
+  // Partly kept ("ecre" of "secret", the rest rewritten) and uncovered: refused.
+  const k = secretEdit();
+  k.styles.reset([], []);
+  assert.equal(k.build("teh zecrez plan").lostSpoiler, true);
+});
+
+/**
+ * Sound oracle for the diff check: original spoiler characters that every longest common
+ * subsequence of `a` (the body) and `b` (the sent text) keeps, with every partner they can
+ * have uncovered (not spoilered, not freed). Any such character must make the edit refused.
+ */
+function forcedVisible(a, b, hiddenAt, shown) {
+  const n = a.length, m = b.length, W = m + 1;
+  const pre = new Int32Array((n + 1) * W), suf = new Int32Array((n + 2) * (W + 1));
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    pre[i * W + j] = a[i - 1] === b[j - 1] ? pre[(i - 1) * W + j - 1] + 1 : Math.max(pre[(i - 1) * W + j], pre[i * W + j - 1]);
+  }
+  const S = (i, j) => suf[i * (W + 1) + j];
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    suf[i * (W + 1) + j] = a[i] === b[j] ? S(i + 1, j + 1) + 1 : Math.max(S(i + 1, j), S(i, j + 1));
+  }
+  const total = pre[n * W + m];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (!hiddenAt(i)) continue;
+    let skippable = false;
+    for (let j = 0; j <= m && !skippable; j++) if (pre[i * W + j] + S(i + 1, j) === total) skippable = true;
+    if (skippable) continue;
+    let anyShown = false;
+    for (let j = 0; j < m; j++) {
+      if (a[i] === b[j] && pre[i * W + j] + 1 + S(i + 1, j + 1) === total && shown(j)) anyShown = true;
+    }
+    if (!anyShown) out.push(i);
+  }
+  return out;
+}
+
+test("stepwise_edits_and_undos_never_send_kept_hidden_text_visible", () => {
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const hiddenAt = (i) => (i >= 3 && i < 9) || (i >= 13 && i < 19);
+  const alphabet = "secrthidn";
+  const seeds = Number(process.env.STYLE_FUZZ_SEEDS ?? 300);
+  for (let seed = 1; seed <= seeds; seed++) {
+    const rnd = prng(seed * 15485863);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    const history = [];
+    // A caret the browser may leave: after the change (usual), at its start, or anywhere.
+    const caretFor = (start, end) => {
+      const r = rnd();
+      return r < 0.6 ? end : r < 0.8 ? start : Math.floor(rnd() * (v.length + 1));
+    };
+    for (let step = 0; step < 24; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.35) {
+        const h = history.pop();
+        v = h.value;
+        m.sync(v, caretFor(h.at, h.at + h.back));
+      } else {
+        const at = Math.floor(rnd() * (v.length + 1));
+        const del = r < 0.7 ? Math.min(v.length - at, 1 + Math.floor(rnd() * 5)) : 0;
+        const len = del > 0 && rnd() < 0.6 ? 0 : 1 + Math.floor(rnd() * 3);
+        let ins = "";
+        for (let i = 0; i < len; i++) ins += alphabet[Math.floor(rnd() * alphabet.length)];
+        if (del === 0 && ins === "") continue;
+        history.push({ value: v, at, back: del });
+        v = v.slice(0, at) + ins + v.slice(at + del);
+        m.sync(v, caretFor(at, at + ins.length));
+      }
+      const b = m.build(v);
+      if (b.lostSpoiler) continue;
+      const covered = (j) => b.styles.some((s) => s.style === "spoiler" && s.start <= j && j < s.start + s.length);
+      const bad = forcedVisible(body, b.text, hiddenAt, covered);
+      assert.deepEqual(bad, [], `seed ${seed} step ${step}: ${JSON.stringify(b.text)} ${JSON.stringify(b.styles)}`);
+    }
+  }
+});
+
+test("the_diff_check_is_fast_at_the_largest_body", () => {
+  const max = 64 * 1024;
+  const words = "lorem ipsum dolor sit amet secret plan ".repeat(Math.ceil(max / 39)).slice(0, max);
+  const spoilers = Array.from({ length: 200 }, (_, i) => ({ start: i * 300 + 7, length: 20, kind: "spoiler" }));
+  const cases = {
+    "edits all over": (() => {
+      const rnd = prng(42);
+      let v = words;
+      for (let i = 0; i < 300; i++) {
+        const at = Math.floor(rnd() * v.length);
+        v = v.slice(0, at) + (rnd() < 0.5 ? "" : "xy") + v.slice(at + 1);
+      }
+      return v;
+    })(),
+    "all rewritten": "z".repeat(max),
+    "repeated letters, one cut": "a".repeat(max / 2) + "a".repeat(max / 2 - 3000),
+    "half deleted": words.slice(0, max / 2),
+  };
+  const bodies = { "repeated letters, one cut": "a".repeat(max) };
+  for (const [name, text] of Object.entries(cases)) {
+    const body = bodies[name] ?? words;
+    const m = new C.Mentions();
+    m.edit(body, body, spoilers, []);
+    m.styles.reset([], []); // nothing covered: the check runs over all of it
+    const t = performance.now();
+    m.build(text);
+    const ms = performance.now() - t;
+    assert.ok(ms < 50, `${name}: ${ms.toFixed(1)} ms`);
+  }
+});

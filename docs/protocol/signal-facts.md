@@ -3996,9 +3996,16 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   - **Accepted, fail-closed:** the check is by text, so a very short spoiler (one character, or
     only a mention's U+FFFC) refuses an edit that shows the same text anywhere else, unless the
     user toggled that spot out of a spoiler.
-  - **Accepted residual:** one change that undoes several earlier ones at once (not the
-    browser's step-by-step undo) can bring back part of a spoiler's text visible; the content
-    check catches it only when the spoiler's whole text comes back.
+  - **Diff check (fix round 3 ruling), the history-free guard:** `build` aligns the message's
+    text with the text to send (Myers' shortest edit script over UTF-16 code units, mentions as
+    their U+FFFC on both sides). Every original spoiler character the alignment keeps unchanged
+    must be under a spoiler or in text the user toggled out of one; else the edit is refused
+    (error toast). It does not depend on how the text got there (undo order, a caret the browser
+    leaves elsewhere, nested deletions), so the shadow and its gaps are only a UX aid that keeps
+    retyped and restored hidden text hidden. Fail-closed: an edit more than 2000 changes away
+    from the message, with spoilers, is refused. The earlier compound-undo residual is closed by
+    it; what remains is by design: a hidden character the alignment explains as deleted (an
+    equal character typed elsewhere instead) is not kept, so it is not checked.
 - **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
   toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,
