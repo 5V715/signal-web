@@ -8254,6 +8254,35 @@ test("each_url_links_once_its_own_spoilers_are_revealed", () => {
   assert.equal(bodyOf(b).textContent, body);
 });
 
+test("a_keyboard_reveal_focuses_the_link_of_the_revealed_spoiler", () => {
+  // As each_url_links_once_its_own_spoilers_are_revealed: one shared spoiler, one in URL 2 only.
+  const f = trackFocus(document);
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => f.last ?? document.body });
+  try {
+    const b = R.renderMessage(rich({ body: "https://a.example/xy https://b.example/zw/qq", ranges: [
+      { start: 18, length: 11, kind: "spoiler" }, { start: 42, length: 2, kind: "spoiler" },
+    ] }), () => {});
+    const hidden = () => byClass(b, "spoiler").find((e) => !classesOf(e).includes("revealed"));
+    let sp = hidden();
+    sp.focus();
+    key(document, sp, "Enter");
+    assert.equal(f.last?.textContent, "https://a.example/xy", "the shared spoiler's ready link");
+    sp = hidden();
+    sp.focus();
+    key(document, sp, "Enter");
+    assert.equal(f.last?.tagName, "BUTTON");
+    assert.equal(f.last?.textContent, "https://b.example/zw/qq", "the second URL's link, not the first");
+    // A reveal that links nothing leaves the focus alone.
+    const c = R.renderMessage(rich({ body: "https://a.example/xy/zz", ranges: [
+      { start: 18, length: 2, kind: "spoiler" }, { start: 21, length: 2, kind: "spoiler" },
+    ] }), () => {});
+    const first = byClass(c, "spoiler")[0];
+    first.focus();
+    key(document, first, "Enter");
+    assert.equal(f.last, first, "still on the revealed span");
+  } finally { delete document.activeElement; f.restore(); }
+});
+
 test("a_styled_link_opens_what_linkify_opens", () => {
   const both = (body, ranges) => {
     const opened = [[], []];

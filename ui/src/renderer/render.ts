@@ -698,14 +698,18 @@ function tiedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): HTM
   }
   const ready = (link: number): boolean =>
     link >= 0 && o.onOpenLink !== undefined && [...(spoilersOf.get(link) ?? [])].every((i) => shown.has(i));
-  const readyCount = (): number => [...spoilersOf.keys()].filter(ready).length;
+  // The button of each ready link, as last drawn.
+  const buttons = new Map<number, HTMLButtonElement>();
   const onReveal = (i: number): void => {
-    const before = readyCount();
+    // Only a link that overlaps spoiler i can become ready now.
+    const waiting = [...spoilersOf].filter(([l, set]) => set.has(i) && !ready(l)).map(([l]) => l);
     shown.add(i);
-    if (readyCount() === before) return;
+    const now = waiting.filter(ready);
+    if (now.length === 0) return;
     const refocus = wrap.contains(doc.activeElement);
     wrap.replaceChildren(...draw());
-    if (refocus) wrap.querySelector<HTMLElement>("button.link")?.focus();
+    // The focus follows the revealed spoiler into the (first) link that now holds it.
+    if (refocus) buttons.get(Math.min(...now))?.focus();
   };
   const draw = (): Node[] => {
     const out: Node[] = [];
@@ -715,7 +719,9 @@ function tiedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): HTM
       if (ready(link)) {
         // A ready link: none of its spoilers is hidden, so no hidden spoiler is split.
         while (j < pieces.length && pieces[j]!.link === link) j++;
-        out.push(linkButton(pieces[i]!.url, spoilerGroups(pieces.slice(i, j), o, doc, false, () => true), o.onOpenLink!, doc));
+        const button = linkButton(pieces[i]!.url, spoilerGroups(pieces.slice(i, j), o, doc, false, () => true), o.onOpenLink!, doc);
+        buttons.set(link, button);
+        out.push(button);
       } else {
         // Everything up to the next ready link, its hidden spoilers whole.
         while (j < pieces.length && !ready(pieces[j]!.link)) j++;
