@@ -1215,6 +1215,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         const cmd: ShellCommand = { t: "sendText", convId: a.convId, text: a.text };
         if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
         if (a.mentions !== undefined) cmd.mentions = a.mentions;
+        if (a.styles !== undefined) cmd.styles = a.styles;
         if (token !== undefined) {
           cmd.token = token;
           textTokens.set(token, a.convId);
@@ -1387,6 +1388,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     };
     if (a.replyTo !== undefined) cmd.replyTo = a.replyTo;
     if (a.mentions !== undefined) cmd.mentions = a.mentions;
+    if (a.styles !== undefined) cmd.styles = a.styles;
     try {
       w.post(cmd, [bytes]);
     } catch {

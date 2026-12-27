@@ -1600,6 +1600,56 @@ test("send_attachment_takes_a_reply_target_and_caption_mentions", () => {
   }
 });
 
+test("styles_are_validated_exactly_at_both_hops", async () => {
+  const { STYLE_KINDS } = await import("../build/protocol.js");
+  assert.deepEqual([...STYLE_KINDS], ["bold", "italic", "spoiler", "strikethrough", "monospace"]);
+  const b = (start, length, style = "bold") => ({ start, length, style });
+  const send = { t: "sendText", convId: "g:1", text: "hi there" };
+  const edit = { t: "edit", convId: "g:1", msgId: "me.1", text: "hi there" };
+  const att = { t: "sendAttachment", convId: "g:1", bytes: new ArrayBuffer(4), fileName: null, width: 0, height: 0, caption: "hi there", retryOf: null };
+  const all = STYLE_KINDS.map((style, i) => b(i, 2, style));
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    for (const base of [send, edit, att]) {
+      const ok = { ...base, styles: [b(0, 2)] };
+      assert.deepEqual(parse(ok), ok);
+      // Every style; different styles may overlap; one style may touch itself (adjacent, not overlapping).
+      assert.deepEqual(parse({ ...base, styles: all }), { ...base, styles: all });
+      assert.deepEqual(parse({ ...base, styles: [b(0, 2), b(2, 6)] }), { ...base, styles: [b(0, 2), b(2, 6)] });
+      assert.deepEqual(parse({ ...base, styles: [b(0, 8)] }), { ...base, styles: [b(0, 8)] });
+      const out = parse(ok);
+      assert.notEqual(out.styles[0], ok.styles[0], "fresh objects");
+      for (const bad of [
+        { ...base, styles: [] }, { ...base, styles: null }, { ...base, styles: {} }, { ...base, styles: "[]" },
+        { ...base, styles: [b(0, 2, "underline")] },
+        { ...base, styles: [b(0, 2, "mention")] },
+        { ...base, styles: [b(0, 0)] },
+        { ...base, styles: [b(7, 2)] },
+        { ...base, styles: [b(9, 1)] },
+        { ...base, styles: [b(-1, 2)] },
+        { ...base, styles: [b(0.5, 2)] },
+        { ...base, styles: [b(0, "2")] },
+        { ...base, styles: [{ ...b(0, 2), extra: 1 }] },
+        { ...base, styles: [{ start: 0, length: 2 }] },
+        { ...base, styles: [b(0, 3, "italic"), b(2, 2, "italic")] },
+        { ...base, styles: [b(2, 2, "italic"), b(0, 4, "italic")] },
+        { ...base, styles: [b(0, 2), b(0, 2)] },
+        { ...base, styles: [null] },
+      ]) assert.equal(parse(bad), null, JSON.stringify({ ...bad, bytes: undefined }));
+    }
+    // At most LIMITS.ranges per style; 250 of each of the five may cross.
+    const text = "x".repeat(251);
+    const many = (n, style = "bold") => Array.from({ length: n }, (_, i) => b(i, 1, style));
+    assert.equal(parse({ ...send, text, styles: many(250) }).styles.length, 250);
+    assert.equal(parse({ ...send, text, styles: many(251) }), null);
+    const five = STYLE_KINDS.flatMap((s) => many(250, s));
+    assert.equal(parse({ ...send, text, styles: five }).styles.length, 1250);
+    assert.equal(parse({ ...send, text, styles: [...five, b(250, 1, "italic")] }), null);
+    // Captions only: never without a caption, never with a retry.
+    assert.equal(parse({ ...att, caption: null, styles: [b(0, 2)] }), null);
+    assert.equal(parse({ ...att, retryOf: "me.1", styles: [b(0, 2)] }), null);
+  }
+});
+
 test("action_commands_are_strict_on_both_hops", async () => {
   const { DEFAULT_REACTIONS } = await import("../build/protocol.js");
   assert.deepEqual([...DEFAULT_REACTIONS], ["\u2764\uFE0F", "\u{1F44D}", "\u{1F44E}", "\u{1F602}", "\u{1F62E}", "\u{1F622}"]);

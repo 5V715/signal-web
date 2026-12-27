@@ -311,8 +311,26 @@ export interface QuoteView {
 export type NotKept = "full" | "noCopy";
 
 /**
+ * The styles a send can carry (core `Style`, in its order; facts §9). A mention is not one.
+ */
+export const STYLE_KINDS = ["bold", "italic", "spoiler", "strikethrough", "monospace"] as const;
+export type StyleKind = typeof STYLE_KINDS[number];
+
+/**
+ * One style range of a text to send, in UTF-16 code units of the sent text (core `StyleIn`):
+ * `length` >= 1, inside the text; at most LIMITS.ranges per style; ranges of one style never
+ * overlap (they may touch), ranges of different styles may.
+ */
+export interface StyleOut {
+  start: number;
+  length: number;
+  style: StyleKind;
+}
+
+/**
  * A text to send: `replyTo` a message id of this chat from its view (the quote); `mentions`
- * 1..LIMITS.mentions placeholders of `text` (see MentionOut). Both absent when unused.
+ * 1..LIMITS.mentions placeholders of `text` (see MentionOut); `styles` 1..STYLE_KINDS.length *
+ * LIMITS.ranges style ranges of `text` (see StyleOut). Each absent when unused.
  * `token`: the renderer's pending bubble (TextToken), echoed in exactly one textSendDone or
  * textSendFailed; never passed to the core, stored, sent or logged. Absent: no answer, the
  * failure comes as an "error" (where "send") as before.
@@ -323,6 +341,7 @@ export interface SendText {
   text: string;
   replyTo?: string;
   mentions?: MentionOut[];
+  styles?: StyleOut[];
   token?: string;
 }
 
@@ -330,13 +349,15 @@ export interface SendText {
  * The actions on a shown message of the open chat `convId` (renderer -> shell -> worker; the
  * same rules at both hops), each answered with "actionDone" or "actionFailed":
  * - react: `emoji` an emoji of the core's table (facts 6.14), or with `remove` our current emoji (any emoji);
- * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions;
+ * - edit: our message to `text` (1..LIMITS.sendText) with optional mentions, keeps and styles
+ *   (as SendText's; given, they are the edit's own styles and the core leaves the spoiler check
+ *   to the renderer; absent, every spoiler of the target must be kept);
  * - delete: our message for everyone;
  * - retry: "Retry Send" of a failed edit, "Retry Delete for Everyone" of a failed delete.
  */
 export type MessageAction =
   | { t: "react"; convId: string; msgId: string; emoji: string; remove: boolean }
-  | { t: "edit"; convId: string; msgId: string; text: string; mentions?: MentionOut[]; keep?: EditKeep[] }
+  | { t: "edit"; convId: string; msgId: string; text: string; mentions?: MentionOut[]; keep?: EditKeep[]; styles?: StyleOut[] }
   | { t: "delete"; convId: string; msgId: string }
   | { t: "retry"; convId: string; msgId: string };
 
@@ -479,6 +500,8 @@ export interface SendAttachment {
   replyTo?: string;
   /** Placeholders of `caption` (as SendText's), never with `retryOf` or without a caption. */
   mentions?: MentionOut[];
+  /** Style ranges of `caption` (as SendText's), never with `retryOf` or without a caption. */
+  styles?: StyleOut[];
 }
 
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
@@ -1310,6 +1333,39 @@ function mentionsOf(o: Rec, text: string | null): MentionOut[] | null | undefine
 }
 
 /**
+ * Own `styles` of `o` for `text` (see StyleOut): undefined when absent; null when invalid (not
+ * 1..STYLE_KINDS.length * LIMITS.ranges entries of exactly start, length and style, a length
+ * below 1, a range past the end of `text`, more than LIMITS.ranges of one style, two ranges of
+ * one style that overlap, or no text); else fresh entries.
+ */
+function stylesOf(o: Rec, text: string | null): StyleOut[] | null | undefined {
+  if (!Reflect.ownKeys(o).includes("styles")) return undefined;
+  const v = own(o, "styles");
+  if (!Array.isArray(v) || v.length < 1 || v.length > STYLE_KINDS.length * LIMITS.ranges || text === null) return null;
+  const out: StyleOut[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    const r = rec(d && "value" in d ? d.value : undefined);
+    if (!r || !shapeKeys(r, ["start", "length", "style"])) return null;
+    const start = ts(r, "start");
+    const length = ts(r, "length");
+    const style = oneOf(r, "style", STYLE_KINDS);
+    if (start === null || length === null || style === null || length < 1 || start + length > text.length) return null;
+    out.push({ start, length, style });
+  }
+  for (const k of STYLE_KINDS) {
+    const of = out.filter((r) => r.style === k).sort((a, b) => a.start - b.start);
+    if (of.length > LIMITS.ranges) return null;
+    let end = 0;
+    for (const r of of) {
+      if (r.start < end) return null;
+      end = r.start + r.length;
+    }
+  }
+  return out;
+}
+
+/**
  * Own `keep` of an edit of `text` (see EditKeep): undefined when absent; null when invalid (not
  * 1..LIMITS.ranges entries of exactly start and from, non-negative integers below 2^32, a start
  * outside `text`, a start or a from used twice); else fresh entries.
@@ -1364,16 +1420,18 @@ function replyOf(o: Rec): string | null | undefined {
 
 /** The sendText action or command, strictly (see SendText). */
 function parseSendText(o: Rec): SendText | null {
-  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions", "token"])) return null;
+  if (!exactKeys(o, ["convId", "text"], ["replyTo", "mentions", "styles", "token"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const text = str(o, "text", LIMITS.sendText);
   const replyTo = replyOf(o);
   const mentions = mentionsOf(o, text);
+  const styles = stylesOf(o, text);
   const token = tokenOf(o);
-  if (convId === null || text === null || replyTo === null || mentions === null || token === null) return null;
+  if (convId === null || text === null || replyTo === null || mentions === null || styles === null || token === null) return null;
   const out: SendText = { t: "sendText", convId, text };
   if (replyTo !== undefined) out.replyTo = replyTo;
   if (mentions !== undefined) out.mentions = mentions;
+  if (styles !== undefined) out.styles = styles;
   if (token !== undefined) out.token = token;
   return out;
 }
@@ -1397,14 +1455,16 @@ function parseMessageAction(o: Rec, t: string): MessageAction | { t: "members"; 
       return { t, convId, msgId, emoji, remove };
     }
     case "edit": {
-      if (!exactKeys(o, ["convId", "msgId", "text"], ["mentions", "keep"])) return null;
+      if (!exactKeys(o, ["convId", "msgId", "text"], ["mentions", "keep", "styles"])) return null;
       const text = str(o, "text", LIMITS.sendText);
       const mentions = mentionsOf(o, text);
       const keep = keepsOf(o, text);
-      if (text === null || mentions === null || keep === null) return null;
+      const styles = stylesOf(o, text);
+      if (text === null || mentions === null || keep === null || styles === null) return null;
       const out: Extract<MessageAction, { t: "edit" }> = { t, convId, msgId, text };
       if (mentions !== undefined) out.mentions = mentions;
       if (keep !== undefined) out.keep = keep;
+      if (styles !== undefined) out.styles = styles;
       return out;
     }
     case "delete":
@@ -1463,7 +1523,7 @@ const ACTION_KINDS = ["react", "edit", "delete", "retry"] as const;
 
 /** The sendAttachment action or command, strictly (see SendAttachment). */
 function parseSendAttachment(o: Rec): SendAttachment | null {
-  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"], ["replyTo", "mentions"])) return null;
+  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"], ["replyTo", "mentions", "styles"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const bytes = own(o, "bytes");
   const width = own(o, "width");
@@ -1476,11 +1536,14 @@ function parseSendAttachment(o: Rec): SendAttachment | null {
     !isSendFileName(fileName) || !isSendCaption(caption) || (rawRetry !== null && retryOf === null)) return null;
   const replyTo = replyOf(o);
   const mentions = mentionsOf(o, caption);
-  // A retry resends the stored quote and mentions: none may come with it.
-  if (replyTo === null || mentions === null || (retryOf !== null && (replyTo !== undefined || mentions !== undefined))) return null;
+  const styles = stylesOf(o, caption);
+  // A retry resends the stored quote and ranges: none may come with it.
+  if (replyTo === null || mentions === null || styles === null ||
+    (retryOf !== null && (replyTo !== undefined || mentions !== undefined || styles !== undefined))) return null;
   const out: SendAttachment = { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
   if (replyTo !== undefined) out.replyTo = replyTo;
   if (mentions !== undefined) out.mentions = mentions;
+  if (styles !== undefined) out.styles = styles;
   return out;
 }
 

@@ -1993,8 +1993,8 @@ test("send_text_passes_the_reply_target_and_mentions_to_the_core", async () => {
   };
   await h({ t: "sendText", convId: "g:1", text: "plain" });
   await h({ t: "sendText", convId: "g:1", text: `hi ${OBJ}`, replyTo: "a.1", mentions: [{ start: 3, length: 1, member: HA }] });
-  assert.deepEqual(got[0], ["g:1", "plain", null, null]);
-  assert.deepEqual(got[1], ["g:1", `hi ${OBJ}`, "a.1", JSON.stringify([{ start: 3, length: 1, member: HA }])]);
+  assert.deepEqual(got[0], ["g:1", "plain", null, null, null]);
+  assert.deepEqual(got[1], ["g:1", `hi ${OBJ}`, "a.1", JSON.stringify([{ start: 3, length: 1, member: HA }]), null]);
   // The core's refusals of a reply or mention cross as their fixed texts.
   for (const [rejection, message] of [["protocol error: bad reply target", "bad reply target"], ["protocol error: bad mention", "bad mention"]]) {
     core.client.sendText = async () => { throw new Error(rejection); };
@@ -2011,11 +2011,11 @@ test("send_attachment_passes_the_reply_target_and_mentions_last", async () => {
     throw new Error("bad mention");
   };
   await h(sendCmd({ caption: `${OBJ} look`, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: HA }] }));
-  assert.deepEqual(got[0], ["a.1", JSON.stringify([{ start: 0, length: 1, member: HA }])]);
+  assert.deepEqual(got[0], ["a.1", JSON.stringify([{ start: 0, length: 1, member: HA }]), null]);
   assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad mention", notSaved: false });
   core.client.sendAttachment = async (...args) => { got.push(args.slice(9)); throw new Error("bad reply target"); };
   await h(sendCmd());
-  assert.deepEqual(got[1], [null, null]);
+  assert.deepEqual(got[1], [null, null, null]);
   assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad reply target", notSaved: false });
 });
 
@@ -2024,7 +2024,32 @@ test("an_edit_passes_its_keeps_to_the_core_as_json", async () => {
   const got = [];
   core.client.sendEdit = async (...args) => { got.push(args); return JSON.stringify({ status: "sent" }); };
   await h({ t: "edit", convId: "g:1", msgId: "me.1", text: `the ${OBJ} plan`, keep: [{ start: 0, from: 0 }, { start: 4, from: 4 }] });
-  assert.deepEqual(got, [["me.1", `the ${OBJ} plan`, null, JSON.stringify([{ start: 0, from: 0 }, { start: 4, from: 4 }])]]);
+  assert.deepEqual(got, [["me.1", `the ${OBJ} plan`, null, JSON.stringify([{ start: 0, from: 0 }, { start: 4, from: 4 }]), null]]);
+});
+
+test("styles_reach_the_core_as_json", async () => {
+  const { core, h } = await boot();
+  const styles = [{ start: 0, length: 2, style: "bold" }];
+  const json = '[{"start":0,"length":2,"style":"bold"}]';
+  const texts = [];
+  core.client.sendText = async (...args) => {
+    texts.push(args);
+    return JSON.stringify({ message: msg({ id: "me.2", outgoing: true, status: "sent", body: args[1] }), syncOk: true, persistError: null });
+  };
+  await h({ t: "sendText", convId: "g:1", text: "hi there", styles });
+  await h({ t: "sendText", convId: "g:1", text: "hi there" });
+  assert.deepEqual(texts, [["g:1", "hi there", null, null, json], ["g:1", "hi there", null, null, null]]);
+  const edits = [];
+  core.client.sendEdit = async (...args) => { edits.push(args); return JSON.stringify({ status: "sent" }); };
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "hi there", styles });
+  await h({ t: "edit", convId: "g:1", msgId: "me.1", text: "hi there" });
+  // Absent: null (the core's old path, its lost-spoiler guard); never "[]".
+  assert.deepEqual(edits, [["me.1", "hi there", null, null, json], ["me.1", "hi there", null, null, null]]);
+  const atts = [];
+  core.client.sendAttachment = async (...args) => { atts.push(args.slice(9)); throw new Error("bad range"); };
+  await h(sendCmd({ caption: "hi there", styles }));
+  await h(sendCmd({ caption: "hi there" }));
+  assert.deepEqual(atts, [[null, null, json], [null, null, null]]);
 });
 
 test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => {
@@ -2044,8 +2069,8 @@ test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => 
   assert.deepEqual(got, [
     ["sendReaction", "a.1", "\u{1F44D}", false],
     ["sendReaction", "a.1", "\u{1F525}", true],
-    ["sendEdit", "me.1", "new", null, null],
-    ["sendEdit", "me.1", `hi ${OBJ}`, JSON.stringify([{ start: 3, length: 1, member: HA }]), null],
+    ["sendEdit", "me.1", "new", null, null, null],
+    ["sendEdit", "me.1", `hi ${OBJ}`, JSON.stringify([{ start: 3, length: 1, member: HA }]), null, null],
     ["sendDelete", "me.1"],
     ["retryAction", "me.1"],
   ]);
