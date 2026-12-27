@@ -1959,7 +1959,8 @@ export const TOOLBAR_STYLES: readonly StyleKind[] = Object.freeze(["bold", "ital
 
 /**
  * Desktop's shortcut of each style (`menu.dom.tsx` L109-115, `$mod` = ⌘ on macOS, else Ctrl):
- * its key (`KeyboardEvent.code` "Key" + key) and whether Shift is held.
+ * its key (the typed letter, matched with `KeyboardEvent.key` case-insensitively, as tinykeys
+ * does) and whether Shift is held.
  */
 export const STYLE_SHORTCUTS: Readonly<Record<StyleKind, { key: string; shift: boolean }>> = Object.freeze({
   bold: { key: "B", shift: false },
@@ -1981,8 +1982,8 @@ const TOOLBAR_GLYPH: Readonly<Record<StyleKind, string>> = { bold: "B", italic: 
 /**
  * The composer's formatting toolbar (Desktop's FormatMenu): a `toolbar` of one toggle button per
  * style in TOOLBAR_STYLES, pressed when `active` has it, titled with its guide and shortcut. A
- * pointerdown never takes focus (the textarea keeps it and its selection); a click calls
- * `onToggle`. Roving tabindex: one button is a tab stop, ←/→ (Home, End) move between them.
+ * pointerdown or mousedown anywhere on it never takes focus (the textarea keeps it and its
+ * selection); a click calls `onToggle`. Roving tabindex: one button is a tab stop, ←/→ (Home, End) move between them.
  */
 export function renderFormatToolbar(
   active: ReadonlySet<StyleKind>, mac: boolean, onToggle: (s: StyleKind) => void, doc: Document = document,
@@ -2001,8 +2002,6 @@ export function renderFormatToolbar(
     const glyph = el("span", "", TOOLBAR_GLYPH[s], doc);
     glyph.setAttribute("aria-hidden", "true");
     b.appendChild(glyph);
-    b.addEventListener("pointerdown", (ev) => ev.preventDefault());
-    b.addEventListener("mousedown", (ev) => ev.preventDefault());
     b.addEventListener("click", () => onToggle(s));
     return b;
   });
@@ -2012,6 +2011,9 @@ export function renderFormatToolbar(
       if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowRight", prev: "ArrowLeft" })) ev.preventDefault();
     });
   });
+  // On the bar, so its padding and gaps take no focus either.
+  bar.addEventListener("pointerdown", (ev) => ev.preventDefault());
+  bar.addEventListener("mousedown", (ev) => ev.preventDefault());
   bar.append(...items);
   return bar;
 }

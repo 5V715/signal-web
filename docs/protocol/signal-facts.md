@@ -4033,15 +4033,22 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,
   and a text with 251 runs is not sent (error toast) until one goes. Desktop has no cap in the
   editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar and the shortcuts give no
-  feedback for a refused toggle (the button's `aria-pressed` stays as it was; a refused shortcut
-  is not `preventDefault`ed).
+  feedback for a refused toggle: the button's `aria-pressed` stays as it was, and a refused
+  shortcut on a usable selection is still `preventDefault`ed (fix round 1), so the browser's own
+  key (Ctrl+E search, Ctrl+Shift+B bookmarks bar) does not run instead.
 - **Shortcuts, CONFIRMED** (`ts/quill/formatting/menu.dom.tsx` L109-115): `$mod+B` bold,
   `$mod+I` italic, `$mod+E` monospace, `$mod+Shift+X` strikethrough, `$mod+Shift+B` spoiler,
-  `$mod` being ⌘ on macOS and Ctrl elsewhere. signal-web (`main.ts` `formatKey`, first in the
-  composer's keydown): matched by `KeyboardEvent.code` (`KeyB`, `KeyI`, `KeyE`, `KeyX`) as
-  Desktop's tinykeys does, so other keyboard layouts work alike; never with Alt; Shift must match.
-  macOS is `/Mac|iPhone|iPad/` on `navigator.platform` (plan R10, read from the renderer's own
-  window).
+  `$mod` being ⌘ on macOS and Ctrl elsewhere, bound through tinykeys
+  (`createKeybindingsHandler`). tinykeys' `matchKeybindingPress` compares a key name
+  case-insensitively with `KeyboardEvent.key` (or exactly with `.code`, which "B" never equals),
+  and rejects any modifier among Shift, Meta, Alt and Control that the binding does not list. So
+  Desktop matches the typed letter: on Dvorak, Ctrl+C (physical `KeyI`) stays copy and Ctrl+X
+  (physical `KeyB`) stays cut. signal-web (`main.ts` `formatKey`, first in the composer's
+  keydown) does the same (fix round 1 ruling): `e.key` upper-cased equals the letter, Shift must
+  match, never with Alt, never with ⌘ and Ctrl together, and on macOS Ctrl alone is not `$mod`.
+  No `e.code` fallback: on a layout without Latin letters (e.g. Cyrillic, `e.key` "и") the
+  shortcuts do nothing, as in Desktop. macOS is `/Mac|iPhone|iPad/` on `navigator.platform`
+  (plan R10, read from the renderer's own window).
 - **Shortcuts with no selection, DIFFERS (plan R4):** with a collapsed caret or a newline-only
   selection a shortcut does nothing and is not `preventDefault`ed, so the browser's own key (e.g.
   Ctrl+E, Ctrl+I) still runs. Desktop toggles a format at a collapsed caret (quill's caret
@@ -4055,20 +4062,30 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   anywhere, else removes it (`toggleForStyle`, L268-270). signal-web (`render.ts`
   `renderFormatToolbar`): a `div.format-toolbar` `role="toolbar"` of `button`s with
   `aria-pressed`, `title` "Bold Ctrl+B" etc. and an `aria-hidden` glyph (B, I, S, M, ▓); roving
-  tabindex with ←/→ (Home, End). Its `pointerdown` and `mousedown` are `preventDefault`ed, so the
-  textarea keeps focus and its selection (also on a tap; headless Chrome e2e
-  `touch_selection_shows_the_toolbar_inside_the_window`).
-- **Toolbar focus and dismissal, INFERRED:** it is hidden on the textarea's blur unless focus
-  moved into the toolbar (Tab from the textarea reaches it; a keyboard press keeps focus on the
-  same button), when focus leaves the toolbar for anything but the textarea, when the selection
-  collapses or becomes newline-only, and on Escape (in the textarea or the toolbar; Escape goes
-  to the toolbar before the edit or reply bar). After Escape it stays hidden until the selection
-  changes. Desktop's menu closes on Escape too (its popper).
+  tabindex with ←/→ (Home, End). `pointerdown` and `mousedown` anywhere on the bar (its buttons,
+  padding and gaps) are `preventDefault`ed, so the textarea keeps focus and its selection (also
+  on a tap; headless Chrome e2e `touch_selection_shows_the_toolbar_inside_the_window`).
+- **Toolbar focus, INFERRED:** it shows again when the textarea regains focus with a usable
+  selection (Desktop's `onEditorChange` runs on focus). It is hidden on the textarea's blur unless
+  focus moved into the toolbar (Tab from the textarea reaches it; a keyboard press keeps focus on
+  the same button), when focus leaves the toolbar for anything but the textarea, and when the
+  selection collapses or becomes newline-only.
+- **Escape, DIFFERS (fix round 1 ruling):** Desktop's format menu has no Escape binding
+  (`menu.dom.tsx`), and the composer's `onEscape` (`CompositionInput.dom.tsx`) closes the emoji
+  completion, then the mention completion, then lets the key propagate. signal-web keeps that
+  order: Escape goes to the emoji or member list, an edit (left) or a reply (dropped) as before,
+  one Escape each, the toolbar going with the text or staying while the selection does. Only
+  when none of them is open does Escape hide the toolbar (signal-web's own addition, also inside
+  the toolbar, focus then back to the textarea); it stays hidden until the selection changes.
 - **Toolbar placement, DIFFERS (plan R9):** Desktop centres the menu above the selection
   (`side="top"`). signal-web: centred over the selection's first line, measured from a `Range`
   over the mirror's text (the textarea has no selection rects), 8 px above it; below the line
   when the window has less than the toolbar's height plus 8 px above the line. Its x is clamped
-  inside the composer's box. Placed by CSSOM `--fmt-x`/`--fmt-y` (px from `div.compose-input`),
+  inside the composer's box; its y is not (the plan's "clamped inside the composer's box" read
+  with R9): on a one-line composer there is no room above the line inside it, so the toolbar
+  lies over the message list (`z-index: 2`, not clipped), as Desktop's popover lies over the
+  timeline. Not checked: whether Android's own selection bar (Cut, Copy, Paste) overlaps it on a
+  real phone; the e2e uses touch emulation and a programmatic selection. Placed by CSSOM `--fmt-x`/`--fmt-y` (px from `div.compose-input`),
   re-placed on the textarea's scroll. Nothing new crosses the port.
 
 ### 9.3 Encoding on send (`compose.ts` `StyleSpans.list`, core `style_ranges`)

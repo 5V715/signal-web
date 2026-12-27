@@ -2016,8 +2016,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (e.isComposing) return;
       // Desktop's style shortcuts first (plan R4: only with a selection, else the browser's own key).
       if (formatKey(e)) { e.preventDefault(); return; }
-      // Escape closes the formatting toolbar before anything else (it comes back with a new selection).
-      if (e.key === "Escape" && ui.formatBar) { e.preventDefault(); dismissToolbar(); return; }
+      // Escape hides the formatting toolbar only when there is nothing else for it to close (the
+      // emoji or member list, an edit, a reply): those keep their one Escape, as before.
+      if (e.key === "Escape" && ui.formatBar && !picker && !emojiComp && editing === null && replyTo === null) {
+        e.preventDefault();
+        dismissToolbar();
+        return;
+      }
       if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
@@ -2030,6 +2035,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         e.preventDefault();
         if (editing !== null) stopEdit();
         else stopReply();
+        updateToolbar();
       }
     });
     // Styles travel with text cut, copied or dragged inside the composer (Desktop's editor keeps
@@ -2072,6 +2078,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ta.addEventListener("click", () => { resetEmoji(); updatePicker(); updateToolbar(); });
     ta.addEventListener("select", () => updateToolbar());
+    // Back in the textarea with a selection still there (Desktop's onEditorChange on focus).
+    ta.addEventListener("focus", () => updateToolbar());
     // Caret moves by keyboard (arrows, Home, End) follow too; the emoji list closes on any of them.
     ta.addEventListener("keyup", (e) => {
       if (["Home", "End", "PageUp", "PageDown"].includes((e as KeyboardEvent).key)) resetEmoji();
@@ -3603,19 +3611,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * Desktop's style shortcuts (`menu.dom.tsx` L109-115) on the composer's selection, by
-   * `e.code` so every keyboard layout has them: $mod+B bold, $mod+I italic, $mod+E monospace,
-   * $mod+Shift+X strikethrough, $mod+Shift+B spoiler; $mod is ⌘ on macOS, else Ctrl, never with
-   * Alt. True only when the style was toggled (then the caller prevents the browser's key).
+   * Desktop's style shortcuts (`menu.dom.tsx` L109-115, through tinykeys) on the composer's
+   * selection: $mod+B bold, $mod+I italic, $mod+E monospace, $mod+Shift+X strikethrough,
+   * $mod+Shift+B spoiler. As tinykeys: the key is `e.key`, case-insensitive (the typed letter,
+   * so Dvorak's Ctrl+C stays copy); $mod is ⌘ on macOS, else Ctrl; any other modifier (Alt, the
+   * other of ⌘ and Ctrl) or a Shift that does not match is not the shortcut. True when it is the
+   * shortcut on a usable selection (then the caller prevents the browser's key), even when the
+   * run cap refused the toggle; false (the browser's key runs) with no such selection (R4).
    */
   function formatKey(e: KeyboardEvent): boolean {
     const mac = isMac();
-    if (!(mac ? e.metaKey : e.ctrlKey) || e.altKey) return false;
+    if (!(mac ? e.metaKey : e.ctrlKey) || (mac ? e.ctrlKey : e.metaKey) || e.altKey) return false;
+    const typed = typeof e.key === "string" ? e.key.toUpperCase() : "";
     const style = TOOLBAR_STYLES.find((s) => {
       const k = STYLE_SHORTCUTS[s];
-      return e.code === "Key" + k.key && e.shiftKey === k.shift;
+      return typed === k.key && e.shiftKey === k.shift;
     });
-    return style !== undefined && formatSelection(style);
+    const ta = ui.composerText;
+    if (style === undefined || !ta || !formatRange(ta)) return false;
+    formatSelection(style);
+    return true;
   }
 
   /** The selection Escape dismissed the toolbar for (it stays hidden until the selection changes). */
@@ -3626,7 +3641,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** The composer's selection, when the toolbar may show for it (non-empty, not newline-only: plan R4). */
   function formatRange(ta: HTMLTextAreaElement): { start: number; end: number } | null {
     const a = ta.selectionStart, b = ta.selectionEnd;
-    if (typeof a !== "number" || typeof b !== "number" || a >= b) return null;
+    if (typeof a !== "number" || typeof b !== "number" || a >= b || b > ta.value.length) return null;
     if (/^[\r\n]+$/.test(ta.value.slice(a, b))) return null;
     return { start: a, end: b };
   }
@@ -3741,14 +3756,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       range.setEnd(end[0], end[1]);
     } catch { return null; }
     if (typeof range.getClientRects !== "function") return null;
-    const rects = Array.from(range.getClientRects()).filter((x) => x.width > 0 || x.height > 0);
+    const all = Array.from(range.getClientRects());
+    // Zero-width rects (the end of the line before a soft wrap) are no line; only they: the first.
+    const wide = all.filter((x) => x.width > 0);
+    const rects = wide.length > 0 ? wide : all.slice(0, 1);
     const first = rects[0];
     if (!first) return null;
-    // The first line: every rect on the first rect's line (a line of several styled pieces).
-    const same = rects.filter((x) => Math.abs(x.top - first.top) < 1);
+    // The first line: every rect overlapping the first one vertically (several styled pieces,
+    // whose boxes may differ in height).
+    const same = rects.filter((x) => x.top < first.bottom && first.top < x.bottom);
     const left = Math.min(...same.map((x) => x.left));
     const right = Math.max(...same.map((x) => x.right));
-    return { left, top: first.top, bottom: Math.max(...same.map((x) => x.bottom)), width: right - left };
+    return {
+      left, top: Math.min(...same.map((x) => x.top)), bottom: Math.max(...same.map((x) => x.bottom)), width: right - left,
+    };
   }
 
   /** How the mirror draws bold, italic and monospace (measured per composer build; neutral until then). */

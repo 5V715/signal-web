@@ -8735,7 +8735,7 @@ test("toolbar_has_desktops_buttons_labels_and_shortcuts", () => {
 });
 
 /** actionChat (its window with `winExtra`) with the composer focused (linkedom has no focus: activeElement is `focus.on`). */
-function fmtChat(text, winExtra = {}) {
+function fmtChat(text, winExtra = {}, conv = CONV) {
   const { document, window } = installDom();
   const parent = {};
   let onMsg = null;
@@ -8745,8 +8745,8 @@ function fmtChat(text, winExtra = {}) {
   const r = { h, document, sent, click: (e) => e.dispatchEvent(new window.Event("click")) };
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
-  r.click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
-  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [] });
+  r.click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(conv.title)));
+  r.h.apply({ t: "messages", convId: conv.id, append: true, items: [] });
   const focus = { on: ta(r.document) };
   Object.defineProperty(r.document, "activeElement", { configurable: true, get: () => focus.on });
   typeIn(r.document, text);
@@ -8768,14 +8768,14 @@ const pressed = (bar) => [...bar.querySelectorAll("button")].filter((b) => b.get
 
 test("toolbar_shows_on_a_selection_and_hides_when_it_collapses", () => {
   const r = fmtChat("bold text\n\nx");
-  assert.equal(r.bar(), null, "nothing without a selection");
+  assert.equal(r.bar() === null, true, "nothing without a selection");
   r.sel(0, 4);
   assert.ok(r.bar(), "a selection shows it");
   assert.deepEqual(pressed(r.bar()), []);
   r.sel(4, 4);
-  assert.equal(r.bar(), null, "a collapsed selection hides it");
+  assert.equal(r.bar() === null, true, "a collapsed selection hides it");
   r.sel(9, 11);
-  assert.equal(r.bar(), null, "a newline-only selection shows none (R4)");
+  assert.equal(r.bar() === null, true, "a newline-only selection shows none (R4)");
   // The textarea's own select event shows it too.
   select(r.document, 0, 4);
   ta(r.document).dispatchEvent(new r.document.defaultView.Event("select"));
@@ -8785,73 +8785,104 @@ test("toolbar_shows_on_a_selection_and_hides_when_it_collapses", () => {
   blur(r.bar().querySelector("button"));
   assert.ok(r.bar(), "focus into the toolbar keeps it");
   blur(null);
-  assert.equal(r.bar(), null, "blur hides it");
+  assert.equal(r.bar() === null, true, "blur hides it");
   // Not focused: a selection shows nothing.
   r.focus.on = r.document.body;
   r.sel(0, 4);
-  assert.equal(r.bar(), null);
+  assert.equal(r.bar() === null, true);
   r.focus.on = ta(r.document);
   r.sel(0, 5);
   assert.ok(r.bar());
-  // Escape hides it for this selection, before leaving anything else; a new selection shows it again.
+  // Escape hides it for this selection (nothing else to leave); a new selection shows it again.
   assert.equal(keyWith(r.document, ta(r.document), { key: "Escape" }).defaultPrevented, true);
-  assert.equal(r.bar(), null);
+  assert.equal(r.bar() === null, true);
   r.sel(0, 5);
-  assert.equal(r.bar(), null, "still dismissed for the same selection");
+  assert.equal(r.bar() === null, true, "still dismissed for the same selection");
   r.sel(0, 4);
   assert.ok(r.bar(), "a new selection");
   // Escape inside the toolbar too, and the composer gets focus back.
   const f = trackFocus(r.document);
   try {
     keyWith(r.document, r.bar().querySelector("button"), { key: "Escape" });
-    assert.equal(r.bar(), null);
+    assert.equal(r.bar() === null, true);
     assert.equal(f.last, ta(r.document));
   } finally { f.restore(); }
   // Typing over the selection collapses it: gone.
   r.sel(0, 9);
   assert.ok(r.bar());
   inputAs(r.document, "y\n\nx", 1, "insertText");
-  assert.equal(r.bar(), null);
+  assert.equal(r.bar() === null, true);
   // The toolbar is reflected in the sink rules: only div, button, span.
   r.sel(0, 1);
   assert.ok(elements(r.bar()).every((e) => ["DIV", "BUTTON", "SPAN"].includes(e.tagName)));
 });
 
 test("shortcuts_toggle_only_with_a_selection", () => {
-  const r = fmtChat("abcd efgh");
+  const r = fmtChat("abcd efgh\n\nx");
   const t = ta(r.document);
   r.sel(0, 4);
   assert.equal(keyWith(r.document, t, { key: "b", code: "KeyB", ctrlKey: true }).defaultPrevented, true);
   assert.deepEqual(pressed(r.bar()), ["format-bold"], "the toolbar follows");
   assert.deepEqual([t.selectionStart, t.selectionEnd], [0, 4], "the selection stays");
-  // Collapsed: nothing, and the browser's own key runs (R4).
+  // Collapsed or newline-only: nothing, and the browser's own key runs (R4).
   r.sel(6, 6);
   assert.equal(keyWith(r.document, t, { key: "b", code: "KeyB", ctrlKey: true }).defaultPrevented, false);
+  r.sel(9, 11);
+  assert.equal(keyWith(r.document, t, { key: "e", code: "KeyE", ctrlKey: true }).defaultPrevented, false, "newline-only");
   r.sel(0, 4);
-  for (const k of [{ code: "KeyX", shiftKey: true }, { code: "KeyE" }, { code: "KeyB", shiftKey: true }, { code: "KeyI" }]) {
-    assert.equal(keyWith(r.document, t, { ctrlKey: true, ...k }).defaultPrevented, true, k.code);
+  assert.deepEqual(pressed(r.bar()), ["format-bold"], "nothing changed meanwhile");
+  // By e.key, case-insensitive (tinykeys): Shift gives "X" and "B".
+  for (const k of [{ key: "X", code: "KeyX", shiftKey: true }, { key: "e", code: "KeyE" }, { key: "B", code: "KeyB", shiftKey: true }, { key: "I", code: "KeyI" }]) {
+    assert.equal(keyWith(r.document, t, { ctrlKey: true, ...k }).defaultPrevented, true, k.key);
   }
-  // With Alt, with ⌘ off macOS, Ctrl+X without Shift, other letters: not ours.
-  for (const k of [{ code: "KeyB", ctrlKey: true, altKey: true }, { code: "KeyB", metaKey: true }, { code: "KeyX", ctrlKey: true },
-    { code: "KeyU", ctrlKey: true }, { code: "KeyE", ctrlKey: true, shiftKey: true }]) {
+  // Extra or wrong modifiers (tinykeys rejects unlisted ones), Ctrl+X without Shift, other letters: not ours.
+  for (const k of [{ key: "b", ctrlKey: true, altKey: true }, { key: "b", metaKey: true }, { key: "b", ctrlKey: true, metaKey: true },
+    { key: "x", ctrlKey: true }, { key: "u", ctrlKey: true }, { key: "E", ctrlKey: true, shiftKey: true }, { key: "i", ctrlKey: true, shiftKey: true }]) {
     assert.equal(keyWith(r.document, t, k).defaultPrevented, false, JSON.stringify(k));
   }
   assert.deepEqual(pressed(r.bar()), R.TOOLBAR_STYLES.map((s) => "format-" + s));
-  // By code, not key: a layout where KeyB types another letter still bolds (here: off again).
-  assert.equal(keyWith(r.document, t, { key: "x", code: "KeyB", ctrlKey: true }).defaultPrevented, true);
+  // Dvorak: the typed letter counts, not the key's place. Ctrl+C (physical KeyI) and Ctrl+X
+  // (physical KeyB) stay copy and cut; Ctrl+B typed on physical KeyN bolds (here: off again).
+  const copy = keyWith(r.document, t, { key: "c", code: "KeyI", ctrlKey: true });
+  const cut = keyWith(r.document, t, { key: "x", code: "KeyB", ctrlKey: true });
+  assert.deepEqual([copy.defaultPrevented, cut.defaultPrevented], [false, false], "copy and cut are the browser's");
+  assert.deepEqual(pressed(r.bar()), R.TOOLBAR_STYLES.map((s) => "format-" + s), "and change no style");
+  assert.equal(keyWith(r.document, t, { key: "b", code: "KeyN", ctrlKey: true }).defaultPrevented, true);
   keyWith(r.document, t, { key: "Enter" });
   const styles = noToken(lastText(r)).styles.map((s) => s.style).sort();
   assert.deepEqual(styles, ["italic", "monospace", "spoiler", "strikethrough"]);
   assert.ok(noToken(lastText(r)).styles.every((s) => s.start === 0 && s.length === 4));
-  // macOS (R10): ⌘, not Ctrl.
+  // macOS (R10): ⌘, not Ctrl; never ⌘ with Ctrl.
   const m = fmtChat("abcd", { navigator: { platform: "MacIntel" } });
   m.sel(0, 4);
-  assert.equal(keyWith(m.document, ta(m.document), { code: "KeyB", ctrlKey: true }).defaultPrevented, false);
-  assert.equal(keyWith(m.document, ta(m.document), { code: "KeyB", metaKey: true }).defaultPrevented, true);
+  assert.equal(keyWith(m.document, ta(m.document), { key: "b", ctrlKey: true }).defaultPrevented, false);
+  assert.equal(keyWith(m.document, ta(m.document), { key: "b", metaKey: true, ctrlKey: true }).defaultPrevented, false);
+  assert.equal(keyWith(m.document, ta(m.document), { key: "b", metaKey: true }).defaultPrevented, true);
   m.sel(0, 3);
   assert.equal(m.bar().querySelector(".format-bold").getAttribute("title"), "Bold \u2318B");
   assert.deepEqual(pressed(m.bar()), ["format-bold"]);
 });
+
+test("a_shortcut_refused_by_the_cap_is_still_ours", () => {
+  // 250 bold runs (LIMITS.ranges): the 251st toggle-on is refused.
+  const text = "a ".repeat(251);
+  const r = fmtChat(text);
+  for (let i = 0; i < 250; i++) { select(r.document, 2 * i, 2 * i + 1); assert.equal(r.h.formatSelection("bold"), true); }
+  r.sel(500, 501);
+  const before = noTokenMirror(r.document);
+  // A shortcut on a usable selection is prevented even when refused: Ctrl+E is no browser search.
+  assert.equal(keyWith(r.document, ta(r.document), { key: "b", ctrlKey: true }).defaultPrevented, true);
+  assert.deepEqual(pressed(r.bar()), [], "not bold");
+  click(r.document, r.bar().querySelector(".format-bold"));
+  assert.deepEqual(pressed(r.bar()), [], "the toolbar press changes nothing either");
+  assert.equal(r.bar().querySelector(".format-bold").getAttribute("aria-pressed"), "false");
+  assert.equal(noTokenMirror(r.document), before, "the mirror is as it was");
+  // Another style still goes on.
+  assert.equal(keyWith(r.document, ta(r.document), { key: "i", ctrlKey: true }).defaultPrevented, true);
+  assert.deepEqual(pressed(r.bar()), ["format-italic"]);
+});
+/** The mirror's spans as one string (to compare before and after). */
+const noTokenMirror = (document) => [...mirrorOf(document).querySelectorAll("span")].map((x) => x.className + ":" + x.textContent).join("|");
 
 test("toolbar_click_keeps_focus_and_selection", () => {
   const r = fmtChat("make it bold");
@@ -8914,6 +8945,99 @@ test("touch_toolbar_sits_above_the_selection_and_flips_below", () => {
     line = rect(100, 62, 60, 18);
     r.sel(0, 4);
     assert.equal(r.bar().style.getPropertyValue("--fmt-y"), "-20px");
+  } finally {
+    if (own) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect;
+    r.document.createRange = origRange;
+  }
+});
+
+// ---- Task 6 fix round 1: Escape order, focus, the bar's own presses, line rects ----
+
+test("one_escape_leaves_an_edit_or_reply_with_the_toolbar_shown", () => {
+  const r = fmtChat("");
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [{ ...mine({ body: "old words" }), convId: CONV.id }] });
+  // An edit: one Escape leaves it (as before), and the toolbar goes with the composer's text.
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  r.focus.on = ta(r.document);
+  r.sel(0, 3);
+  assert.ok(r.bar(), "shown while editing");
+  assert.equal(keyWith(r.document, ta(r.document), { key: "Escape" }).defaultPrevented, true);
+  assert.equal(r.document.querySelector(".composer .edit-bar") === null, true, "the edit is left");
+  assert.equal(ta(r.document).value, "");
+  assert.equal(r.bar() === null, true);
+  // A reply: one Escape drops it.
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  r.focus.on = ta(r.document);
+  typeIn(r.document, "an answer");
+  r.sel(0, 2);
+  assert.ok(r.bar());
+  keyWith(r.document, ta(r.document), { key: "Escape" });
+  assert.equal(r.document.querySelector(".composer .reply-bar") === null, true, "the reply is dropped");
+  // The selection is still there: the toolbar stays (Escape was the reply's).
+  assert.ok(r.bar());
+  // With nothing else to leave, Escape hides the toolbar.
+  keyWith(r.document, ta(r.document), { key: "Escape" });
+  assert.equal(r.bar() === null, true);
+});
+
+test("the_member_list_takes_escape_before_the_toolbar", () => {
+  const r = fmtChat("", {}, GROUP);
+  r.h.apply({ t: "members", convId: GROUP.id, items: [{ handle: HA, name: "Ana" }, { handle: HB, name: "Bo" }] });
+  typeIn(r.document, "@Ana x");
+  // A selection right after the "@": the member list (its query before the caret) and the toolbar.
+  r.sel(1, 4);
+  assert.ok(r.document.querySelector(".mention-list"), "the member list is open");
+  assert.ok(r.bar(), "and the toolbar");
+  assert.equal(keyWith(r.document, ta(r.document), { key: "Escape" }).defaultPrevented, true);
+  assert.equal(r.document.querySelector(".mention-list") === null, true, "Escape closed the list first");
+  assert.ok(r.bar(), "the toolbar stays");
+  keyWith(r.document, ta(r.document), { key: "Escape" });
+  assert.equal(r.bar() === null, true, "then Escape hides the toolbar");
+});
+
+test("focus_shows_the_toolbar_and_the_bars_padding_keeps_focus", () => {
+  const r = fmtChat("hello world");
+  r.focus.on = r.document.body;
+  select(r.document, 0, 5);
+  r.document.dispatchEvent(new r.document.defaultView.Event("selectionchange"));
+  assert.equal(r.bar() === null, true, "not focused");
+  r.focus.on = ta(r.document);
+  ta(r.document).dispatchEvent(new r.document.defaultView.Event("focus"));
+  assert.ok(r.bar(), "focus with a selection shows it");
+  // A press on the bar itself (its padding or gaps) takes no focus either.
+  for (const type of ["pointerdown", "mousedown"]) {
+    const ev = new r.document.defaultView.Event(type, { bubbles: true, cancelable: true });
+    r.bar().dispatchEvent(ev);
+    assert.equal(ev.defaultPrevented, true, type);
+  }
+});
+
+test("toolbar_line_skips_zero_width_rects_and_joins_overlapping_ones", () => {
+  const r = fmtChat("hello world");
+  const view = r.document.defaultView;
+  const proto = view.HTMLElement.prototype;
+  const own = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top });
+  const boxes = { composer: rect(0, 0, 1000, 800), "compose-input": rect(0, 0, 1000, 800), "format-toolbar": rect(0, 0, 100, 50) };
+  proto.getBoundingClientRect = function () { return boxes[this.className] ?? rect(0, 0, 0, 0); };
+  const origRange = r.document.createRange;
+  // A zero-width rect at the end of the line before a soft wrap, then the line itself in two
+  // pieces whose tops differ by 3 px (a bold piece's taller box), then the next line.
+  const rects = [rect(500, 200, 0, 18), rect(100, 300, 100, 18), rect(200, 297, 100, 24), rect(100, 330, 400, 18)];
+  r.document.createRange = () => ({ setStart() {}, setEnd() {}, getClientRects: () => rects });
+  try {
+    r.sel(0, 5);
+    // The line is [100, 300) wide, from top 297: centred x 200 - 50 = 150; y 297 - 50 - 8 = 239.
+    assert.equal(r.bar().style.getPropertyValue("--fmt-x"), "150px");
+    assert.equal(r.bar().style.getPropertyValue("--fmt-y"), "239px");
+    // Only zero-width rects (a selection of one newline's place): the first one is used.
+    rects.splice(0, rects.length, rect(40, 100, 0, 18));
+    r.sel(0, 4);
+    assert.equal(r.bar().style.getPropertyValue("--fmt-x"), "0px");
+    assert.equal(r.bar().style.getPropertyValue("--fmt-y"), "42px");
   } finally {
     if (own) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect;
     r.document.createRange = origRange;
