@@ -1799,6 +1799,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.chatOverflow;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
+      unwatchMirror();
       ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
       return;
     }
@@ -1879,6 +1880,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const state = sendStateOf(c);
     delete ui.draftStrip;
     delete ui.draftStatus;
+    unwatchMirror();
     delete ui.composerText;
     delete ui.composeMirror;
     delete ui.composeBar;
@@ -2079,6 +2081,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mirror.setAttribute("inert", "");
     inputBox.append(mirror, ta);
     ta.addEventListener("scroll", () => matchMirror(ta, mirror));
+    watchMirror(ta, mirror);
     form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, inputBox, sendBtn);
     ui.composeMirror = mirror;
     ui.draftStrip = strip;
@@ -3602,6 +3605,36 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       else mirror.style.removeProperty("padding-right");
     }
     mirror.scrollTop = ta.scrollTop;
+  }
+
+  /** What re-matches the open composer's mirror on a resize (null: none). */
+  let mirrorResize: { disconnect(): void } | null = null;
+
+  /**
+   * Re-match the mirror whenever the textarea's size changes, e.g. a window resize that shows or
+   * hides its scrollbar with no input or scroll (fix round 2): a ResizeObserver on the textarea,
+   * else the window's resize. One at a time; it goes with the composer (unwatchMirror).
+   */
+  function watchMirror(ta: HTMLTextAreaElement, mirror: HTMLElement): void {
+    unwatchMirror();
+    const view = doc.defaultView as (Window & { ResizeObserver?: typeof ResizeObserver }) | null;
+    const update = (): void => {
+      if (ui.composerText !== ta) { unwatchMirror(); return; }
+      matchMirror(ta, mirror);
+    };
+    if (view?.ResizeObserver) {
+      const ro = new view.ResizeObserver(update);
+      ro.observe(ta);
+      mirrorResize = ro;
+    } else if (view && typeof view.addEventListener === "function") {
+      view.addEventListener("resize", update);
+      mirrorResize = { disconnect: () => view.removeEventListener("resize", update) };
+    }
+  }
+
+  function unwatchMirror(): void {
+    mirrorResize?.disconnect();
+    mirrorResize = null;
   }
 
   /** Measure the mirror's looks (R5) once the new composer is in the document, then redraw it. */

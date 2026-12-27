@@ -8609,3 +8609,46 @@ test("mirror_follows_typing_edits_and_toggles", () => {
   key(r.document, ta(r.document), "Escape");
   assert.equal(mirrorOf(r.document).childNodes.length, 0);
 });
+
+// Fix round 2: a resize that shows or hides the textarea's scrollbar (no input, no scroll)
+// updates the mirror's right padding; the observer goes with the composer.
+test("mirror_padding_follows_a_resize_of_the_textarea", () => {
+  const r = rendererWithPort();
+  const view = r.document.defaultView;
+  const observers = [];
+  view.ResizeObserver = class {
+    constructor(fn) { this.fn = fn; this.els = []; this.live = true; observers.push(this); }
+    observe(el) { this.els.push(el); }
+    disconnect() { this.live = false; }
+  };
+  view.getComputedStyle = () => ({ lineHeight: "normal", paddingRight: "14px", borderLeftWidth: "1px", borderRightWidth: "1px" });
+  try {
+    r.h.apply({ t: "screen", screen: "chats" });
+    r.h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+    const t = ta(r.document);
+    const m = mirrorOf(r.document);
+    const box = { offset: 300, client: 298 };
+    Object.defineProperty(t, "offsetWidth", { get: () => box.offset });
+    Object.defineProperty(t, "clientWidth", { get: () => box.client });
+    typeIn(r.document, "some text");
+    assert.equal(m.style.getPropertyValue("padding-right"), "", "no scrollbar: the stylesheet's padding");
+    const ro = observers.find((o) => o.live && o.els.includes(t));
+    assert.ok(ro, "the textarea is observed");
+    // A window resize shows a 15 px scrollbar: only the observer fires.
+    box.client = 283;
+    ro.fn([]);
+    assert.equal(m.style.getPropertyValue("padding-right"), "29px");
+    box.client = 298;
+    ro.fn([]);
+    assert.equal(m.style.getPropertyValue("padding-right"), "");
+    // Another chat: the old composer's observer is disconnected, the new textarea observed.
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV2.title)));
+    assert.equal(ro.live, false, "disconnected with its composer");
+    assert.ok(observers.some((o) => o.live && o.els.includes(ta(r.document))));
+    assert.equal(observers.filter((o) => o.live).length, 1);
+  } finally {
+    delete view.ResizeObserver;
+    delete view.getComputedStyle;
+  }
+});
