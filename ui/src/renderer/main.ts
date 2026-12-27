@@ -24,13 +24,13 @@ import {
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
-  renderEmojiCompletion, renderDraftMirror, measureStyleLook, STYLE_PROBE, type StyleLook,
+  renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, STYLE_PROBE, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
 import {
-  Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type EditMention, type Outgoing,
+  Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type DraftSpan, type EditMention, type Outgoing,
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
@@ -3772,8 +3772,56 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   }
 
-  /** How the mirror draws bold, italic and monospace (measured per composer build; neutral until then). */
-  let look: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+  /**
+   * Widths measured in the mirror for `measureStyleLook` (class set "|" text → px, positive ones
+   * only). Cleared on a composer build, when the document's fonts finish loading, and when the
+   * probe's own width (measured on every redraw) changes, e.g. a font or zoom change.
+   */
+  const lookWidths = new Map<string, number>();
+  const PROBE_KEY = "|" + STYLE_PROBE;
+  const fonts = (doc as Document & { fonts?: { addEventListener?: (t: string, f: () => void) => void; ready?: Promise<unknown> } }).fonts;
+  const fontsChanged = (): void => { lookWidths.clear(); refreshMirror(); };
+  try {
+    fonts?.addEventListener?.("loadingdone", fontsChanged);
+    fonts?.ready?.then(fontsChanged, () => {});
+  } catch { /* no font events: the probe check still re-measures */ }
+
+  /**
+   * How the mirror draws bold, italic and monospace for this draft (R5): `measureStyleLook` on the
+   * draft's own styled text, measured in a hidden span in the mirror (fails closed: neutral while
+   * the mirror is not laid out).
+   */
+  function mirrorLook(mirror: HTMLElement, value: string, spans: readonly DraftSpan[]): StyleLook {
+    const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+    if (!mirror.isConnected) return neutral;
+    const probe = el("span", "look-probe", "", doc);
+    probe.setAttribute("aria-hidden", "true");
+    mirror.appendChild(probe);
+    const measure = (classes: readonly string[], text: string): number => {
+      probe.className = ["look-probe", ...classes].join(" ");
+      probe.textContent = text;
+      return probe.getBoundingClientRect().width;
+    };
+    try {
+      const now = measure([], STYLE_PROBE);
+      if (lookWidths.get(PROBE_KEY) !== now) lookWidths.clear();
+      return measureStyleLook((classes, text) => {
+        const key = classes.join(" ") + "|" + text;
+        const hit = lookWidths.get(key);
+        if (hit !== undefined) return hit;
+        const v = measure(classes, text);
+        if (Number.isFinite(v) && v > 0) {
+          if (lookWidths.size >= 4096) lookWidths.clear();
+          lookWidths.set(key, v);
+        }
+        return v;
+      }, lookSamples(value, spans));
+    } catch {
+      return neutral;
+    } finally {
+      probe.remove();
+    }
+  }
 
   /**
    * Draw the composer's text, its style runs and mentions in the mirror behind the textarea, at
@@ -3786,7 +3834,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || !mirror) return;
     const value = ta.value;
     const same = mentions.text === value;
-    mirror.replaceChildren(...renderDraftMirror(value, same ? mentions.styles.list() : [], same ? mentions.mentionSpans() : [], look, doc));
+    const spans = same ? mentions.styles.list() : [];
+    const look = mirrorLook(mirror, value, spans);
+    mirror.replaceChildren(...renderDraftMirror(value, spans, same ? mentions.mentionSpans() : [], look, doc));
     matchMirror(ta, mirror);
   }
 
@@ -3837,17 +3887,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mirrorResize = null;
   }
 
-  /** Measure the mirror's looks (R5) once the new composer is in the document, then redraw it. */
+  /** A new composer is in the document: its looks are measured afresh (R5), then it is drawn. */
   function measureMirror(): void {
-    const mirror = ui.composeMirror;
-    if (!mirror || !mirror.isConnected) return;
-    const probe = el("span", "", STYLE_PROBE, doc);
-    mirror.appendChild(probe);
-    look = measureStyleLook((cls) => {
-      probe.className = cls;
-      return probe.getBoundingClientRect().width;
-    });
-    probe.remove();
+    lookWidths.clear();
     refreshMirror();
   }
 

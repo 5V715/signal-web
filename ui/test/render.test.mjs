@@ -8572,20 +8572,90 @@ test("a_mention_under_a_spoiler_or_monospace_stand_in_shows_their_fill", () => {
   assert.ok(!/padding|margin|border|font|letter-spacing/.test(m[1]), "metric-neutral");
 });
 
-test("neutral_look_when_a_style_changes_widths", () => {
-  assert.deepEqual(R.measureStyleLook((c) => (c === "draft-bold" ? 10 : 9)), { bold: "neutral", italic: "real", monospace: "real" });
-  assert.deepEqual(R.measureStyleLook((c) => (c === "draft-mono" ? 9.4 : c === "draft-italic" ? 8.6 : 9)),
-    { bold: "real", italic: "real", monospace: "real" }, "within 0.5 px");
-  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 9 : 20)), { bold: "neutral", italic: "neutral", monospace: "neutral" });
+// A width table per class set: `base` the textarea font's advance per character, `by[cls]` a
+// look's own (missing: the base); a text's width is the sum, plus `pair[cls+text]` (kerning).
+function widths(base, by = {}, pair = {}) {
   const asked = [];
-  R.measureStyleLook((c) => { asked.push(c); return 9; });
-  assert.deepEqual(asked.sort(), ["", "draft-bold", "draft-italic", "draft-mono"]);
+  const width = (classes, text) => {
+    const key = classes.join(" ");
+    asked.push([key, text]);
+    if (pair[key + "|" + text] !== undefined) return pair[key + "|" + text];
+    let w = 0;
+    for (const ch of text) {
+      const t = (classes.length ? by[key] : undefined) ?? base;
+      w += t[ch] ?? base[ch] ?? NaN;
+    }
+    return w;
+  };
+  return { width, asked };
+}
+const NEUTRAL = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+const REAL = { bold: "real", italic: "real", monospace: "real" };
+// DejaVu Sans (system-ui on the CI runner) and its looks at 15 px, as headless Chrome measured them.
+const DEJAVU = { W: 14.84375, j: 4.171875, i: 4.171875, l: 4.171875, 0: 9.546875, O: 11.8125, a: 9.203125, " ": 4.78125, m: 14.625, M: 12.953125 };
+const DEJAVU_MONO = Object.fromEntries(Object.keys(DEJAVU).map((k) => [k, 9.03125]));
+const DEJAVU_BOLD = { W: 16.546875, j: 5.15625, i: 5.15625, l: 5.15625, 0: 10.4375, O: 12.765625, a: 10.125, " ": 5.234375, m: 15.640625, M: 14.9375 };
+
+test("neutral_look_when_a_style_changes_widths", () => {
+  const same = widths(DEJAVU);
+  assert.deepEqual(R.measureStyleLook(same.width), REAL, "every look keeps every width");
+  assert.deepEqual(R.measureStyleLook(widths(DEJAVU, { "draft-bold": DEJAVU_BOLD }).width), { ...REAL, bold: "neutral" });
+  // CI (ubuntu, DejaVu): monospace's probe width is within 0.11 px of the base's, yet every glyph
+  // differs (W 5.8 px narrower, i 4.9 px wider): the sum hid it. Each character is measured.
+  const ci = widths(DEJAVU, { "draft-bold": DEJAVU_BOLD, "draft-mono": DEJAVU_MONO });
+  assert.ok(Math.abs(ci.width(["draft-mono"], R.STYLE_PROBE) - ci.width([], R.STYLE_PROBE)) < 0.5, "the sums agree");
+  assert.deepEqual(R.measureStyleLook(ci.width), { bold: "neutral", italic: "real", monospace: "neutral" });
+  // Tiny per-glyph drifts are a doubt too: one layout unit (1/64 px) at most per character.
+  const drift = Object.fromEntries(Object.entries(DEJAVU).map(([k, v]) => [k, v + 0.05]));
+  assert.deepEqual(R.measureStyleLook(widths(DEJAVU, { "draft-italic": drift }).width), { ...REAL, italic: "neutral" });
+  // Each look is asked alone, for the probe and each of its characters.
+  const asked = new Set(same.asked.map(([k]) => k));
+  assert.deepEqual([...asked].sort(), ["", "draft-bold", "draft-italic", "draft-mono"]);
+  for (const ch of R.STYLE_PROBE) assert.ok(same.asked.some(([k, t]) => k === "draft-mono" && t === ch), "asked " + ch);
+  assert.ok(same.asked.some(([k, t]) => k === "draft-mono" && t === R.STYLE_PROBE));
   // Fails closed: a mirror not laid out (zero widths) or a broken measure gives the stand-ins.
-  const NEUTRAL = { bold: "neutral", italic: "neutral", monospace: "neutral" };
   assert.deepEqual(R.measureStyleLook(() => 0), NEUTRAL, "not laid out");
-  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 0 : 0.3)), NEUTRAL);
+  assert.deepEqual(R.measureStyleLook((c) => (c.length ? 0.3 : 0)), NEUTRAL);
   assert.deepEqual(R.measureStyleLook(() => NaN), NEUTRAL, "not a number");
-  assert.deepEqual(R.measureStyleLook((c) => (c === "" ? 9 : NaN)), NEUTRAL);
+  assert.deepEqual(R.measureStyleLook((c, t) => (c.length ? NaN : t.length * 9)), NEUTRAL);
+  assert.deepEqual(R.measureStyleLook(() => { throw new Error("gone"); }), NEUTRAL, "a throwing measure");
+});
+
+test("look_is_measured_on_the_drafts_own_styled_text", () => {
+  const base = { ...DEJAVU, c: 7.5, f: 5, "\u00e9": 9.2, A: 10.25, V: 10.25, x: 8 };
+  // Italic keeps the probe's widths but not é's: only a draft with an italic é makes it neutral.
+  const it = widths(base, { "draft-italic": { ...base, "\u00e9": 8.1 } });
+  assert.deepEqual(R.measureStyleLook(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "bold" }])), REAL);
+  assert.deepEqual(R.measureStyleLook(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "italic" }])), { ...REAL, italic: "neutral" });
+  // Every glyph keeps its width but the look's kerning of "AV" differs: each line is measured whole.
+  const kern = widths(base, {}, { "draft-bold|AV": 19 });
+  assert.deepEqual(R.measureStyleLook(kern.width, R.lookSamples("AV x", [{ start: 0, end: 2, style: "bold" }])), { ...REAL, bold: "neutral" });
+  // A multi-line run is measured per line (a width of pre text is its widest line).
+  const lines = widths(base);
+  R.measureStyleLook(lines.width, R.lookSamples("AV\nx", [{ start: 0, end: 4, style: "monospace" }]));
+  assert.ok(lines.asked.some(([k, t]) => k === "draft-mono" && t === "AV"));
+  assert.ok(lines.asked.some(([k, t]) => k === "draft-mono" && t === "x"));
+  assert.ok(!lines.asked.some(([, t]) => t.includes("\n")), "no newline is measured");
+  // Bold and italic each keep widths, bold italic does not: a draft with both gives both stand-ins.
+  const both = widths(base, {}, { "draft-bold draft-italic|x": 9 });
+  const bi = R.lookSamples("x x", [{ start: 0, end: 1, style: "bold" }, { start: 0, end: 1, style: "italic" }]);
+  assert.deepEqual(R.measureStyleLook(both.width, bi), { ...REAL, bold: "neutral", italic: "neutral" });
+  assert.deepEqual(R.measureStyleLook(both.width, R.lookSamples("x x", [{ start: 0, end: 1, style: "bold" }, { start: 2, end: 3, style: "italic" }])), REAL);
+});
+
+test("look_samples_are_the_drafts_measured_style_pieces", () => {
+  const s = R.lookSamples("Wjil0Oa mM Wjil0Oa", [
+    { start: 0, end: 7, style: "bold" }, { start: 8, end: 10, style: "italic" }, { start: 11, end: 18, style: "monospace" },
+    { start: 3, end: 9, style: "strikethrough" }, { start: 12, end: 14, style: "spoiler" },
+  ]);
+  assert.deepEqual(s, [
+    { text: "Wjil0Oa", styles: ["bold"] }, { text: "mM", styles: ["italic"] }, { text: "Wjil0Oa", styles: ["monospace"] },
+  ], "split only at measured styles' edges, deduplicated, strike and spoiler not measured");
+  assert.deepEqual(R.lookSamples("abc", [{ start: 0, end: 3, style: "spoiler" }]), []);
+  assert.deepEqual(R.lookSamples("abcd", [{ start: 0, end: 3, style: "bold" }, { start: 1, end: 4, style: "monospace" }]),
+    [{ text: "a", styles: ["bold"] }, { text: "bc", styles: ["bold", "monospace"] }, { text: "d", styles: ["monospace"] }]);
+  // Clamped and widened to whole surrogate pairs, as the mirror draws them.
+  assert.deepEqual(R.lookSamples("a\ud83d\ude00b", [{ start: 2, end: 9, style: "italic" }]), [{ text: "\ud83d\ude00b", styles: ["italic"] }]);
 });
 
 test("mirror_follows_typing_edits_and_toggles", () => {

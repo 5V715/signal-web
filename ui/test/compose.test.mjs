@@ -1648,15 +1648,32 @@ test("the_diff_check_is_fast_at_the_largest_body", () => {
     "half deleted": words.slice(0, max / 2),
   };
   const bodies = { "repeated letters, one cut": "a".repeat(max) };
+  // The check's worst case is bounded by MAX_DIFF (about MAX_DIFF² steps whatever the length:
+  // "all rewritten" takes ~23 ms on a dev machine, and a cold first run on a shared CI runner took
+  // 64 ms). So one untimed warm-up run (JIT), then the median of 5, under 100 ms: CI-safe, and a
+  // blow-up in the body's length (quadratic: ~4·10⁹ steps at 64 Ki; even N·MAX_DIFF: ~1.3·10⁸)
+  // still takes far longer than that.
+  const BUDGET_MS = 100;
   for (const [name, text] of Object.entries(cases)) {
     const body = bodies[name] ?? words;
-    const m = new C.Mentions();
-    m.edit(body, body, spoilers, []);
-    m.styles.reset([], []); // nothing covered: the check runs over all of it
-    const t = performance.now();
-    m.build(text);
-    const ms = performance.now() - t;
-    assert.ok(ms < 50, `${name}: ${ms.toFixed(1)} ms`);
+    const once = () => {
+      const m = new C.Mentions();
+      m.edit(body, body, spoilers, []);
+      m.styles.reset([], []); // nothing covered: the check runs over all of it
+      const t = performance.now();
+      const b = m.build(text);
+      return { ms: performance.now() - t, b };
+    };
+    const warm = once();
+    const runs = [];
+    for (let r = 0; r < 5; r++) {
+      const { ms, b } = once();
+      assert.deepEqual(b, warm.b, `${name}: the same result each run`);
+      runs.push(ms);
+    }
+    runs.sort((x, y) => x - y);
+    const median = runs[2];
+    assert.ok(median < BUDGET_MS, `${name}: median ${median.toFixed(1)} ms of ${runs.map((x) => x.toFixed(1)).join(", ")}`);
   }
 });
 

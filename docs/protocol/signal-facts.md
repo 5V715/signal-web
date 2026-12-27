@@ -4129,7 +4129,7 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
 - **Limits, INFERRED:** at most 250 ranges per style (`LIMITS.ranges`), see §9.2.
 - **Typing at a run's edge, DIFFERS (plan R3):** see §9.2; the sent ranges follow the runs.
 
-### 9.4 The composer's styled mirror (`render.ts` `renderDraftMirror`, `measureStyleLook`)
+### 9.4 The composer's styled mirror (`render.ts` `renderDraftMirror`, `measureStyleLook`, `lookSamples`)
 
 - **Composer look, CONFIRMED** (`stylesheets/components/CompositionInput.scss` L523-537):
   spoiler text stays visible on a grey background, monospace in the monospace font. Desktop's
@@ -4155,11 +4155,20 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
 - **Metric-neutral looks, DIFFERS (plan R5):** every mirror style must keep each character's
   advance width, or the caret drifts from the drawn text. Strikethrough (a decoration) and
   spoiler (a background) always do. Bold, italic and monospace use their real look only when
-  `measureStyleLook` (once per composer build, probe `"Wjil0Oa mM"`) finds the same width within
-  0.5 px; else bold is a 0.035em text stroke, italic a dotted underline, monospace a
-  `var(--subtle)` background. With the system UI font (headless Chrome on Linux) all three are
-  the stand-ins. The measure fails closed: zero or non-finite widths (a mirror not laid out)
-  give the stand-ins. The sent ranges are the same either way.
+  `measureStyleLook` (on every mirror redraw, in a hidden `span.look-probe` in the mirror) finds
+  that it keeps the widths of the probe `"Wjil0Oa mM"` (each look alone) and of the draft's own
+  text in that look (`lookSamples`: each piece in its looks together, so bold italic is measured
+  as such): every line whole within 0.5 px (kerning, ligatures) and each of its characters alone
+  within one layout unit (1/64 px). A sum alone is not enough: on the CI runner (DejaVu Sans,
+  DejaVu Sans Mono) the monospace probe was 0.11 px from the plain one while each glyph differed
+  by up to 5.8 px, and the caret drifted 5.4 px (CI fix, 2026-12-28). A failing piece makes each
+  of its looks the stand-in, and the rest is measured again. Else bold is a 0.035em text stroke,
+  italic a dotted underline, monospace a `var(--subtle)` background. With the system UI font of
+  headless Chrome on the dev machine all three are the stand-ins; with DejaVu Sans, italic (an
+  oblique of the same widths) is real. Widths are cached per looks and text, cleared on a
+  composer build, when `document.fonts` finishes loading, and when the probe's own width changes.
+  The measure fails closed: zero or non-finite widths (a mirror not laid out) or a throwing
+  measure give the stand-ins. The sent ranges are the same either way.
 - **Mentions in the mirror, INFERRED:** the "@Name" keeps the mention colours but neither the
   bubble's 2 px padding nor its bidi isolate (both would move the glyphs).
 - **Spoiler grey, DIFFERS (dark):** Desktop's `$color-gray-25` (`#b9b9b9`, light) and

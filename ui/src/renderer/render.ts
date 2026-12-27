@@ -1858,29 +1858,116 @@ export function mediaDoneText(kept: number, failed: number): string {
 // ---- the composer's styled mirror (text styles plan R5) ------------------------------------
 
 /** Per measured style: its real look keeps every advance width ("real"), else a stand-in ("neutral"). */
-export type StyleLook = Readonly<Record<"bold" | "italic" | "monospace", "real" | "neutral">>;
+export type StyleLook = Readonly<Record<LookStyle, "real" | "neutral">>;
+
+/** The styles whose real look may change widths (strikethrough and spoiler never do). */
+export type LookStyle = "bold" | "italic" | "monospace";
+const LOOK_STYLES: readonly LookStyle[] = ["bold", "italic", "monospace"];
 
 /** The mirror's class of each measured style's real look (its `-n` class is the stand-in). */
 const LOOK_CLASS = { bold: "draft-bold", italic: "draft-italic", monospace: "draft-mono" } as const;
 
-/** The text `measureStyleLook`'s `width` measures (wide, narrow, digit and space glyphs). */
+/** A text the mirror draws with these measured styles' real looks (outermost first). */
+export interface LookSample { readonly text: string; readonly styles: readonly LookStyle[] }
+
+/** The text `measureStyleLook` measures for each look alone (wide, narrow, digit and space glyphs). */
 export const STYLE_PROBE = "Wjil0Oa mM";
 
+/** Per character: a look may move it by one layout unit (1/64 px) at most. */
+const GLYPH_SLACK = 1 / 64;
+/** Per line of a sample: within 0.5 px (the caret test allows 1 px). */
+const LINE_SLACK = 0.5;
+
 /**
- * Which styles may use their real look in the mirror: `width(cls)` is the width of STYLE_PROBE
- * in a span of class `cls` in the mirror ("" for none). A style is "real" when its class leaves
- * that width within 0.5 px, else "neutral" (the textarea's caret would drift from the glyphs).
+ * Which styles may use their real look in the mirror. `width(classes, text)` is the width of
+ * `text` (one line, no "\n") in a span of those classes in the mirror (none: the textarea's font).
+ * Measured: STYLE_PROBE in each look alone, and each of `samples` (the draft's own styled text,
+ * `lookSamples`) in its looks together: every line whole (kerning, ligatures; LINE_SLACK) and each
+ * of its characters alone (GLYPH_SLACK, so no sum of differing widths hides a drift; CI's DejaVu
+ * Sans Mono probe was within 0.11 px of DejaVu Sans while each glyph differed by up to 5.8 px).
+ * A failing sample makes each of its styles neutral; then samples are measured again with the
+ * looks still real, until none fails. Fails closed: the probe not laid out (zero width), a
+ * non-finite width or a throwing `width` gives the stand-ins.
  */
-export function measureStyleLook(width: (cls: string) => number): StyleLook {
-  const base = width("");
-  // Fails closed: a mirror not laid out (zero widths) or a broken measure gives the stand-ins.
-  const ok = Number.isFinite(base) && base > 0;
-  const look = (k: keyof typeof LOOK_CLASS): "real" | "neutral" => {
-    if (!ok) return "neutral";
-    const w = width(LOOK_CLASS[k]);
-    return Number.isFinite(w) && Math.abs(w - base) <= 0.5 ? "real" : "neutral";
-  };
-  return { bold: look("bold"), italic: look("italic"), monospace: look("monospace") };
+export function measureStyleLook(width: (classes: readonly string[], text: string) => number, samples: readonly LookSample[] = []): StyleLook {
+  const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+  try {
+    const memo = new Map<string, number>();
+    const w = (classes: readonly string[], text: string): number => {
+      const key = classes.join(" ") + "|" + text;
+      let v = memo.get(key);
+      if (v === undefined) { v = width(classes, text); memo.set(key, v); }
+      return v;
+    };
+    const base = w([], STYLE_PROBE);
+    if (!(Number.isFinite(base) && base > 0)) return neutral;
+    const same = (classes: readonly string[], text: string, slack: number): boolean => {
+      const a = w([], text);
+      const b = w(classes, text);
+      return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= slack;
+    };
+    const keeps = (classes: readonly string[], text: string): boolean => {
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        if (!same(classes, line, LINE_SLACK)) return false;
+        for (const ch of new Set(line)) if (!same(classes, ch, GLYPH_SLACK)) return false;
+      }
+      return true;
+    };
+    const real = new Set<LookStyle>(LOOK_STYLES.filter((k) => keeps([LOOK_CLASS[k]], STYLE_PROBE)));
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const x of samples) {
+        const on = LOOK_STYLES.filter((k) => real.has(k) && x.styles.includes(k));
+        if (on.length === 0 || keeps(on.map((k) => LOOK_CLASS[k]), x.text)) continue;
+        for (const k of on) real.delete(k);
+        changed = true;
+      }
+    }
+    return { bold: real.has("bold") ? "real" : "neutral", italic: real.has("italic") ? "real" : "neutral",
+      monospace: real.has("monospace") ? "real" : "neutral" };
+  } catch {
+    return neutral;
+  }
+}
+
+/**
+ * The draft's text the mirror draws in bold, italic or monospace, for `measureStyleLook`: split
+ * at those styles' edges (composer offsets, clamped and widened to whole surrogate pairs, as
+ * `renderDraftMirror` does), each piece with its measured styles (in LOOK_STYLES order); the
+ * same piece once.
+ */
+export function lookSamples(value: string, spans: readonly DraftSpan[]): LookSample[] {
+  const edges: { at: number; k: number; d: 1 | -1 }[] = [];
+  for (const x of spans) {
+    const k = LOOK_STYLES.indexOf(x.style as LookStyle);
+    if (k < 0) continue;
+    const start = snapIn(value, x.start, true);
+    const end = snapIn(value, x.end, false);
+    if (start < end) edges.push({ at: start, k, d: 1 }, { at: end, k, d: -1 });
+  }
+  edges.sort((p, q) => p.at - q.at);
+  const open = [0, 0, 0];
+  const out: LookSample[] = [];
+  const seen = new Set<string>();
+  let e = 0;
+  while (e < edges.length) {
+    const a = (edges[e] as { at: number }).at;
+    while (e < edges.length && (edges[e] as { at: number }).at === a) {
+      const x = edges[e++] as { k: number; d: number };
+      open[x.k] = (open[x.k] as number) + x.d;
+    }
+    if (e >= edges.length) break;
+    const b = (edges[e] as { at: number }).at;
+    const styles = LOOK_STYLES.filter((_, i) => (open[i] as number) > 0);
+    if (styles.length === 0 || a >= b) continue;
+    const text = value.slice(a, b);
+    const key = styles.join(" ") + "|" + text;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ text, styles });
+  }
+  return out;
 }
 
 const isHighAt = (s: string, i: number): boolean => { const c = s.charCodeAt(i); return c >= 0xd800 && c <= 0xdbff; };
