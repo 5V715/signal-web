@@ -897,7 +897,7 @@ test("typing_right_before_a_mention_keeps_it_when_the_caret_says_where", () => {
   assert.deepEqual(m.build("x @Ana ").mentions, [{ start: 2, length: 1, member: HA }]);
 });
 
-test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () => {
+test("an_edit_keeps_its_mentions_by_place_and_sends_its_styles_as_they_follow_the_text", () => {
   const m = new C.Mentions();
   // Body "a \uFFFC secret": a mention at 2 shown as "@Bo", a spoiler at 4.
   m.edit("a @Bo secret", "a \uFFFC secret",
@@ -905,24 +905,27 @@ test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () =
     [{ at: 2, text: "@Bo", from: 2, length: 1, keep: true }]);
   let b = m.build("A @Bo secret");
   assert.equal(b.text, `A ${OBJ} secret`);
-  assert.deepEqual(b.keep, [{ start: 2, from: 2 }, { start: 4, from: 4 }]);
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }], "mentions only (plan R7)");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
   assert.equal(b.lostSpoiler, false);
   assert.equal(b.unchanged, false);
   assert.equal(m.build("a @Bo secret").unchanged, true);
-  // One change at a time (the textarea's input events): inside the spoiler now.
+  // One change at a time (the textarea's input events): inside the spoiler, which covers it still.
   m.sync("a @Bo sekret");
   b = m.build("a @Bo sekret");
   assert.deepEqual(b.keep, [{ start: 2, from: 2 }]);
-  assert.equal(b.lostSpoiler, true);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.lostSpoiler, false);
 });
 
 test("an_edit_with_more_keeps_than_the_limit_is_refused_not_cut", () => {
   // 251 starts can only come from a forged view (the core lists at most 250); never truncated.
   const n = 251;
-  const body = "ab".repeat(n);
-  const ranges = Array.from({ length: n }, (_, i) => ({ start: 2 * i, length: 1, kind: i === n - 1 ? "spoiler" : "bold" }));
+  const body = OBJ.repeat(n);
+  const ranges = Array.from({ length: n }, (_, i) => ({ start: i, length: 1, kind: "mention" }));
+  const shown = Array.from({ length: n }, (_, i) => ({ at: i, text: OBJ, from: i, length: 1, keep: true }));
   const m = new C.Mentions();
-  m.edit(body, body, ranges, []);
+  m.edit(body, body, ranges, shown);
   const b = m.build(body + "!");
   assert.equal(b.tooMany, true);
   assert.equal(b.keep.length, n, "nothing dropped silently");
@@ -956,6 +959,265 @@ test("enter_or_tab_inserts_emoji_and_keeps_mentions", () => {
   r = e.replace("a @Bo secret", 0, 0, "\u{1F600}");
   const b = e.build(r.value);
   assert.equal(b.text, `\u{1F600}a ${OBJ} secret`);
-  assert.deepEqual(b.keep, [{ start: 4, from: 2 }, { start: 6, from: 4 }]);
+  assert.deepEqual(b.keep, [{ start: 4, from: 2 }]);
+  assert.deepEqual(b.styles, [{ start: 6, length: 6, style: "spoiler" }]);
   assert.equal(b.lostSpoiler, false);
+});
+
+// ---- text styles, Task 4: the composer's style model (plan R2, R3, R6, R7) ---------------
+
+/** Run `fn` on a fresh `Mentions` holding `value` (as the composer does after typing it). */
+const styled = (value) => {
+  const s = new C.Mentions();
+  s.sync(value);
+  return s;
+};
+const spans = (s) => s.styles.list().map((r) => [r.start, r.end, r.style]);
+
+test("toggle_applies_and_removes_like_desktop", () => {
+  const v = "hello world";
+  const s = styled(v);
+  assert.equal(s.toggleStyle(v, 0, 5, "bold"), true);
+  assert.deepEqual(spans(s), [[0, 5, "bold"]]);
+  assert.equal(s.styles.isOn("bold", 0, 5), true);
+  assert.equal(s.styles.isOn("bold", 0, 11), false, "not on everywhere");
+  assert.deepEqual([...s.styles.active(1, 3)], ["bold"]);
+  // Off somewhere: applied to the whole selection (isStyleEnabledInSelection / toggleForStyle).
+  assert.equal(s.toggleStyle(v, 0, 11, "bold"), true);
+  assert.deepEqual(spans(s), [[0, 11, "bold"]]);
+  // On everywhere: removed.
+  assert.equal(s.toggleStyle(v, 0, 11, "bold"), true);
+  assert.deepEqual(spans(s), []);
+  // A part removed from a run splits it; other styles overlap freely.
+  s.toggleStyle(v, 0, 11, "italic");
+  s.toggleStyle(v, 2, 4, "italic");
+  s.toggleStyle(v, 3, 8, "spoiler");
+  assert.deepEqual(spans(s), [[0, 2, "italic"], [3, 8, "spoiler"], [4, 11, "italic"]]);
+  // R4: a collapsed caret or a newline-only selection does nothing.
+  const n = styled("a\n\nb");
+  assert.equal(n.toggleStyle("a\n\nb", 1, 3, "bold"), false);
+  assert.equal(n.toggleStyle("a\n\nb", 2, 2, "bold"), false);
+  assert.deepEqual(spans(n), []);
+});
+
+test("typing_inside_a_run_joins_it_and_at_its_edges_does_not", () => {
+  let v = "say hello now";
+  const s = styled(v);
+  s.toggleStyle(v, 4, 9, "bold");
+  // p == start: before the run, which moves.
+  v = "say Xhello now"; s.sync(v, 5);
+  assert.deepEqual(spans(s), [[5, 10, "bold"]]);
+  // p == end: after it, plain.
+  v = "say XhelloY now"; s.sync(v, 11);
+  assert.deepEqual(spans(s), [[5, 10, "bold"]]);
+  // start < p < end: joins it.
+  v = "say XheZlloY now"; s.sync(v, 8);
+  assert.deepEqual(spans(s), [[5, 11, "bold"]]);
+  // A replaced selection: a deletion, then an insertion at its start (inside: stays bold).
+  v = "say XhQoY now"; s.sync(v, 7);
+  assert.deepEqual(spans(s), [[5, 8, "bold"]]);
+  // Deleting the whole run drops it.
+  v = "say XY now"; s.sync(v, 5);
+  assert.deepEqual(spans(s), []);
+});
+
+test("toggle_snaps_to_code_points", () => {
+  const v = "a\u{1F600}b";
+  const s = styled(v);
+  // [0, 2) ends between the pair's halves: snapped up to 3.
+  assert.equal(s.toggleStyle(v, 0, 2, "italic"), true);
+  assert.deepEqual(spans(s), [[0, 3, "italic"]]);
+  // [2, 4) starts between them: snapped down to 1.
+  const t = styled(v);
+  t.toggleStyle(v, 2, 4, "bold");
+  assert.deepEqual(spans(t), [[1, 4, "bold"]]);
+  // A ZWJ emoji: no range of the sent text splits a pair.
+  const z = "x\u{1F469}\u200D\u{1F4BB}y";
+  const u = styled(z);
+  u.toggleStyle(z, 2, 5, "monospace");
+  const b = u.build(z);
+  for (const r of b.styles) {
+    for (const i of [r.start, r.start + r.length]) {
+      const lo = b.text.charCodeAt(i);
+      assert.ok(!(lo >= 0xdc00 && lo <= 0xdfff), `no split at ${i}`);
+    }
+  }
+  assert.deepEqual(b.styles, [{ start: 1, length: 5, style: "monospace" }]);
+});
+
+test("spans_follow_a_composition_that_replaces_a_word", () => {
+  const v = "say hello now";
+  const s = styled(v);
+  s.toggleStyle(v, 4, 9, "bold");
+  // GBoard replaces the composed word: one input with the word changed, caret after it.
+  s.sync("say hullo now", 9);
+  assert.deepEqual(spans(s), [[4, 9, "bold"]]);
+  // A longer word composed over it, caret after it: the change is inside, still bold.
+  s.sync("say hallooo now", 11);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+  assert.deepEqual(s.build("say hallooo now").styles, [{ start: 4, length: 7, style: "bold" }]);
+  // Letters composed right at its end are plain (R3), as is a word after a space.
+  s.sync("say hallooos now", 12);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+  s.sync("say hallooos xnow", 14);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+});
+
+test("paste_over_two_runs_clips_both_and_sends_valid_ranges", () => {
+  let v = "bold and italic";
+  const s = styled(v);
+  s.toggleStyle(v, 0, 4, "bold");
+  s.toggleStyle(v, 9, 15, "italic");
+  // Select [2, 11) ("ld and it") and paste two lines.
+  v = "bo" + "one\ntwo" + "alic";
+  s.sync(v, 9);
+  assert.deepEqual(spans(s), [[0, 2, "bold"], [9, 13, "italic"]], "both clipped; the paste is plain");
+  const b = s.build(v);
+  assert.deepEqual(b.styles, [{ start: 0, length: 2, style: "bold" }, { start: 9, length: 4, style: "italic" }]);
+  for (const r of b.styles) assert.ok(r.length >= 1 && r.start + r.length <= b.text.length);
+});
+
+test("build_sends_one_range_per_run_and_counts_a_mention_as_one_unit", () => {
+  const s = new C.Mentions();
+  const r = s.insert("@", 0, 1, { handle: HA, name: "Ann" });
+  const v = r.value + "is here";
+  s.sync(v);
+  assert.equal(v, "@Ann is here");
+  s.toggleStyle(v, 0, 7, "bold");
+  const b = s.build(v);
+  assert.equal(b.text, `${OBJ} is here`);
+  assert.deepEqual(b.styles, [{ start: 0, length: 4, style: "bold" }]);
+  // R6: a run from inside the mention ("nn is") does not cover it.
+  const t = new C.Mentions();
+  t.insert("@", 0, 1, { handle: HA, name: "Ann" });
+  t.sync(v);
+  t.toggleStyle(v, 2, 7, "italic");
+  assert.deepEqual(t.build(v).styles, [{ start: 1, length: 3, style: "italic" }]);
+  // Only inside the mention, not over its "@": nothing to send for it.
+  t.toggleStyle(v, 2, 4, "bold");
+  assert.deepEqual(t.build(v).styles, [{ start: 1, length: 3, style: "italic" }]);
+  // Sorted by start, then the core's style order; two runs of one style that meet at the mention merge.
+  const u = new C.Mentions();
+  const w = u.insert("ab @", 3, 4, { handle: HB, name: "Bo" }).value + "cd";
+  u.sync(w);
+  assert.equal(w, "ab @Bo cd");
+  u.toggleStyle(w, 0, 2, "strikethrough");
+  u.toggleStyle(w, 1, 4, "bold");
+  u.toggleStyle(w, 4, 9, "bold");
+  u.toggleStyle(w, 0, 9, "italic");
+  assert.deepEqual(u.build(w).styles, [
+    { start: 0, length: 7, style: "italic" },
+    { start: 0, length: 2, style: "strikethrough" },
+    { start: 1, length: 6, style: "bold" },
+  ].sort((a, b) => a.start - b.start || C_ORDER(a.style) - C_ORDER(b.style)));
+  assert.equal(u.build(w).text, `ab ${OBJ} cd`);
+  // No styles: none sent.
+  assert.deepEqual(styled("plain").build("plain").styles, []);
+});
+const C_ORDER = (k) => ["bold", "italic", "spoiler", "strikethrough", "monospace"].indexOf(k);
+
+test("edit_keeps_spoiler_and_mention_while_adding_bold", () => {
+  const m = new C.Mentions();
+  // Body "\uFFFC secret": the mention shown as "@Bo" (composer "@Bo secret"), spoiler over "secret".
+  m.edit("@Bo secret", `${OBJ} secret`,
+    [{ start: 0, length: 1, kind: "mention" }, { start: 2, length: 6, kind: "spoiler" }],
+    [{ at: 0, text: "@Bo", from: 0, length: 1, keep: true }]);
+  assert.deepEqual(spans(m), [[4, 10, "spoiler"]]);
+  // "X" typed inside the spoiler (out 5), then bold over [5, 8) of the sent text ("Xre").
+  const v = "@Bo secXret";
+  m.sync(v, 8);
+  assert.equal(m.toggleStyle(v, 7, 10, "bold"), true);
+  const b = m.build(v);
+  assert.equal(b.text, `${OBJ} secXret`);
+  assert.deepEqual(b.keep, [{ start: 0, from: 0 }], "mentions only");
+  assert.deepEqual(b.styles, [{ start: 2, length: 7, style: "spoiler" }, { start: 5, length: 3, style: "bold" }]);
+  assert.equal(b.lostSpoiler, false);
+  assert.equal(b.unchanged, false);
+  assert.equal(b.tooMany, false);
+});
+
+/** A small seeded PRNG (mulberry32): the same sequences on every run. */
+function prng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("edit_never_uncovers_spoiler_text_without_a_toggle", () => {
+  // The secret characters are "Ω", which no edit types: each one left must be under a spoiler.
+  const body = "a ΩΩΩ b ΩΩ c";
+  const ranges = [{ start: 2, length: 3, kind: "spoiler" }, { start: 8, length: 2, kind: "spoiler" }, { start: 0, length: 5, kind: "bold" }];
+  const pieces = ["", "x", "yz", "\n", "\u{1F600}", " "];
+  for (let seed = 1; seed <= 200; seed++) {
+    const rnd = prng(seed);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    for (let step = 0; step < 12; step++) {
+      const a = Math.floor(rnd() * (v.length + 1));
+      const b = rnd() < 0.5 ? a : Math.min(v.length, a + Math.floor(rnd() * 4));
+      const ins = pieces[Math.floor(rnd() * pieces.length)];
+      if (a === b && ins === "") continue;
+      v = v.slice(0, a) + ins + v.slice(b);
+      m.sync(v, rnd() < 0.7 ? a + ins.length : undefined);
+      assert.equal(m.styles.lostSpoiler(), false, `seed ${seed} step ${step}`);
+      const runs = m.styles.list().filter((r) => r.style === "spoiler");
+      for (let i = 0; i < v.length; i++) {
+        if (v[i] === "Ω") assert.ok(runs.some((r) => r.start <= i && i < r.end), `seed ${seed} step ${step}: Ω at ${i} covered`);
+      }
+      for (const r of m.styles.list()) assert.ok(r.start >= 0 && r.start < r.end && r.end <= v.length);
+    }
+    const built = m.build(v);
+    assert.equal(built.lostSpoiler, false);
+    for (const r of built.styles) assert.ok(r.length >= 1 && r.start + r.length <= built.text.length);
+  }
+  // A toggle-off over part of a spoiler takes those characters out of the shadow: not lost.
+  const m = new C.Mentions();
+  m.edit(body, body, ranges, []);
+  assert.equal(m.toggleStyle(body, 3, 5, "spoiler"), true);
+  assert.deepEqual(spans(m).filter((r) => r[2] === "spoiler"), [[2, 3, "spoiler"], [8, 10, "spoiler"]]);
+  assert.equal(m.build(body).lostSpoiler, false);
+  // Fail-closed: a shadow character not under a spoiler is reported.
+  const g = new C.StyleSpans();
+  g.reset([{ start: 0, end: 2, style: "spoiler" }], [{ start: 0, end: 3 }]);
+  assert.equal(g.lostSpoiler(), true);
+  g.reset([{ start: 0, end: 3, style: "spoiler" }], [{ start: 0, end: 3 }]);
+  assert.equal(g.lostSpoiler(), false);
+});
+
+test("an_edit_that_only_changes_styles_is_not_unchanged", () => {
+  const body = "teh secret plan";
+  const ranges = [{ start: 0, length: 3, kind: "bold" }, { start: 4, length: 6, kind: "spoiler" }, { start: 2, length: 4, kind: "bold" }];
+  const m = new C.Mentions();
+  m.edit(body, body, ranges, []);
+  // Overlapping bolds of the view normalize to one run.
+  let b = m.build(body);
+  assert.deepEqual(b.styles, [{ start: 0, length: 6, style: "bold" }, { start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.unchanged, true);
+  assert.equal(m.build(body + "  ").unchanged, true, "trimEnd");
+  m.toggleStyle(body, 11, 15, "italic");
+  b = m.build(body);
+  assert.equal(b.unchanged, false);
+  assert.deepEqual(b.styles.at(-1), { start: 11, length: 4, style: "italic" });
+  m.toggleStyle(body, 11, 15, "italic");
+  assert.equal(m.build(body).unchanged, true, "back as it was");
+});
+
+test("at_most_250_runs_of_a_style", () => {
+  const v = "ab".repeat(251);
+  const s = styled(v);
+  for (let i = 0; i < 250; i++) assert.equal(s.toggleStyle(v, 2 * i, 2 * i + 1, "bold"), true);
+  assert.equal(s.toggleStyle(v, 500, 501, "bold"), false, "a 251st run is refused");
+  assert.equal(s.build(v).styles.length, 250);
+  // A forged edit view with 251 runs of one style: refused, never cut.
+  const m = new C.Mentions();
+  m.edit(v, v, Array.from({ length: 251 }, (_, i) => ({ start: 2 * i, length: 1, kind: "bold" })), []);
+  const b = m.build(v + "!");
+  assert.equal(b.tooMany, true);
+  assert.equal(b.styles.length, 251);
 });

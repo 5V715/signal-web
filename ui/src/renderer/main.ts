@@ -13,7 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
-  type Layout, type NavLevel, NAV_LEVELS,
+  type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -238,6 +238,8 @@ export interface RendererHandle {
   apply(u: ViewUpdate): void;
   /** For tests: queue files to send, as the composer's Send does (Task 5). */
   enqueue(convId: string, items: Outgoing[]): void;
+  /** For tests: toggle `style` on the composer's selection, as the toolbar and shortcuts do (false: nothing changed). */
+  formatSelection(style: StyleKind): boolean;
 }
 
 const NOTICES: Record<Notice, string> = {
@@ -1959,8 +1961,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (sendStateOf(st.convs.get(convId)) !== "ok") return;
       if (editing !== null) { sendEdit(convId, ta); return; }
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
-      const { text, mentions: ms } = mentions.build(ta.value);
+      const { text, mentions: ms, styles, tooMany } = mentions.build(ta.value);
       if (!text.trim()) return;
+      // Never sent with ranges cut away (only from more runs than the core takes).
+      if (tooMany) { showToast(ACTION_TOAST.error); return; }
       // Too many unanswered: nothing is sent, the text stays; Desktop's general error says so.
       if (!canSendText()) { showToast(ACTION_TOAST.error); return; }
       // The pending bubble shows what the stored message will: the reply's quote as the bar
@@ -1971,11 +1975,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         p.replyTo = replyTo;
         p.quote = { ...replyQuoteOf(target, authorOf(target)), targetId: replyTo };
       }
+      const ranges: RangeView[] = [];
       if (ms.length > 0) {
         p.mentions = ms;
-        p.ranges = ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
-          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember }));
+        ranges.push(...ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
+          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember })));
       }
+      // Its styles as the stored message will show them (only when there are any).
+      if (styles.length > 0) {
+        p.styles = styles;
+        ranges.push(...styles.map((x) => ({ start: x.start, length: x.length, kind: x.style })));
+      }
+      if (ranges.length > 0) p.ranges = ranges;
       ta.value = "";
       mentions.reset("");
       closePicker();
@@ -2077,8 +2088,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const text = ta.value;
     const caption = text.trim() ? text : null;
     if (!isSendCaption(caption)) { draftStatus(convId, DRAFT_TEXT.captionTooLong); return; }
-    // The caption's mentions as placeholders; the reply and mentions go with the last file (the caption's).
+    // The caption's mentions as placeholders; the reply, mentions and styles go with the last file (the caption's).
     const built = caption === null ? null : mentions.build(text);
+    if (built !== null && built.tooMany) { showToast(ACTION_TOAST.error); return; }
     const out = drafts.take(convId, built === null ? null : built.text);
     if (out.length === 0) return;
     const last = out[out.length - 1];
@@ -2086,6 +2098,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
       if (quoted !== null) last.replyTo = quoted;
       if (built !== null && built.mentions.length > 0 && last.caption !== null) last.mentions = built.mentions;
+      if (built !== null && built.styles.length > 0 && last.caption !== null) last.styles = built.styles;
     }
     if (replyTo !== null) stopReply();
     mentions.reset("");
@@ -2097,10 +2110,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * Send the composer's text as the edit of our message `editing`, with the ranges it keeps. Not
+   * Send the composer's text as the edit of our message `editing`, with the mentions it keeps and
+   * always its styles (`[]` for none: the core then leaves the spoilers to us, plan R7). Not
    * sent: an unchanged edit (Desktop's dirty check), an empty one, one that would uncover a
-   * spoiler (its text changed: the core keeps a range only over the same text), or while the
-   * last one waits for its answer. The edit stays until the core answers.
+   * spoiler's text (the shadow guard, R7: only a Spoiler toggle-off may), or while the last one
+   * waits for its answer. The edit stays until the core answers.
    */
   function sendEdit(convId: string, ta: HTMLTextAreaElement): void {
     const id = editing;
@@ -2109,9 +2123,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (editPending) return;
     const b = mentions.build(ta.value);
     if (b.unchanged || !b.text.trim()) return;
-    // Never sent with a range cut away (a spoiler would go uncovered): refused here, as the spoiler guard.
+    // Never sent with a spoiler's text uncovered or a range cut away: the only spoiler guard (R7).
     if (b.lostSpoiler || b.tooMany) { showToast(ACTION_TOAST.error); return; }
-    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text };
+    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text, styles: b.styles };
     if (b.mentions.length > 0) a.mentions = b.mentions;
     if (b.keep.length > 0) a.keep = b.keep;
     closePicker();
@@ -2271,6 +2285,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     text: string;
     replyTo?: string;
     mentions?: MentionOut[];
+    /** Non-empty when present. */
+    styles?: StyleOut[];
     ts: number;
     ranges?: RangeView[];
     quote?: QuoteView;
@@ -2303,6 +2319,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const a: SendText = { t: "sendText", convId: p.convId, text: p.text, token: p.token };
     if (p.replyTo !== undefined) a.replyTo = p.replyTo;
     if (p.mentions !== undefined) a.mentions = p.mentions;
+    if (p.styles !== undefined) a.styles = p.styles;
     if (send(a)) textRoutes.set(p.token, p.convId);
     else p.error = "send failed"; // no shell: nothing will answer
   }
@@ -3494,6 +3511,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     send({ t: "members", convId });
   }
 
+  /**
+   * Toggle `style` on the composer's selection (Desktop's toggleForStyle; plan R4: nothing for a
+   * collapsed caret or a newline-only selection). False when nothing changed.
+   */
+  function formatSelection(style: StyleKind): boolean {
+    const ta = ui.composerText;
+    if (!ta || typeof ta.selectionStart !== "number" || typeof ta.selectionEnd !== "number") return false;
+    return mentions.toggleStyle(ta.value, ta.selectionStart, ta.selectionEnd, style);
+  }
+
   /** Where the caret is (undefined when the browser does not say). */
   function caretOf(ta: HTMLTextAreaElement): number | undefined {
     return typeof ta.selectionStart === "number" ? ta.selectionStart : undefined;
@@ -4439,5 +4466,5 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   });
 
-  return { apply, enqueue };
+  return { apply, enqueue, formatSelection };
 }

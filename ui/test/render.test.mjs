@@ -5351,7 +5351,8 @@ test("edit_puts_the_text_in_the_composer_with_an_editing_bar", () => {
     assert.equal(r.document.querySelector(".composer .attach").disabled, true, "no attachments in an edit");
     typeIn(r.document, "the plan");
     key(r.document, ta(r.document), "Enter");
-    assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the plan" }]);
+    assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the plan", styles: [] }],
+      "an edit always says its styles (plan R7)");
     assert.equal(sentOf(r, "sendText").length, 0);
     // Still editing until the core answers (a refusal keeps the text).
     assert.ok(r.document.querySelector(".edit-bar"));
@@ -5584,31 +5585,40 @@ test("an_edit_keeps_mentions_by_their_place_also_when_names_repeat_or_before_the
   typeIn(r.document, "hi @Bo and @Ana!");
   key(r.document, ta(r.document), "Enter");
   assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: GROUP.id, msgId: "me.1", text: `hi ${OBJ} and @Ana!`,
-    keep: [{ start: 3, from: 3 }] }]);
+    keep: [{ start: 3, from: 3 }], styles: [] }]);
   assert.ok(![HA, HB].some((h) => r.document.body.toString().includes(h)));
 });
 
-test("a_spoiler_survives_a_typo_edit_and_an_edit_inside_it_is_not_sent", () => {
+test("a_spoiler_follows_an_edit_and_only_a_toggle_off_uncovers_it", () => {
   const ranges = [{ start: 4, length: 6, kind: "spoiler" }];
   const editRanges = [{ start: 0, length: 3, kind: "bold" }, { start: 4, length: 6, kind: "spoiler" }];
   const r = actionChat([mine({ body: "teh secret plan", ranges, editRanges })]);
-  const toast = () => r.document.querySelector(".toast");
   click(r.document, r.document.querySelector(".msg-actions"));
   click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
   assert.equal(ta(r.document).value, "teh secret plan", "the spoiler's text, ours to edit");
-  // A typo fixed outside it: the spoiler goes along (the changed bold word cannot).
+  // A typo fixed outside it: the spoiler goes along; the bold keeps what is left of its run (R3).
   typeIn(r.document, "the secret plan");
   key(r.document, ta(r.document), "Enter");
-  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the secret plan", keep: [{ start: 4, from: 4 }] }]);
+  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the secret plan",
+    styles: [{ start: 0, length: 1, style: "bold" }, { start: 4, length: 6, style: "spoiler" }] }]);
   r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
-  // A change inside the spoiler would send its text uncovered: nothing goes, the text stays.
+  // A change inside the spoiler: it covers the changed text too.
   click(r.document, r.document.querySelector(".msg-actions"));
   click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
   typeIn(r.document, "teh sekret plan");
   key(r.document, ta(r.document), "Enter");
-  assert.equal(sentOf(r, "edit").length, 1);
-  assert.ok(r.document.querySelector(".edit-bar"));
-  assert.equal(ta(r.document).value, "teh sekret plan");
+  assert.deepEqual(sentOf(r, "edit")[1].styles, [{ start: 0, length: 3, style: "bold" }, { start: 4, length: 6, style: "spoiler" }]);
+  r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
+  // The user's Spoiler toggle-off: sent without it (the core leaves the spoilers to us, R7).
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  const t = ta(r.document);
+  t.selectionStart = 4;
+  t.selectionEnd = 10;
+  assert.equal(r.h.formatSelection("spoiler"), true);
+  key(r.document, t, "Enter");
+  assert.deepEqual(sentOf(r, "edit")[2], { t: "edit", convId: CONV.id, msgId: "me.1", text: "teh secret plan",
+    styles: [{ start: 0, length: 3, style: "bold" }] });
 });
 
 test("an_unchanged_edit_sends_nothing", () => {
@@ -8343,4 +8353,50 @@ test("the_reply_bar_shows_the_styles", () => {
   assert.deepEqual(q.ranges, [{ start: 4, length: 4, kind: "bold" }]);
   const bar = R.renderReplyBar(q, () => {});
   assert.ok(elements(bar).some((e) => e.tagName === "STRONG" && e.textContent === "news"));
+});
+
+// ---- text styles, Task 4: the composer's styles are sent (plan R2, R7) --------------------
+
+test("submit_sends_styles_and_the_pending_bubble_shows_them", () => {
+  const r = actionChat([]);
+  typeIn(r.document, "bold text");
+  const t = ta(r.document);
+  t.selectionStart = 0;
+  t.selectionEnd = 4;
+  assert.equal(r.h.formatSelection("bold"), true);
+  key(r.document, t, "Enter");
+  assert.deepEqual(noToken(lastText(r)), { t: "sendText", convId: CONV.id, text: "bold text",
+    styles: [{ start: 0, length: 4, style: "bold" }] });
+  const [p] = pendingEls(r.document);
+  const strong = elements(p).filter((e) => e.tagName === "STRONG");
+  assert.deepEqual(strong.map((e) => e.textContent), ["bold"]);
+  // The composer is empty and its styles are gone: the next text is plain.
+  typeIn(r.document, "plain");
+  key(r.document, ta(r.document), "Enter");
+  assert.deepEqual(noToken(lastText(r)), { t: "sendText", convId: CONV.id, text: "plain" });
+  // A collapsed caret formats nothing (R4).
+  typeIn(r.document, "x");
+  t.selectionStart = 1;
+  t.selectionEnd = 1;
+  assert.equal(r.h.formatSelection("italic"), false);
+});
+
+test("a_caption_carries_the_styles_on_the_last_draft", async () => {
+  const r = draftChat();
+  r.click(r.row("Lena"));
+  r.paste([fileOf("a.zip", ZIP_FILE()), fileOf("b.zip", ZIP_FILE())]);
+  await settle();
+  const t = r.ta();
+  t.value = "see this";
+  t.dispatchEvent(new r.window.Event("input", { bubbles: true }));
+  t.selectionStart = 4;
+  t.selectionEnd = 8;
+  assert.equal(r.h.formatSelection("italic"), true);
+  r.click(r.document.querySelector(".send"));
+  const first = r.sent().filter((a) => a.t === "sendAttachment");
+  assert.equal(first.length, 1);
+  assert.equal("styles" in first[0], false, "no caption, no styles");
+  r.h.apply({ t: "attachmentSendDone", convId: "aci:1", notSaved: false });
+  const last = r.sent().filter((a) => a.t === "sendAttachment").at(-1);
+  assert.deepEqual([last.fileName, last.caption, last.styles], ["b.zip", "see this", [{ start: 4, length: 4, style: "italic" }]]);
 });
