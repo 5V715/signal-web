@@ -675,7 +675,11 @@ pub struct StyleIn {
 const MAX_STYLES: usize = 5 * MAX_RANGES + 1;
 
 /// Longest styles JSON [`parse_styles`] reads (bytes): room for
-/// [`MAX_STYLES`] entries.
+/// [`MAX_STYLES`] entries of 56 bytes each. That is enough because a body is
+/// at most `MAX_BODY_BYTES` (2048) bytes, so a valid `start` or `length` has
+/// at most 4 digits, and the longest entry
+/// (`{"start":2047,"length":2048,"style":"strikethrough"}`) is 52 bytes plus
+/// a comma. If the body limit grows, this must grow with it.
 const MAX_STYLES_JSON: usize = MAX_STYLES * 56;
 
 /// The styles of a send or an edit from the UI: JSON `[{"start",

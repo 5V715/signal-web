@@ -1065,7 +1065,10 @@ fn bad_styles_send_and_store_nothing() {
     ));
     assert!(is_err(&r, ERR_BAD_MENTION), "{r:?}");
 
-    // The JSON is parsed strictly: exact keys, the five lowercase names.
+    // The JSON is parsed strictly: exact keys, the five lowercase names. An unknown
+    // style or an extra key is checked here, at `parse_styles`, and not through a
+    // send: the wasm layer (`sendText`, `sendEdit`, `sendAttachment`) parses the
+    // JSON before any core call, so a refusal there stores and sends nothing.
     assert_eq!(
         parse_styles(
             r#"[{"start":0,"length":2,"style":"bold"},{"start":1,"length":1,"style":"italic"},{"start":2,"length":3,"style":"spoiler"},{"start":3,"length":4,"style":"strikethrough"},{"start":4,"length":5,"style":"monospace"}]"#
@@ -1103,11 +1106,10 @@ fn bad_styles_send_and_store_nothing() {
     ] {
         let r = parse_styles(j);
         assert!(is_err(&r, ERR_BAD_RANGE), "{j:.80}: {r:?}");
-        // Nothing of the input is echoed.
-        let shown = format!("{r:?}");
-        assert!(
-            !shown.contains("underline") && !shown.contains("start"),
-            "{shown}"
+        // Nothing of the input is echoed: the error is exactly the fixed text.
+        assert_eq!(
+            format!("{:?}", r.unwrap_err()),
+            format!("{:?}", CoreError::Protocol(ERR_BAD_RANGE.into()))
         );
     }
     // The refusal crosses to the UI as its fixed text.

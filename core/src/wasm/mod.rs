@@ -371,10 +371,11 @@ impl JsClient {
     /// `sendText` (the edit's own style ranges in the new text; a kept
     /// style that is also among them is taken once). With `styles` given,
     /// even `[]`, the target's spoilers need not be kept (the UI's own
-    /// guard decides); absent, every spoiler must be kept as before. Applied locally at
-    /// once, then sent; resolves like `sendReaction`. Rejects with exactly
-    /// one of `ACTION_ERRORS` (`not own message`, `too old`, `too many
-    /// edits`, `not editable`, `bad mention`, `bad range`, ...).
+    /// guard decides); absent, every spoiler must be kept as before.
+    /// Applied locally at once, then sent; resolves like `sendReaction`.
+    /// Rejects with exactly one of `ACTION_ERRORS` (`not own message`,
+    /// `too old`, `too many edits`, `not editable`, `bad mention`, `bad
+    /// range`, ...).
     #[wasm_bindgen(js_name = sendEdit)]
     pub fn send_edit(
         &self,
@@ -486,8 +487,9 @@ impl JsClient {
     /// (0: unknown). `replyTo` / `mentions` / `styles`: as `sendText`, the
     /// styles over the caption (ignored with `retryOf`: a retry resends the
     /// stored quote and ranges; a bad one rejects with `bad reply target` /
-    /// `bad mention` / `bad range` before anything is stored or uploaded). `retryOf`: the id of a `Failed` direct message to send
-    /// again (a group message whose upload succeeded goes through
+    /// `bad mention` / `bad range` before anything is stored or uploaded).
+    /// `retryOf`: the id of a `Failed` direct message to send again (a
+    /// group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
     /// blob's size that left the relay socket's send buffer (`total` only
     /// once the CDN confirmed the upload). `onStarted(messageId)`: called

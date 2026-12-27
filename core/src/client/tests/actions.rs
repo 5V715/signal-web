@@ -2991,3 +2991,54 @@ fn an_edit_without_styles_that_drops_a_spoiler_is_still_refused() {
     assert!(c.queue().entries.is_empty(), "nothing queued or sent");
     c.pool.run_until(c.client.lock());
 }
+
+#[test]
+fn an_edit_counts_kept_and_explicit_styles_together_per_style() {
+    use super::compose::style_in;
+    let mut c = offline();
+    let me = c.me();
+    let bold = |start, length| BodyRange::Style {
+        start,
+        length,
+        style: Style::Bold,
+    };
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh plan", true);
+    m.ranges = vec![bold(0, 3)];
+    c.put(&m);
+    let before = c.stored(&m);
+    let text = format!("teh {}", "x".repeat(500));
+    // `n` explicit bolds of one character each at 4, 6, 8, ...
+    let explicit = |n: u32| -> Vec<StyleIn> {
+        (0..n)
+            .map(|i| style_in(4 + 2 * i, 1, Style::Bold))
+            .collect()
+    };
+    // 250 explicit + the kept one: 251 bolds (`ranges_in_bounds`). And an explicit bold
+    // that differs from the kept one only in its length overlaps it.
+    for styles in [explicit(250), vec![style_in(0, 2, Style::Bold)]] {
+        let r = c.pool.run_until(c.client.send_edit_keeping(
+            &m.id,
+            &text,
+            &[],
+            &[keep(0, 0)],
+            Some(&styles),
+        ));
+        assert!(is_err(&r, ERR_BAD_RANGE), "{}: {r:?}", styles.len());
+    }
+    assert_eq!(c.stored(&m), before, "nothing stored");
+    assert!(c.queue().entries.is_empty(), "nothing queued or sent");
+    // 249 explicit + the kept one: 250, the bound.
+    c.pool
+        .run_until(c.client.send_edit_keeping(
+            &m.id,
+            &text,
+            &[],
+            &[keep(0, 0)],
+            Some(&explicit(249)),
+        ))
+        .unwrap();
+    let s = c.stored(&m);
+    assert_eq!(s.ranges.len(), 250);
+    assert_eq!(s.ranges[0], bold(0, 3));
+    c.pool.run_until(c.client.lock());
+}
