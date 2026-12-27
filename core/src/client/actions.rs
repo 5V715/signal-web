@@ -479,11 +479,12 @@ where
     /// `start` or are more than [`MAX_RANGES`], or a spoiler of the newest
     /// version is not kept (only when `styles` is `None`, see below).
     /// `styles` are the edit's own style ranges in `text` (plan R7), checked
-    /// as a send's ([`style_ranges`]); a kept style identical to one of
-    /// them is taken once, and two overlapping ranges of one style (kept or
-    /// not) are [`ERR_BAD_RANGE`]. With `Some` styles (an empty list too)
-    /// the UI owns the edit's styles: the target's spoilers need not be
-    /// kept, and the renderer's shadow guard (plan R7) is the fail-closed
+    /// as a send's ([`style_ranges`]); two overlapping ranges of one style
+    /// are [`ERR_BAD_RANGE`]. With `Some` styles (an empty list too) the UI
+    /// owns the edit's styles: a keep carries only its mention (the styles
+    /// starting at its `from` are neither copied nor compared, and a keep
+    /// without a mention is refused; Task 4 ruling), the target's spoilers
+    /// need not be kept, and the renderer's shadow guard (plan R7) is the fail-closed
     /// check (controller ruling: the renderer writes the whole text, so the
     /// core guard could not protect against it). `None` is the older UI's
     /// path, with the spoiler guard as before. Nothing is stored or sent
@@ -903,11 +904,11 @@ where
                     return Err(perr(ERR_NOT_EDITABLE));
                 }
                 let mut ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
-                let kept = kept_ranges(target, state, text, keeps, &ranges, styles.is_none())?;
-                let explicit = style_ranges(text, styles.unwrap_or_default())?;
-                // A kept style the UI also sends explicitly is taken once.
-                ranges.extend(kept.into_iter().filter(|k| !explicit.contains(k)));
-                ranges.extend(explicit);
+                // With explicit styles the keeps carry mentions only; without
+                // them there are no explicit ones: no range is taken twice.
+                let kept = kept_ranges(target, state, text, keeps, &ranges, styles.is_some())?;
+                ranges.extend(kept);
+                ranges.extend(style_ranges(text, styles.unwrap_or_default())?);
                 if styles_overlap(&ranges) {
                     return Err(perr(ERR_BAD_RANGE));
                 }
@@ -962,16 +963,19 @@ where
 
 /// The ranges of `target`'s newest body that `keeps` carry into the edit's
 /// `text` (see [`Client::send_edit_keeping`]); `fresh` are the edit's new
-/// mentions (a kept mention may not land on one). Refused ([`ERR_BAD_RANGE`])
-/// when a stored spoiler is not kept and `guard_spoilers` (an edit without
-/// explicit styles, see [`Client::send_edit_keeping`]).
+/// mentions (a kept mention may not land on one). With `explicit_styles`
+/// (the edit sends its own styles) a keep carries only the mention at its
+/// `from`: the styles starting there are neither copied nor compared, and a
+/// keep without a mention is refused (plan R7, Task 4 ruling). Without them
+/// (the older UI) it carries every range at `from`, and a stored spoiler
+/// that is not kept is refused ([`ERR_BAD_RANGE`]).
 fn kept_ranges(
     target: &Message,
     state: Option<&crate::model::StoredGroupState>,
     text: &str,
     keeps: &[KeepIn],
     fresh: &[BodyRange],
-    guard_spoilers: bool,
+    explicit_styles: bool,
 ) -> Result<Vec<BodyRange>, CoreError> {
     let bad = || perr(ERR_BAD_RANGE);
     if keeps.len() > MAX_RANGES {
@@ -999,7 +1003,7 @@ fn kept_ranges(
                 BodyRange::Mention { start, length, .. }
                 | BodyRange::Style { start, length, .. } => (*start, *length),
             };
-            if start != k.from {
+            if start != k.from || (explicit_styles && matches!(r, BodyRange::Style { .. })) {
                 continue;
             }
             found = true;
@@ -1046,7 +1050,7 @@ fn kept_ranges(
     // show what it hid (Desktop's rich editor moves spoilers; ours cannot).
     // Only for an edit without explicit styles (the older UI): with them,
     // the renderer's shadow guard decides (plan R7, controller ruling).
-    let spoiler_dropped = guard_spoilers
+    let spoiler_dropped = !explicit_styles
         && target.ranges.iter().any(|r| {
         matches!(r, BodyRange::Style { start, style: Style::Spoiler, .. } if !froms.contains(start))
     });

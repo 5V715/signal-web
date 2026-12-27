@@ -2858,7 +2858,7 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
     )));
     assert_eq!(c.stored(&g).ranges, vec![mention, spoiler(2, 3)]);
 
-    // A style keep (an older UI) plus the same explicit style: one range.
+    // With explicit styles a keep carries a mention only (Task 4 ruling): a style is sent, never kept.
     let bold = |start, length| BodyRange::Style {
         start,
         length,
@@ -2869,9 +2869,9 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
     c.put(&m);
     let before = c.stored(&m);
     let queued = c.queue().entries.len();
-    // Overlapping ranges of one style, kept and explicit, or both explicit: refused.
+    // A keep with no mention to carry, overlapping explicit ranges of one style: refused.
     for (keeps, styles) in [
-        (vec![keep(0, 0)], vec![style_in(1, 3, Style::Bold)]),
+        (vec![keep(0, 0)], vec![style_in(0, 3, Style::Bold)]),
         (
             vec![],
             vec![style_in(0, 3, Style::Bold), style_in(2, 3, Style::Bold)],
@@ -2894,7 +2894,7 @@ fn an_edit_sends_explicit_styles_and_kept_mentions() {
         &m.id,
         "teh plans",
         &[],
-        &[keep(0, 0)],
+        &[],
         Some(&[style_in(4, 5, Style::Italic), style_in(0, 3, Style::Bold)]),
     )));
     assert_eq!(
@@ -2993,52 +2993,156 @@ fn an_edit_without_styles_that_drops_a_spoiler_is_still_refused() {
 }
 
 #[test]
-fn an_edit_counts_kept_and_explicit_styles_together_per_style() {
+fn an_edit_counts_explicit_styles_per_style() {
     use super::compose::style_in;
     let mut c = offline();
     let me = c.me();
-    let bold = |start, length| BodyRange::Style {
-        start,
-        length,
-        style: Style::Bold,
-    };
     let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh plan", true);
-    m.ranges = vec![bold(0, 3)];
+    m.ranges = vec![bold4(0, 3)];
     c.put(&m);
     let before = c.stored(&m);
-    let text = format!("teh {}", "x".repeat(500));
+    let text = format!("teh {}", "x".repeat(600));
     // `n` explicit bolds of one character each at 4, 6, 8, ...
     let explicit = |n: u32| -> Vec<StyleIn> {
         (0..n)
             .map(|i| style_in(4 + 2 * i, 1, Style::Bold))
             .collect()
     };
-    // 250 explicit + the kept one: 251 bolds (`ranges_in_bounds`). And an explicit bold
-    // that differs from the kept one only in its length overlaps it.
-    for styles in [explicit(250), vec![style_in(0, 2, Style::Bold)]] {
-        let r = c.pool.run_until(c.client.send_edit_keeping(
-            &m.id,
-            &text,
-            &[],
-            &[keep(0, 0)],
-            Some(&styles),
-        ));
-        assert!(is_err(&r, ERR_BAD_RANGE), "{}: {r:?}", styles.len());
-    }
+    // 251 bolds: past the bound (the stored bold is not kept: styles are sent, Task 4 ruling).
+    let r =
+        c.pool.run_until(
+            c.client
+                .send_edit_keeping(&m.id, &text, &[], &[], Some(&explicit(251))),
+        );
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
     assert_eq!(c.stored(&m), before, "nothing stored");
     assert!(c.queue().entries.is_empty(), "nothing queued or sent");
-    // 249 explicit + the kept one: 250, the bound.
+    // 250: the bound.
     c.pool
-        .run_until(c.client.send_edit_keeping(
-            &m.id,
-            &text,
-            &[],
-            &[keep(0, 0)],
-            Some(&explicit(249)),
-        ))
+        .run_until(
+            c.client
+                .send_edit_keeping(&m.id, &text, &[], &[], Some(&explicit(250))),
+        )
         .unwrap();
     let s = c.stored(&m);
     assert_eq!(s.ranges.len(), 250);
-    assert_eq!(s.ranges[0], bold(0, 3));
+    assert_eq!(s.ranges[0], bold4(4, 1));
+    c.pool.run_until(c.client.lock());
+}
+
+// ------------- text styles Task 4 ruling: with explicit styles a keep carries its mention only
+
+/// A group message "\u{FFFC} is here" whose bold [0, 4) starts at its mention (Ann's).
+fn bold_at_a_mention(c: &mut Chat, id: u8) -> (Message, BodyRange) {
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([id; 32], &[x], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "\u{FFFC} is here", true);
+    let mention = BodyRange::Mention {
+        start: 0,
+        length: 1,
+        aci: x.service_id_string(),
+    };
+    g.ranges = vec![mention.clone(), bold4(0, 4)];
+    c.put_group_msg(&g);
+    (g, mention)
+}
+
+fn bold4(start: u32, length: u32) -> BodyRange {
+    BodyRange::Style {
+        start,
+        length,
+        style: Style::Bold,
+    }
+}
+
+#[test]
+fn an_edit_with_styles_keeps_a_mention_without_the_style_that_starts_there() {
+    use super::compose::style_in;
+    let mut c = connected();
+    // The text under the bold changes ("is" -> "was"): sent with the bold explicit.
+    let (g, mention) = bold_at_a_mention(&mut c, 0xa1);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} was here",
+        &[],
+        &[keep(0, 0)],
+        Some(&[style_in(0, 5, Style::Bold)]),
+    ));
+    status(r); // queued: no group server in the tests
+    assert_eq!(c.stored(&g).ranges, vec![mention, bold4(0, 5)]);
+    // The bold extended over the same text: no overlap with a copy.
+    let (g, mention) = bold_at_a_mention(&mut c, 0xa2);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} is here!",
+        &[],
+        &[keep(0, 0)],
+        Some(&[style_in(0, 9, Style::Bold)]),
+    ));
+    status(r); // queued: no group server in the tests
+    assert_eq!(c.stored(&g).ranges, vec![mention, bold4(0, 9)]);
+    // The bold toggled off: it does not come back.
+    let (g, mention) = bold_at_a_mention(&mut c, 0xa3);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} is here!",
+        &[],
+        &[keep(0, 0)],
+        Some(&[]),
+    ));
+    status(r); // queued: no group server in the tests
+    assert_eq!(c.stored(&g).ranges, vec![mention]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_edit_with_styles_refuses_a_keep_of_styles_only() {
+    // The renderer keeps mentions only: a keep with nothing to carry is malformed.
+    let mut c = offline();
+    let me = c.me();
+    let mut m = msg(&c.bob.clone(), &me, T0 - 1000, "teh plan", true);
+    m.ranges = vec![bold4(0, 3)];
+    c.put(&m);
+    let before = c.stored(&m);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &m.id,
+        "teh plans",
+        &[],
+        &[keep(0, 0)],
+        Some(&[]),
+    ));
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&m), before, "nothing stored");
+    assert!(c.queue().entries.is_empty(), "nothing queued or sent");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn an_edit_without_styles_still_copies_the_style_at_a_kept_mention() {
+    let mut c = connected();
+    // Unchanged text under the bold: the keep carries mention and bold, as before.
+    let (g, mention) = bold_at_a_mention(&mut c, 0xa4);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} is here!",
+        &[],
+        &[keep(0, 0)],
+        None,
+    ));
+    status(r); // queued: no group server in the tests
+    assert_eq!(c.stored(&g).ranges, vec![mention, bold4(0, 4)]);
+    // Changed text under it: refused, as before.
+    let (g, _) = bold_at_a_mention(&mut c, 0xa5);
+    let before = c.stored(&g);
+    let r = c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} was here",
+        &[],
+        &[keep(0, 0)],
+        None,
+    ));
+    assert!(is_err(&r, ERR_BAD_RANGE), "{r:?}");
+    assert_eq!(c.stored(&g), before, "nothing stored");
     c.pool.run_until(c.client.lock());
 }

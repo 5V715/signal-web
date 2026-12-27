@@ -1221,3 +1221,17 @@ test("at_most_250_runs_of_a_style", () => {
   assert.equal(b.tooMany, true);
   assert.equal(b.styles.length, 251);
 });
+
+test("an_edit_sends_a_style_that_starts_at_a_kept_mention_and_keeps_only_the_mention", () => {
+  // Task 4 ruling: the core copies only the mention of a keep when styles are sent.
+  const m = new C.Mentions();
+  m.edit("@Bo is here", `${OBJ} is here`,
+    [{ start: 0, length: 1, kind: "mention" }, { start: 0, length: 4, kind: "bold" }],
+    [{ at: 0, text: "@Bo", from: 0, length: 1, keep: true }]);
+  const b = m.build("@Bo was here");
+  assert.equal(b.text, `${OBJ} was here`);
+  assert.deepEqual(b.keep, [{ start: 0, from: 0 }]);
+  assert.deepEqual(b.styles, [{ start: 0, length: 5, style: "bold" }]);
+  m.toggleStyle("@Bo was here", 0, 7, "bold");
+  assert.deepEqual(m.build("@Bo was here").styles, [], "toggled off: sent without it");
+});
