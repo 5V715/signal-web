@@ -3997,15 +3997,27 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
     only a mention's U+FFFC) refuses an edit that shows the same text anywhere else, unless the
     user toggled that spot out of a spoiler.
   - **Diff check (fix round 3 ruling), the history-free guard:** `build` aligns the message's
-    text with the text to send (Myers' shortest edit script over UTF-16 code units, mentions as
-    their U+FFFC on both sides). Every original spoiler character the alignment keeps unchanged
-    must be under a spoiler or in text the user toggled out of one; else the edit is refused
-    (error toast). It does not depend on how the text got there (undo order, a caret the browser
-    leaves elsewhere, nested deletions), so the shadow and its gaps are only a UX aid that keeps
-    retyped and restored hidden text hidden. Fail-closed: an edit more than 2000 changes away
-    from the message, with spoilers, is refused. The earlier compound-undo residual is closed by
-    it; what remains is by design: a hidden character the alignment explains as deleted (an
-    equal character typed elsewhere instead) is not kept, so it is not checked.
+    text with the text to send (Myers' shortest edit script over code points, so halves of two
+    different emoji never match; mentions as their U+FFFC on both sides). Every original spoiler
+    character the alignment keeps unchanged must be under a spoiler or in text the user toggled
+    out of one; else the edit is refused (error toast). It does not depend on how the text got
+    there (undo order, a caret the browser leaves elsewhere, nested deletions), so the shadow and
+    its gaps are only a UX aid that keeps retyped and restored hidden text hidden.
+    - Fail-closed: while original hidden text may still be in the text (the shadow holds some,
+      or a deletion left a gap), an edit that changes hidden text and is more than 2000 changes
+      away from the message is refused. A full Spoiler toggle-off lifts that bound. Hidden text
+      only in the unchanged start or end needs no alignment.
+    - Cost: O((N+M)·D) with D ≤ 2000; at the 64 Ki limit the worst measured inputs (periodic text
+      with about 2000 scattered changes) take up to about 0.5 s, on the user's own Send only.
+    - Accepted residual: an alignment-ambiguous single letter (a hidden letter the alignment
+      explains as deleted, with an equal letter typed elsewhere instead) is not checked.
+- **Styles travel with cut, copy, paste and drag inside the composer, INFERRED (Desktop's
+  quill keeps formats on its own clipboard and drag, fix round 4):** a cut, copy or dragstart
+  keeps the selected text and its runs (and text the user toggled out of a spoiler) in renderer
+  memory, relative to the selection. A paste or drop whose own text/plain (CRLF as LF) equals
+  that text gets the runs back at the insertion point; spoiler runs also join the shadow. Other
+  text is plain. The system clipboard is never read beyond the event's own data. A cut or
+  drag-move of spoiler text leaves a gap at the source, as a deletion does.
 - **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
   toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,

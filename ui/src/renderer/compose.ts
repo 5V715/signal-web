@@ -793,6 +793,9 @@ function moved(x: Span, p: number, oldEnd: number, n: number): Span | null {
 interface Gap { at: number; left: boolean; inner: Inner[] }
 interface Inner { o: number; inner: Inner[] }
 
+/** Styles of a cut, copied or dragged selection, relative to its start (renderer memory only). */
+export interface StyleClip { spans: DraftSpan[]; freed: Span[] }
+
 /** A style's index in the core's order (the sort key after the start, R2). */
 const styleOrder = (k: StyleKind): number => STYLE_KINDS.indexOf(k);
 
@@ -860,63 +863,91 @@ function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: 
 /** The largest edit distance the diff check aligns (beyond it an edit over hidden text is refused). */
 const MAX_DIFF = 2000;
 
+/** `s` as code points and the UTF-16 index of each. */
+function codePoints(s: string): { cp: Int32Array; at: Int32Array } {
+  const cp = new Int32Array(s.length);
+  const at = new Int32Array(s.length);
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.codePointAt(i) ?? 0;
+    cp[n] = c;
+    at[n++] = i;
+    if (c > 0xffff) i++;
+  }
+  return { cp: cp.subarray(0, n), at: at.subarray(0, n) };
+}
+
 /**
- * The pairs (i of `a`, j of `b`) a shortest edit script keeps unchanged (Myers' O((N+M)D)
- * greedy diff over UTF-16 code units, after the common prefix and suffix): `visit` is called
- * for each. False when more than `maxD` edits are needed (nothing is visited then).
+ * The pairs (i of `a`, j of `b`, UTF-16 indexes) a shortest edit script keeps unchanged: Myers'
+ * O((N+M)D) greedy diff over code points (so no halves of different surrogate pairs match),
+ * after the common prefix and suffix. `visit` is called for each code unit of each kept code
+ * point. The middle is aligned only when `middle(from, to)` (its UTF-16 range in `a`) says it
+ * matters. False when that needs more than `maxD` edits (the middle is not visited then).
  */
-function alignedPairs(a: string, b: string, maxD: number, visit: (i: number, j: number) => void): boolean {
+function alignedPairs(a: string, b: string, maxD: number, visit: (i: number, j: number) => void,
+  middle: (from: number, to: number) => boolean): boolean {
+  const A = codePoints(a);
+  const B = codePoints(b);
+  const keep = (x: number, y: number): void => {
+    const i = A.at[x] ?? 0;
+    const j = B.at[y] ?? 0;
+    visit(i, j);
+    if ((A.cp[x] ?? 0) > 0xffff) visit(i + 1, j + 1);
+  };
+  const na = A.cp.length;
+  const nb = B.cp.length;
   let s = 0;
-  while (s < a.length && s < b.length && a.charCodeAt(s) === b.charCodeAt(s)) s++;
+  while (s < na && s < nb && A.cp[s] === B.cp[s]) s++;
   let e = 0;
-  while (e < a.length - s && e < b.length - s && a.charCodeAt(a.length - 1 - e) === b.charCodeAt(b.length - 1 - e)) e++;
-  const n = a.length - s - e;
-  const m = b.length - s - e;
+  while (e < na - s && e < nb - s && A.cp[na - 1 - e] === B.cp[nb - 1 - e]) e++;
+  for (let x = 0; x < s; x++) keep(x, x);
+  for (let x = 0; x < e; x++) keep(na - 1 - x, nb - 1 - x);
+  const n = na - s - e;
+  const m = nb - s - e;
+  if (n === 0 || m === 0) return true;
+  if (!middle(A.at[s] ?? 0, s + n < na ? A.at[s + n] ?? a.length : a.length)) return true;
   const max = Math.min(n + m, maxD);
-  if (n + m > 0) {
-    const off = max + 1;
-    const v = new Int32Array(2 * max + 3);
-    // trace[d]: v for k in [-d-1, d+1] before step d.
-    const trace: Int32Array[] = [];
-    let found = -1;
-    for (let d = 0; d <= max && found < 0; d++) {
-      trace.push(v.slice(off - d - 1, off + d + 2));
-      for (let k = -d; k <= d; k += 2) {
-        let x = k === -d || (k !== d && (v[off + k - 1] ?? 0) < (v[off + k + 1] ?? 0)) ? v[off + k + 1] ?? 0 : (v[off + k - 1] ?? 0) + 1;
-        let y = x - k;
-        while (x < n && y < m && a.charCodeAt(s + x) === b.charCodeAt(s + y)) { x++; y++; }
-        v[off + k] = x;
-        if (x >= n && y >= m) { found = d; break; }
-      }
-    }
-    if (found < 0) return false;
-    let x = n;
-    let y = m;
-    for (let d = found; d >= 0; d--) {
-      const t = trace[d] as Int32Array;
-      const at = (k: number): number => t[k + d + 1] ?? 0;
-      const k = x - y;
-      const prevK = d === 0 ? 0 : k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
-      const prevX = d === 0 ? 0 : at(prevK);
-      const prevY = prevX - prevK;
-      while (x > prevX && y > prevY) { x--; y--; visit(s + x, s + y); }
-      x = prevX;
-      y = prevY;
+  const off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  // trace[d]: v for k in [-d-1, d+1] before step d.
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && (v[off + k - 1] ?? 0) < (v[off + k + 1] ?? 0)) ? v[off + k + 1] ?? 0 : (v[off + k - 1] ?? 0) + 1;
+      let y = x - k;
+      while (x < n && y < m && A.cp[s + x] === B.cp[s + y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) { found = d; break; }
     }
   }
-  for (let i = 0; i < s; i++) visit(i, i);
-  for (let i = 0; i < e; i++) visit(a.length - 1 - i, b.length - 1 - i);
+  if (found < 0) return false;
+  let x = n;
+  let y = m;
+  for (let d = found; d >= 0; d--) {
+    const t = trace[d] as Int32Array;
+    const at = (k: number): number => t[k + d + 1] ?? 0;
+    const k = x - y;
+    const prevK = d === 0 ? 0 : k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const prevX = d === 0 ? 0 : at(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) { x--; y--; keep(s + x, s + y); }
+    x = prevX;
+    y = prevY;
+  }
   return true;
 }
 
 /**
  * The diff check (fix round 3 ruling, history-free): whether a character of one of `body`'s
  * spoilers that an alignment of `body` and `text` keeps unchanged would go out neither under a
- * spoiler of `styles` nor in text the user toggled out of a spoiler (`freed`). Fail-closed: true
- * also when the texts are too far apart to align (more than MAX_DIFF edits).
+ * spoiler of `styles` nor in text the user toggled out of a spoiler (`freed`). With `bounded`
+ * (original hidden text may still be in the text: round 4) it is also true, fail-closed, when
+ * hidden text lies where the texts are too far apart to align (more than MAX_DIFF edits).
  */
 function keptSpoilerShown(body: string, ranges: readonly EditRangeView[], text: string, styles: readonly StyleOut[],
-  freed: Uint8Array | undefined): boolean {
+  freed: Uint8Array | undefined, bounded: boolean): boolean {
   const hidden = new Uint8Array(body.length);
   let any = false;
   for (const r of ranges) {
@@ -929,8 +960,9 @@ function keptSpoilerShown(body: string, ranges: readonly EditRangeView[], text: 
   if (freed) ok.set(freed.subarray(0, text.length));
   for (const r of styles) if (r.style === "spoiler") ok.fill(1, r.start, r.start + r.length);
   let shown = false;
-  const aligned = alignedPairs(body, text, MAX_DIFF, (i, j) => { if (hidden[i] === 1 && ok[j] !== 1) shown = true; });
-  return shown || !aligned;
+  const aligned = alignedPairs(body, text, MAX_DIFF, (i, j) => { if (hidden[i] === 1 && ok[j] !== 1) shown = true; },
+    (from, to) => hidden.subarray(from, to).includes(1));
+  return shown || (!aligned && bounded);
 }
 
 /**
@@ -1072,6 +1104,40 @@ export class StyleSpans {
     this.freed = [];
   }
 
+  /**
+   * Original hidden text may still be in the text: the shadow holds some, or a deletion left a
+   * gap where it may come back. False after a full Spoiler toggle-off (round 4).
+   */
+  holdsHidden(): boolean {
+    return this.shadow.length > 0 || this.gaps.some((g) => g.left);
+  }
+
+  /** The runs and freed text of [a, b), relative to `a` (a cut, copy or drag source). */
+  clipOf(a: number, b: number): StyleClip {
+    const rel = (xs: readonly Span[]): Span[] => xs.flatMap((x) => {
+      const start = Math.max(x.start, a);
+      const end = Math.min(x.end, b);
+      return start < end ? [{ start: start - a, end: end - a }] : [];
+    });
+    const spans: DraftSpan[] = [];
+    for (const [style, xs] of this.runs) for (const x of rel(xs)) spans.push({ ...x, style });
+    return { spans, freed: rel(this.freed) };
+  }
+
+  /**
+   * Put `clip`'s runs on the text pasted or dropped at `at` (Desktop's editor keeps formats on
+   * cut, copy, paste and drag, round 4). Its spoiler runs join the shadow too.
+   */
+  paste(at: number, clip: StyleClip): void {
+    const place = (x: Span): Span => ({ start: x.start + at, end: x.end + at });
+    for (const k of STYLE_KINDS) {
+      const add = clip.spans.filter((x) => x.style === k).map(place);
+      if (add.length > 0) this.put(k, union([...(this.runs.get(k) ?? []), ...add]));
+    }
+    this.shadow = union([...this.shadow, ...clip.spans.filter((x) => x.style === "spoiler").map(place)]);
+    this.freed = union([...this.freed, ...clip.freed.map(place)]);
+  }
+
   /** The text uncovered by the user's Spoiler toggle-offs (as it is now). */
   freedSpans(): DraftSpan[] {
     return this.freed.map((x) => ({ start: x.start, end: x.end, style: "spoiler" as const }));
@@ -1183,6 +1249,8 @@ export class Mentions {
   readonly styles = new StyleSpans();
   private list: DraftMention[] = [];
   private value = "";
+  /** The last cut, copied or dragged text with its styles (memory only; never the system clipboard). */
+  private clip: { text: string; styles: StyleClip } | null = null;
   /** The edited message's body and its ranges (null outside an edit). */
   private orig: { body: string; ranges: readonly EditRangeView[] } | null = null;
 
@@ -1195,6 +1263,7 @@ export class Mentions {
   reset(value = ""): void {
     this.list = [];
     this.styles.reset();
+    this.clip = null;
     this.orig = null;
     this.value = value;
   }
@@ -1297,6 +1366,27 @@ export class Mentions {
     return { value: next, caret: at + text.length + 1 };
   }
 
+  /** A cut, copy or drag of `value`'s [a, b): its text and styles are kept for a paste here. */
+  keepClip(value: string, a: number, b: number): void {
+    this.sync(value);
+    const lo = Math.max(0, Math.min(a, b, value.length));
+    const hi = Math.min(value.length, Math.max(a, b));
+    this.clip = lo < hi ? { text: value.slice(lo, hi), styles: this.styles.clipOf(lo, hi) } : null;
+  }
+
+  /**
+   * `pasted` (the paste's or drop's own text/plain) went in before `caret` of `value`: when it is
+   * the kept clip's text, its styles go with it. False when nothing was applied.
+   */
+  applyClip(value: string, caret: number, pasted: string): boolean {
+    this.sync(value, caret);
+    const text = pasted.replace(/\r\n?/g, "\n");
+    const c = this.clip;
+    if (!c || text !== c.text || caret < text.length || value.slice(caret - text.length, caret) !== text) return false;
+    this.styles.paste(caret - text.length, c.styles);
+    return true;
+  }
+
   /**
    * Toggle `style` on `value`'s selection [a, b) (see StyleSpans.toggle), after following the
    * change to `value`. False when nothing changed.
@@ -1339,7 +1429,7 @@ export class Mentions {
     // The shadow (with its gaps) keeps hidden text hidden while it is edited; the content check and
     // the history-free diff check are the guard (fix round 3).
     const lostSpoiler = this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed) ||
-      keptSpoilerShown(o.body, o.ranges, text, styles, freed);
+      keptSpoilerShown(o.body, o.ranges, text, styles, freed, this.styles.holdsHidden());
     // Desktop's dirty check: the same text (trimEnd), every mention where it was, the same styles
     // (both as per-style unions).
     const was = coverRanges(o.body, coverOf(o.body,

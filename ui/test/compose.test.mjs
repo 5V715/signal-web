@@ -1635,3 +1635,158 @@ test("the_diff_check_is_fast_at_the_largest_body", () => {
     assert.ok(ms < 50, `${name}: ${ms.toFixed(1)} ms`);
   }
 });
+
+// ---- Task 4 fix round 4: styles travel with cut, copy, paste and drag; diff check minors ----
+
+test("cut_spoiler_text_pasted_elsewhere_stays_spoilered", () => {
+  const m = secretEdit();
+  m.keepClip(SECRET_BODY, 4, 8); // cut "secr"
+  m.sync("teh et plan", 4);
+  const v = "teh et plansecr";
+  m.sync(v, 15);
+  assert.equal(m.applyClip(v, 15, "secr"), true);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 11, 15), JSON.stringify(b.styles));
+  assert.ok(spoilered(b, 4, 6), "the rest stays hidden");
+});
+
+test("copied_styles_paste_with_the_same_text_only", () => {
+  const v = "make it bold";
+  const s = styled(v);
+  s.toggleStyle(v, 8, 12, "bold");
+  s.keepClip(v, 8, 12);
+  const w = "make it bold bold";
+  s.sync(w, 17);
+  assert.equal(s.applyClip(w, 17, "bold"), true);
+  assert.deepEqual(s.build(w).styles, [{ start: 8, length: 4, style: "bold" }, { start: 13, length: 4, style: "bold" }]);
+  // Other text pasted: no styles.
+  const x = w + " other";
+  s.sync(x, x.length);
+  assert.equal(s.applyClip(x, x.length, " other"), false);
+  assert.deepEqual(s.build(x).styles, [{ start: 8, length: 4, style: "bold" }, { start: 13, length: 4, style: "bold" }]);
+  // CRLF from the clipboard is the textarea's LF.
+  const t = styled("a\nb");
+  t.toggleStyle("a\nb", 0, 3, "italic");
+  t.keepClip("a\nb", 0, 3);
+  t.sync("a\nb a\nb", 7);
+  assert.equal(t.applyClip("a\nb a\nb", 7, "a\r\nb"), true);
+});
+
+test("drag_moved_spoiler_text_stays_spoilered", () => {
+  const m = secretEdit();
+  m.keepClip(SECRET_BODY, 4, 10); // dragstart over "secret"
+  m.sync("teh  plan", 4); // deleteByDrag
+  const v = "teh  plan secret"; // insertFromDrop
+  m.sync(v, 16);
+  m.applyClip(v, 16, "secret");
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 10, 16));
+});
+
+test("cut_and_paste_moves_never_send_two_hidden_letters_in_a_row_visible", () => {
+  // Identity fuzz: each character carries an id; cut/paste moves, deletions, insertions of
+  // the secrets' letters and undos. No two original hidden letters that were neighbours go out
+  // next to each other uncovered (single alignment-ambiguous letters are the accepted residual).
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const hiddenId = (id) => (id >= 3 && id < 9) || (id >= 13 && id < 19);
+  const alphabet = "secrthidn";
+  const seeds = Number(process.env.STYLE_FUZZ_SEEDS ?? 300);
+  for (let seed = 1; seed <= seeds; seed++) {
+    const rnd = prng(seed * 32452843);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let chars = [...body].map((c, id) => ({ c, id }));
+    let nextId = 1000;
+    const str = () => chars.map((x) => x.c).join("");
+    const history = [];
+    for (let step = 0; step < 24; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.3) {
+        const h = history.pop();
+        chars = h.chars;
+        m.sync(str(), h.caret);
+      } else if (r < 0.55 && chars.length > 1) {
+        // Cut [a, e), paste at c (of the text after the cut).
+        const a = Math.floor(rnd() * chars.length);
+        const e = Math.min(chars.length, a + 1 + Math.floor(rnd() * 5));
+        const v0 = str();
+        m.keepClip(v0, a, e);
+        const cut = chars.slice(a, e);
+        history.push({ chars, caret: e });
+        chars = [...chars.slice(0, a), ...chars.slice(e)];
+        m.sync(str(), a);
+        const c = Math.floor(rnd() * (chars.length + 1));
+        history.push({ chars, caret: c });
+        chars = [...chars.slice(0, c), ...cut, ...chars.slice(c)];
+        const v = str();
+        m.sync(v, c + cut.length);
+        m.applyClip(v, c + cut.length, cut.map((x) => x.c).join(""));
+      } else if (r < 0.8 && chars.length > 0) {
+        const a = Math.floor(rnd() * chars.length);
+        const n = Math.min(chars.length - a, 1 + Math.floor(rnd() * 5));
+        history.push({ chars, caret: a + n });
+        chars = [...chars.slice(0, a), ...chars.slice(a + n)];
+        m.sync(str(), a);
+      } else {
+        const a = Math.floor(rnd() * (chars.length + 1));
+        const ins = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => ({ c: alphabet[Math.floor(rnd() * alphabet.length)], id: nextId++ }));
+        history.push({ chars, caret: a });
+        chars = [...chars.slice(0, a), ...ins, ...chars.slice(a)];
+        m.sync(str(), a + ins.length);
+      }
+      const b = m.build(str());
+      if (b.lostSpoiler) continue;
+      const shown = (i) => !b.styles.some((s) => s.style === "spoiler" && s.start <= i && i < s.start + s.length);
+      for (let i = 0; i + 1 < chars.length; i++) {
+        const x = chars[i], y = chars[i + 1];
+        assert.ok(!(hiddenId(x.id) && y.id === x.id + 1 && hiddenId(y.id) && shown(i) && shown(i + 1)),
+          `seed ${seed} step ${step}: "${x.c}${y.c}" at ${i} visible in ${JSON.stringify(b.text)}`);
+      }
+    }
+  }
+});
+
+test("a_full_toggle_off_lifts_the_alignment_bound", () => {
+  const body = "secret " + "a".repeat(3000);
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 0, length: 6, kind: "spoiler" }], []);
+  m.toggleStyle(body, 0, 6, "spoiler");
+  const v = "z".repeat(3000);
+  m.sync(v, 3000);
+  assert.equal(m.build(v).lostSpoiler, false, "nothing hidden is left to guard");
+});
+
+test("an_edit_past_the_alignment_bound_with_hidden_text_inside_is_refused", () => {
+  // The secret stays covered, but the texts are too far apart to prove it: fail-closed.
+  const body = "a".repeat(3000) + " secret " + "a".repeat(3000);
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 3001, length: 6, kind: "spoiler" }], []);
+  let v = "z".repeat(3000) + " secret " + "a".repeat(3000);
+  m.sync(v, 3000);
+  v = "z".repeat(3000) + " secret " + "z".repeat(3000);
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.ok(spoilered(b, 3001, 3007));
+  assert.equal(b.lostSpoiler, true);
+  // Hidden text only in the common start: no alignment needed, not refused.
+  const n = new C.Mentions();
+  const body2 = "secret " + "a".repeat(3000);
+  n.edit(body2, body2, [{ start: 0, length: 6, kind: "spoiler" }], []);
+  const w = "secret " + "z".repeat(3000);
+  n.sync(w, w.length);
+  assert.equal(n.build(w).lostSpoiler, false);
+});
+
+test("the_alignment_never_pairs_halves_of_different_emoji", () => {
+  // A hidden 😀 replaced by a visible 😁 (same high surrogate): nothing of 😀 is kept.
+  const body = "x \u{1F600} y";
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 2, length: 2, kind: "spoiler" }], []);
+  m.styles.reset([], []); // as if the user had toggled it off and the history were lost
+  assert.equal(m.build("x \u{1F601} y").lostSpoiler, false);
+  // The same emoji kept and uncovered: refused.
+  assert.equal(m.build("x \u{1F600} y!").lostSpoiler, true);
+});

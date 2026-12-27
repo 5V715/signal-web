@@ -8413,3 +8413,64 @@ test("a_caption_carries_the_styles_on_the_last_draft", async () => {
   const last = r.sent().filter((a) => a.t === "sendAttachment").at(-1);
   assert.deepEqual([last.fileName, last.caption, last.styles], ["b.zip", "see this", [{ start: 4, length: 4, style: "italic" }]]);
 });
+
+// ---- Task 4 fix round 4: styles travel with cut, copy, paste and drag in the composer ----
+
+/** An `input` of kind `inputType` after the composer's value became `value` (caret at `caret`). */
+const inputAs = (document, value, caret, inputType) => {
+  const t = ta(document);
+  t.value = value;
+  t.selectionStart = t.selectionEnd = caret;
+  t.dispatchEvent(Object.assign(new document.defaultView.Event("input", { bubbles: true }), { inputType }));
+};
+const clipEvent = (document, type, text, field = "clipboardData") => {
+  const e = new document.defaultView.Event(type, { bubbles: true, cancelable: true });
+  e[field] = { files: [], items: [], types: ["text/plain"], getData: (k) => (k === "text/plain" ? text : "") };
+  ta(document).dispatchEvent(e);
+};
+const select = (document, a, b) => { const t = ta(document); t.selectionStart = a; t.selectionEnd = b; };
+
+test("a_cut_spoiler_pasted_at_the_end_is_sent_spoilered", () => {
+  const r = actionChat([mine({ body: "teh secret plan", ranges: [{ start: 4, length: 6, kind: "spoiler" }],
+    editRanges: [{ start: 4, length: 6, kind: "spoiler" }] })]);
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  select(r.document, 4, 8);
+  clipEvent(r.document, "cut", "");
+  inputAs(r.document, "teh et plan", 4, "deleteByCut");
+  clipEvent(r.document, "paste", "secr");
+  inputAs(r.document, "teh et plansecr", 15, "insertFromPaste");
+  key(r.document, ta(r.document), "Enter");
+  const [a] = sentOf(r, "edit");
+  assert.equal(a.text, "teh et plansecr");
+  assert.ok(a.styles.some((s) => s.style === "spoiler" && s.start <= 11 && s.start + s.length >= 15), JSON.stringify(a.styles));
+});
+
+test("a_copied_bold_word_pastes_bold_and_other_text_plain", () => {
+  const r = actionChat([]);
+  typeIn(r.document, "make it bold");
+  select(r.document, 8, 12);
+  r.h.formatSelection("bold");
+  clipEvent(r.document, "copy", "");
+  clipEvent(r.document, "paste", "bold");
+  inputAs(r.document, "make it bold bold", 17, "insertFromPaste");
+  clipEvent(r.document, "paste", "plain");
+  inputAs(r.document, "make it bold bold plain", 23, "insertFromPaste");
+  key(r.document, ta(r.document), "Enter");
+  assert.deepEqual(noToken(lastText(r)).styles, [{ start: 8, length: 4, style: "bold" }, { start: 13, length: 4, style: "bold" }]);
+});
+
+test("a_drag_moved_spoiler_stays_spoilered", () => {
+  const r = actionChat([mine({ body: "teh secret plan", ranges: [{ start: 4, length: 6, kind: "spoiler" }],
+    editRanges: [{ start: 4, length: 6, kind: "spoiler" }] })]);
+  click(r.document, r.document.querySelector(".msg-actions"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  select(r.document, 4, 10);
+  ta(r.document).dispatchEvent(new r.document.defaultView.Event("dragstart", { bubbles: true }));
+  inputAs(r.document, "teh  plan", 4, "deleteByDrag");
+  clipEvent(r.document, "drop", "secret", "dataTransfer");
+  inputAs(r.document, "teh  plan secret", 16, "insertFromDrop");
+  key(r.document, ta(r.document), "Enter");
+  const [a] = sentOf(r, "edit");
+  assert.ok(a.styles.some((s) => s.style === "spoiler" && s.start <= 10 && s.start + s.length >= 16), JSON.stringify(a.styles));
+});

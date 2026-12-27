@@ -2013,8 +2013,30 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         else stopReply();
       }
     });
+    // Styles travel with text cut, copied or dragged inside the composer (Desktop's editor keeps
+    // formats; fix round 4): the selection's styles are kept in memory, and put back on a paste
+    // or drop of the same text. Only the event's own text/plain is read, never the clipboard.
+    let pastedText: string | null = null;
+    const keepSelection = (): void => {
+      if (typeof ta.selectionStart === "number" && typeof ta.selectionEnd === "number") {
+        mentions.keepClip(ta.value, ta.selectionStart, ta.selectionEnd);
+      }
+    };
+    ta.addEventListener("cut", keepSelection);
+    ta.addEventListener("copy", keepSelection);
+    ta.addEventListener("dragstart", keepSelection);
+    ta.addEventListener("drop", (e) => {
+      if (hasFiles(e)) return;
+      try { pastedText = e.dataTransfer?.getData("text/plain") ?? null; } catch { pastedText = null; }
+    });
     ta.addEventListener("input", (e) => {
-      mentions.sync(ta.value, caretOf(ta));
+      const kind = (e as InputEvent).inputType;
+      if ((kind === "insertFromPaste" || kind === "insertFromDrop") && pastedText !== null) {
+        mentions.applyClip(ta.value, caretOf(ta) ?? ta.value.length, pastedText);
+      } else {
+        mentions.sync(ta.value, caretOf(ta));
+      }
+      pastedText = null;
       pickerDismissed = null;
       // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
       // Not while an IME composes (the text is not final yet): at its end instead.
@@ -2036,7 +2058,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
-      if (files.length === 0) return;
+      if (files.length === 0) {
+        try { pastedText = e.clipboardData?.getData("text/plain") ?? null; } catch { pastedText = null; }
+        return;
+      }
       e.preventDefault();
       addFiles(convId, files);
     });
