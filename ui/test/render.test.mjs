@@ -8652,3 +8652,37 @@ test("mirror_padding_follows_a_resize_of_the_textarea", () => {
     delete view.getComputedStyle;
   }
 });
+
+// Fix round 3: a screen change drops the composer and its resize watcher with it.
+test("a_screen_change_leaves_no_mirror_watcher", () => {
+  const r = rendererWithPort();
+  const view = r.document.defaultView;
+  const observers = [];
+  view.ResizeObserver = class {
+    constructor(fn) { this.fn = fn; this.live = true; observers.push(this); }
+    observe() {}
+    disconnect() { this.live = false; }
+  };
+  try {
+    for (const next of ["link", "pair", "otherTab"]) {
+      r.h.apply({ t: "screen", screen: "chats" });
+      r.h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
+      r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+      assert.equal(observers.filter((o) => o.live).length, 1, "the open composer is watched");
+      r.h.apply({ t: "screen", screen: next });
+      assert.equal(observers.filter((o) => o.live).length, 0, `no watcher after the ${next} screen`);
+    }
+    // The same screen again keeps the open chat: its one watcher stays.
+    r.h.apply({ t: "screen", screen: "chats" });
+    r.h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
+    r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+    r.h.apply({ t: "screen", screen: "chats" });
+    assert.ok(ta(r.document), "the chat is still open");
+    assert.equal(observers.filter((o) => o.live).length, 1);
+    // The integrity alert (a screen it never leaves) drops it too.
+    r.h.apply({ t: "screen", screen: "integrityAlert" });
+    assert.equal(observers.filter((o) => o.live).length, 0, "no watcher after the integrityAlert screen");
+  } finally {
+    delete view.ResizeObserver;
+  }
+});

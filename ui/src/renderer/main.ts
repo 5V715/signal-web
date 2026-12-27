@@ -356,6 +356,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    */
   function wipeSending(): void {
     forgetPictures();
+    // The frame is going (lock, wipe, pagehide): no watcher outlives it.
+    unwatchMirror();
     // The reply, edit and mentions of the composer, and the open group's member names, go too.
     forgetCompose();
     if (ui.composerText) ui.composerText.value = "";
@@ -4096,6 +4098,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     pillMissed = false;
     if (pillTick !== null) win.clearTimeout?.(pillTick);
     pillTick = null;
+    // The composer goes with the screen: its mirror's resize watcher too.
+    unwatchMirror();
     ui = {};
     msgSection = null;
     let view: HTMLElement;
