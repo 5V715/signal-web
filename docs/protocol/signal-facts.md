@@ -4032,8 +4032,60 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
   cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,
   and a text with 251 runs is not sent (error toast) until one goes. Desktop has no cap in the
-  editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar gives no feedback for a
-  refused toggle (Task 6 may add it).
+  editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar and the shortcuts give no
+  feedback for a refused toggle (the button's `aria-pressed` stays as it was; a refused shortcut
+  is not `preventDefault`ed).
+- **Shortcuts, CONFIRMED** (`ts/quill/formatting/menu.dom.tsx` L109-115): `$mod+B` bold,
+  `$mod+I` italic, `$mod+E` monospace, `$mod+Shift+X` strikethrough, `$mod+Shift+B` spoiler,
+  `$mod` being ⌘ on macOS and Ctrl elsewhere. signal-web (`main.ts` `formatKey`, first in the
+  composer's keydown): matched by `KeyboardEvent.code` (`KeyB`, `KeyI`, `KeyE`, `KeyX`) as
+  Desktop's tinykeys does, so other keyboard layouts work alike; never with Alt; Shift must match.
+  macOS is `/Mac|iPhone|iPad/` on `navigator.platform` (plan R10, read from the renderer's own
+  window).
+- **Shortcuts with no selection, DIFFERS (plan R4):** with a collapsed caret or a newline-only
+  selection a shortcut does nothing and is not `preventDefault`ed, so the browser's own key (e.g.
+  Ctrl+E, Ctrl+I) still runs. Desktop toggles a format at a collapsed caret (quill's caret
+  formats); signal-web has none (R3).
+- **Toolbar, CONFIRMED** (`menu.dom.tsx` L157-186, L345-387, `formatShortcut` L40-54):
+  shown while the editor has focus and a non-empty selection that is not newline-only; buttons
+  Bold, Italic, Strikethrough, Monospace, Spoiler, each with its guide and shortcut (macOS `⌘B`,
+  `⌘⇧X`; else `Ctrl+B`, `Ctrl+Shift+X`). Strings exactly Desktop's (`texts.ts` `FORMAT_TEXT`,
+  icu keys there). A style shows as pressed when the whole selection has it
+  (`isStyleEnabledInSelection`, L260-266); a press sets it on the whole selection when it is off
+  anywhere, else removes it (`toggleForStyle`, L268-270). signal-web (`render.ts`
+  `renderFormatToolbar`): a `div.format-toolbar` `role="toolbar"` of `button`s with
+  `aria-pressed`, `title` "Bold Ctrl+B" etc. and an `aria-hidden` glyph (B, I, S, M, ▓); roving
+  tabindex with ←/→ (Home, End). Its `pointerdown` and `mousedown` are `preventDefault`ed, so the
+  textarea keeps focus and its selection (also on a tap; headless Chrome e2e
+  `touch_selection_shows_the_toolbar_inside_the_window`).
+- **Toolbar focus and dismissal, INFERRED:** it is hidden on the textarea's blur unless focus
+  moved into the toolbar (Tab from the textarea reaches it; a keyboard press keeps focus on the
+  same button), when focus leaves the toolbar for anything but the textarea, when the selection
+  collapses or becomes newline-only, and on Escape (in the textarea or the toolbar; Escape goes
+  to the toolbar before the edit or reply bar). After Escape it stays hidden until the selection
+  changes. Desktop's menu closes on Escape too (its popper).
+- **Toolbar placement, DIFFERS (plan R9):** Desktop centres the menu above the selection
+  (`side="top"`). signal-web: centred over the selection's first line, measured from a `Range`
+  over the mirror's text (the textarea has no selection rects), 8 px above it; below the line
+  when the window has less than the toolbar's height plus 8 px above the line. Its x is clamped
+  inside the composer's box. Placed by CSSOM `--fmt-x`/`--fmt-y` (px from `div.compose-input`),
+  re-placed on the textarea's scroll. Nothing new crosses the port.
+
+### 9.3 Encoding on send (`compose.ts` `StyleSpans.list`, core `style_ranges`)
+
+- **Runs, CONFIRMED** (`ts/quill/util.dom.ts` `getTextAndRangesFromOps` L143-250,
+  `extractAllFormats` L97-141): each style is tracked on its own, one range per maximal run of
+  that style, closed when the style ends; styles overlap freely; a newline-only op neither
+  breaks nor ends a run (L159-162); a mention's placeholder inside a run is covered by it.
+  signal-web keeps one sorted, non-overlapping, non-touching list of runs per style, so each run
+  is one range.
+- **Order, DIFFERS (plan R2):** signal-web sends ranges sorted by `(start, style)`, style order
+  bold, italic, spoiler, strikethrough, monospace (the core's `Style` order); Desktop emits them
+  in closing order. Receivers do not depend on the order (Desktop does not sort, §4.7).
+- **Mentions, INFERRED (plan R6):** a style covers a mention's U+FFFC when it covers the
+  mention's first composer character ("@").
+- **Limits, INFERRED:** at most 250 ranges per style (`LIMITS.ranges`), see §9.2.
+- **Typing at a run's edge, DIFFERS (plan R3):** see §9.2; the sent ranges follow the runs.
 
 ### 9.4 The composer's styled mirror (`render.ts` `renderDraftMirror`, `measureStyleLook`)
 

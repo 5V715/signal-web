@@ -6,14 +6,14 @@
 import {
   DEFAULT_REACTIONS, LIMITS, validRanges,
   type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
-  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState,
+  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState, type StyleKind,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
+  EMOJI_TEXT, FORMAT_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -1952,4 +1952,66 @@ export function renderDraftMirror(
   }
   if (value.endsWith("\n")) out.push(doc.createTextNode("\u200b"));
   return out;
+}
+
+/** The formatting toolbar's buttons, in Desktop's order (FormatMenu `menu.dom.tsx` L345-387). */
+export const TOOLBAR_STYLES: readonly StyleKind[] = Object.freeze(["bold", "italic", "strikethrough", "monospace", "spoiler"]);
+
+/**
+ * Desktop's shortcut of each style (`menu.dom.tsx` L109-115, `$mod` = ⌘ on macOS, else Ctrl):
+ * its key (`KeyboardEvent.code` "Key" + key) and whether Shift is held.
+ */
+export const STYLE_SHORTCUTS: Readonly<Record<StyleKind, { key: string; shift: boolean }>> = Object.freeze({
+  bold: { key: "B", shift: false },
+  italic: { key: "I", shift: false },
+  strikethrough: { key: "X", shift: true },
+  monospace: { key: "E", shift: false },
+  spoiler: { key: "B", shift: true },
+});
+
+/** A shortcut as Desktop's `formatShortcut` shows it (L40-54): "⌘⇧X" on macOS, else "Ctrl+Shift+X". */
+export function formatShortcut(mac: boolean, key: string, shift: boolean): string {
+  if (mac) return "\u2318" + (shift ? "\u21e7" : "") + key;
+  return FORMAT_TEXT.ctrl + "+" + (shift ? FORMAT_TEXT.shift + "+" : "") + key;
+}
+
+/** Each button's visible glyph (aria-hidden; the label names it), drawn in its style by renderer.css. */
+const TOOLBAR_GLYPH: Readonly<Record<StyleKind, string>> = { bold: "B", italic: "I", strikethrough: "S", monospace: "M", spoiler: "\u2593" };
+
+/**
+ * The composer's formatting toolbar (Desktop's FormatMenu): a `toolbar` of one toggle button per
+ * style in TOOLBAR_STYLES, pressed when `active` has it, titled with its guide and shortcut. A
+ * pointerdown never takes focus (the textarea keeps it and its selection); a click calls
+ * `onToggle`. Roving tabindex: one button is a tab stop, ←/→ (Home, End) move between them.
+ */
+export function renderFormatToolbar(
+  active: ReadonlySet<StyleKind>, mac: boolean, onToggle: (s: StyleKind) => void, doc: Document = document,
+): HTMLDivElement {
+  const bar = el("div", "format-toolbar", "", doc);
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", FORMAT_TEXT.toolbar);
+  const items = TOOLBAR_STYLES.map((s, i) => {
+    const b = el("button", "format-" + s, "", doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("aria-label", FORMAT_TEXT.label[s]);
+    b.setAttribute("aria-pressed", active.has(s) ? "true" : "false");
+    const k = STYLE_SHORTCUTS[s];
+    b.setAttribute("title", FORMAT_TEXT.guide[s] + " " + formatShortcut(mac, k.key, k.shift));
+    b.setAttribute("tabindex", i === 0 ? "0" : "-1");
+    const glyph = el("span", "", TOOLBAR_GLYPH[s], doc);
+    glyph.setAttribute("aria-hidden", "true");
+    b.appendChild(glyph);
+    b.addEventListener("pointerdown", (ev) => ev.preventDefault());
+    b.addEventListener("mousedown", (ev) => ev.preventDefault());
+    b.addEventListener("click", () => onToggle(s));
+    return b;
+  });
+  items.forEach((b, i) => {
+    b.addEventListener("focus", () => items.forEach((x) => x.setAttribute("tabindex", x === b ? "0" : "-1")));
+    b.addEventListener("keydown", (ev) => {
+      if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowRight", prev: "ArrowLeft" })) ev.preventDefault();
+    });
+  });
+  bar.append(...items);
+  return bar;
 }

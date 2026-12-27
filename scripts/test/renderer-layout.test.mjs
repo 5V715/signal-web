@@ -566,3 +566,97 @@ test("mirror_follows_a_scrolled_multi_line_draft", { skip, timeout: 120000 }, as
   }
   assert.deepEqual(failures, []);
 });
+
+// The formatting toolbar on a selection (text styles Task 6, plan R9), 380 x 775, layout phone +
+// touch, touch emulation: a selection in the composer shows div.format-toolbar inside the window,
+// above the selection's line (a Range over the mirror's text) without covering it. A tap on Bold
+// (Input.dispatchTouchEvent) leaves focus and the selection in the textarea and bolds the word in
+// the mirror; collapsing the selection hides the toolbar.
+test("touch_selection_shows_the_toolbar_inside_the_window", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    await b.send("Emulation.setDeviceMetricsOverride", { width: 380, height: 775, deviceScaleFactor: 1, mobile: true }, b.sessionId);
+    await b.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, b.sessionId);
+    b.resetChild();
+    await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+    for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+    assert.ok(b.hasChild(), "renderer frame not attached");
+    const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+    await post({ t: "layout", mode: "phone", touch: true });
+    await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+    await post({ t: "screen", screen: "chats" });
+    await post({ t: "conversations", items: CONVS, complete: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+    await b.ev(`document.querySelector(".conv").click()`, true);
+    await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".composer .compose-mirror")`, true); i++) await sleep(50);
+    await sleep(500); // the slide in
+    // A tap on the textarea focuses it (as a finger does), then a selection in it.
+    const touch = (type, x, y) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] }, b.sessionId);
+    const taAt = await b.ev(`(() => { const r = document.querySelector(".composer textarea").getBoundingClientRect();
+      return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`, true);
+    await touch("touchStart", ...taAt);
+    await touch("touchEnd", ...taAt);
+    await sleep(200);
+    await b.ev(`(() => {
+      const ta = document.querySelector(".composer textarea");
+      ta.value = "make this word bold";
+      ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      ta.setSelectionRange(10, 14);
+    })()`, true);
+    await sleep(300); // selectionchange
+    const geom = () => b.ev(`(() => {
+      const ta = document.querySelector(".composer textarea");
+      const mirror = document.querySelector(".composer .compose-mirror");
+      const bar = document.querySelector(".composer .format-toolbar");
+      const w = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+      let n, at = 0, s = null, e = null;
+      while ((n = w.nextNode())) {
+        if (!s && ta.selectionStart < at + n.data.length) s = [n, ta.selectionStart - at];
+        if (ta.selectionEnd <= at + n.data.length) { e = [n, ta.selectionEnd - at]; break; }
+        at += n.data.length;
+      }
+      const range = document.createRange();
+      range.setStart(...s); range.setEnd(...e);
+      const line = range.getClientRects()[0];
+      const r = bar?.getBoundingClientRect();
+      const bold = bar?.querySelector(".format-bold")?.getBoundingClientRect();
+      return { bar: r ? [r.left, r.top, r.right, r.bottom] : null, line: [line.left, line.top, line.right, line.bottom],
+        bold: bold ? [Math.round(bold.left + bold.width / 2), Math.round(bold.top + bold.height / 2)] : null,
+        win: [innerWidth, innerHeight], focus: document.activeElement === ta, sel: [ta.selectionStart, ta.selectionEnd],
+        spans: [...mirror.querySelectorAll("span")].map((x) => x.className + ":" + x.textContent),
+        pressed: bar ? [...bar.querySelectorAll("[aria-pressed=true]")].map((x) => x.className) : null };
+    })()`, true);
+    const g = await geom();
+    trace(JSON.stringify(g));
+    assert.ok(g.bar, "a selection shows the toolbar");
+    const [l, t, r, btm] = g.bar;
+    assert.ok(l >= 0 && t >= 0 && r <= g.win[0] && btm <= g.win[1], `inside the window: ${g.bar} in ${g.win}`);
+    assert.ok(btm <= g.line[1] || t >= g.line[3], `does not cover the selection's line: ${g.bar} vs ${g.line}`);
+    assert.ok(btm <= g.line[1], `above the line (room above): ${g.bar} vs ${g.line}`);
+    // A tap on Bold: the textarea keeps focus and its selection; the word is bold in the mirror.
+    await touch("touchStart", ...g.bold);
+    await touch("touchEnd", ...g.bold);
+    await sleep(300);
+    const h = await geom();
+    trace(JSON.stringify(h));
+    assert.equal(h.focus, true, "the textarea keeps focus");
+    assert.deepEqual(h.sel, [10, 14], "and its selection");
+    assert.ok(h.spans.length === 1 && /^draft-bold(-n)?:word$/.test(h.spans[0]), `mirror spans ${JSON.stringify(h.spans)}`);
+    assert.deepEqual(h.pressed, ["format-bold"]);
+    // Collapsed: gone.
+    await b.ev(`document.querySelector(".composer textarea").setSelectionRange(3, 3)`, true);
+    await sleep(300);
+    assert.equal(await b.ev(`document.querySelectorAll(".format-toolbar").length`, true), 0, "a collapsed selection hides it");
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

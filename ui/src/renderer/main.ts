@@ -25,6 +25,7 @@ import {
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, STYLE_PROBE, type StyleLook,
+  renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -224,6 +225,8 @@ export interface RendererWindow {
   clearTimeout?(id: number): void;
   /** Whether the phone's back slides (the pane's transition; none with reduced motion). Absent in tests: it does not. */
   getComputedStyle?(el: Element): { transitionDuration: string };
+  /** The platform, for the style shortcuts' ⌘ or Ctrl (plan R10). Absent in tests: not macOS. */
+  navigator?: { platform?: string };
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -462,6 +465,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
     draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement; composeMirror?: HTMLElement;
+    composeInput?: HTMLElement; formatBar?: HTMLDivElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
     notifyStatus?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
@@ -1885,6 +1889,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     unwatchMirror();
     delete ui.composerText;
     delete ui.composeMirror;
+    delete ui.composeInput;
+    delete ui.formatBar;
+    fmtDismissed = null;
     delete ui.composeBar;
     delete ui.mentionBox;
     delete ui.sendBtn;
@@ -2007,6 +2014,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
+      // Desktop's style shortcuts first (plan R4: only with a selection, else the browser's own key).
+      if (formatKey(e)) { e.preventDefault(); return; }
+      // Escape closes the formatting toolbar before anything else (it comes back with a new selection).
+      if (e.key === "Escape" && ui.formatBar) { e.preventDefault(); dismissToolbar(); return; }
       if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
@@ -2051,6 +2062,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       // Not while an IME composes (the text is not final yet): at its end instead.
       if ((e as InputEvent).isComposing !== true) updateEmoji(ta);
       updatePicker();
+      updateToolbar();
     });
     ta.addEventListener("compositionend", () => {
       mentions.sync(ta.value, caretOf(ta));
@@ -2058,13 +2070,21 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       updateEmoji(ta);
       updatePicker();
     });
-    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); });
+    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); updateToolbar(); });
+    ta.addEventListener("select", () => updateToolbar());
     // Caret moves by keyboard (arrows, Home, End) follow too; the emoji list closes on any of them.
     ta.addEventListener("keyup", (e) => {
       if (["Home", "End", "PageUp", "PageDown"].includes((e as KeyboardEvent).key)) resetEmoji();
       updatePicker();
+      updateToolbar();
     });
-    ta.addEventListener("blur", () => { if (picker) closePicker(); resetEmoji(); });
+    ta.addEventListener("blur", (e) => {
+      if (picker) closePicker();
+      resetEmoji();
+      // The toolbar stays while focus moves into it (Tab from the selection), else it goes.
+      const to = (e as FocusEvent).relatedTarget as Node | null;
+      if (!(ui.formatBar && to && ui.formatBar.contains(to))) hideToolbar();
+    });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
@@ -2082,10 +2102,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     mirror.setAttribute("aria-hidden", "true");
     mirror.setAttribute("inert", "");
     inputBox.append(mirror, ta);
-    ta.addEventListener("scroll", () => matchMirror(ta, mirror));
+    ta.addEventListener("scroll", () => { matchMirror(ta, mirror); placeToolbar(); });
     watchMirror(ta, mirror);
     form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, inputBox, sendBtn);
     ui.composeMirror = mirror;
+    ui.composeInput = inputBox;
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
@@ -3571,7 +3592,163 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || typeof ta.selectionStart !== "number" || typeof ta.selectionEnd !== "number") return false;
     const changed = mentions.toggleStyle(ta.value, ta.selectionStart, ta.selectionEnd, style);
     refreshMirror();
+    if (ui.formatBar) showToolbar();
     return changed;
+  }
+
+  /** macOS (plan R10): the shortcuts take ⌘ and show as "⌘B"; elsewhere Ctrl. */
+  function isMac(): boolean {
+    const p: unknown = win.navigator?.platform;
+    return typeof p === "string" && /Mac|iPhone|iPad/.test(p);
+  }
+
+  /**
+   * Desktop's style shortcuts (`menu.dom.tsx` L109-115) on the composer's selection, by
+   * `e.code` so every keyboard layout has them: $mod+B bold, $mod+I italic, $mod+E monospace,
+   * $mod+Shift+X strikethrough, $mod+Shift+B spoiler; $mod is ⌘ on macOS, else Ctrl, never with
+   * Alt. True only when the style was toggled (then the caller prevents the browser's key).
+   */
+  function formatKey(e: KeyboardEvent): boolean {
+    const mac = isMac();
+    if (!(mac ? e.metaKey : e.ctrlKey) || e.altKey) return false;
+    const style = TOOLBAR_STYLES.find((s) => {
+      const k = STYLE_SHORTCUTS[s];
+      return e.code === "Key" + k.key && e.shiftKey === k.shift;
+    });
+    return style !== undefined && formatSelection(style);
+  }
+
+  /** The selection Escape dismissed the toolbar for (it stays hidden until the selection changes). */
+  let fmtDismissed: { start: number; end: number } | null = null;
+  /** The pressed styles and platform the shown toolbar was drawn for. */
+  let fmtLook = "";
+
+  /** The composer's selection, when the toolbar may show for it (non-empty, not newline-only: plan R4). */
+  function formatRange(ta: HTMLTextAreaElement): { start: number; end: number } | null {
+    const a = ta.selectionStart, b = ta.selectionEnd;
+    if (typeof a !== "number" || typeof b !== "number" || a >= b) return null;
+    if (/^[\r\n]+$/.test(ta.value.slice(a, b))) return null;
+    return { start: a, end: b };
+  }
+
+  /**
+   * Show, refresh or hide the formatting toolbar for the composer's selection (Desktop's
+   * FormatMenu, L157-186): while the textarea (or the toolbar itself) has focus and the selection
+   * is non-empty and not newline-only, and Escape did not dismiss it for this selection.
+   */
+  function updateToolbar(): void {
+    const ta = ui.composerText;
+    if (!ta) { hideToolbar(); return; }
+    const focused = doc.activeElement === ta || (ui.formatBar?.contains(doc.activeElement) ?? false);
+    const r = formatRange(ta);
+    if (fmtDismissed && !(r && r.start === fmtDismissed.start && r.end === fmtDismissed.end)) fmtDismissed = null;
+    if (!focused || !r || fmtDismissed) { hideToolbar(); return; }
+    showToolbar();
+  }
+
+  /** Draw the toolbar for the selection's styles (keeping focus on its button) and place it. */
+  function showToolbar(): void {
+    const ta = ui.composerText;
+    const box = ui.composeInput;
+    const r = ta ? formatRange(ta) : null;
+    if (!ta || !box || !r) { hideToolbar(); return; }
+    const old = ui.formatBar;
+    const on = mentions.styles.active(r.start, r.end);
+    const mac = isMac();
+    const look = TOOLBAR_STYLES.filter((s) => on.has(s)).join(" ") + (mac ? " mac" : "");
+    // The same buttons: only placed again (a drag of the selection fires many changes).
+    if (old && old.parentNode === box && fmtLook === look) { placeToolbar(); return; }
+    const active = doc.activeElement;
+    const had = old && active && old.contains(active) ? active.className : null;
+    const bar = renderFormatToolbar(on, mac, (s) => { formatSelection(s); }, doc);
+    fmtLook = look;
+    if (old && old.parentNode === box) box.replaceChild(bar, old);
+    else { old?.remove(); box.appendChild(bar); }
+    ui.formatBar = bar;
+    if (had) {
+      const b = bar.querySelector<HTMLElement>("." + had);
+      if (b) { bar.querySelectorAll("button").forEach((x) => x.setAttribute("tabindex", x === b ? "0" : "-1")); b.focus?.(); }
+    }
+    bar.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      dismissToolbar();
+      ui.composerText?.focus?.();
+    });
+    bar.addEventListener("focusout", (e) => {
+      const to = (e as FocusEvent).relatedTarget as Node | null;
+      if (to && (bar.contains(to) || to === ui.composerText)) return;
+      if (ui.formatBar === bar) hideToolbar();
+    });
+    placeToolbar();
+  }
+
+  function hideToolbar(): void {
+    ui.formatBar?.remove();
+    delete ui.formatBar;
+  }
+
+  /** Escape: hide the toolbar until the selection changes. */
+  function dismissToolbar(): void {
+    const ta = ui.composerText;
+    fmtDismissed = ta ? formatRange(ta) : null;
+    hideToolbar();
+  }
+
+  /**
+   * Place the toolbar (plan R9) by CSSOM `--fmt-x`/`--fmt-y`, in px from the composer input's box:
+   * centred over the selection's first line in the mirror (a Range over its text), above it, or
+   * below the line when the window has less than the toolbar's height plus 8 px above it; its x
+   * clamped inside the composer. Nothing is set when the browser gives no rects.
+   */
+  function placeToolbar(): void {
+    const bar = ui.formatBar;
+    const ta = ui.composerText;
+    const mirror = ui.composeMirror;
+    const box = ui.composeInput;
+    if (!bar || !ta || !mirror || !box) return;
+    const r = formatRange(ta);
+    if (!r) return;
+    const line = firstLineRect(mirror, r.start, r.end);
+    if (!line) return;
+    const own = bar.getBoundingClientRect();
+    const ib = box.getBoundingClientRect();
+    const cb = (ui.composer ?? box).getBoundingClientRect();
+    const GAP = 8;
+    const top = line.top - own.height - GAP >= 0 ? line.top - own.height - GAP : line.bottom + GAP;
+    const left = Math.max(cb.left, Math.min(line.left + line.width / 2 - own.width / 2, cb.right - own.width));
+    bar.style.setProperty("--fmt-x", `${Math.round(left - ib.left)}px`);
+    bar.style.setProperty("--fmt-y", `${Math.round(top - ib.top)}px`);
+  }
+
+  /** The window rect of the first line of the mirror's text [a, b) (null without layout). */
+  function firstLineRect(mirror: HTMLElement, a: number, b: number): { left: number; top: number; bottom: number; width: number } | null {
+    if (typeof doc.createRange !== "function" || typeof doc.createTreeWalker !== "function") return null;
+    const w = doc.createTreeWalker(mirror, 4 /* NodeFilter.SHOW_TEXT */);
+    let at = 0;
+    let start: [Node, number] | null = null;
+    let end: [Node, number] | null = null;
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const len = (n as Text).data.length;
+      if (!start && a < at + len) start = [n, a - at];
+      if (b <= at + len) { end = [n, b - at]; break; }
+      at += len;
+    }
+    if (!start || !end) return null;
+    const range = doc.createRange();
+    try {
+      range.setStart(start[0], start[1]);
+      range.setEnd(end[0], end[1]);
+    } catch { return null; }
+    if (typeof range.getClientRects !== "function") return null;
+    const rects = Array.from(range.getClientRects()).filter((x) => x.width > 0 || x.height > 0);
+    const first = rects[0];
+    if (!first) return null;
+    // The first line: every rect on the first rect's line (a line of several styled pieces).
+    const same = rects.filter((x) => Math.abs(x.top - first.top) < 1);
+    const left = Math.min(...same.map((x) => x.left));
+    const right = Math.max(...same.map((x) => x.right));
+    return { left, top: first.top, bottom: Math.max(...same.map((x) => x.bottom)), width: right - left };
   }
 
   /** How the mirror draws bold, italic and monospace (measured per composer build; neutral until then). */
@@ -3717,6 +3894,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || doc.activeElement !== ta) return;
     if (emojiComp && caretOf(ta) !== undefined && caretOf(ta) !== emojiComp.caret) resetEmoji();
     updatePicker();
+    updateToolbar();
   });
 
   /** The member list's keys in the composer; true when the key was the list's. */

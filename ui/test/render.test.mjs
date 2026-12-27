@@ -8686,3 +8686,236 @@ test("a_screen_change_leaves_no_mirror_watcher", () => {
     delete view.ResizeObserver;
   }
 });
+
+// ---- text styles, Task 6: the formatting toolbar and Desktop's shortcuts (plan R4, R9, R10) ----
+
+test("toolbar_has_desktops_buttons_labels_and_shortcuts", () => {
+  installDom();
+  const toggled = [];
+  const bar = R.renderFormatToolbar(new Set(["italic"]), false, (s) => toggled.push(s), document);
+  assert.equal(bar.className, "format-toolbar");
+  assert.equal(bar.getAttribute("role"), "toolbar");
+  assert.equal(bar.getAttribute("aria-label"), "Text formatting");
+  const bs = [...bar.querySelectorAll("button")];
+  assert.deepEqual(R.TOOLBAR_STYLES, ["bold", "italic", "strikethrough", "monospace", "spoiler"]);
+  assert.deepEqual(bs.map((b) => b.className), R.TOOLBAR_STYLES.map((s) => "format-" + s));
+  assert.deepEqual(bs.map((b) => b.getAttribute("aria-label")), [
+    "Mark selected text as bold", "Mark selected text as italic", "Mark selected text as strikethrough",
+    "Mark selected text as monospace", "Mark selected text as a spoiler"]);
+  assert.deepEqual(bs.map((b) => b.getAttribute("title")),
+    ["Bold Ctrl+B", "Italic Ctrl+I", "Strikethrough Ctrl+Shift+X", "Monospace Ctrl+E", "Spoiler Ctrl+Shift+B"]);
+  assert.deepEqual(bs.map((b) => b.getAttribute("aria-pressed")), ["false", "true", "false", "false", "false"]);
+  assert.deepEqual(bs.map((b) => b.getAttribute("type")), Array(5).fill("button"));
+  // The visible glyph is aria-hidden: the label names the button.
+  assert.deepEqual(bs.map((b) => [b.childNodes.length, b.firstChild.tagName, b.firstChild.getAttribute("aria-hidden"), b.textContent]),
+    [["B"], ["I"], ["S"], ["M"], ["\u2593"]].map(([t]) => [1, "SPAN", "true", t]));
+  // Roving tabindex: one tab stop; →/← move (wrapping), the focused button becomes the stop.
+  assert.deepEqual(bs.map((b) => b.getAttribute("tabindex")), ["0", "-1", "-1", "-1", "-1"]);
+  const f = trackFocus(document);
+  try {
+    assert.equal(key(document, bs[0], "ArrowLeft").defaultPrevented, true);
+    assert.equal(f.last, bs[4]);
+    key(document, bs[4], "ArrowRight");
+    assert.equal(f.last, bs[0]);
+    bs[2].dispatchEvent(new document.defaultView.Event("focus"));
+    assert.deepEqual(bs.map((b) => b.getAttribute("tabindex")), ["-1", "-1", "0", "-1", "-1"]);
+  } finally { f.restore(); }
+  click(document, bs[3]);
+  assert.deepEqual(toggled, ["monospace"]);
+  // macOS: ⌘ and ⇧ (Desktop's formatShortcut).
+  const mac = [...R.renderFormatToolbar(new Set(), true, () => {}, document).querySelectorAll("button")].map((b) => b.getAttribute("title"));
+  assert.deepEqual(mac, ["Bold \u2318B", "Italic \u2318I", "Strikethrough \u2318\u21e7X", "Monospace \u2318E", "Spoiler \u2318\u21e7B"]);
+  assert.equal(R.formatShortcut(false, "X", true), "Ctrl+Shift+X");
+  assert.equal(R.formatShortcut(true, "B", false), "\u2318B");
+  // Only buttons and spans, no attribute but the fixed ones.
+  for (const e of elements(bar)) {
+    assert.ok(["DIV", "BUTTON", "SPAN"].includes(e.tagName), e.tagName);
+    for (const a of e.getAttributeNames()) assert.ok(["class", "role", "aria-label", "aria-pressed", "aria-hidden", "title", "type", "tabindex"].includes(a), a);
+  }
+});
+
+/** actionChat (its window with `winExtra`) with the composer focused (linkedom has no focus: activeElement is `focus.on`). */
+function fmtChat(text, winExtra = {}) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; }, ...winExtra }, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  const r = { h, document, sent, click: (e) => e.dispatchEvent(new window.Event("click")) };
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
+  r.click(elements(document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV.title)));
+  r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [] });
+  const focus = { on: ta(r.document) };
+  Object.defineProperty(r.document, "activeElement", { configurable: true, get: () => focus.on });
+  typeIn(r.document, text);
+  const sel = (a, b) => {
+    select(r.document, a, b);
+    r.document.dispatchEvent(new r.document.defaultView.Event("selectionchange"));
+  };
+  const bar = () => r.document.querySelector(".composer .compose-input .format-toolbar");
+  return { ...r, focus, sel, bar };
+}
+/** A keydown on `node` with `props` (code, ctrlKey, shiftKey, …). */
+const keyWith = (document, node, props) => {
+  const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+  Object.assign(ev, { key: "", code: "", ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...props });
+  node.dispatchEvent(ev);
+  return ev;
+};
+const pressed = (bar) => [...bar.querySelectorAll("button")].filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.className);
+
+test("toolbar_shows_on_a_selection_and_hides_when_it_collapses", () => {
+  const r = fmtChat("bold text\n\nx");
+  assert.equal(r.bar(), null, "nothing without a selection");
+  r.sel(0, 4);
+  assert.ok(r.bar(), "a selection shows it");
+  assert.deepEqual(pressed(r.bar()), []);
+  r.sel(4, 4);
+  assert.equal(r.bar(), null, "a collapsed selection hides it");
+  r.sel(9, 11);
+  assert.equal(r.bar(), null, "a newline-only selection shows none (R4)");
+  // The textarea's own select event shows it too.
+  select(r.document, 0, 4);
+  ta(r.document).dispatchEvent(new r.document.defaultView.Event("select"));
+  assert.ok(r.bar());
+  // A blur hides it, unless focus moved into the toolbar.
+  const blur = (to) => ta(r.document).dispatchEvent(Object.assign(new r.document.defaultView.Event("blur"), { relatedTarget: to }));
+  blur(r.bar().querySelector("button"));
+  assert.ok(r.bar(), "focus into the toolbar keeps it");
+  blur(null);
+  assert.equal(r.bar(), null, "blur hides it");
+  // Not focused: a selection shows nothing.
+  r.focus.on = r.document.body;
+  r.sel(0, 4);
+  assert.equal(r.bar(), null);
+  r.focus.on = ta(r.document);
+  r.sel(0, 5);
+  assert.ok(r.bar());
+  // Escape hides it for this selection, before leaving anything else; a new selection shows it again.
+  assert.equal(keyWith(r.document, ta(r.document), { key: "Escape" }).defaultPrevented, true);
+  assert.equal(r.bar(), null);
+  r.sel(0, 5);
+  assert.equal(r.bar(), null, "still dismissed for the same selection");
+  r.sel(0, 4);
+  assert.ok(r.bar(), "a new selection");
+  // Escape inside the toolbar too, and the composer gets focus back.
+  const f = trackFocus(r.document);
+  try {
+    keyWith(r.document, r.bar().querySelector("button"), { key: "Escape" });
+    assert.equal(r.bar(), null);
+    assert.equal(f.last, ta(r.document));
+  } finally { f.restore(); }
+  // Typing over the selection collapses it: gone.
+  r.sel(0, 9);
+  assert.ok(r.bar());
+  inputAs(r.document, "y\n\nx", 1, "insertText");
+  assert.equal(r.bar(), null);
+  // The toolbar is reflected in the sink rules: only div, button, span.
+  r.sel(0, 1);
+  assert.ok(elements(r.bar()).every((e) => ["DIV", "BUTTON", "SPAN"].includes(e.tagName)));
+});
+
+test("shortcuts_toggle_only_with_a_selection", () => {
+  const r = fmtChat("abcd efgh");
+  const t = ta(r.document);
+  r.sel(0, 4);
+  assert.equal(keyWith(r.document, t, { key: "b", code: "KeyB", ctrlKey: true }).defaultPrevented, true);
+  assert.deepEqual(pressed(r.bar()), ["format-bold"], "the toolbar follows");
+  assert.deepEqual([t.selectionStart, t.selectionEnd], [0, 4], "the selection stays");
+  // Collapsed: nothing, and the browser's own key runs (R4).
+  r.sel(6, 6);
+  assert.equal(keyWith(r.document, t, { key: "b", code: "KeyB", ctrlKey: true }).defaultPrevented, false);
+  r.sel(0, 4);
+  for (const k of [{ code: "KeyX", shiftKey: true }, { code: "KeyE" }, { code: "KeyB", shiftKey: true }, { code: "KeyI" }]) {
+    assert.equal(keyWith(r.document, t, { ctrlKey: true, ...k }).defaultPrevented, true, k.code);
+  }
+  // With Alt, with ⌘ off macOS, Ctrl+X without Shift, other letters: not ours.
+  for (const k of [{ code: "KeyB", ctrlKey: true, altKey: true }, { code: "KeyB", metaKey: true }, { code: "KeyX", ctrlKey: true },
+    { code: "KeyU", ctrlKey: true }, { code: "KeyE", ctrlKey: true, shiftKey: true }]) {
+    assert.equal(keyWith(r.document, t, k).defaultPrevented, false, JSON.stringify(k));
+  }
+  assert.deepEqual(pressed(r.bar()), R.TOOLBAR_STYLES.map((s) => "format-" + s));
+  // By code, not key: a layout where KeyB types another letter still bolds (here: off again).
+  assert.equal(keyWith(r.document, t, { key: "x", code: "KeyB", ctrlKey: true }).defaultPrevented, true);
+  keyWith(r.document, t, { key: "Enter" });
+  const styles = noToken(lastText(r)).styles.map((s) => s.style).sort();
+  assert.deepEqual(styles, ["italic", "monospace", "spoiler", "strikethrough"]);
+  assert.ok(noToken(lastText(r)).styles.every((s) => s.start === 0 && s.length === 4));
+  // macOS (R10): ⌘, not Ctrl.
+  const m = fmtChat("abcd", { navigator: { platform: "MacIntel" } });
+  m.sel(0, 4);
+  assert.equal(keyWith(m.document, ta(m.document), { code: "KeyB", ctrlKey: true }).defaultPrevented, false);
+  assert.equal(keyWith(m.document, ta(m.document), { code: "KeyB", metaKey: true }).defaultPrevented, true);
+  m.sel(0, 3);
+  assert.equal(m.bar().querySelector(".format-bold").getAttribute("title"), "Bold \u2318B");
+  assert.deepEqual(pressed(m.bar()), ["format-bold"]);
+});
+
+test("toolbar_click_keeps_focus_and_selection", () => {
+  const r = fmtChat("make it bold");
+  const t = ta(r.document);
+  r.sel(8, 12);
+  const f = trackFocus(r.document);
+  try {
+    const b = r.bar().querySelector(".format-bold");
+    const down = new r.document.defaultView.Event("pointerdown", { bubbles: true, cancelable: true });
+    b.dispatchEvent(down);
+    assert.equal(down.defaultPrevented, true, "pointerdown takes no focus");
+    const md = new r.document.defaultView.Event("mousedown", { bubbles: true, cancelable: true });
+    b.dispatchEvent(md);
+    assert.equal(md.defaultPrevented, true);
+    click(r.document, b);
+    assert.equal(f.last, null, "nothing took focus");
+    assert.deepEqual([t.selectionStart, t.selectionEnd], [8, 12]);
+    assert.deepEqual(pressed(r.bar()), ["format-bold"]);
+    // A keyboard user in the toolbar keeps focus on the same button after a toggle.
+    r.focus.on = r.bar().querySelector(".format-italic");
+    click(r.document, r.focus.on);
+    assert.ok(f.last && f.last.className === "format-italic" && r.bar().contains(f.last), "refocused in the new toolbar");
+    assert.equal(f.last.getAttribute("tabindex"), "0");
+  } finally { f.restore(); }
+  keyWith(r.document, t, { key: "Enter" });
+  assert.deepEqual(noToken(lastText(r)).styles, [{ start: 8, length: 4, style: "bold" }, { start: 8, length: 4, style: "italic" }]);
+});
+
+test("touch_toolbar_sits_above_the_selection_and_flips_below", () => {
+  const r = fmtChat("hello world");
+  const view = r.document.defaultView;
+  const proto = view.HTMLElement.prototype;
+  const own = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top });
+  const boxes = { composer: rect(0, 680, 380, 95), "compose-input": rect(60, 700, 260, 44), "format-toolbar": rect(0, 0, 240, 54) };
+  proto.getBoundingClientRect = function () { return boxes[this.className] ?? rect(0, 0, 0, 0); };
+  let line = rect(100, 711, 60, 18);
+  const asked = [];
+  const origRange = r.document.createRange;
+  r.document.createRange = () => ({
+    setStart: (n, o) => asked.push(["start", n.data, o]), setEnd: (n, o) => asked.push(["end", n.data, o]),
+    getClientRects: () => [line],
+  });
+  try {
+    r.sel(6, 11);
+    const bar = r.bar();
+    assert.deepEqual(asked, [["start", "hello world", 6], ["end", "hello world", 11]], "a Range over the mirror's text");
+    // Above: 711 - 54 - 8 = 649 (from the input's top 700); centred at 130 - 120 = 10 (from its left 60).
+    assert.equal(bar.style.getPropertyValue("--fmt-y"), "-51px");
+    assert.equal(bar.style.getPropertyValue("--fmt-x"), "-50px");
+    // No room above (a line at the window's top, as a tall draft scrolled up): below the line.
+    boxes["compose-input"] = rect(60, 20, 260, 160);
+    line = rect(300, 40, 70, 18);
+    r.sel(0, 5);
+    // 40 + 18 + 8 = 66 (from 20); centred x 335 - 120 = 215, clamped to the composer's 380 - 240 = 140.
+    assert.equal(r.bar().style.getPropertyValue("--fmt-y"), "46px");
+    assert.equal(r.bar().style.getPropertyValue("--fmt-x"), "80px");
+    // Exactly enough room (54 + 8 above the line): above.
+    line = rect(100, 62, 60, 18);
+    r.sel(0, 4);
+    assert.equal(r.bar().style.getPropertyValue("--fmt-y"), "-20px");
+  } finally {
+    if (own) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect;
+    r.document.createRange = origRange;
+  }
+});

@@ -472,6 +472,23 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .draft-strike { text-decoration: line-through; }
 /* Desktop's composer spoiler: the text stays visible on a grey (CompositionInput.scss L523-537). */
 .draft-spoiler { background: var(--draft-spoiler); }
+/* The formatting toolbar on a selection (Desktop's FormatMenu; plan R9): in .compose-input, placed
+   by main.ts (--fmt-x/--fmt-y, px from that box) over the selection's first line, or under it.
+   44px targets; the pressed pair as the draft quality buttons; each glyph drawn in its style. */
+.format-toolbar {
+  position: absolute; left: var(--fmt-x, 0px); top: var(--fmt-y, -56px); z-index: 2; display: flex; gap: 2px; padding: 4px;
+  border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface);
+}
+.format-toolbar button {
+  width: 44px; height: 44px; flex: none; padding: 0; display: flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 8px; background: none; color: var(--text); font-size: 16px; line-height: 1;
+}
+.format-toolbar button[aria-pressed="true"] { background: var(--primary-soft); border-color: var(--accent); color: var(--primary-soft-text); }
+.format-toolbar button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.format-bold span { font-weight: 700; }
+.format-italic span { font-style: italic; }
+.format-strikethrough span { text-decoration: line-through; }
+.format-monospace span { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .send {
   width: 44px; height: 44px; border-radius: 50%; border: 0; background: var(--primary); position: relative; flex: none;
 }
