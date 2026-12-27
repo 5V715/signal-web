@@ -453,7 +453,11 @@ fn commit_failure_prevents_send() {
     // The vault cannot commit: the ratchet step is not durable, so nothing
     // may leave the device.
     v.st.knobs.fail.store(true, Ordering::SeqCst);
-    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_text(&bob, "lost?", None, &[], &[]),
+    );
     assert!(r.is_err(), "send must fail when the commit fails: {r:?}");
     assert_eq!(sends(&w), 0, "no ciphertext reached Signal");
     let s = seen1.clone();
@@ -472,7 +476,7 @@ fn commit_failure_prevents_send() {
         &run(
             &mut v.pool,
             &v.st,
-            c2.send_text(&bob, "second try", None, &[]),
+            c2.send_text(&bob, "second try", None, &[], &[]),
         )
         .unwrap(),
     )
@@ -510,7 +514,11 @@ fn a_session_ended_uncommitted_closes_as_a_failed_commit() {
     let session = c1.session().unwrap();
     c1.inner.end_uncommitted(&session);
     drop(session);
-    let r = run(&mut v.pool, &v.st, c1.send_text(&bob, "lost?", None, &[]));
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c1.send_text(&bob, "lost?", None, &[], &[]),
+    );
     assert!(
         matches!(&r, Err(CoreError::Storage(m)) if m == "locked"),
         "{r:?}"
@@ -539,7 +547,7 @@ fn a_session_ended_uncommitted_closes_as_a_failed_commit() {
     let r = run(
         &mut v.pool,
         &v.st,
-        c2.send_text(&bob, "second try", None, &[]),
+        c2.send_text(&bob, "second try", None, &[], &[]),
     );
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(sends(&w), 1);
@@ -633,7 +641,11 @@ fn ends_once_then_works(end: impl FnOnce(&mut V, &VC), wanted: &str) {
     let (c2, _s2) = v.pair();
     let (_p2, _e2, _d2) = connect_vault(&mut v, &c2);
     run(&mut v.pool, &v.st, connected(w.clone(), 2));
-    let r = run(&mut v.pool, &v.st, c2.send_text(&bob, "next", None, &[]));
+    let r = run(
+        &mut v.pool,
+        &v.st,
+        c2.send_text(&bob, "next", None, &[], &[]),
+    );
     assert!(r.is_ok(), "{r:?}");
 }
 
@@ -1115,7 +1127,7 @@ fn a_failed_send_commit_without_a_loop_tears_the_session_down() {
     let r = run(
         &mut v.pool,
         &v.st,
-        c1.send_text_with_record(&bob, "x", None, &[]),
+        c1.send_text_with_record(&bob, "x", None, &[], &[]),
     );
     let e = r.unwrap_err();
     assert!(e.record_id.is_none(), "{:?}", e.error);
@@ -1156,7 +1168,7 @@ fn a_failed_direct_retry_commit_without_a_loop_tears_the_session_down() {
     run(
         &mut v.pool,
         &v.st,
-        c1.send_text_with_record(&bob, "x", None, &[]),
+        c1.send_text_with_record(&bob, "x", None, &[], &[]),
     )
     .unwrap_err();
     // No sink (never connected): the record is named by the store only.
@@ -1222,6 +1234,7 @@ fn a_failed_attachment_json_commit_without_a_loop_tears_the_session_down() {
             outgoing(png_file(300, 4)),
             None,
             None,
+            &[],
             &[],
             None,
             |_, _| {},

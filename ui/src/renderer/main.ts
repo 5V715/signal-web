@@ -13,7 +13,7 @@ import {
   type AttachmentView, type HistoryDays, type BuildRefusal, type Channel, type CloseReason, type Conversation, type HistoryProgress,
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
-  type Layout, type NavLevel, NAV_LEVELS,
+  type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
@@ -24,12 +24,13 @@ import {
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
-  renderEmojiCompletion,
+  renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
+  renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
 import {
-  Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type EditMention, type Outgoing,
+  Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type DraftSpan, type EditMention, type Outgoing,
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
@@ -224,6 +225,8 @@ export interface RendererWindow {
   clearTimeout?(id: number): void;
   /** Whether the phone's back slides (the pane's transition; none with reduced motion). Absent in tests: it does not. */
   getComputedStyle?(el: Element): { transitionDuration: string };
+  /** The platform, for the style shortcuts' ⌘ or Ctrl (plan R10). Absent in tests: not macOS. */
+  navigator?: { platform?: string };
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -238,6 +241,8 @@ export interface RendererHandle {
   apply(u: ViewUpdate): void;
   /** For tests: queue files to send, as the composer's Send does (Task 5). */
   enqueue(convId: string, items: Outgoing[]): void;
+  /** For tests: toggle `style` on the composer's selection, as the toolbar and shortcuts do (false: nothing changed). */
+  formatSelection(style: StyleKind): boolean;
 }
 
 const NOTICES: Record<Notice, string> = {
@@ -354,9 +359,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    */
   function wipeSending(): void {
     forgetPictures();
+    // The frame is going (lock, wipe, pagehide): no watcher outlives it.
+    unwatchMirror();
     // The reply, edit and mentions of the composer, and the open group's member names, go too.
     forgetCompose();
     if (ui.composerText) ui.composerText.value = "";
+    refreshMirror();
     queue.clearAll();
     drafts.clearAll();
     // Send outcomes of the session go with it, and the text sends still unanswered (their
@@ -456,7 +464,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     qrBox?: HTMLElement; linkStatus?: HTMLElement; linkBtn?: HTMLButtonElement;
     list?: HTMLElement; listStatus?: HTMLElement; pill?: HTMLElement; pane?: HTMLElement;
     autoKeep?: HTMLButtonElement; capNotice?: HTMLElement; composer?: HTMLElement;
-    draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement;
+    draftStrip?: HTMLElement; draftStatus?: HTMLElement; composerText?: HTMLTextAreaElement; composeMirror?: HTMLElement;
+    composeInput?: HTMLElement; formatBar?: HTMLDivElement;
     themeToggle?: HTMLButtonElement; notifyToggle?: HTMLButtonElement; notifyNote?: HTMLElement;
     notifyStatus?: HTMLElement; history?: HTMLElement; withHistory?: HTMLInputElement;
     historyDays?: HTMLSelectElement;
@@ -1796,6 +1805,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     delete ui.chatOverflow;
     const c = st.current ? st.convs.get(st.current) : undefined;
     if (!st.current) {
+      unwatchMirror();
       ui.pane.replaceChildren(el("div", "empty", "Select a chat to start messaging.", doc));
       return;
     }
@@ -1864,6 +1874,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.composer = composerFor(convId, c);
     parts.push(ui.composer);
     ui.pane.replaceChildren(...parts);
+    measureMirror();
     refreshMessages(true);
   }
 
@@ -1875,7 +1886,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const state = sendStateOf(c);
     delete ui.draftStrip;
     delete ui.draftStatus;
+    unwatchMirror();
     delete ui.composerText;
+    delete ui.composeMirror;
+    delete ui.composeInput;
+    delete ui.formatBar;
+    fmtDismissed = null;
     delete ui.composeBar;
     delete ui.mentionBox;
     delete ui.sendBtn;
@@ -1959,8 +1975,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (sendStateOf(st.convs.get(convId)) !== "ok") return;
       if (editing !== null) { sendEdit(convId, ta); return; }
       if (drafts.list(convId).length > 0) { sendDrafts(convId, ta); return; }
-      const { text, mentions: ms } = mentions.build(ta.value);
+      const { text, mentions: ms, styles, tooMany } = mentions.build(ta.value);
       if (!text.trim()) return;
+      // Never sent with ranges cut away (only from more runs than the core takes).
+      if (tooMany) { showToast(ACTION_TOAST.error); return; }
       // Too many unanswered: nothing is sent, the text stays; Desktop's general error says so.
       if (!canSendText()) { showToast(ACTION_TOAST.error); return; }
       // The pending bubble shows what the stored message will: the reply's quote as the bar
@@ -1971,13 +1989,21 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         p.replyTo = replyTo;
         p.quote = { ...replyQuoteOf(target, authorOf(target)), targetId: replyTo };
       }
+      const ranges: RangeView[] = [];
       if (ms.length > 0) {
         p.mentions = ms;
-        p.ranges = ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
-          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember }));
+        ranges.push(...ms.map((x) => ({ start: x.start, length: x.length, kind: "mention" as const,
+          name: members?.find((mb) => mb.handle === x.member)?.name ?? ACTION_TEXT.unknownMember })));
       }
+      // Its styles as the stored message will show them (only when there are any).
+      if (styles.length > 0) {
+        p.styles = styles;
+        ranges.push(...styles.map((x) => ({ start: x.start, length: x.length, kind: x.style })));
+      }
+      if (ranges.length > 0) p.ranges = ranges;
       ta.value = "";
       mentions.reset("");
+      refreshMirror();
       closePicker();
       resetEmoji();
       if (replyTo !== null) stopReply();
@@ -1988,6 +2014,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     sendBtn.addEventListener("click", submit);
     ta.addEventListener("keydown", (e) => {
       if (e.isComposing) return;
+      // Desktop's style shortcuts first (plan R4: only with a selection, else the browser's own key).
+      if (formatKey(e)) { e.preventDefault(); return; }
+      // Escape hides the formatting toolbar only when there is nothing else for it to close (the
+      // emoji or member list, an edit, a reply): those keep their one Escape, as before.
+      if (e.key === "Escape" && ui.formatBar && !picker && !emojiComp && editing === null && replyTo === null) {
+        e.preventDefault();
+        dismissToolbar();
+        return;
+      }
       if (emojiKey(e, ta)) return;
       if (pickerKey(e)) return;
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
@@ -2000,36 +2035,86 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         e.preventDefault();
         if (editing !== null) stopEdit();
         else stopReply();
+        updateToolbar();
       }
     });
+    // Styles travel with text cut, copied or dragged inside the composer (Desktop's editor keeps
+    // formats; fix round 4): the selection's styles are kept in memory, and put back on a paste
+    // or drop of the same text. Only the event's own text/plain is read, never the clipboard.
+    let pastedText: string | null = null;
+    const keepSelection = (): void => {
+      if (typeof ta.selectionStart === "number" && typeof ta.selectionEnd === "number") {
+        mentions.keepClip(ta.value, ta.selectionStart, ta.selectionEnd);
+      }
+    };
+    ta.addEventListener("cut", keepSelection);
+    ta.addEventListener("copy", keepSelection);
+    ta.addEventListener("dragstart", keepSelection);
+    ta.addEventListener("drop", (e) => {
+      if (hasFiles(e)) return;
+      try { pastedText = e.dataTransfer?.getData("text/plain") ?? null; } catch { pastedText = null; }
+    });
     ta.addEventListener("input", (e) => {
-      mentions.sync(ta.value, caretOf(ta));
+      const kind = (e as InputEvent).inputType;
+      if ((kind === "insertFromPaste" || kind === "insertFromDrop") && pastedText !== null) {
+        mentions.applyClip(ta.value, caretOf(ta) ?? ta.value.length, pastedText);
+      } else {
+        mentions.sync(ta.value, caretOf(ta), selEndOf(ta));
+      }
+      pastedText = null;
+      refreshMirror();
       pickerDismissed = null;
       // Desktop's emoji completion first: a token it turns into an emoji is no mention query.
       // Not while an IME composes (the text is not final yet): at its end instead.
       if ((e as InputEvent).isComposing !== true) updateEmoji(ta);
       updatePicker();
+      updateToolbar();
     });
     ta.addEventListener("compositionend", () => {
-      mentions.sync(ta.value, caretOf(ta));
+      mentions.sync(ta.value, caretOf(ta), selEndOf(ta));
+      refreshMirror();
       updateEmoji(ta);
       updatePicker();
     });
-    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); });
+    ta.addEventListener("click", () => { resetEmoji(); updatePicker(); updateToolbar(); });
+    ta.addEventListener("select", () => updateToolbar());
+    // Back in the textarea with a selection still there (Desktop's onEditorChange on focus).
+    ta.addEventListener("focus", () => updateToolbar());
     // Caret moves by keyboard (arrows, Home, End) follow too; the emoji list closes on any of them.
     ta.addEventListener("keyup", (e) => {
       if (["Home", "End", "PageUp", "PageDown"].includes((e as KeyboardEvent).key)) resetEmoji();
       updatePicker();
+      updateToolbar();
     });
-    ta.addEventListener("blur", () => { if (picker) closePicker(); resetEmoji(); });
+    ta.addEventListener("blur", (e) => {
+      if (picker) closePicker();
+      resetEmoji();
+      // The toolbar stays while focus moves into it (Tab from the selection), else it goes.
+      const to = (e as FocusEvent).relatedTarget as Node | null;
+      if (!(ui.formatBar && to && ui.formatBar.contains(to))) hideToolbar();
+    });
     // R5: a paste with files attaches them and pastes no text; any other paste is the textarea's.
     ta.addEventListener("paste", (e) => {
       const files = pastedFiles(e.clipboardData);
-      if (files.length === 0) return;
+      if (files.length === 0) {
+        try { pastedText = e.clipboardData?.getData("text/plain") ?? null; } catch { pastedText = null; }
+        return;
+      }
       e.preventDefault();
       addFiles(convId, files);
     });
-    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, ta, sendBtn);
+    // The styled mirror behind the transparent textarea (text styles plan R5): never focused,
+    // never read out, never hit (the textarea is on top).
+    const inputBox = el("div", "compose-input", "", doc);
+    const mirror = el("div", "compose-mirror", "", doc);
+    mirror.setAttribute("aria-hidden", "true");
+    mirror.setAttribute("inert", "");
+    inputBox.append(mirror, ta);
+    ta.addEventListener("scroll", () => { matchMirror(ta, mirror); placeToolbar(); });
+    watchMirror(ta, mirror);
+    form.append(bar, strip, status, mbox, ebox, input, attach, emojiBtn, inputBox, sendBtn);
+    ui.composeMirror = mirror;
+    ui.composeInput = inputBox;
     ui.draftStrip = strip;
     ui.draftStatus = status;
     ui.composerText = ta;
@@ -2045,6 +2130,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const m = editing !== null ? st.msgs.get(editing) : undefined;
     if (m) fillEdit(m, ta);
     else { editing = null; mentions.reset(""); }
+    refreshMirror();
     refreshBars();
     refreshDrafts();
     askMembers(convId);
@@ -2077,8 +2163,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const text = ta.value;
     const caption = text.trim() ? text : null;
     if (!isSendCaption(caption)) { draftStatus(convId, DRAFT_TEXT.captionTooLong); return; }
-    // The caption's mentions as placeholders; the reply and mentions go with the last file (the caption's).
+    // The caption's mentions as placeholders; the reply, mentions and styles go with the last file (the caption's).
     const built = caption === null ? null : mentions.build(text);
+    if (built !== null && built.tooMany) { showToast(ACTION_TOAST.error); return; }
     const out = drafts.take(convId, built === null ? null : built.text);
     if (out.length === 0) return;
     const last = out[out.length - 1];
@@ -2086,21 +2173,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const quoted = replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
       if (quoted !== null) last.replyTo = quoted;
       if (built !== null && built.mentions.length > 0 && last.caption !== null) last.mentions = built.mentions;
+      if (built !== null && built.styles.length > 0 && last.caption !== null) last.styles = built.styles;
     }
     if (replyTo !== null) stopReply();
     mentions.reset("");
     closePicker();
     ta.value = "";
+    refreshMirror();
     draftStatus(convId, "");
     refreshDrafts();
     enqueue(convId, out);
   }
 
   /**
-   * Send the composer's text as the edit of our message `editing`, with the ranges it keeps. Not
+   * Send the composer's text as the edit of our message `editing`, with the mentions it keeps and
+   * always its styles (`[]` for none: the core then leaves the spoilers to us, plan R7). Not
    * sent: an unchanged edit (Desktop's dirty check), an empty one, one that would uncover a
-   * spoiler (its text changed: the core keeps a range only over the same text), or while the
-   * last one waits for its answer. The edit stays until the core answers.
+   * spoiler's text (the shadow guard, R7: only a Spoiler toggle-off may), or while the last one
+   * waits for its answer. The edit stays until the core answers.
    */
   function sendEdit(convId: string, ta: HTMLTextAreaElement): void {
     const id = editing;
@@ -2109,9 +2199,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (editPending) return;
     const b = mentions.build(ta.value);
     if (b.unchanged || !b.text.trim()) return;
-    // Never sent with a range cut away (a spoiler would go uncovered): refused here, as the spoiler guard.
+    // Never sent with a spoiler's text uncovered or a range cut away: the only spoiler guard (R7).
     if (b.lostSpoiler || b.tooMany) { showToast(ACTION_TOAST.error); return; }
-    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text };
+    const a: Extract<RendererAction, { t: "edit" }> = { t: "edit", convId, msgId: id, text: b.text, styles: b.styles };
     if (b.mentions.length > 0) a.mentions = b.mentions;
     if (b.keep.length > 0) a.keep = b.keep;
     closePicker();
@@ -2150,6 +2240,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const next = composerFor(st.current, cur);
     ui.composer.replaceWith(next);
     ui.composer = next;
+    measureMirror();
     refreshMessages(false); // Retry is offered only while the group may send
   }
 
@@ -2271,6 +2362,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     text: string;
     replyTo?: string;
     mentions?: MentionOut[];
+    /** Non-empty when present. */
+    styles?: StyleOut[];
     ts: number;
     ranges?: RangeView[];
     quote?: QuoteView;
@@ -2303,6 +2396,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const a: SendText = { t: "sendText", convId: p.convId, text: p.text, token: p.token };
     if (p.replyTo !== undefined) a.replyTo = p.replyTo;
     if (p.mentions !== undefined) a.mentions = p.mentions;
+    if (p.styles !== undefined) a.styles = p.styles;
     if (send(a)) textRoutes.set(p.token, p.convId);
     else p.error = "send failed"; // no shell: nothing will answer
   }
@@ -3393,6 +3487,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     value += m.body.slice(pos);
     ta.value = value;
     mentions.edit(value, m.body, er, shown);
+    refreshMirror();
   }
 
   /** The composer holds something Desktop calls a draft (hasDraft: text, files or a quote). */
@@ -3412,6 +3507,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (convId !== null) drafts.clear(convId);
         if (ui.composerText) ui.composerText.value = "";
         mentions.reset("");
+        refreshMirror();
         replyTo = null;
         refreshDrafts();
         beginEdit(msgId);
@@ -3470,6 +3566,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     closePicker();
     if (ui.composerText) ui.composerText.value = "";
     mentions.reset("");
+    refreshMirror();
     refreshBars();
   }
 
@@ -3494,9 +3591,303 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     send({ t: "members", convId });
   }
 
+  /**
+   * Toggle `style` on the composer's selection (Desktop's toggleForStyle; plan R4: nothing for a
+   * collapsed caret or a newline-only selection). False when nothing changed.
+   */
+  function formatSelection(style: StyleKind): boolean {
+    const ta = ui.composerText;
+    if (!ta || typeof ta.selectionStart !== "number" || typeof ta.selectionEnd !== "number") return false;
+    const changed = mentions.toggleStyle(ta.value, ta.selectionStart, ta.selectionEnd, style);
+    refreshMirror();
+    if (ui.formatBar) showToolbar();
+    return changed;
+  }
+
+  /** macOS (plan R10): the shortcuts take ⌘ and show as "⌘B"; elsewhere Ctrl. */
+  function isMac(): boolean {
+    const p: unknown = win.navigator?.platform;
+    return typeof p === "string" && /Mac|iPhone|iPad/.test(p);
+  }
+
+  /**
+   * Desktop's style shortcuts (`menu.dom.tsx` L109-115, through tinykeys) on the composer's
+   * selection: $mod+B bold, $mod+I italic, $mod+E monospace, $mod+Shift+X strikethrough,
+   * $mod+Shift+B spoiler. As tinykeys: the key is `e.key`, case-insensitive (the typed letter,
+   * so Dvorak's Ctrl+C stays copy); $mod is ⌘ on macOS, else Ctrl; any other modifier (Alt, the
+   * other of ⌘ and Ctrl) or a Shift that does not match is not the shortcut. True when it is the
+   * shortcut on a usable selection (then the caller prevents the browser's key), even when the
+   * run cap refused the toggle; false (the browser's key runs) with no such selection (R4).
+   */
+  function formatKey(e: KeyboardEvent): boolean {
+    const mac = isMac();
+    if (!(mac ? e.metaKey : e.ctrlKey) || (mac ? e.ctrlKey : e.metaKey) || e.altKey) return false;
+    const typed = typeof e.key === "string" ? e.key.toUpperCase() : "";
+    const style = TOOLBAR_STYLES.find((s) => {
+      const k = STYLE_SHORTCUTS[s];
+      return typed === k.key && e.shiftKey === k.shift;
+    });
+    const ta = ui.composerText;
+    if (style === undefined || !ta || !formatRange(ta)) return false;
+    formatSelection(style);
+    return true;
+  }
+
+  /** The selection Escape dismissed the toolbar for (it stays hidden until the selection changes). */
+  let fmtDismissed: { start: number; end: number } | null = null;
+  /** The pressed styles and platform the shown toolbar was drawn for. */
+  let fmtLook = "";
+
+  /** The composer's selection, when the toolbar may show for it (non-empty, not newline-only: plan R4). */
+  function formatRange(ta: HTMLTextAreaElement): { start: number; end: number } | null {
+    const a = ta.selectionStart, b = ta.selectionEnd;
+    if (typeof a !== "number" || typeof b !== "number" || a >= b || b > ta.value.length) return null;
+    if (/^[\r\n]+$/.test(ta.value.slice(a, b))) return null;
+    return { start: a, end: b };
+  }
+
+  /**
+   * Show, refresh or hide the formatting toolbar for the composer's selection (Desktop's
+   * FormatMenu, L157-186): while the textarea (or the toolbar itself) has focus and the selection
+   * is non-empty and not newline-only, and Escape did not dismiss it for this selection.
+   */
+  function updateToolbar(): void {
+    const ta = ui.composerText;
+    if (!ta) { hideToolbar(); return; }
+    const focused = doc.activeElement === ta || (ui.formatBar?.contains(doc.activeElement) ?? false);
+    const r = formatRange(ta);
+    if (fmtDismissed && !(r && r.start === fmtDismissed.start && r.end === fmtDismissed.end)) fmtDismissed = null;
+    if (!focused || !r || fmtDismissed) { hideToolbar(); return; }
+    showToolbar();
+  }
+
+  /** Draw the toolbar for the selection's styles (keeping focus on its button) and place it. */
+  function showToolbar(): void {
+    const ta = ui.composerText;
+    const box = ui.composeInput;
+    const r = ta ? formatRange(ta) : null;
+    if (!ta || !box || !r) { hideToolbar(); return; }
+    const old = ui.formatBar;
+    const on = mentions.styles.active(r.start, r.end);
+    const mac = isMac();
+    const look = TOOLBAR_STYLES.filter((s) => on.has(s)).join(" ") + (mac ? " mac" : "");
+    // The same buttons: only placed again (a drag of the selection fires many changes).
+    if (old && old.parentNode === box && fmtLook === look) { placeToolbar(); return; }
+    const active = doc.activeElement;
+    const had = old && active && old.contains(active) ? active.className : null;
+    const bar = renderFormatToolbar(on, mac, (s) => { formatSelection(s); }, doc);
+    fmtLook = look;
+    if (old && old.parentNode === box) box.replaceChild(bar, old);
+    else { old?.remove(); box.appendChild(bar); }
+    ui.formatBar = bar;
+    if (had) {
+      const b = bar.querySelector<HTMLElement>("." + had);
+      if (b) { bar.querySelectorAll("button").forEach((x) => x.setAttribute("tabindex", x === b ? "0" : "-1")); b.focus?.(); }
+    }
+    bar.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      dismissToolbar();
+      ui.composerText?.focus?.();
+    });
+    bar.addEventListener("focusout", (e) => {
+      const to = (e as FocusEvent).relatedTarget as Node | null;
+      if (to && (bar.contains(to) || to === ui.composerText)) return;
+      if (ui.formatBar === bar) hideToolbar();
+    });
+    placeToolbar();
+  }
+
+  function hideToolbar(): void {
+    ui.formatBar?.remove();
+    delete ui.formatBar;
+  }
+
+  /** Escape: hide the toolbar until the selection changes. */
+  function dismissToolbar(): void {
+    const ta = ui.composerText;
+    fmtDismissed = ta ? formatRange(ta) : null;
+    hideToolbar();
+  }
+
+  /**
+   * Place the toolbar (plan R9) by CSSOM `--fmt-x`/`--fmt-y`, in px from the composer input's box:
+   * centred over the selection's first line in the mirror (a Range over its text), above it, or
+   * below the line when the window has less than the toolbar's height plus 8 px above it; its x
+   * clamped inside the composer. Nothing is set when the browser gives no rects.
+   */
+  function placeToolbar(): void {
+    const bar = ui.formatBar;
+    const ta = ui.composerText;
+    const mirror = ui.composeMirror;
+    const box = ui.composeInput;
+    if (!bar || !ta || !mirror || !box) return;
+    const r = formatRange(ta);
+    if (!r) return;
+    const line = firstLineRect(mirror, r.start, r.end);
+    if (!line) return;
+    const own = bar.getBoundingClientRect();
+    const ib = box.getBoundingClientRect();
+    const cb = (ui.composer ?? box).getBoundingClientRect();
+    const GAP = 8;
+    const top = line.top - own.height - GAP >= 0 ? line.top - own.height - GAP : line.bottom + GAP;
+    const left = Math.max(cb.left, Math.min(line.left + line.width / 2 - own.width / 2, cb.right - own.width));
+    bar.style.setProperty("--fmt-x", `${Math.round(left - ib.left)}px`);
+    bar.style.setProperty("--fmt-y", `${Math.round(top - ib.top)}px`);
+  }
+
+  /** The window rect of the first line of the mirror's text [a, b) (null without layout). */
+  function firstLineRect(mirror: HTMLElement, a: number, b: number): { left: number; top: number; bottom: number; width: number } | null {
+    if (typeof doc.createRange !== "function" || typeof doc.createTreeWalker !== "function") return null;
+    const w = doc.createTreeWalker(mirror, 4 /* NodeFilter.SHOW_TEXT */);
+    let at = 0;
+    let start: [Node, number] | null = null;
+    let end: [Node, number] | null = null;
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const len = (n as Text).data.length;
+      if (!start && a < at + len) start = [n, a - at];
+      if (b <= at + len) { end = [n, b - at]; break; }
+      at += len;
+    }
+    if (!start || !end) return null;
+    const range = doc.createRange();
+    try {
+      range.setStart(start[0], start[1]);
+      range.setEnd(end[0], end[1]);
+    } catch { return null; }
+    if (typeof range.getClientRects !== "function") return null;
+    const all = Array.from(range.getClientRects());
+    // Zero-width rects (the end of the line before a soft wrap) are no line; only they: the first.
+    const wide = all.filter((x) => x.width > 0);
+    const rects = wide.length > 0 ? wide : all.slice(0, 1);
+    const first = rects[0];
+    if (!first) return null;
+    // The first line: every rect overlapping the first one vertically (several styled pieces,
+    // whose boxes may differ in height).
+    const same = rects.filter((x) => x.top < first.bottom && first.top < x.bottom);
+    const left = Math.min(...same.map((x) => x.left));
+    const right = Math.max(...same.map((x) => x.right));
+    return {
+      left, top: Math.min(...same.map((x) => x.top)), bottom: Math.max(...same.map((x) => x.bottom)), width: right - left,
+    };
+  }
+
+  /**
+   * The probe's and single characters' widths for `measureStyleLook` (LookWidths: an LRU bounded
+   * by entries and key bytes; never whole lines). Cleared on a composer build and when the
+   * document's fonts finish loading; `measureStyleLook` also clears it when the probe's own
+   * width (measured on every redraw) changes, e.g. a font or zoom change.
+   */
+  const lookWidths = new LookWidths();
+  const fonts = (doc as Document & { fonts?: { addEventListener?: (t: string, f: () => void) => void; ready?: Promise<unknown> } }).fonts;
+  const fontsChanged = (): void => { lookWidths.clear(); refreshMirror(); };
+  try {
+    fonts?.addEventListener?.("loadingdone", fontsChanged);
+    fonts?.ready?.then(fontsChanged, () => {});
+  } catch { /* no font events: the probe check still re-measures */ }
+
+  /**
+   * How the mirror draws bold, italic and monospace for this draft (R5): `measureStyleLook` on the
+   * draft's own styled text. Each batch of widths is one hidden `span.look-probe` per request in
+   * the mirror, appended together and read after one layout, then removed (fails closed: neutral
+   * while the mirror is not laid out).
+   */
+  function mirrorLook(mirror: HTMLElement, value: string, spans: readonly DraftSpan[]): StyleLook {
+    const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+    if (!mirror.isConnected) return neutral;
+    return measureStyleLook((reqs) => {
+      const probes = reqs.map((r) => {
+        const probe = el("span", ["look-probe", ...r.classes].join(" "), r.text, doc);
+        probe.setAttribute("aria-hidden", "true");
+        return probe;
+      });
+      try {
+        for (const p of probes) mirror.appendChild(p);
+        return probes.map((p) => p.getBoundingClientRect().width);
+      } finally {
+        for (const p of probes) p.remove();
+      }
+    }, lookSamples(value, spans), lookWidths);
+  }
+
+  /**
+   * Draw the composer's text, its style runs and mentions in the mirror behind the textarea, at
+   * the textarea's scroll position. Runs only for the text they follow: a composer cleared
+   * without its runs (they are reset with it everywhere) is drawn plain.
+   */
+  function refreshMirror(): void {
+    const ta = ui.composerText;
+    const mirror = ui.composeMirror;
+    if (!ta || !mirror) return;
+    const value = ta.value;
+    const same = mentions.text === value;
+    const spans = same ? mentions.styles.list() : [];
+    const look = mirrorLook(mirror, value, spans);
+    mirror.replaceChildren(...renderDraftMirror(value, spans, same ? mentions.mentionSpans() : [], look, doc));
+    matchMirror(ta, mirror);
+  }
+
+  /**
+   * The mirror takes the textarea's computed line height, and its right padding grows by the
+   * textarea's scrollbar while one shows (the textarea's own box stays as it was; fix round 1),
+   * so both wrap alike; then the textarea's scroll position.
+   */
+  function matchMirror(ta: HTMLTextAreaElement, mirror: HTMLElement): void {
+    const cs = doc.defaultView?.getComputedStyle?.(ta);
+    const px = (v: string | undefined): number => { const n = parseFloat(v ?? ""); return Number.isFinite(n) ? n : 0; };
+    if (cs) {
+      if (cs.lineHeight) mirror.style.setProperty("line-height", cs.lineHeight);
+      const bar = ta.offsetWidth - ta.clientWidth - px(cs.borderLeftWidth) - px(cs.borderRightWidth);
+      if (Number.isFinite(bar) && bar > 0) mirror.style.setProperty("padding-right", `${px(cs.paddingRight) + bar}px`);
+      else mirror.style.removeProperty("padding-right");
+    }
+    mirror.scrollTop = ta.scrollTop;
+  }
+
+  /** What re-matches the open composer's mirror on a resize (null: none). */
+  let mirrorResize: { disconnect(): void } | null = null;
+
+  /**
+   * Re-match the mirror whenever the textarea's size changes, e.g. a window resize that shows or
+   * hides its scrollbar with no input or scroll (fix round 2): a ResizeObserver on the textarea,
+   * else the window's resize. One at a time; it goes with the composer (unwatchMirror).
+   */
+  function watchMirror(ta: HTMLTextAreaElement, mirror: HTMLElement): void {
+    unwatchMirror();
+    const view = doc.defaultView as (Window & { ResizeObserver?: typeof ResizeObserver }) | null;
+    const update = (): void => {
+      if (ui.composerText !== ta) { unwatchMirror(); return; }
+      matchMirror(ta, mirror);
+    };
+    if (view?.ResizeObserver) {
+      const ro = new view.ResizeObserver(update);
+      ro.observe(ta);
+      mirrorResize = ro;
+    } else if (view && typeof view.addEventListener === "function") {
+      view.addEventListener("resize", update);
+      mirrorResize = { disconnect: () => view.removeEventListener("resize", update) };
+    }
+  }
+
+  function unwatchMirror(): void {
+    mirrorResize?.disconnect();
+    mirrorResize = null;
+  }
+
+  /** A new composer is in the document: its looks are measured afresh (R5), then it is drawn. */
+  function measureMirror(): void {
+    lookWidths.clear();
+    refreshMirror();
+  }
+
   /** Where the caret is (undefined when the browser does not say). */
   function caretOf(ta: HTMLTextAreaElement): number | undefined {
     return typeof ta.selectionStart === "number" ? ta.selectionStart : undefined;
+  }
+
+  /** Where the selection ends (undo selects the text it restores; undefined when not said). */
+  function selEndOf(ta: HTMLTextAreaElement): number | undefined {
+    return typeof ta.selectionEnd === "number" ? ta.selectionEnd : undefined;
   }
 
   function closePicker(): void {
@@ -3545,6 +3936,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || !p || !m) return;
     const r = mentions.insert(ta.value, p.at, p.end, m);
     ta.value = r.value;
+    refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     closePicker();
     ta.focus?.();
@@ -3557,6 +3949,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ta || doc.activeElement !== ta) return;
     if (emojiComp && caretOf(ta) !== undefined && caretOf(ta) !== emojiComp.caret) resetEmoji();
     updatePicker();
+    updateToolbar();
   });
 
   /** The member list's keys in the composer; true when the key was the list's. */
@@ -3647,6 +4040,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function putEmoji(ta: HTMLTextAreaElement, at: number, end: number, emoji: string, space: boolean): void {
     const r = mentions.replace(ta.value, at, end, space ? emoji + " " : emoji);
     ta.value = r.value;
+    refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     emojiComp = null;
     drawEmoji();
@@ -3713,6 +4107,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (emojiDialog?.node !== overlay || st.current !== convId || ui.composerText !== ta) { closeEmojiDialog(false); return; }
         const r = mentions.replace(ta.value, at, end, emoji);
         ta.value = r.value;
+        refreshMirror();
         at = end = r.caret;
         ta.setSelectionRange?.(r.caret, r.caret);
         if (isTableEmoji(emoji)) send({ t: "useEmoji", emoji });
@@ -3936,6 +4331,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     pillMissed = false;
     if (pillTick !== null) win.clearTimeout?.(pillTick);
     pillTick = null;
+    // The composer goes with the screen: its mirror's resize watcher too.
+    unwatchMirror();
     ui = {};
     msgSection = null;
     let view: HTMLElement;
@@ -4439,5 +4836,5 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     };
   });
 
-  return { apply, enqueue };
+  return { apply, enqueue, formatSelection };
 }

@@ -2834,6 +2834,26 @@ test("mentions_only_with_handles_the_shell_got_for_that_chat", async () => {
   assert.deepEqual(w.sent, [send(HB)]);
 });
 
+test("shell_forwards_styles_unchanged", async () => {
+  const { w, r } = await openGroup();
+  const styles = [{ start: 0, length: 2, style: "bold" }, { start: 1, length: 3, style: "spoiler" }];
+  w.sent.length = 0;
+  r.act({ t: "sendText", convId: "g:abc", text: "hi there", styles });
+  assert.deepEqual(w.sent, [{ t: "sendText", convId: "g:abc", text: "hi there", styles }]);
+  r.act({ t: "edit", convId: "g:abc", msgId: "me.1", text: "hi there", styles });
+  assert.deepEqual(w.sent.at(-1), { t: "edit", convId: "g:abc", msgId: "me.1", text: "hi there", styles });
+  const a = sendAct({ convId: "g:abc", caption: "hi there", styles });
+  r.act(a);
+  const { bytes: _b, ...fwd } = w.sent.at(-1);
+  const { bytes: _a, ...want } = a;
+  assert.deepEqual(fwd, want);
+  // A malformed one never reaches the worker.
+  const n = w.sent.length;
+  r.act({ t: "sendText", convId: "g:abc", text: "hi", styles: [{ start: 0, length: 9, style: "bold" }] });
+  r.act({ t: "edit", convId: "g:abc", msgId: "me.1", text: "hi", styles: [{ start: 0, length: 9, style: "bold" }] });
+  assert.equal(w.sent.length, n);
+});
+
 test("a_reply_names_only_a_shown_message_of_that_chat", async () => {
   const { w, r } = await openGroup();
   r.act({ t: "sendText", convId: "g:abc", text: "yes", replyTo: "a.1" });

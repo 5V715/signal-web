@@ -7,7 +7,7 @@ import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
   type ErrorCode, type WorkerEvent,
 } from "./protocol.js";
 
@@ -24,17 +24,22 @@ export interface CoreClient {
    * rejects with exactly "not-member" | "admins-only" | "pending" | "ended". `replyTo`: null
    * or a message id of this chat to quote; `mentions`: null or JSON `[{"start","length",
    * "member"}]`. A bad target rejects with "protocol error: bad reply target", a bad mention
-   * with "protocol error: bad mention"; nothing is stored or sent then.
+   * with "protocol error: bad mention"; nothing is stored or sent then. `styles`: null or JSON
+   * `[{"start","length","style"}]` (a bad one rejects with "bad range").
    */
-  sendText(convId: string, text: string, replyTo: string | null, mentions: string | null): Promise<string>;
+  sendText(convId: string, text: string, replyTo: string | null, mentions: string | null, styles: string | null): Promise<string>;
   // A rejection that stored a Failed record has `recordId` on its Error (see recordIdOf).
   /**
    * React to `msgId` with `emoji`, or with `remove` take our reaction `emoji` back; JSON
    * `{"status":"sent"|"queued"}`. Rejects with exactly one of ACTION_ERRORS.
    */
   sendReaction(msgId: string, emoji: string, remove: boolean): Promise<string>;
-  /** Edit our message `msgId` (`mentions` as sendText); resolves and rejects like sendReaction. */
-  sendEdit(msgId: string, text: string, mentions: string | null, keeps: string | null): Promise<string>;
+  /**
+   * Edit our message `msgId` (`mentions` and `styles` as sendText); resolves and rejects like
+   * sendReaction. `styles` null: every spoiler of the target must be kept (the core checks);
+   * given, even "[]": the edit's own styles (the renderer's guard checks the spoilers).
+   */
+  sendEdit(msgId: string, text: string, mentions: string | null, keeps: string | null, styles: string | null): Promise<string>;
   /** Delete our message `msgId` for everyone; resolves and rejects like sendReaction. */
   sendDelete(msgId: string): Promise<string>;
   /** Send a failed edit or delete of `msgId` again; resolves and rejects like sendReaction. */
@@ -53,7 +58,8 @@ export interface CoreClient {
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
-    onStarted: (messageId: string) => void, replyTo: string | null, mentions: string | null): Promise<string>;
+    onStarted: (messageId: string) => void, replyTo: string | null, mentions: string | null,
+    styles: string | null): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
   /**
@@ -220,8 +226,9 @@ export const SEND_FAILURE_TEXTS: readonly string[] = [
   "group state unavailable", "unknown group", "identity changed", "recipient not found",
   // Another retry of the message, or its removal, runs (retryGroupSend).
   "retry in progress",
-  // A reply to a message that cannot be replied to; a malformed, forged or stale mention.
-  "bad reply target", "bad mention",
+  // A reply to a message that cannot be replied to; a malformed, forged or stale mention; a
+  // malformed or misplaced style range (one splitting a surrogate pair).
+  "bad reply target", "bad mention", "bad range",
 ];
 
 /**
@@ -236,6 +243,15 @@ export function actionError(e: unknown): ActionError {
 /** Keeps as the core reads them (JSON, exactly start and from), or null for none. */
 function keepsJson(k: readonly EditKeep[] | undefined): string | null {
   return k === undefined ? null : JSON.stringify(k.map(({ start, from }) => ({ start, from })));
+}
+
+/**
+ * Styles as the core reads them (JSON, exactly start, length, style), or null when absent. "[]"
+ * only for an edit's explicit empty list (the parsers refuse one on sends): the core then leaves
+ * the spoiler check to the renderer; absent (null), it keeps its own.
+ */
+function stylesJson(s: readonly StyleOut[] | undefined): string | null {
+  return s === undefined ? null : JSON.stringify(s.map(({ start, length, style }) => ({ start, length, style })));
 }
 
 /** Mentions as the core reads them (JSON, exactly start, length, member), or null for none. */
@@ -1311,7 +1327,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       hold.held.clear();
     };
     try {
-      const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions))) as
+      const out = parseJson(await c.sendText(cmd.convId, cmd.text, cmd.replyTo ?? null, mentionsJson(cmd.mentions),
+        stylesJson(cmd.styles))) as
         { message?: unknown; persistError?: unknown } | null;
       if (gen !== generation) { release(() => true); return; }
       const m = out ? toMessage(out.message) : null;
@@ -1601,7 +1618,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           let pending: Promise<string>;
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
-              cmd.caption, cmd.retryOf, onProgress, onStarted, cmd.replyTo ?? null, mentionsJson(cmd.mentions));
+              cmd.caption, cmd.retryOf, onProgress, onStarted, cmd.replyTo ?? null, mentionsJson(cmd.mentions),
+              stylesJson(cmd.styles));
           } finally {
             wipe();
           }
@@ -1638,7 +1656,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         let raw: string;
         try {
           raw = await (cmd.t === "react" ? c.sendReaction(msgId, cmd.emoji, cmd.remove)
-            : cmd.t === "edit" ? c.sendEdit(msgId, cmd.text, mentionsJson(cmd.mentions), keepsJson(cmd.keep))
+            : cmd.t === "edit" ? c.sendEdit(msgId, cmd.text, mentionsJson(cmd.mentions), keepsJson(cmd.keep), stylesJson(cmd.styles))
             : cmd.t === "delete" ? c.sendDelete(msgId)
             : c.retryAction(msgId));
         } catch (e) {

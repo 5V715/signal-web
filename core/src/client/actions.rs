@@ -368,6 +368,7 @@ enum Request<'a> {
         text: &'a str,
         mentions: &'a [MentionIn],
         keeps: &'a [KeepIn],
+        styles: Option<&'a [StyleIn]>,
     },
     Delete,
 }
@@ -463,7 +464,8 @@ where
         text: &str,
         mentions: &[MentionIn],
     ) -> Result<String, CoreError> {
-        self.send_edit_keeping(msg_id, text, mentions, &[]).await
+        self.send_edit_keeping(msg_id, text, mentions, &[], None)
+            .await
     }
 
     /// [`Self::send_edit`] that also keeps ranges of the newest version
@@ -475,13 +477,27 @@ where
     /// member who is no longer a full member (a direct chat keeps none, as
     /// Desktop's `processBodyRanges`), or the keeps repeat a `from` or a
     /// `start` or are more than [`MAX_RANGES`], or a spoiler of the newest
-    /// version is not kept. Nothing is stored or sent then.
+    /// version is not kept (only when `styles` is `None`, see below).
+    /// `styles` are the edit's own style ranges in `text` (plan R7), checked
+    /// as a send's ([`style_ranges`]); with them, two overlapping ranges of
+    /// one style are [`ERR_BAD_RANGE`] (without them the kept ranges are taken
+    /// as stored, as before). With `Some` styles (an empty list too) the UI
+    /// owns the edit's styles: a keep carries only its mention (the styles
+    /// starting at its `from` are neither copied nor compared, and a keep
+    /// without a mention is refused; Task 4 ruling), the target's spoilers
+    /// need not be kept, and the renderer's spoiler guard (plan R7: the
+    /// shadow, its gaps and the content check) is the fail-closed check
+    /// (controller ruling: the renderer writes the whole text, so the core
+    /// guard could not protect against it). `None` is the older UI's path,
+    /// with the spoiler guard as before. Nothing is stored or sent when
+    /// refused.
     pub async fn send_edit_keeping(
         &self,
         msg_id: &str,
         text: &str,
         mentions: &[MentionIn],
         keeps: &[KeepIn],
+        styles: Option<&[StyleIn]>,
     ) -> Result<String, CoreError> {
         crate::send::check_text(text)?;
         self.act(
@@ -490,6 +506,7 @@ where
                 text,
                 mentions,
                 keeps,
+                styles,
             },
         )
         .await
@@ -863,6 +880,7 @@ where
                 text,
                 mentions,
                 keeps,
+                styles,
             } => {
                 // Desktop's `canEditMessage` and `isWithinMaxEdits`.
                 if target.deleted {
@@ -888,11 +906,23 @@ where
                     return Err(perr(ERR_NOT_EDITABLE));
                 }
                 let mut ranges = mention_ranges(session, &target.conv_id, text, mentions).await?;
-                let kept = kept_ranges(target, state, text, keeps, &ranges)?;
+                // With explicit styles the keeps carry mentions only; without
+                // them there are no explicit ones: no range is taken twice.
+                let kept = kept_ranges(target, state, text, keeps, &ranges, styles.is_some())?;
                 ranges.extend(kept);
-                ranges.sort_by_key(|r| match r {
-                    BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
-                });
+                if let Some(styles) = styles {
+                    ranges.extend(style_ranges(text, styles)?);
+                    if styles_overlap(&ranges) {
+                        return Err(perr(ERR_BAD_RANGE));
+                    }
+                    sort_ranges(&mut ranges);
+                } else {
+                    // The old path exactly as before (final ruling M3): kept ranges
+                    // as stored, sorted by start only.
+                    ranges.sort_by_key(|r| match r {
+                        BodyRange::Mention { start, .. } | BodyRange::Style { start, .. } => *start,
+                    });
+                }
                 // Per kind (mentions, each style), as the store and Desktop count them.
                 if !crate::model::ranges_in_bounds(&ranges) {
                     return Err(perr(ERR_BAD_RANGE));
@@ -943,14 +973,19 @@ where
 
 /// The ranges of `target`'s newest body that `keeps` carry into the edit's
 /// `text` (see [`Client::send_edit_keeping`]); `fresh` are the edit's new
-/// mentions (a kept mention may not land on one). Refused ([`ERR_BAD_RANGE`])
-/// when a stored spoiler is not kept.
+/// mentions (a kept mention may not land on one). With `explicit_styles`
+/// (the edit sends its own styles) a keep carries only the mention at its
+/// `from`: the styles starting there are neither copied nor compared, and a
+/// keep without a mention is refused (plan R7, Task 4 ruling). Without them
+/// (the older UI) it carries every range at `from`, and a stored spoiler
+/// that is not kept is refused ([`ERR_BAD_RANGE`]).
 fn kept_ranges(
     target: &Message,
     state: Option<&crate::model::StoredGroupState>,
     text: &str,
     keeps: &[KeepIn],
     fresh: &[BodyRange],
+    explicit_styles: bool,
 ) -> Result<Vec<BodyRange>, CoreError> {
     let bad = || perr(ERR_BAD_RANGE);
     if keeps.len() > MAX_RANGES {
@@ -978,7 +1013,7 @@ fn kept_ranges(
                 BodyRange::Mention { start, length, .. }
                 | BodyRange::Style { start, length, .. } => (*start, *length),
             };
-            if start != k.from {
+            if start != k.from || (explicit_styles && matches!(r, BodyRange::Style { .. })) {
                 continue;
             }
             found = true;
@@ -1023,7 +1058,10 @@ fn kept_ranges(
     // newest version must be carried over by a keep (which checked that
     // the text under it is the same): an edit can never drop one and so
     // show what it hid (Desktop's rich editor moves spoilers; ours cannot).
-    let spoiler_dropped = target.ranges.iter().any(|r| {
+    // Only for an edit without explicit styles (the older UI): with them,
+    // the renderer's shadow guard decides (plan R7, controller ruling).
+    let spoiler_dropped = !explicit_styles
+        && target.ranges.iter().any(|r| {
         matches!(r, BodyRange::Style { start, style: Style::Spoiler, .. } if !froms.contains(start))
     });
     if spoiler_dropped {

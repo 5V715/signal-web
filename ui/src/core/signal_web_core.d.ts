@@ -106,8 +106,11 @@ export class Client {
    * nothing is stored or sent then. A send that stored a `Failed` record (and emitted it)
    * rejects with an Error that also has `recordId` (string): that record's message id, the
    * same opaque id its message view carries; the message text stays the fixed one.
+   * `styles`: null/absent, or JSON `[{"start","length","style"}]` (UTF-16 offsets; `style` one
+   * of "bold", "italic", "spoiler", "strikethrough", "monospace"); a malformed or misplaced one
+   * rejects with "bad range" before anything is stored or sent.
    */
-  sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null): Promise<string>;
+  sendText(convId: string, text: string, replyTo?: string | null, mentions?: string | null, styles?: string | null): Promise<string>;
   /**
    * React to message `msgId` (from a view) with `emoji` (one of Desktop's), or with `remove`
    * take our reaction `emoji` back. Applied locally at once ("messageUpdated"), then sent:
@@ -122,10 +125,13 @@ export class Client {
   /**
    * Edit our message `msgId` to `text` (`mentions` as sendText). `keeps`: JSON
    * `[{"start","from"}]` of ranges of the newest version kept at `start` of the new text (the
-   * core copies its own range at `from`; "bad range" when it does not fit). Applied locally at
-   * once, then sent; resolves and rejects like sendReaction.
+   * core copies its own range at `from`; "bad range" when it does not fit). `styles`: as
+   * sendText, the edit's own style ranges in the new text (a kept style also among them is taken
+   * once); given, even "[]", the target's spoilers need not be kept (the UI's guard decides);
+   * null/absent, every spoiler must be kept as before. Applied locally at once, then sent;
+   * resolves and rejects like sendReaction.
    */
-  sendEdit(msgId: string, text: string, mentions?: string | null, keeps?: string | null): Promise<string>;
+  sendEdit(msgId: string, text: string, mentions?: string | null, keeps?: string | null, styles?: string | null): Promise<string>;
   /**
    * Delete our message `msgId` for everyone: wiped locally at once and committed, then sent.
    * Resolves and rejects like sendReaction.
@@ -168,13 +174,15 @@ export class Client {
    * Error whose message is a fixed string only: a C3 code as sendText, "too-large",
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS (protocol.ts), or "send failed"; optionally followed by
-   * "; the failed message could not be saved". `replyTo` / `mentions`: as sendText (ignored
-   * with `retryOf`, which resends the stored quote and mentions); a bad one rejects with
-   * "bad reply target" / "bad mention" before anything is stored or uploaded.
+   * "; the failed message could not be saved". `replyTo` / `mentions` / `styles`: as sendText,
+   * over the caption (ignored with `retryOf`, which resends the stored quote and ranges); a bad
+   * one rejects with "bad reply target" / "bad mention" / "bad range" before anything is stored
+   * or uploaded.
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
-    onStarted: (messageId: string) => void, replyTo?: string | null, mentions?: string | null): Promise<string>;
+    onStarted: (messageId: string) => void, replyTo?: string | null, mentions?: string | null,
+    styles?: string | null): Promise<string>;
   /**
    * Cancel the running sendAttachment upload of `convId`: it rejects with "cancelled",
    * nothing is sent and the message is stored failed. Acts only during the upload: once the

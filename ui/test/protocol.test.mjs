@@ -1319,6 +1319,40 @@ test("ranges_and_quote_are_accepted_as_the_core_sends_them", () => {
   assert.ok(!("ranges" in plain) && !("quote" in plain), "absent stays absent");
 });
 
+test("ranges_accept_the_four_styles_and_cap_each_kind", () => {
+  const body = "x".repeat(600);
+  const styled = ["bold", "italic", "strikethrough", "monospace"].map((kind, i) => ({ start: i, length: 3, kind }));
+  const m = { ...msg, body, ranges: styled };
+  for (const p of both(m)) assert.deepEqual(p, messages([m]));
+  for (const p of both({ ...msg, quote: { ...quote, ranges: styled } })) assert.ok(p, "in a quote too");
+  // A style carries no name; an unknown kind is malformed.
+  for (const ranges of [[{ start: 0, length: 1, kind: "underline" }], [{ start: 0, length: 1, kind: "bold", name: "Bea" }],
+    [{ start: 0, length: 1, kind: "Bold" }]]) {
+    for (const p of both({ ...m, ranges })) assert.equal(p, null, JSON.stringify(ranges));
+  }
+  // At most LIMITS.ranges of each kind, every kind at once.
+  const many = (kind, n) => Array.from({ length: n }, (_, i) => kind === "mention"
+    ? { start: i, length: 1, kind, name: "Bea" } : { start: 2 * i, length: 1, kind });
+  for (const p of both({ ...m, ranges: many("italic", LIMITS.ranges + 1) })) assert.equal(p, null, "251 italic");
+  const full = ["mention", "spoiler", "bold", "italic", "strikethrough", "monospace"].flatMap((k) => many(k, LIMITS.ranges));
+  const p = parseViewUpdate(messages([{ ...m, ranges: full }]));
+  assert.ok(p, "250 of each of six kinds");
+  for (const k of ["spoiler", "bold", "italic", "strikethrough", "monospace"]) {
+    assert.equal(p.items[0].ranges.filter((r) => r.kind === k).length, LIMITS.ranges, k);
+  }
+  assert.equal(parseViewUpdate(messages([{ ...m, ranges: [...full, many("bold", 1)[0]] }])), null, "one more");
+  // The core's rules apply per style: clamped, merged within a style, apart across styles,
+  // widened over a split surrogate pair.
+  const parsed = (ranges, text) => parseViewUpdate(messages([{ ...msg, body: text, ranges }])).items[0].ranges;
+  assert.deepEqual(parsed([{ start: 2, length: 99, kind: "bold" }, { start: 0, length: 3, kind: "bold" },
+    { start: 1, length: 1, kind: "italic" }, { start: 5, length: 0, kind: "monospace" }], "abcdef"),
+  [{ start: 0, length: 6, kind: "bold" }, { start: 1, length: 1, kind: "italic" }]);
+  assert.deepEqual(parsed([{ start: 0, length: 2, kind: "bold" }, { start: 2, length: 2, kind: "bold" }], "abcd"),
+    [{ start: 0, length: 2, kind: "bold" }, { start: 2, length: 2, kind: "bold" }], "touching: apart");
+  assert.deepEqual(parsed([{ start: 2, length: 1, kind: "strikethrough" }], "a\u{1F600}b"),
+    [{ start: 1, length: 2, kind: "strikethrough" }]);
+});
+
 test("malformed_ranges_and_quotes_reject_the_message", () => {
   const sym = Object.assign({}, mention, { [Symbol("x")]: 1 });
   const getter = Object.defineProperty({ start: 3, length: 1, kind: "mention" }, "name", { get: () => "Bea", enumerable: true });
@@ -1563,6 +1597,61 @@ test("send_attachment_takes_a_reply_target_and_caption_mentions", () => {
       { ...base, replyTo: "" },
       { ...base, mentions: [] },
     ]) assert.equal(parse(bad), null, JSON.stringify({ ...bad, bytes: undefined }));
+  }
+});
+
+test("styles_are_validated_exactly_at_both_hops", async () => {
+  const { STYLE_KINDS } = await import("../build/protocol.js");
+  assert.deepEqual([...STYLE_KINDS], ["bold", "italic", "spoiler", "strikethrough", "monospace"]);
+  const b = (start, length, style = "bold") => ({ start, length, style });
+  const send = { t: "sendText", convId: "g:1", text: "hi there" };
+  const edit = { t: "edit", convId: "g:1", msgId: "me.1", text: "hi there" };
+  const att = { t: "sendAttachment", convId: "g:1", bytes: new ArrayBuffer(4), fileName: null, width: 0, height: 0, caption: "hi there", retryOf: null };
+  const all = STYLE_KINDS.map((style, i) => b(i, 2, style));
+  for (const parse of [parseRendererAction, parseShellCommand]) {
+    for (const base of [send, edit, att]) {
+      const ok = { ...base, styles: [b(0, 2)] };
+      assert.deepEqual(parse(ok), ok);
+      // Every style; different styles may overlap; one style may touch itself (adjacent, not overlapping).
+      assert.deepEqual(parse({ ...base, styles: all }), { ...base, styles: all });
+      assert.deepEqual(parse({ ...base, styles: [b(0, 2), b(2, 6)] }), { ...base, styles: [b(0, 2), b(2, 6)] });
+      assert.deepEqual(parse({ ...base, styles: [b(0, 8)] }), { ...base, styles: [b(0, 8)] });
+      const out = parse(ok);
+      assert.notEqual(out.styles[0], ok.styles[0], "fresh objects");
+      for (const bad of [
+        ...(base === edit ? [] : [{ ...base, styles: [] }]), { ...base, styles: null }, { ...base, styles: {} }, { ...base, styles: "[]" },
+        { ...base, styles: [b(0, 2, "underline")] },
+        { ...base, styles: [b(0, 2, "mention")] },
+        { ...base, styles: [b(0, 0)] },
+        { ...base, styles: [b(7, 2)] },
+        { ...base, styles: [b(9, 1)] },
+        { ...base, styles: [b(-1, 2)] },
+        { ...base, styles: [b(0.5, 2)] },
+        { ...base, styles: [b(0, "2")] },
+        { ...base, styles: [{ ...b(0, 2), extra: 1 }] },
+        { ...base, styles: [{ start: 0, length: 2 }] },
+        { ...base, styles: [b(0, 3, "italic"), b(2, 2, "italic")] },
+        { ...base, styles: [b(2, 2, "italic"), b(0, 4, "italic")] },
+        { ...base, styles: [b(0, 2), b(0, 2)] },
+        { ...base, styles: [null] },
+      ]) assert.equal(parse(bad), null, JSON.stringify({ ...bad, bytes: undefined }));
+    }
+    // An edit may say "no styles" explicitly (an empty list: the renderer's spoiler guard decides);
+    // a send never carries an empty list.
+    assert.deepEqual(parse({ ...edit, styles: [] }), { ...edit, styles: [] });
+    assert.equal(parse({ ...send, styles: [] }), null);
+    assert.equal(parse({ ...att, styles: [] }), null);
+    // At most LIMITS.ranges per style; 250 of each of the five may cross.
+    const text = "x".repeat(251);
+    const many = (n, style = "bold") => Array.from({ length: n }, (_, i) => b(i, 1, style));
+    assert.equal(parse({ ...send, text, styles: many(250) }).styles.length, 250);
+    assert.equal(parse({ ...send, text, styles: many(251) }), null);
+    const five = STYLE_KINDS.flatMap((s) => many(250, s));
+    assert.equal(parse({ ...send, text, styles: five }).styles.length, 1250);
+    assert.equal(parse({ ...send, text, styles: [...five, b(250, 1, "italic")] }), null);
+    // Captions only: never without a caption, never with a retry.
+    assert.equal(parse({ ...att, caption: null, styles: [b(0, 2)] }), null);
+    assert.equal(parse({ ...att, retryOf: "me.1", styles: [b(0, 2)] }), null);
   }
 });
 

@@ -7135,9 +7135,9 @@ fn mentions_and_spoilers_stored_from_body_ranges() {
                 },
             ]
         );
-        // The view carries mentions and spoilers only, never an id.
+        // The view carries every range (styles too), never an id.
         let v = &added(&ev)[0];
-        assert_eq!(v.ranges.len(), 3);
+        assert_eq!(v.ranges.len(), 5);
         assert!(!format!("{ev:?}").contains(&bob));
     });
 }

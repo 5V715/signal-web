@@ -353,3 +353,310 @@ test("touch_long_press_sheet_scroll_and_swipe", { skip, timeout: 120000 }, async
     srv.close();
   }
 });
+
+// The styled mirror behind the composer's textarea (text styles Task 5, plan R5): the textarea's
+// transparent glyphs and the mirror's styled ones sit at the same x, so the caret and a selection
+// stay on the drawn text. An own message "Wjil0Oa mM Wjil0Oa" with bold [0,7), italic [8,10) and
+// monospace [11,18) is edited (ArrowUp, fillEdit puts its styles in the composer). At character
+// indices 0, 7, 11 and 18, a collapsed Range in the mirror has the x (±1 px) of the caret, measured
+// with a hidden clone of the textarea (its computed style) holding the text before the index and
+// a marker span. At 1600 x 775 and 380 x 775 (phone, touch).
+test("mirror_glyphs_sit_under_the_textarea_caret", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  const failures = [];
+  const BODY = "Wjil0Oa mM Wjil0Oa";
+  const RANGES = [{ start: 0, length: 7, kind: "bold" }, { start: 8, length: 2, kind: "italic" }, { start: 11, length: 7, kind: "monospace" }];
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, touch, mode } of [{ width: 1600, touch: false, mode: "desktop" }, { width: 380, touch: true, mode: "phone" }]) {
+      const label = `${width}x775`;
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), `${label}: renderer frame not attached`);
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: CONVS, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      await b.ev(`[...document.querySelectorAll(".conv")].find((n) => n.textContent.includes("Chat 0") && !n.textContent.includes("Chat 0", 1 + n.textContent.indexOf("Chat 0"))).click()`, true);
+      await sleep(100);
+      await post({ t: "messages", convId: "c0", append: true, first: true, items: [{
+        id: "own1", convId: "c0", sender: "me", ts: Date.now() - 1000, body: BODY, outgoing: true, status: "sent", attachments: [],
+        ranges: RANGES, canEdit: true, editRanges: RANGES,
+      }] });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".composer .compose-mirror")`, true); i++) await sleep(50);
+      await sleep(touch ? 500 : 100); // the phone's slide in
+      const geom = await b.ev(`(() => {
+        const ta = document.querySelector(".composer textarea");
+        ta.focus();
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+        const mirror = document.querySelector(".composer .compose-mirror");
+        const tr = ta.getBoundingClientRect(), mr = mirror.getBoundingClientRect();
+        // The caret x of the textarea at index i: a clone in its computed style, the text before i, a marker.
+        const clone = document.createElement("div");
+        const cs = getComputedStyle(ta);
+        for (const p of cs) clone.style.setProperty(p, cs.getPropertyValue(p));
+        clone.style.setProperty("position", "fixed");
+        clone.style.setProperty("left", tr.left + "px");
+        clone.style.setProperty("top", tr.top + "px");
+        clone.style.setProperty("visibility", "hidden");
+        document.body.appendChild(clone);
+        const caretX = (i) => {
+          const marker = document.createElement("span");
+          marker.textContent = "\\u200b";
+          clone.replaceChildren(document.createTextNode(ta.value.slice(0, i)), marker);
+          return marker.getBoundingClientRect().left - tr.left;
+        };
+        // The mirror's x at index i: a collapsed Range at the i-th character of its text.
+        const mirrorX = (i) => {
+          const w = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+          let n, at = 0, last = null;
+          while ((n = w.nextNode())) {
+            if (i < at + n.data.length) break;
+            at += n.data.length;
+            last = n;
+          }
+          const r = document.createRange();
+          if (n) r.setStart(n, i - at); else r.setStart(last, last.data.length);
+          r.collapse(true);
+          const rect = r.getClientRects()[0] ?? r.getBoundingClientRect();
+          return rect.left - mr.left;
+        };
+        const at = [0, 7, 11, 18].map((i) => ({ i, caret: caretX(i), mirror: mirrorX(i) }));
+        clone.remove();
+        const spans = [...mirror.querySelectorAll("span")].map((s) => s.className + ":" + s.textContent);
+        // The textarea stays on the buttons' row (fix round 1: the wrapper may shrink as the textarea did).
+        const sr = document.querySelector(".composer .send").getBoundingClientRect();
+        const er = document.querySelector(".composer .emoji-btn").getBoundingClientRect();
+        return { value: ta.value, text: mirror.textContent, spans, at, ta: [tr.left, tr.top, tr.width, tr.height], mirror: [mr.left, mr.top, mr.width, mr.height],
+          row: sr.bottom === tr.bottom && er.bottom === tr.bottom && er.right <= tr.left && sr.left >= tr.right };
+      })()`, true);
+      trace(label, JSON.stringify(geom));
+      if (geom.value !== BODY) failures.push(`${label}: the edit did not fill the composer: ${JSON.stringify(geom.value)}`);
+      if (geom.text !== BODY) failures.push(`${label}: mirror text ${JSON.stringify(geom.text)}`);
+      if (geom.spans.length !== 3 || !/^draft-bold(-n)?:Wjil0Oa$/.test(geom.spans[0]) || !/^draft-italic(-n)?:mM$/.test(geom.spans[1]) ||
+        !/^draft-mono(-n)?:Wjil0Oa$/.test(geom.spans[2])) failures.push(`${label}: mirror spans ${JSON.stringify(geom.spans)}`);
+      if (JSON.stringify(geom.ta) !== JSON.stringify(geom.mirror)) failures.push(`${label}: mirror box ${geom.mirror} != textarea box ${geom.ta}`);
+      if (geom.ta[3] !== 44) failures.push(`${label}: composer textarea height ${geom.ta[3]}, not 44`);
+      if (!geom.row) failures.push(`${label}: the textarea is not on the emoji and send buttons' row`);
+      for (const { i, caret, mirror } of geom.at) {
+        if (!(Math.abs(caret - mirror) <= 1)) failures.push(`${label}: index ${i}: caret x ${caret} but mirror x ${mirror}`);
+      }
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+  assert.deepEqual(failures, []);
+});
+
+// Fix round 1: a draft of 12 lines (one wraps) scrolled to its end in the textarea. The mirror
+// has the textarea's scrollTop, and at the last line's bold run edges the caret (x and y, from a
+// clone of the textarea: its computed style, its own scrollbar, the same scrollTop) sits on the
+// mirror's text. The textarea keeps its own box (line height `normal`, no scrollbar gutter).
+test("mirror_follows_a_scrolled_multi_line_draft", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  const failures = [];
+  const lines = Array.from({ length: 11 }, (_, i) => "line " + (i + 1));
+  lines[5] = "a long line that wraps ".repeat(8).trim();
+  const BODY = lines.join("\n") + "\nend bold here";
+  const boldAt = BODY.lastIndexOf("bold");
+  const RANGES = [{ start: boldAt, length: 4, kind: "bold" }];
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, touch, mode } of [{ width: 1600, touch: false, mode: "desktop" }, { width: 380, touch: true, mode: "phone" }]) {
+      const label = `${width}x775`;
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), `${label}: renderer frame not attached`);
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: CONVS, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      await b.ev(`[...document.querySelectorAll(".conv")].find((n) => / Chat 0$|^Chat 0\\b(?!\\d)/.test(n.textContent) || n.textContent.match(/Chat 0(?!\\d)/)).click()`, true);
+      await sleep(100);
+      await post({ t: "messages", convId: "c0", append: true, first: true, items: [{
+        id: "own1", convId: "c0", sender: "me", ts: Date.now() - 1000, body: BODY, outgoing: true, status: "sent", attachments: [],
+        ranges: RANGES, canEdit: true, editRanges: RANGES,
+      }] });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".composer .compose-mirror")`, true); i++) await sleep(50);
+      await sleep(touch ? 500 : 100);
+      await b.ev(`(() => {
+        const ta = document.querySelector(".composer textarea");
+        ta.focus();
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+        ta.scrollTop = ta.scrollHeight;
+      })()`, true);
+      await sleep(300); // the scroll event
+      const geom = await b.ev(`(() => {
+        const ta = document.querySelector(".composer textarea");
+        const mirror = document.querySelector(".composer .compose-mirror");
+        const tr = ta.getBoundingClientRect(), mr = mirror.getBoundingClientRect();
+        const cs = getComputedStyle(ta);
+        const clone = document.createElement("div");
+        for (const p of cs) clone.style.setProperty(p, cs.getPropertyValue(p));
+        clone.style.setProperty("position", "fixed");
+        clone.style.setProperty("left", tr.left + "px");
+        clone.style.setProperty("top", tr.top + "px");
+        clone.style.setProperty("visibility", "hidden");
+        document.body.appendChild(clone);
+        const caret = (i) => {
+          const marker = document.createElement("span");
+          marker.textContent = "\\u200b";
+          clone.replaceChildren(document.createTextNode(ta.value.slice(0, i)), marker, document.createTextNode(ta.value.slice(i)));
+          clone.scrollTop = ta.scrollTop;
+          const r = marker.getBoundingClientRect();
+          return [r.left - tr.left, r.top - tr.top];
+        };
+        const inMirror = (i) => {
+          const w = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+          let n, at = 0, last = null;
+          while ((n = w.nextNode())) { if (i < at + n.data.length) break; at += n.data.length; last = n; }
+          const r = document.createRange();
+          if (n) r.setStart(n, i - at); else r.setStart(last, last.data.length);
+          r.collapse(true);
+          const rect = r.getClientRects()[0] ?? r.getBoundingClientRect();
+          return [rect.left - mr.left, rect.top - mr.top];
+        };
+        const at = [${boldAt}, ${boldAt + 4}, ta.value.length].map((i) => ({ i, caret: caret(i), mirror: inMirror(i) }));
+        const cloneBar = clone.offsetWidth - clone.clientWidth;
+        clone.remove();
+        return { value: ta.value, ts: ta.scrollTop, ms: mirror.scrollTop, scrolled: ta.scrollHeight > ta.clientHeight, at,
+          lh: cs.lineHeight, gutter: cs.scrollbarGutter, bar: ta.offsetWidth - ta.clientWidth - 2, cloneBar,
+          bold: [...mirror.querySelectorAll("span")].map((s) => s.className + ":" + s.textContent) };
+      })()`, true);
+      trace(label, JSON.stringify(geom));
+      if (geom.value !== BODY) failures.push(`${label}: the edit did not fill the composer`);
+      if (!geom.scrolled || geom.ts <= 0) failures.push(`${label}: the draft does not scroll (${geom.ts})`);
+      if (geom.ms !== geom.ts) failures.push(`${label}: mirror scrollTop ${geom.ms} != textarea ${geom.ts}`);
+      if (geom.lh !== "normal" || geom.gutter !== "auto") failures.push(`${label}: textarea line-height ${geom.lh}, scrollbar-gutter ${geom.gutter}`);
+      if (geom.bar !== geom.cloneBar - 2) failures.push(`${label}: clone scrollbar ${geom.cloneBar - 2} != textarea's ${geom.bar}`);
+      if (!(geom.bold.length === 1 && /^draft-bold(-n)?:bold$/.test(geom.bold[0]))) failures.push(`${label}: mirror spans ${JSON.stringify(geom.bold)}`);
+      for (const { i, caret, mirror } of geom.at) {
+        if (!(Math.abs(caret[0] - mirror[0]) <= 1 && Math.abs(caret[1] - mirror[1]) <= 1)) {
+          failures.push(`${label}: index ${i}: caret ${caret} but mirror ${mirror}`);
+        }
+      }
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+  assert.deepEqual(failures, []);
+});
+
+// The formatting toolbar on a selection (text styles Task 6, plan R9), 380 x 775, layout phone +
+// touch, touch emulation: a selection in the composer shows div.format-toolbar inside the window,
+// above the selection's line (a Range over the mirror's text) without covering it. A tap on Bold
+// (Input.dispatchTouchEvent) leaves focus and the selection in the textarea and bolds the word in
+// the mirror; collapsing the selection hides the toolbar.
+test("touch_selection_shows_the_toolbar_inside_the_window", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    await b.send("Emulation.setDeviceMetricsOverride", { width: 380, height: 775, deviceScaleFactor: 1, mobile: true }, b.sessionId);
+    await b.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 }, b.sessionId);
+    b.resetChild();
+    await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+    for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+    assert.ok(b.hasChild(), "renderer frame not attached");
+    const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+    await post({ t: "layout", mode: "phone", touch: true });
+    await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+    await post({ t: "screen", screen: "chats" });
+    await post({ t: "conversations", items: CONVS, complete: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+    await b.ev(`document.querySelector(".conv").click()`, true);
+    await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+    for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".composer .compose-mirror")`, true); i++) await sleep(50);
+    await sleep(500); // the slide in
+    // A tap on the textarea focuses it (as a finger does), then a selection in it.
+    const touch = (type, x, y) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] }, b.sessionId);
+    const taAt = await b.ev(`(() => { const r = document.querySelector(".composer textarea").getBoundingClientRect();
+      return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; })()`, true);
+    await touch("touchStart", ...taAt);
+    await touch("touchEnd", ...taAt);
+    await sleep(200);
+    await b.ev(`(() => {
+      const ta = document.querySelector(".composer textarea");
+      ta.value = "make this word bold";
+      ta.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      ta.setSelectionRange(10, 14);
+    })()`, true);
+    await sleep(300); // selectionchange
+    const geom = () => b.ev(`(() => {
+      const ta = document.querySelector(".composer textarea");
+      const mirror = document.querySelector(".composer .compose-mirror");
+      const bar = document.querySelector(".composer .format-toolbar");
+      const w = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT);
+      let n, at = 0, s = null, e = null;
+      while ((n = w.nextNode())) {
+        if (!s && ta.selectionStart < at + n.data.length) s = [n, ta.selectionStart - at];
+        if (ta.selectionEnd <= at + n.data.length) { e = [n, ta.selectionEnd - at]; break; }
+        at += n.data.length;
+      }
+      const range = document.createRange();
+      range.setStart(...s); range.setEnd(...e);
+      const line = range.getClientRects()[0];
+      const r = bar?.getBoundingClientRect();
+      const bold = bar?.querySelector(".format-bold")?.getBoundingClientRect();
+      return { bar: r ? [r.left, r.top, r.right, r.bottom] : null, line: [line.left, line.top, line.right, line.bottom],
+        bold: bold ? [Math.round(bold.left + bold.width / 2), Math.round(bold.top + bold.height / 2)] : null,
+        win: [innerWidth, innerHeight], focus: document.activeElement === ta, sel: [ta.selectionStart, ta.selectionEnd],
+        spans: [...mirror.querySelectorAll("span")].map((x) => x.className + ":" + x.textContent),
+        pressed: bar ? [...bar.querySelectorAll("[aria-pressed=true]")].map((x) => x.className) : null };
+    })()`, true);
+    const g = await geom();
+    trace(JSON.stringify(g));
+    assert.ok(g.bar, "a selection shows the toolbar");
+    const [l, t, r, btm] = g.bar;
+    assert.ok(l >= 0 && t >= 0 && r <= g.win[0] && btm <= g.win[1], `inside the window: ${g.bar} in ${g.win}`);
+    assert.ok(btm <= g.line[1] || t >= g.line[3], `does not cover the selection's line: ${g.bar} vs ${g.line}`);
+    assert.ok(btm <= g.line[1], `above the line (room above): ${g.bar} vs ${g.line}`);
+    // A tap on Bold: the textarea keeps focus and its selection; the word is bold in the mirror.
+    await touch("touchStart", ...g.bold);
+    await touch("touchEnd", ...g.bold);
+    await sleep(300);
+    const h = await geom();
+    trace(JSON.stringify(h));
+    assert.equal(h.focus, true, "the textarea keeps focus");
+    assert.deepEqual(h.sel, [10, 14], "and its selection");
+    assert.ok(h.spans.length === 1 && /^draft-bold(-n)?:word$/.test(h.spans[0]), `mirror spans ${JSON.stringify(h.spans)}`);
+    assert.deepEqual(h.pressed, ["format-bold"]);
+    // Collapsed: gone.
+    await b.ev(`document.querySelector(".composer textarea").setSelectionRange(3, 3)`, true);
+    await sleep(300);
+    assert.equal(await b.ev(`document.querySelectorAll(".format-toolbar").length`, true), 0, "a collapsed selection hides it");
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

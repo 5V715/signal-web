@@ -897,7 +897,7 @@ test("typing_right_before_a_mention_keeps_it_when_the_caret_says_where", () => {
   assert.deepEqual(m.build("x @Ana ").mentions, [{ start: 2, length: 1, member: HA }]);
 });
 
-test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () => {
+test("an_edit_keeps_its_mentions_by_place_and_sends_its_styles_as_they_follow_the_text", () => {
   const m = new C.Mentions();
   // Body "a \uFFFC secret": a mention at 2 shown as "@Bo", a spoiler at 4.
   m.edit("a @Bo secret", "a \uFFFC secret",
@@ -905,24 +905,27 @@ test("an_edit_keeps_its_original_ranges_by_place_and_flags_a_lost_spoiler", () =
     [{ at: 2, text: "@Bo", from: 2, length: 1, keep: true }]);
   let b = m.build("A @Bo secret");
   assert.equal(b.text, `A ${OBJ} secret`);
-  assert.deepEqual(b.keep, [{ start: 2, from: 2 }, { start: 4, from: 4 }]);
+  assert.deepEqual(b.keep, [{ start: 2, from: 2 }], "mentions only (plan R7)");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
   assert.equal(b.lostSpoiler, false);
   assert.equal(b.unchanged, false);
   assert.equal(m.build("a @Bo secret").unchanged, true);
-  // One change at a time (the textarea's input events): inside the spoiler now.
+  // One change at a time (the textarea's input events): inside the spoiler, which covers it still.
   m.sync("a @Bo sekret");
   b = m.build("a @Bo sekret");
   assert.deepEqual(b.keep, [{ start: 2, from: 2 }]);
-  assert.equal(b.lostSpoiler, true);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.lostSpoiler, false);
 });
 
 test("an_edit_with_more_keeps_than_the_limit_is_refused_not_cut", () => {
   // 251 starts can only come from a forged view (the core lists at most 250); never truncated.
   const n = 251;
-  const body = "ab".repeat(n);
-  const ranges = Array.from({ length: n }, (_, i) => ({ start: 2 * i, length: 1, kind: i === n - 1 ? "spoiler" : "bold" }));
+  const body = OBJ.repeat(n);
+  const ranges = Array.from({ length: n }, (_, i) => ({ start: i, length: 1, kind: "mention" }));
+  const shown = Array.from({ length: n }, (_, i) => ({ at: i, text: OBJ, from: i, length: 1, keep: true }));
   const m = new C.Mentions();
-  m.edit(body, body, ranges, []);
+  m.edit(body, body, ranges, shown);
   const b = m.build(body + "!");
   assert.equal(b.tooMany, true);
   assert.equal(b.keep.length, n, "nothing dropped silently");
@@ -956,6 +959,1139 @@ test("enter_or_tab_inserts_emoji_and_keeps_mentions", () => {
   r = e.replace("a @Bo secret", 0, 0, "\u{1F600}");
   const b = e.build(r.value);
   assert.equal(b.text, `\u{1F600}a ${OBJ} secret`);
-  assert.deepEqual(b.keep, [{ start: 4, from: 2 }, { start: 6, from: 4 }]);
+  assert.deepEqual(b.keep, [{ start: 4, from: 2 }]);
+  assert.deepEqual(b.styles, [{ start: 6, length: 6, style: "spoiler" }]);
   assert.equal(b.lostSpoiler, false);
+});
+
+// ---- text styles, Task 4: the composer's style model (plan R2, R3, R6, R7) ---------------
+
+/** Run `fn` on a fresh `Mentions` holding `value` (as the composer does after typing it). */
+const styled = (value) => {
+  const s = new C.Mentions();
+  s.sync(value);
+  return s;
+};
+const spans = (s) => s.styles.list().map((r) => [r.start, r.end, r.style]);
+
+test("toggle_applies_and_removes_like_desktop", () => {
+  const v = "hello world";
+  const s = styled(v);
+  assert.equal(s.toggleStyle(v, 0, 5, "bold"), true);
+  assert.deepEqual(spans(s), [[0, 5, "bold"]]);
+  assert.equal(s.styles.isOn("bold", 0, 5), true);
+  assert.equal(s.styles.isOn("bold", 0, 11), false, "not on everywhere");
+  assert.deepEqual([...s.styles.active(1, 3)], ["bold"]);
+  // Off somewhere: applied to the whole selection (isStyleEnabledInSelection / toggleForStyle).
+  assert.equal(s.toggleStyle(v, 0, 11, "bold"), true);
+  assert.deepEqual(spans(s), [[0, 11, "bold"]]);
+  // On everywhere: removed.
+  assert.equal(s.toggleStyle(v, 0, 11, "bold"), true);
+  assert.deepEqual(spans(s), []);
+  // A part removed from a run splits it; other styles overlap freely.
+  s.toggleStyle(v, 0, 11, "italic");
+  s.toggleStyle(v, 2, 4, "italic");
+  s.toggleStyle(v, 3, 8, "spoiler");
+  assert.deepEqual(spans(s), [[0, 2, "italic"], [3, 8, "spoiler"], [4, 11, "italic"]]);
+  // R4: a collapsed caret or a newline-only selection does nothing.
+  const n = styled("a\n\nb");
+  assert.equal(n.toggleStyle("a\n\nb", 1, 3, "bold"), false);
+  assert.equal(n.toggleStyle("a\n\nb", 2, 2, "bold"), false);
+  assert.deepEqual(spans(n), []);
+});
+
+test("typing_inside_a_run_joins_it_and_at_its_edges_does_not", () => {
+  let v = "say hello now";
+  const s = styled(v);
+  s.toggleStyle(v, 4, 9, "bold");
+  // p == start: before the run, which moves.
+  v = "say Xhello now"; s.sync(v, 5);
+  assert.deepEqual(spans(s), [[5, 10, "bold"]]);
+  // p == end: after it, plain.
+  v = "say XhelloY now"; s.sync(v, 11);
+  assert.deepEqual(spans(s), [[5, 10, "bold"]]);
+  // start < p < end: joins it.
+  v = "say XheZlloY now"; s.sync(v, 8);
+  assert.deepEqual(spans(s), [[5, 11, "bold"]]);
+  // A replaced selection: a deletion, then an insertion at its start (inside: stays bold).
+  v = "say XhQoY now"; s.sync(v, 7);
+  assert.deepEqual(spans(s), [[5, 8, "bold"]]);
+  // Deleting the whole run drops it.
+  v = "say XY now"; s.sync(v, 5);
+  assert.deepEqual(spans(s), []);
+});
+
+test("toggle_snaps_to_code_points", () => {
+  const v = "a\u{1F600}b";
+  const s = styled(v);
+  // [0, 2) ends between the pair's halves: snapped up to 3.
+  assert.equal(s.toggleStyle(v, 0, 2, "italic"), true);
+  assert.deepEqual(spans(s), [[0, 3, "italic"]]);
+  // [2, 4) starts between them: snapped down to 1.
+  const t = styled(v);
+  t.toggleStyle(v, 2, 4, "bold");
+  assert.deepEqual(spans(t), [[1, 4, "bold"]]);
+  // A ZWJ emoji: no range of the sent text splits a pair.
+  const z = "x\u{1F469}\u200D\u{1F4BB}y";
+  const u = styled(z);
+  u.toggleStyle(z, 2, 5, "monospace");
+  const b = u.build(z);
+  for (const r of b.styles) {
+    for (const i of [r.start, r.start + r.length]) {
+      const lo = b.text.charCodeAt(i);
+      assert.ok(!(lo >= 0xdc00 && lo <= 0xdfff), `no split at ${i}`);
+    }
+  }
+  assert.deepEqual(b.styles, [{ start: 1, length: 5, style: "monospace" }]);
+});
+
+test("spans_follow_a_composition_that_replaces_a_word", () => {
+  const v = "say hello now";
+  const s = styled(v);
+  s.toggleStyle(v, 4, 9, "bold");
+  // GBoard replaces the composed word: one input with the word changed, caret after it.
+  s.sync("say hullo now", 9);
+  assert.deepEqual(spans(s), [[4, 9, "bold"]]);
+  // A longer word composed over it, caret after it: the change is inside, still bold.
+  s.sync("say hallooo now", 11);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+  assert.deepEqual(s.build("say hallooo now").styles, [{ start: 4, length: 7, style: "bold" }]);
+  // Letters composed right at its end are plain (R3), as is a word after a space.
+  s.sync("say hallooos now", 12);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+  s.sync("say hallooos xnow", 14);
+  assert.deepEqual(spans(s), [[4, 11, "bold"]]);
+});
+
+test("paste_over_two_runs_clips_both_and_sends_valid_ranges", () => {
+  let v = "bold and italic";
+  const s = styled(v);
+  s.toggleStyle(v, 0, 4, "bold");
+  s.toggleStyle(v, 9, 15, "italic");
+  // Select [2, 11) ("ld and it") and paste two lines.
+  v = "bo" + "one\ntwo" + "alic";
+  s.sync(v, 9);
+  assert.deepEqual(spans(s), [[0, 2, "bold"], [9, 13, "italic"]], "both clipped; the paste is plain");
+  const b = s.build(v);
+  assert.deepEqual(b.styles, [{ start: 0, length: 2, style: "bold" }, { start: 9, length: 4, style: "italic" }]);
+  for (const r of b.styles) assert.ok(r.length >= 1 && r.start + r.length <= b.text.length);
+});
+
+test("build_sends_one_range_per_run_and_counts_a_mention_as_one_unit", () => {
+  const s = new C.Mentions();
+  const r = s.insert("@", 0, 1, { handle: HA, name: "Ann" });
+  const v = r.value + "is here";
+  s.sync(v);
+  assert.equal(v, "@Ann is here");
+  s.toggleStyle(v, 0, 7, "bold");
+  const b = s.build(v);
+  assert.equal(b.text, `${OBJ} is here`);
+  assert.deepEqual(b.styles, [{ start: 0, length: 4, style: "bold" }]);
+  // A run from inside the mention ("nn is") snaps to the whole mention (final review I1).
+  const t = new C.Mentions();
+  t.insert("@", 0, 1, { handle: HA, name: "Ann" });
+  t.sync(v);
+  t.toggleStyle(v, 2, 7, "italic");
+  assert.deepEqual(t.build(v).styles, [{ start: 0, length: 4, style: "italic" }]);
+  // Only inside the mention, not over its "@": the whole mention too.
+  t.toggleStyle(v, 2, 4, "bold");
+  assert.deepEqual(t.build(v).styles, [{ start: 0, length: 1, style: "bold" }, { start: 0, length: 4, style: "italic" }]);
+  // R6 still holds for runs that do not come from a toggle: one over the name only covers nothing.
+  t.styles.reset([{ start: 2, end: 4, style: "spoiler" }]);
+  assert.deepEqual(t.build(v).styles, []);
+  // Sorted by start, then the core's style order; two runs of one style that meet at the mention merge.
+  const u = new C.Mentions();
+  const w = u.insert("ab @", 3, 4, { handle: HB, name: "Bo" }).value + "cd";
+  u.sync(w);
+  assert.equal(w, "ab @Bo cd");
+  u.toggleStyle(w, 0, 2, "strikethrough");
+  u.toggleStyle(w, 1, 4, "bold");
+  u.toggleStyle(w, 4, 9, "bold");
+  u.toggleStyle(w, 0, 9, "italic");
+  assert.deepEqual(u.build(w).styles, [
+    { start: 0, length: 7, style: "italic" },
+    { start: 0, length: 2, style: "strikethrough" },
+    { start: 1, length: 6, style: "bold" },
+  ].sort((a, b) => a.start - b.start || C_ORDER(a.style) - C_ORDER(b.style)));
+  assert.equal(u.build(w).text, `ab ${OBJ} cd`);
+  // No styles: none sent.
+  assert.deepEqual(styled("plain").build("plain").styles, []);
+});
+const C_ORDER = (k) => ["bold", "italic", "spoiler", "strikethrough", "monospace"].indexOf(k);
+
+test("edit_keeps_spoiler_and_mention_while_adding_bold", () => {
+  const m = new C.Mentions();
+  // Body "\uFFFC secret": the mention shown as "@Bo" (composer "@Bo secret"), spoiler over "secret".
+  m.edit("@Bo secret", `${OBJ} secret`,
+    [{ start: 0, length: 1, kind: "mention" }, { start: 2, length: 6, kind: "spoiler" }],
+    [{ at: 0, text: "@Bo", from: 0, length: 1, keep: true }]);
+  assert.deepEqual(spans(m), [[4, 10, "spoiler"]]);
+  // "X" typed inside the spoiler (out 5), then bold over [5, 8) of the sent text ("Xre").
+  const v = "@Bo secXret";
+  m.sync(v, 8);
+  assert.equal(m.toggleStyle(v, 7, 10, "bold"), true);
+  const b = m.build(v);
+  assert.equal(b.text, `${OBJ} secXret`);
+  assert.deepEqual(b.keep, [{ start: 0, from: 0 }], "mentions only");
+  assert.deepEqual(b.styles, [{ start: 2, length: 7, style: "spoiler" }, { start: 5, length: 3, style: "bold" }]);
+  assert.equal(b.lostSpoiler, false);
+  assert.equal(b.unchanged, false);
+  assert.equal(b.tooMany, false);
+});
+
+/** A small seeded PRNG (mulberry32): the same sequences on every run. */
+function prng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("edit_never_uncovers_spoiler_text_without_a_toggle", () => {
+  // The secret characters are "Ω", which no edit types: each one left must be under a spoiler.
+  const body = "a ΩΩΩ b ΩΩ c";
+  const ranges = [{ start: 2, length: 3, kind: "spoiler" }, { start: 8, length: 2, kind: "spoiler" }, { start: 0, length: 5, kind: "bold" }];
+  const pieces = ["", "x", "yz", "\n", "\u{1F600}", " "];
+  for (let seed = 1; seed <= 200; seed++) {
+    const rnd = prng(seed);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    for (let step = 0; step < 12; step++) {
+      const a = Math.floor(rnd() * (v.length + 1));
+      const b = rnd() < 0.5 ? a : Math.min(v.length, a + Math.floor(rnd() * 4));
+      const ins = pieces[Math.floor(rnd() * pieces.length)];
+      if (a === b && ins === "") continue;
+      v = v.slice(0, a) + ins + v.slice(b);
+      m.sync(v, rnd() < 0.7 ? a + ins.length : undefined);
+      assert.equal(m.styles.lostSpoiler(), false, `seed ${seed} step ${step}`);
+      const runs = m.styles.list().filter((r) => r.style === "spoiler");
+      for (let i = 0; i < v.length; i++) {
+        if (v[i] === "Ω") assert.ok(runs.some((r) => r.start <= i && i < r.end), `seed ${seed} step ${step}: Ω at ${i} covered`);
+      }
+      for (const r of m.styles.list()) assert.ok(r.start >= 0 && r.start < r.end && r.end <= v.length);
+    }
+    const built = m.build(v);
+    assert.equal(built.lostSpoiler, false);
+    for (const r of built.styles) assert.ok(r.length >= 1 && r.start + r.length <= built.text.length);
+  }
+  // A toggle-off over part of a spoiler takes those characters out of the shadow: not lost.
+  const other = "a ΩΩΩ b ΨΨ c";
+  const m = new C.Mentions();
+  m.edit(other, other, ranges, []);
+  assert.equal(m.toggleStyle(other, 3, 5, "spoiler"), true);
+  assert.deepEqual(spans(m).filter((r) => r[2] === "spoiler"), [[2, 3, "spoiler"], [8, 10, "spoiler"]]);
+  assert.equal(m.build(other).lostSpoiler, false);
+  // The content check allows text the user toggled out (here equal to the other spoiler's text).
+  const same = new C.Mentions();
+  same.edit(body, body, ranges, []);
+  same.toggleStyle(body, 2, 5, "spoiler");
+  assert.equal(same.build(body).lostSpoiler, false, "a whole spoiler toggled off");
+  // But the same text put elsewhere is not freed: hidden (final review C1) or refused.
+  same.sync(body + " ΩΩ", body.length + 3);
+  const put = same.build(body + " ΩΩ");
+  assert.ok(put.lostSpoiler || spoilered(put, body.length + 1, body.length + 3), JSON.stringify(put));
+  // Typed key by key: refused by the content check.
+  const keys = new C.Mentions();
+  keys.edit(body, body, ranges, []);
+  keys.toggleStyle(body, 2, 5, "spoiler");
+  keys.sync(body + " ", body.length + 1);
+  keys.sync(body + " Ω", body.length + 2);
+  keys.sync(body + " ΩΩ", body.length + 3);
+  assert.equal(keys.build(body + " ΩΩ").lostSpoiler, true);
+  // Fail-closed: a shadow character not under a spoiler is reported.
+  const g = new C.StyleSpans();
+  g.reset([{ start: 0, end: 2, style: "spoiler" }], [{ start: 0, end: 3 }]);
+  assert.equal(g.lostSpoiler(), true);
+  g.reset([{ start: 0, end: 3, style: "spoiler" }], [{ start: 0, end: 3 }]);
+  assert.equal(g.lostSpoiler(), false);
+});
+
+test("an_edit_that_only_changes_styles_is_not_unchanged", () => {
+  const body = "teh secret plan";
+  const ranges = [{ start: 0, length: 3, kind: "bold" }, { start: 4, length: 6, kind: "spoiler" }, { start: 2, length: 4, kind: "bold" }];
+  const m = new C.Mentions();
+  m.edit(body, body, ranges, []);
+  // Overlapping bolds of the view normalize to one run.
+  let b = m.build(body);
+  assert.deepEqual(b.styles, [{ start: 0, length: 6, style: "bold" }, { start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.unchanged, true);
+  assert.equal(m.build(body + "  ").unchanged, true, "trimEnd");
+  m.toggleStyle(body, 11, 15, "italic");
+  b = m.build(body);
+  assert.equal(b.unchanged, false);
+  assert.deepEqual(b.styles.at(-1), { start: 11, length: 4, style: "italic" });
+  m.toggleStyle(body, 11, 15, "italic");
+  assert.equal(m.build(body).unchanged, true, "back as it was");
+});
+
+test("at_most_250_runs_of_a_style", () => {
+  const v = "ab".repeat(251);
+  const s = styled(v);
+  for (let i = 0; i < 250; i++) assert.equal(s.toggleStyle(v, 2 * i, 2 * i + 1, "bold"), true);
+  assert.equal(s.toggleStyle(v, 500, 501, "bold"), false, "a 251st run is refused");
+  assert.equal(s.build(v).styles.length, 250);
+  // A forged edit view with 251 runs of one style: refused, never cut.
+  const m = new C.Mentions();
+  m.edit(v, v, Array.from({ length: 251 }, (_, i) => ({ start: 2 * i, length: 1, kind: "bold" })), []);
+  const b = m.build(v + "!");
+  assert.equal(b.tooMany, true);
+  assert.equal(b.styles.length, 251);
+});
+
+test("an_edit_sends_a_style_that_starts_at_a_kept_mention_and_keeps_only_the_mention", () => {
+  // Task 4 ruling: the core copies only the mention of a keep when styles are sent.
+  const m = new C.Mentions();
+  m.edit("@Bo is here", `${OBJ} is here`,
+    [{ start: 0, length: 1, kind: "mention" }, { start: 0, length: 4, kind: "bold" }],
+    [{ at: 0, text: "@Bo", from: 0, length: 1, keep: true }]);
+  const b = m.build("@Bo was here");
+  assert.equal(b.text, `${OBJ} was here`);
+  assert.deepEqual(b.keep, [{ start: 0, from: 0 }]);
+  assert.deepEqual(b.styles, [{ start: 0, length: 5, style: "bold" }]);
+  m.toggleStyle("@Bo was here", 0, 7, "bold");
+  assert.deepEqual(m.build("@Bo was here").styles, [], "toggled off: sent without it");
+});
+
+// ---- Task 4 fix round 1: spoiler text deleted and brought back (shadow gaps, content check) ----
+
+const SECRET_BODY = "teh secret plan";
+/** An edit of SECRET_BODY with its spoiler over "secret" [4, 10). */
+const secretEdit = () => {
+  const m = new C.Mentions();
+  m.edit(SECRET_BODY, SECRET_BODY, [{ start: 4, length: 6, kind: "spoiler" }], []);
+  return m;
+};
+/** Whether [a, b) of the sent text is under one spoiler range. */
+const spoilered = (b, a, e) => b.styles.some((r) => r.style === "spoiler" && r.start <= a && e <= r.start + r.length);
+/** Never sent with "secret" uncovered: refused, or every occurrence spoilered. */
+function neverUncovered(b, why) {
+  if (b.lostSpoiler) return;
+  for (let i = b.text.indexOf("secret"); i >= 0; i = b.text.indexOf("secret", i + 1)) {
+    assert.ok(spoilered(b, i, i + 6), `${why}: "secret" at ${i} uncovered in ${JSON.stringify(b)}`);
+  }
+}
+
+test("undo_after_select_all_delete_keeps_the_secret_spoilered", () => {
+  const m = secretEdit();
+  m.sync("", 0);
+  m.sync(SECRET_BODY, 15); // Ctrl+Z: the value comes back in one input
+  const b = m.build(SECRET_BODY);
+  neverUncovered(b, "undo");
+  assert.equal(b.lostSpoiler, false, "sent, spoilered");
+  assert.ok(spoilered(b, 4, 10));
+});
+
+test("a_deleted_spoiler_word_brought_back_is_spoilered_or_refused", () => {
+  // Pasted or undone back in one input: it lands at the gap and joins the spoiler.
+  let m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync(SECRET_BODY, 10);
+  let b = m.build(SECRET_BODY);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 4, 10));
+  // Typed back letter by letter: the gap moves to the end of each letter (fix round 1b), all hidden.
+  m = secretEdit();
+  m.sync("teh  plan", 4);
+  let v = "teh  plan";
+  for (const [i, ch] of [..."secret"].entries()) {
+    v = v.slice(0, 4 + i) + ch + v.slice(4 + i);
+    m.sync(v, 5 + i);
+  }
+  assert.equal(v, SECRET_BODY);
+  b = m.build(v);
+  neverUncovered(b, "retyped");
+  assert.equal(b.lostSpoiler, false, "sent");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // A change elsewhere ends that gap: typing at the word's end again is plain (R3).
+  v = "Teh secret plan";
+  m.sync(v, 1);
+  v = "Teh secretX plan";
+  m.sync(v, 11);
+  b = m.build(v);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }], "the gap ended");
+  assert.equal(b.lostSpoiler, false);
+});
+
+test("a_gap_left_by_deleted_spoiler_text_outlives_changes_elsewhere", () => {
+  // Undo safety: the gap where hidden text was deleted stays until text fills it or a toggle-off.
+  const m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync("teh  plan!", 10);
+  m.sync("teh  plan", 9); // Ctrl+Z of "!"
+  m.sync(SECRET_BODY, 10); // Ctrl+Z of the deletion
+  const b = m.build(SECRET_BODY);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.lostSpoiler, false);
+});
+
+test("backspace_and_retype_the_last_secret_character_stays_spoilered", () => {
+  for (const [gone, at] of [["teh secre plan", 9], ["teh ecret plan", 4]]) {
+    const m = secretEdit();
+    m.sync(gone, at);
+    m.sync(SECRET_BODY, at + 1);
+    const b = m.build(SECRET_BODY);
+    neverUncovered(b, gone);
+    assert.equal(b.lostSpoiler, false);
+    assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }], gone);
+  }
+});
+
+test("typing_or_pasting_over_the_spoiler_keeps_what_replaces_it_spoilered", () => {
+  // Select "secret" and type "x" (one input: the prefix/suffix diff).
+  let m = secretEdit();
+  let b = m.build("teh x plan");
+  assert.equal(b.lostSpoiler, false);
+  assert.deepEqual(b.styles, [{ start: 4, length: 1, style: "spoiler" }], "the replacement is hidden too");
+  // An IME commit with no shared prefix ("sacred" over "secret").
+  m = secretEdit();
+  b = m.build("teh sacred plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // "secret" pasted over itself: nothing changes.
+  m = secretEdit();
+  m.sync(SECRET_BODY, 10);
+  b = m.build(SECRET_BODY);
+  neverUncovered(b, "paste over itself");
+  assert.equal(b.unchanged, true);
+});
+
+test("text_retyped_at_a_gap_is_spoilered_and_a_toggle_off_frees_it", () => {
+  const m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync("teh x plan", 5);
+  let b = m.build("teh x plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 1, style: "spoiler" }]);
+  // The user's toggle-off: plain, no gap left, nothing lost.
+  assert.equal(m.toggleStyle("teh x plan", 4, 5, "spoiler"), true);
+  b = m.build("teh x plan");
+  assert.deepEqual(b.styles, []);
+  assert.equal(b.lostSpoiler, false);
+  m.sync("teh xy plan", 6);
+  m.sync("teh zxy plan", 5);
+  assert.deepEqual(m.build("teh zxy plan").styles, [], "the gap is gone");
+});
+
+test("moving_the_secret_elsewhere_is_hidden_or_refused_by_the_content_check", () => {
+  // Pasted in one input: hidden as deleted hidden text (round 5).
+  let m = secretEdit();
+  m.sync("teh  plan", 4);
+  let v = "teh  plan secret";
+  m.sync(v, 16);
+  let b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 10, 16));
+  // Typed back one key at a time away from its gap: the content check refuses it.
+  m = secretEdit();
+  m.sync("teh  plan", 4);
+  v = "teh  plan ";
+  m.sync(v, 10);
+  for (const ch of "secret") { v += ch; m.sync(v, v.length); }
+  b = m.build(v);
+  assert.equal(b.lostSpoiler, true);
+});
+
+test("edit_never_uncovers_spoiler_text_through_undo", () => {
+  // As the property test above, with Ctrl+Z steps: each undoes the last change (its inverse input).
+  const body = "a ΩΩΩ b ΩΩ c";
+  const ranges = [{ start: 2, length: 3, kind: "spoiler" }, { start: 8, length: 2, kind: "spoiler" }];
+  const pieces = ["", "x", "yz", "\n", "\u{1F600}"];
+  for (let seed = 1; seed <= 200; seed++) {
+    const rnd = prng(seed * 7919);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    const history = [];
+    for (let step = 0; step < 16; step++) {
+      if (history.length > 0 && rnd() < 0.35) {
+        const h = history.pop();
+        v = h.value;
+        m.sync(v, h.caret);
+      } else {
+        const a = Math.floor(rnd() * (v.length + 1));
+        const e = rnd() < 0.5 ? a : Math.min(v.length, a + 1 + Math.floor(rnd() * 3));
+        const ins = pieces[Math.floor(rnd() * pieces.length)];
+        if (a === e && ins === "") continue;
+        // The undo puts back v.slice(a, e) at a: the caret after it.
+        history.push({ value: v, caret: a + (e - a) });
+        v = v.slice(0, a) + ins + v.slice(e);
+        m.sync(v, a + ins.length);
+      }
+      const built = m.build(v);
+      if (built.lostSpoiler) continue;
+      const runs = built.styles.filter((r) => r.style === "spoiler");
+      for (let i = 0; i < built.text.length; i++) {
+        if (built.text[i] === "Ω") assert.ok(runs.some((r) => r.start <= i && i < r.start + r.length), `seed ${seed} step ${step}: Ω at ${i} sent visible (${JSON.stringify(built.text)})`);
+      }
+    }
+  }
+});
+
+test("a_toggle_off_may_split_a_run_at_the_cap_once", () => {
+  // Rule: a toggle-on may leave at most 250 runs of a style, a toggle-off at most 251 (the send
+  // then refuses with tooMany): the user can always un-spoiler a part once.
+  const v = "x".repeat(600);
+  const s = styled(v);
+  for (let i = 0; i < 248; i++) assert.equal(s.toggleStyle(v, 2 * i, 2 * i + 1, "spoiler"), true);
+  s.toggleStyle(v, 496, 499, "spoiler");
+  s.toggleStyle(v, 500, 503, "spoiler");
+  assert.equal(s.styles.list().length, 250);
+  assert.equal(s.toggleStyle(v, 504, 505, "spoiler"), false, "a 251st run by a toggle-on is refused");
+  assert.equal(s.toggleStyle(v, 497, 498, "spoiler"), true, "a split at the cap is allowed");
+  assert.equal(s.styles.list().length, 251);
+  assert.equal(s.build(v).tooMany, true, "not sent that way");
+  assert.equal(s.toggleStyle(v, 501, 502, "spoiler"), false, "a split past 251 is refused");
+  assert.equal(s.toggleStyle(v, 502, 503, "spoiler"), true, "a toggle-off that adds no run is allowed");
+  assert.equal(s.toggleStyle(v, 497, 498, "spoiler"), true, "merging back");
+  assert.equal(s.styles.list().length, 250);
+  assert.equal(s.build(v).tooMany, false);
+});
+
+// ---- Task 4 fix round 2: a fill never consumes a deletion gap ---------------------------
+
+test("stepwise_undo_of_three_deletions_keeps_every_letter_hidden", () => {
+  // Repro 1: "s", "e", "c" deleted at 4, then two undos.
+  let m = secretEdit();
+  m.sync("teh ecret plan", 4);
+  m.sync("teh cret plan", 4);
+  m.sync("teh ret plan", 4);
+  m.sync("teh cret plan", 5);
+  m.sync("teh ecret plan", 5);
+  let b = m.build("teh ecret plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 5, style: "spoiler" }], "the restored \"e\" is hidden");
+  m.sync(SECRET_BODY, 5);
+  assert.deepEqual(m.build(SECRET_BODY).styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // Repro 2: "t" at 9, then "s" and "e" at 4, then two undos.
+  m = secretEdit();
+  m.sync("teh secre plan", 9);
+  m.sync("teh ecre plan", 4);
+  m.sync("teh cre plan", 4);
+  m.sync("teh ecre plan", 5);
+  m.sync("teh secre plan", 5);
+  b = m.build("teh secre plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 5, style: "spoiler" }], "the restored \"s\" is hidden");
+  m.sync(SECRET_BODY, 10);
+  assert.deepEqual(m.build(SECRET_BODY).styles, [{ start: 4, length: 6, style: "spoiler" }]);
+});
+
+test("stepwise_deletes_and_partial_undos_never_show_a_restored_secret_character", () => {
+  // Each character carries an id; an undo puts the deleted ids back where they were. Every
+  // original spoiler character present in the sent text must be under a spoiler (or refused).
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const secretIds = new Set([...Array(6).keys()].map((i) => 3 + i).concat([...Array(6).keys()].map((i) => 13 + i)));
+  for (let seed = 1; seed <= 300; seed++) {
+    const rnd = prng(seed * 104729);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let chars = [...body].map((c, id) => ({ c, id }));
+    const history = [];
+    let nextId = 1000;
+    for (let step = 0; step < 20; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.4) {
+        const h = history.pop();
+        chars = [...chars.slice(0, h.at), ...h.removed, ...chars.slice(h.at + h.added)];
+        m.sync(chars.map((x) => x.c).join(""), h.at + h.removed.length);
+      } else if (r < 0.85 && chars.length > 0) {
+        // Backspace or Delete of 1-2 characters (mostly in the hidden words).
+        const at = Math.floor(rnd() * chars.length);
+        const n = Math.min(chars.length - at, 1 + Math.floor(rnd() * 2));
+        history.push({ at, removed: chars.slice(at, at + n), added: 0 });
+        chars = [...chars.slice(0, at), ...chars.slice(at + n)];
+        m.sync(chars.map((x) => x.c).join(""), at);
+      } else {
+        const at = Math.floor(rnd() * (chars.length + 1));
+        history.push({ at, removed: [], added: 1 });
+        chars = [...chars.slice(0, at), { c: "x", id: nextId++ }, ...chars.slice(at)];
+        m.sync(chars.map((x) => x.c).join(""), at + 1);
+      }
+      const built = m.build(chars.map((x) => x.c).join(""));
+      if (built.lostSpoiler) continue;
+      const hidden = built.styles.filter((s) => s.style === "spoiler");
+      chars.forEach((x, i) => {
+        if (secretIds.has(x.id)) {
+          assert.ok(hidden.some((s) => s.start <= i && i < s.start + s.length),
+            `seed ${seed} step ${step}: secret "${x.c}" at ${i} visible in ${JSON.stringify(built.text)}`);
+        }
+      });
+    }
+  }
+});
+
+// ---- Task 4 fix round 3: a history-free diff check behind the shadow --------------------
+
+test("nested_deletions_undone_around_an_edit_elsewhere_are_refused_or_covered", () => {
+  // The re-review's repro: delete "s" at 4, Backspace "t" at 8, delete "re" [6,8), delete "c" at
+  // 5; Undo, Undo, "x" at 0, Undo, Undo.
+  const m = secretEdit();
+  const steps = [
+    ["teh ecret plan", 4], ["teh ecre plan", 8], ["teh ec plan", 6], ["teh e plan", 5],
+    ["teh ec plan", 6], ["teh ecre plan", 8], ["xteh ecre plan", 1], ["teh ecre plan", 0], ["teh ecret plan", 9],
+  ];
+  for (const [v, caret] of steps) m.sync(v, caret);
+  const b = m.build("teh ecret plan");
+  assert.ok(b.lostSpoiler || spoilered(b, 4, 9), `refused or covered: ${JSON.stringify(b)}`);
+});
+
+test("the_diff_check_refuses_kept_hidden_text_the_history_lost", () => {
+  // A forged history: the shadow forgot the spoiler, but the text still holds its characters.
+  const m = secretEdit();
+  m.styles.reset([], []);
+  const b = m.build("teh secret plans");
+  assert.equal(b.lostSpoiler, true);
+  // Freed by a toggle-off: allowed.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  assert.equal(n.build("teh secret plans").lostSpoiler, false);
+  // Partly kept ("ecre" of "secret", the rest rewritten) and uncovered: refused.
+  const k = secretEdit();
+  k.styles.reset([], []);
+  k.sync("teh zecret plan", 5); // one letter at a time: the pair source does not hide it
+  k.sync("teh zecrez plan", 10);
+  assert.equal(k.build("teh zecrez plan").lostSpoiler, true);
+});
+
+/**
+ * Sound oracle for the diff check: original spoiler characters that every longest common
+ * subsequence of `a` (the body) and `b` (the sent text) keeps, with every partner they can
+ * have uncovered (not spoilered, not freed). Any such character must make the edit refused.
+ */
+function forcedVisible(a, b, hiddenAt, shown) {
+  const n = a.length, m = b.length, W = m + 1;
+  const pre = new Int32Array((n + 1) * W), suf = new Int32Array((n + 2) * (W + 1));
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    pre[i * W + j] = a[i - 1] === b[j - 1] ? pre[(i - 1) * W + j - 1] + 1 : Math.max(pre[(i - 1) * W + j], pre[i * W + j - 1]);
+  }
+  const S = (i, j) => suf[i * (W + 1) + j];
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    suf[i * (W + 1) + j] = a[i] === b[j] ? S(i + 1, j + 1) + 1 : Math.max(S(i + 1, j), S(i, j + 1));
+  }
+  const total = pre[n * W + m];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (!hiddenAt(i)) continue;
+    let skippable = false;
+    for (let j = 0; j <= m && !skippable; j++) if (pre[i * W + j] + S(i + 1, j) === total) skippable = true;
+    if (skippable) continue;
+    let anyShown = false;
+    for (let j = 0; j < m; j++) {
+      if (a[i] === b[j] && pre[i * W + j] + 1 + S(i + 1, j + 1) === total && shown(j)) anyShown = true;
+    }
+    if (!anyShown) out.push(i);
+  }
+  return out;
+}
+
+test("stepwise_edits_and_undos_never_send_kept_hidden_text_visible", () => {
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const hiddenAt = (i) => (i >= 3 && i < 9) || (i >= 13 && i < 19);
+  const alphabet = "secrthidn";
+  const seeds = Number(process.env.STYLE_FUZZ_SEEDS ?? 300);
+  for (let seed = 1; seed <= seeds; seed++) {
+    const rnd = prng(seed * 15485863);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    const history = [];
+    // A caret the browser may leave: after the change (usual), at its start, or anywhere.
+    const caretFor = (start, end) => {
+      const r = rnd();
+      return r < 0.6 ? end : r < 0.8 ? start : Math.floor(rnd() * (v.length + 1));
+    };
+    for (let step = 0; step < 24; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.35) {
+        const h = history.pop();
+        v = h.value;
+        m.sync(v, caretFor(h.at, h.at + h.back));
+      } else {
+        const at = Math.floor(rnd() * (v.length + 1));
+        const del = r < 0.7 ? Math.min(v.length - at, 1 + Math.floor(rnd() * 5)) : 0;
+        const len = del > 0 && rnd() < 0.6 ? 0 : 1 + Math.floor(rnd() * 3);
+        let ins = "";
+        for (let i = 0; i < len; i++) ins += alphabet[Math.floor(rnd() * alphabet.length)];
+        if (del === 0 && ins === "") continue;
+        history.push({ value: v, at, back: del });
+        v = v.slice(0, at) + ins + v.slice(at + del);
+        m.sync(v, caretFor(at, at + ins.length));
+      }
+      const b = m.build(v);
+      if (b.lostSpoiler) continue;
+      const covered = (j) => b.styles.some((s) => s.style === "spoiler" && s.start <= j && j < s.start + s.length);
+      const bad = forcedVisible(body, b.text, hiddenAt, covered);
+      assert.deepEqual(bad, [], `seed ${seed} step ${step}: ${JSON.stringify(b.text)} ${JSON.stringify(b.styles)}`);
+    }
+  }
+});
+
+test("the_diff_check_is_fast_at_the_largest_body", () => {
+  const max = 64 * 1024;
+  const words = "lorem ipsum dolor sit amet secret plan ".repeat(Math.ceil(max / 39)).slice(0, max);
+  const spoilers = Array.from({ length: 200 }, (_, i) => ({ start: i * 300 + 7, length: 20, kind: "spoiler" }));
+  const cases = {
+    "edits all over": (() => {
+      const rnd = prng(42);
+      let v = words;
+      for (let i = 0; i < 300; i++) {
+        const at = Math.floor(rnd() * v.length);
+        v = v.slice(0, at) + (rnd() < 0.5 ? "" : "xy") + v.slice(at + 1);
+      }
+      return v;
+    })(),
+    "all rewritten": "z".repeat(max),
+    "repeated letters, one cut": "a".repeat(max / 2) + "a".repeat(max / 2 - 3000),
+    "half deleted": words.slice(0, max / 2),
+  };
+  const bodies = { "repeated letters, one cut": "a".repeat(max) };
+  // The check's worst case is bounded by MAX_DIFF (about MAX_DIFF² steps whatever the length:
+  // "all rewritten" takes ~23 ms on a dev machine, and a cold first run on a shared CI runner took
+  // 64 ms). So one untimed warm-up run (JIT), then the median of 5, under 100 ms: CI-safe, and a
+  // blow-up in the body's length (quadratic: ~4·10⁹ steps at 64 Ki; even N·MAX_DIFF: ~1.3·10⁸)
+  // still takes far longer than that.
+  const BUDGET_MS = 100;
+  for (const [name, text] of Object.entries(cases)) {
+    const body = bodies[name] ?? words;
+    const once = () => {
+      const m = new C.Mentions();
+      m.edit(body, body, spoilers, []);
+      m.styles.reset([], []); // nothing covered: the check runs over all of it
+      const t = performance.now();
+      const b = m.build(text);
+      return { ms: performance.now() - t, b };
+    };
+    const warm = once();
+    const runs = [];
+    for (let r = 0; r < 5; r++) {
+      const { ms, b } = once();
+      assert.deepEqual(b, warm.b, `${name}: the same result each run`);
+      runs.push(ms);
+    }
+    runs.sort((x, y) => x - y);
+    const median = runs[2];
+    assert.ok(median < BUDGET_MS, `${name}: median ${median.toFixed(1)} ms of ${runs.map((x) => x.toFixed(1)).join(", ")}`);
+  }
+});
+
+// ---- Task 4 fix round 4: styles travel with cut, copy, paste and drag; diff check minors ----
+
+test("cut_spoiler_text_pasted_elsewhere_stays_spoilered", () => {
+  const m = secretEdit();
+  m.keepClip(SECRET_BODY, 4, 8); // cut "secr"
+  m.sync("teh et plan", 4);
+  const v = "teh et plansecr";
+  m.sync(v, 15);
+  assert.equal(m.applyClip(v, 15, "secr"), true);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 11, 15), JSON.stringify(b.styles));
+  assert.ok(spoilered(b, 4, 6), "the rest stays hidden");
+});
+
+test("copied_styles_paste_with_the_same_text_only", () => {
+  const v = "make it bold";
+  const s = styled(v);
+  s.toggleStyle(v, 8, 12, "bold");
+  s.keepClip(v, 8, 12);
+  const w = "make it bold bold";
+  s.sync(w, 17);
+  assert.equal(s.applyClip(w, 17, "bold"), true);
+  assert.deepEqual(s.build(w).styles, [{ start: 8, length: 4, style: "bold" }, { start: 13, length: 4, style: "bold" }]);
+  // Other text pasted: no styles.
+  const x = w + " other";
+  s.sync(x, x.length);
+  assert.equal(s.applyClip(x, x.length, " other"), false);
+  assert.deepEqual(s.build(x).styles, [{ start: 8, length: 4, style: "bold" }, { start: 13, length: 4, style: "bold" }]);
+  // CRLF from the clipboard is the textarea's LF.
+  const t = styled("a\nb");
+  t.toggleStyle("a\nb", 0, 3, "italic");
+  t.keepClip("a\nb", 0, 3);
+  t.sync("a\nb a\nb", 7);
+  assert.equal(t.applyClip("a\nb a\nb", 7, "a\r\nb"), true);
+});
+
+test("drag_moved_spoiler_text_stays_spoilered", () => {
+  const m = secretEdit();
+  m.keepClip(SECRET_BODY, 4, 10); // dragstart over "secret"
+  m.sync("teh  plan", 4); // deleteByDrag
+  const v = "teh  plan secret"; // insertFromDrop
+  m.sync(v, 16);
+  m.applyClip(v, 16, "secret");
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 10, 16));
+});
+
+test("cut_and_paste_moves_never_send_two_hidden_letters_in_a_row_visible", () => {
+  // Identity fuzz: each character carries an id; cut/paste moves, deletions, insertions of
+  // the secrets' letters and undos. No two original hidden letters that were neighbours go out
+  // next to each other uncovered (single alignment-ambiguous letters are the accepted residual).
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const hiddenId = (id) => (id >= 3 && id < 9) || (id >= 13 && id < 19);
+  const alphabet = "secrthidn";
+  const seeds = Number(process.env.STYLE_FUZZ_SEEDS ?? 300);
+  for (let seed = 1; seed <= seeds; seed++) {
+    const rnd = prng(seed * 32452843);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let chars = [...body].map((c, id) => ({ c, id }));
+    let nextId = 1000;
+    const str = () => chars.map((x) => x.c).join("");
+    const history = [];
+    for (let step = 0; step < 24; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.3) {
+        const h = history.pop();
+        chars = h.chars;
+        m.sync(str(), h.caret);
+      } else if (r < 0.55 && chars.length > 1) {
+        // Cut [a, e), paste at c (of the text after the cut).
+        const a = Math.floor(rnd() * chars.length);
+        const e = Math.min(chars.length, a + 1 + Math.floor(rnd() * 5));
+        const v0 = str();
+        m.keepClip(v0, a, e);
+        const cut = chars.slice(a, e);
+        history.push({ chars, caret: e });
+        chars = [...chars.slice(0, a), ...chars.slice(e)];
+        m.sync(str(), a);
+        const c = Math.floor(rnd() * (chars.length + 1));
+        history.push({ chars, caret: c });
+        chars = [...chars.slice(0, c), ...cut, ...chars.slice(c)];
+        const v = str();
+        m.sync(v, c + cut.length);
+        // Sometimes the paste misses the clip (middle-click, clipboard history, redo): no applyClip.
+        if (rnd() < 0.6) m.applyClip(v, c + cut.length, cut.map((x) => x.c).join(""));
+      } else if (r < 0.8 && chars.length > 0) {
+        const a = Math.floor(rnd() * chars.length);
+        const n = Math.min(chars.length - a, 1 + Math.floor(rnd() * 5));
+        history.push({ chars, caret: a + n });
+        chars = [...chars.slice(0, a), ...chars.slice(a + n)];
+        m.sync(str(), a);
+      } else {
+        const a = Math.floor(rnd() * (chars.length + 1));
+        const ins = Array.from({ length: 1 + Math.floor(rnd() * 3) }, () => ({ c: alphabet[Math.floor(rnd() * alphabet.length)], id: nextId++ }));
+        history.push({ chars, caret: a });
+        chars = [...chars.slice(0, a), ...ins, ...chars.slice(a)];
+        m.sync(str(), a + ins.length);
+      }
+      const b = m.build(str());
+      if (b.lostSpoiler) continue;
+      const shown = (i) => !b.styles.some((s) => s.style === "spoiler" && s.start <= i && i < s.start + s.length);
+      for (let i = 0; i + 1 < chars.length; i++) {
+        const x = chars[i], y = chars[i + 1];
+        assert.ok(!(hiddenId(x.id) && y.id === x.id + 1 && hiddenId(y.id) && shown(i) && shown(i + 1)),
+          `seed ${seed} step ${step}: "${x.c}${y.c}" at ${i} visible in ${JSON.stringify(b.text)}`);
+      }
+    }
+  }
+});
+
+test("a_full_toggle_off_lifts_the_alignment_bound", () => {
+  const body = "secret " + "a".repeat(3000);
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 0, length: 6, kind: "spoiler" }], []);
+  m.toggleStyle(body, 0, 6, "spoiler");
+  const v = "z".repeat(3000);
+  m.sync(v, 3000);
+  assert.equal(m.build(v).lostSpoiler, false, "nothing hidden is left to guard");
+});
+
+test("an_edit_past_the_alignment_bound_with_hidden_text_inside_is_refused", () => {
+  // The secret stays covered, but the texts are too far apart to prove it: fail-closed.
+  const body = "a".repeat(3000) + " secret " + "a".repeat(3000);
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 3001, length: 6, kind: "spoiler" }], []);
+  let v = "z".repeat(3000) + " secret " + "a".repeat(3000);
+  m.sync(v, 3000);
+  v = "z".repeat(3000) + " secret " + "z".repeat(3000);
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.ok(spoilered(b, 3001, 3007));
+  assert.equal(b.lostSpoiler, true);
+  // Hidden text only in the common start: no alignment needed, not refused.
+  const n = new C.Mentions();
+  const body2 = "secret " + "a".repeat(3000);
+  n.edit(body2, body2, [{ start: 0, length: 6, kind: "spoiler" }], []);
+  const w = "secret " + "z".repeat(3000);
+  n.sync(w, w.length);
+  assert.equal(n.build(w).lostSpoiler, false);
+});
+
+test("the_alignment_never_pairs_halves_of_different_emoji", () => {
+  // A hidden 😀 replaced by a visible 😁 (same high surrogate): nothing of 😀 is kept.
+  const body = "x \u{1F600} y";
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: 2, length: 2, kind: "spoiler" }], []);
+  m.styles.reset([], []); // as if the user had toggled it off and the history were lost
+  assert.equal(m.build("x \u{1F601} y").lostSpoiler, false);
+  // The same emoji kept and uncovered: refused.
+  assert.equal(m.build("x \u{1F600} y!").lostSpoiler, true);
+});
+
+// ---- Task 4 fix round 5: a sticky bound, and pastes that miss the clip -------------------
+
+test("the_alignment_bound_stays_once_hidden_text_left_the_shadow", () => {
+  // Repro A: delete "t", then "secre"; type "q" there and toggle it off; undo twice; rewrite
+  // more than 2000 changes around it.
+  const A = "a".repeat(2500), body = A + " secret " + A, p = 2501;
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: p, length: 6, kind: "spoiler" }], []);
+  let v = body.slice(0, p + 5) + body.slice(p + 6); m.sync(v, p + 5);
+  v = v.slice(0, p) + v.slice(p + 5); m.sync(v, p);
+  v = v.slice(0, p) + "q" + v.slice(p); m.sync(v, p + 1);
+  assert.equal(m.toggleStyle(v, p, p + 1, "spoiler"), true);
+  v = v.slice(0, p) + v.slice(p + 1); m.sync(v, p);
+  v = v.slice(0, p) + "secre" + v.slice(p); m.sync(v, p + 5);
+  v = "z".repeat(2500) + v.slice(2500); m.sync(v, 2500);
+  v = v.slice(0, v.length - 2500) + "z".repeat(2500); m.sync(v, v.length);
+  assert.equal(m.styles.holdsHidden(), true);
+  assert.equal(m.build(v).lostSpoiler, true);
+});
+
+test("a_paste_that_misses_the_clip_still_hides_deleted_hidden_text", () => {
+  // Repro D: "secr" deleted (no cut event, so no clip), then inserted elsewhere in one input
+  // (X11 middle-click, clipboard history, redo).
+  const m = secretEdit();
+  m.sync("teh et plan", 4);
+  const v = "teh et plan secr";
+  m.sync(v, 16);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 12, 16), JSON.stringify(b.styles));
+  assert.ok(!spoilered(b, 11, 12), "the space is no part of it");
+  // An unrelated paste sharing no 2-character run with it stays plain.
+  const w = v + " hello world";
+  m.sync(w, w.length);
+  assert.deepEqual(m.build(w).styles.filter((s) => s.start >= 16), []);
+  // Typing one key at a time away from the gap is not watched (the accepted residual).
+  const n = secretEdit();
+  n.sync("teh et plan", 4);
+  n.sync("teh et plans", 12);
+  n.sync("teh et planse", 13);
+  assert.ok(!spoilered(n.build("teh et planse"), 11, 13));
+});
+
+// ---- final review fixes: the original spoiler text is the pair source (C1), whole-mention
+// styles (I1), the caret at an insertion's start (M1) ----------------------------------------
+
+/** Backspace once at `caret` of `v` (the caret goes one back). */
+const backspace = (m, v, caret) => {
+  const w = v.slice(0, caret - 1) + v.slice(caret);
+  m.sync(w, caret - 1);
+  return w;
+};
+
+test("hidden_text_deleted_per_key_and_pasted_back_is_hidden_E1", () => {
+  const m = secretEdit();
+  let v = SECRET_BODY;
+  for (let c = 8; c > 4; c--) v = backspace(m, v, c); // "secr" deleted key by key
+  assert.equal(v, "teh et plan");
+  v += " secr"; // one input (middle-click, clipboard history)
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 12, 16), JSON.stringify(b.styles));
+  assert.ok(!spoilered(b, 11, 12), "the space is no part of it");
+});
+
+test("hidden_text_deleted_forward_and_pasted_back_is_hidden_E2", () => {
+  const m = secretEdit();
+  let v = SECRET_BODY;
+  for (let i = 0; i < 4; i++) { v = v.slice(0, 4) + v.slice(5); m.sync(v, 4); } // Delete x4
+  assert.equal(v, "teh et plan");
+  v += " secr";
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 12, 16), JSON.stringify(b.styles));
+});
+
+test("hidden_text_deleted_in_pieces_and_pasted_back_is_hidden_E3", () => {
+  const m = secretEdit();
+  let v = "teh seet plan"; // "cr" deleted
+  m.sync(v, 6);
+  v = "teh et plan"; // then "se"
+  m.sync(v, 4);
+  v += " ec"; // "ec" spans both pieces
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 12, 14), JSON.stringify(b.styles));
+});
+
+test("a_whole_spoiler_deleted_per_key_and_pasted_back_short_is_hidden_E4", () => {
+  const m = secretEdit();
+  let v = SECRET_BODY;
+  for (let c = 10; c > 4; c--) v = backspace(m, v, c);
+  v += " secre";
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 10, 15), JSON.stringify(b));
+});
+
+test("hidden_text_copied_without_a_copy_event_is_hidden_E6", () => {
+  const m = secretEdit();
+  const v = SECRET_BODY + " secre"; // X11 PRIMARY: no copy event, no delete
+  m.sync(v, v.length);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 4, 10) && spoilered(b, 16, 21), JSON.stringify(b.styles));
+  // Outside an edit there is no source: the same text stays plain.
+  const n = styled("teh secret plan");
+  n.sync(v, v.length);
+  assert.deepEqual(n.build(v).styles, []);
+});
+
+test("typing_and_one_letter_compositions_are_not_hidden_by_the_pair_source", () => {
+  const m = secretEdit();
+  let v = SECRET_BODY;
+  for (const ch of " secret") { v += ch; m.sync(v, v.length); } // per key, or GBoard appending a letter
+  const b = m.build(v);
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  assert.equal(b.lostSpoiler, true, "the whole text shown is still refused (content check)");
+  // An unrelated paste sharing no 2-letter run with the spoiler stays plain.
+  const n = secretEdit();
+  const w = SECRET_BODY + " hello world";
+  n.sync(w, w.length);
+  assert.deepEqual(n.build(w).styles, [{ start: 4, length: 6, style: "spoiler" }]);
+});
+
+test("hidden_text_deleted_after_a_paste_hides_no_more_than_the_original", () => {
+  // Text hidden by a match and then deleted adds nothing to the source (no growth path).
+  const m = secretEdit();
+  let v = SECRET_BODY + " xy";
+  m.sync(v, v.length);
+  m.toggleStyle(v, 16, 18, "spoiler"); // "xy" hidden by the user, not original
+  v = SECRET_BODY + " ";
+  m.sync(v, v.length);
+  v += "xy";
+  m.sync(v, v.length);
+  assert.ok(!spoilered(m.build(v), 16, 18));
+});
+
+test("freed_text_cut_and_pasted_stays_freed", () => {
+  const m = secretEdit();
+  assert.equal(m.toggleStyle(SECRET_BODY, 4, 10, "spoiler"), true); // the user frees "secret"
+  m.keepClip(SECRET_BODY, 4, 10); // cut
+  m.sync("teh  plan", 4);
+  const v = "teh  plan secret";
+  assert.equal(m.applyClip(v, 16, "secret"), true); // as main.ts: the paste's input
+  const b = m.build(v);
+  assert.deepEqual(b.styles, []);
+  assert.equal(b.lostSpoiler, false);
+  // Freed text copied (no cut) and pasted is freed too.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  n.keepClip(SECRET_BODY, 4, 10);
+  const w = SECRET_BODY + " secret";
+  assert.equal(n.applyClip(w, w.length, "secret"), true);
+  const c = n.build(w);
+  assert.deepEqual(c.styles, []);
+  assert.equal(c.lostSpoiler, false);
+  // The same text pasted without the clip (another source) is hidden again.
+  const o = secretEdit();
+  o.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  o.sync(w, w.length);
+  assert.ok(spoilered(o.build(w), 16, 22));
+});
+
+test("an_original_spoiler_past_the_bound_fails_closed", () => {
+  const max = C.LIMITS_SPOILER_SOURCE;
+  assert.equal(typeof max, "number");
+  const at = (n) => {
+    const body = "a" + "b".repeat(n);
+    const m = new C.Mentions();
+    m.edit(body, body, [{ start: 1, length: n, kind: "spoiler" }], []);
+    return m.build(body + "!");
+  };
+  assert.equal(at(max).lostSpoiler, false, "at the bound");
+  assert.equal(at(max + 1).lostSpoiler, true, "past it: refused");
+});
+
+test("a_style_on_part_of_a_mention_covers_the_whole_mention", () => {
+  const m = new C.Mentions();
+  let v = "hi @";
+  m.sync(v, v.length);
+  v = m.insert(v, 3, 4, { handle: "h1", name: "Name" }).value; // "hi @Name "
+  assert.equal(m.toggleStyle(v, 4, 8, "spoiler"), true); // "Name" without the "@"
+  assert.deepEqual(spans(m), [[3, 8, "spoiler"]]);
+  assert.deepEqual(m.build(v).styles, [{ start: 3, length: 1, style: "spoiler" }]);
+  // Off on a part: off on the whole mention.
+  assert.equal(m.toggleStyle(v, 5, 6, "spoiler"), true);
+  assert.deepEqual(spans(m), []);
+  // A selection from before into a mention snaps to its end.
+  assert.equal(m.toggleStyle(v, 0, 5, "bold"), true);
+  assert.deepEqual(spans(m), [[0, 8, "bold"]]);
+  // A collapsed caret inside a mention still does nothing (R4).
+  assert.equal(m.toggleStyle(v, 5, 5, "italic"), false);
+});
+
+test("an_insertion_with_the_caret_at_its_start_is_placed_there", () => {
+  // Undo re-selects restored text: the caret (selectionStart) is at its start.
+  const m = styled("ab");
+  m.toggleStyle("ab", 0, 2, "bold");
+  m.sync("abab", 0); // "ab" restored before the bold "ab"
+  assert.deepEqual(spans(m), [[2, 4, "bold"]]);
+  // With the selection's end too, the restored text is exactly the selection.
+  const n = styled("ab");
+  n.toggleStyle("ab", 0, 2, "bold");
+  n.sync("abab", 2, 4); // restored after it; the caret-at-end reading would say [0, 2)
+  assert.deepEqual(spans(n), [[0, 2, "bold"]]);
+  // Typing (collapsed caret at the end) is unchanged.
+  const t = styled("aa");
+  t.toggleStyle("aa", 1, 2, "bold");
+  t.sync("aaa", 1);
+  assert.deepEqual(spans(t), [[2, 3, "bold"]]);
+});
+
+// ---- final re-review residual: freed text never grows over an insertion -------------------
+
+test("hidden_text_pasted_inside_freed_text_is_hidden_or_refused", () => {
+  const m = secretEdit();
+  assert.equal(m.toggleStyle(SECRET_BODY, 6, 8, "spoiler"), true); // the user frees "cr"
+  const v = "teh secsecretret plan"; // "secret" pasted between "c" and "r", no clip (middle-click)
+  m.sync(v, 13);
+  const b = m.build(v);
+  assert.ok(b.lostSpoiler || spoilered(b, 7, 13), JSON.stringify(b));
+  // A whole spoiler pasted into freed text: the same.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler"); // all of "secret" freed
+  const w = "teh secsecretret plan";
+  n.sync(w, 13);
+  const c = n.build(w);
+  assert.ok(c.lostSpoiler || spoilered(c, 7, 13), JSON.stringify(c));
+});
+
+test("freed_text_pasted_inside_freed_text_through_the_clip_stays_freed", () => {
+  const m = secretEdit();
+  m.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  m.keepClip(SECRET_BODY, 4, 10); // copy the freed "secret"
+  const v = "teh secsecretret plan";
+  assert.equal(m.applyClip(v, 13, "secret"), true);
+  const b = m.build(v);
+  assert.deepEqual(b.styles, []);
+  assert.equal(b.lostSpoiler, false);
+});
+
+test("text_typed_inside_freed_text_is_not_freed", () => {
+  // Key by key inside freed text: no freedom, so the whole spoiler text typed there is refused.
+  const m = secretEdit();
+  m.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  let v = SECRET_BODY;
+  let at = 7;
+  for (const ch of "secret") { v = v.slice(0, at) + ch + v.slice(at); at++; m.sync(v, at); }
+  assert.equal(v, "teh secsecretret plan");
+  assert.equal(m.build(v).lostSpoiler, true);
+  // In one input (an IME commit) inside freed text: the pair source hides it.
+  const n = secretEdit();
+  n.toggleStyle(SECRET_BODY, 4, 10, "spoiler");
+  const w = "teh sececret plan"; // "ec" committed inside the freed "secret"
+  n.sync(w, 9);
+  assert.ok(spoilered(n.build(w), 7, 9), JSON.stringify(n.build(w).styles));
 });

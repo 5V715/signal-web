@@ -6,16 +6,16 @@
 import {
   DEFAULT_REACTIONS, LIMITS, validRanges,
   type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
-  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState,
+  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState, type StyleKind,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
-import { clampTo, linkify, MAX_TEXT_BYTES, safeText } from "./text.js";
+import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  EMOJI_TEXT, REACTION_TEXT, SPOILER_LABEL,
+  EMOJI_TEXT, FORMAT_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
-import type { Draft } from "./compose.js";
+import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
 
 /** Element with a class and optional trusted (static) text. */
@@ -428,8 +428,19 @@ export interface RichOptions {
   spoilers?: { revealed: ReadonlySet<number>; reveal(i: number): void };
 }
 
-/** A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler index or -1. */
-interface Piece { shown: string; mention: boolean; spoiler: number }
+/** The styles a piece can carry besides a spoiler (core `RangeKind`). */
+type TextStyle = "bold" | "italic" | "strikethrough" | "monospace";
+/** Innermost first, as Desktop's `MessageTextRenderer` wraps one node (L274-282). */
+const TEXT_STYLES: readonly TextStyle[] = ["bold", "italic", "strikethrough", "monospace"];
+
+/**
+ * A run of the text as shown: plain text, or "@" + name for a mention; `spoiler` its spoiler
+ * index or -1; `styles` the styles covering its start; `link` the index of the link it is
+ * part of (or -1) and `url` that link's full URL.
+ */
+interface Piece {
+  shown: string; mention: boolean; spoiler: number; styles: ReadonlySet<TextStyle>; link: number; url: string;
+}
 
 /** Width classes of a hidden spoiler: w1..w8, by its shown length (a few characters per step). */
 const SPOILER_WIDTHS = 8;
@@ -441,20 +452,102 @@ function pieceNodes(p: Piece, o: RichOptions, doc: Document): Node[] {
     m.setAttribute("dir", "auto");
     return [m];
   }
-  return o.onOpenLink ? linkify(p.shown, o.onOpenLink, doc) : [safeText(p.shown, doc)];
+  return [safeText(p.shown, doc)];
+}
+
+/**
+ * `pieces` as nodes (styledNodes), each run of pieces of one link inside one link button that
+ * opens the link's full URL, so a style never splits or shortens a link (Desktop L292-306).
+ */
+function linkedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): Node[] {
+  const out: Node[] = [];
+  for (let i = 0; i < pieces.length;) {
+    const link = pieces[i]!.link;
+    let j = i + 1;
+    while (j < pieces.length && pieces[j]!.link === link) j++;
+    const run = pieces.slice(i, j);
+    const nodes = styledNodes(run, new Set(), o, doc);
+    if (link >= 0 && o.onOpenLink) out.push(linkButton(run[0]!.url, nodes, o.onOpenLink, doc));
+    else out.push(...nodes);
+    i = j;
+  }
+  return out;
+}
+
+/** The element of one style (Desktop: `<strong>`, `<em>`, `<s>`, the monospace span). */
+function styleElement(style: TextStyle, doc: Document): HTMLElement {
+  if (style === "monospace") {
+    const span = doc.createElement("span");
+    span.className = "mono";
+    return span;
+  }
+  return doc.createElement(style === "bold" ? "strong" : style === "italic" ? "em" : "s");
+}
+
+/**
+ * `pieces` as nodes, each wrapped in the elements of its styles not already `open`. A style
+ * shared by consecutive pieces wraps them once (the longest run opens first; on a tie the
+ * outermost of TEXT_STYLES), so a range inside another nests in it as Desktop's node tree does,
+ * and one piece with every style is span.mono > s > em > strong.
+ */
+function styledNodes(pieces: readonly Piece[], open: ReadonlySet<TextStyle>, o: RichOptions, doc: Document): Node[] {
+  const out: Node[] = [];
+  for (let k = 0; k < pieces.length;) {
+    const p = pieces[k]!;
+    let best: TextStyle | null = null;
+    let bestRun = 0;
+    for (let si = TEXT_STYLES.length - 1; si >= 0; si--) {
+      const st = TEXT_STYLES[si]!;
+      if (open.has(st) || !p.styles.has(st)) continue;
+      let run = 1;
+      while (k + run < pieces.length && pieces[k + run]!.styles.has(st)) run++;
+      if (run > bestRun) {
+        best = st;
+        bestRun = run;
+      }
+    }
+    if (best === null) {
+      out.push(...pieceNodes(p, o, doc));
+      k++;
+      continue;
+    }
+    const wrap = styleElement(best, doc);
+    wrap.append(...styledNodes(pieces.slice(k, k + bestRun), new Set([...open, best]), o, doc));
+    out.push(wrap);
+    k += bestRun;
+  }
+  return out;
 }
 
 /**
  * The pieces of `text` under its (validated) ranges, in order. The text is split at the
  * ranges' UTF-16 offsets into the unmodified string (facts 4.7): a mention replaces what it
- * covers with "@" + name, and belongs to the spoiler that contains its start (facts 4.8).
- * Everything shown shares one MAX_TEXT_BYTES budget and one combining-mark run, as an
- * unsplit text would.
+ * covers with "@" + name, belongs to the spoiler that contains its start (facts 4.8) and
+ * carries the styles that cover its start; every other piece lies wholly inside or outside
+ * each range. With `links`, the links are found in each text between mentions before any cut,
+ * as linkify finds them: in that text as it is shown (clamped to what is left of the budget,
+ * combining marks cut), so a link opens exactly what linkify would open, and the scan is
+ * linear in what is shown. Their edges cut too. Everything shown shares one MAX_TEXT_BYTES
+ * budget and one combining-mark run, as an unsplit text would.
  */
-function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
+function piecesOf(text: string, ranges: readonly RangeView[], links: boolean): Piece[] {
   const mentions = ranges.filter((r) => r.kind === "mention");
   const spoilers = ranges.filter((r) => r.kind === "spoiler");
-  const cuts = [...new Set(spoilers.flatMap((r) => [r.start, r.start + r.length]))].sort((a, b) => a - b);
+  // The links found so far (in order), and the edges of those of the current segment.
+  const found: { start: number; end: number; url: string }[] = [];
+  let linkCuts: number[] = [];
+  let lc = 0;
+  let segEnd = -1;
+  let li = 0;
+  const linkAt = (i: number): number => {
+    while (li < found.length && found[li]!.end <= i) li++;
+    const l = found[li];
+    return l && l.start <= i ? li : -1;
+  };
+  // Per style its ranges (sorted, apart: validRanges) and the index of the first not yet passed.
+  const styled = TEXT_STYLES.map((st) => ({ st, list: ranges.filter((r) => r.kind === st), at: 0 }));
+  const cuts = [...new Set(ranges.filter((r) => r.kind !== "mention").flatMap((r) => [r.start, r.start + r.length]))]
+    .sort((a, b) => a - b);
   const out: Piece[] = [];
   let budget = MAX_TEXT_BYTES;
   let run = 0;
@@ -467,6 +560,15 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
     const s = spoilers[si];
     return s && s.start <= i ? si : -1;
   };
+  const stylesAt = (i: number): ReadonlySet<TextStyle> => {
+    const on = new Set<TextStyle>();
+    for (const s of styled) {
+      while (s.at < s.list.length && s.list[s.at]!.start + s.list[s.at]!.length <= i) s.at++;
+      const r = s.list[s.at];
+      if (r && r.start <= i) on.add(s.st);
+    }
+    return on;
+  };
   while (pos < text.length) {
     const m = mentions[mi];
     let end: number;
@@ -476,13 +578,35 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
       shown = "@" + (m.kind === "mention" ? m.name : "");
       mi++;
     } else {
+      if (links && pos >= segEnd) {
+        // A new text between mentions: its links, in it as shown from here.
+        segEnd = m ? m.start : text.length;
+        const offsets: number[] = [];
+        const c = clampSpan(text, pos, segEnd, budget, run, offsets);
+        const kept = offsets.length - 1;
+        const at = (k: number): number => offsets[Math.min(k, kept)]!;
+        linkCuts = [];
+        lc = 0;
+        for (const l of linkMatches(c.text)) {
+          const start = at(l.start);
+          const end = at(l.start + l.url.length);
+          if (end <= start) continue;
+          found.push({ start, end, url: l.url });
+          linkCuts.push(start, end);
+        }
+      }
       while (ci < cuts.length && cuts[ci]! <= pos) ci++;
-      end = Math.min(cuts[ci] ?? text.length, m ? m.start : text.length, text.length);
+      while (lc < linkCuts.length && linkCuts[lc]! <= pos) lc++;
+      end = Math.min(cuts[ci] ?? text.length, linkCuts[lc] ?? text.length, m ? m.start : text.length, text.length);
       shown = text.slice(pos, end);
     }
     const c = clampTo(shown, budget, run);
     run = c.run;
-    out.push({ shown: c.text, mention: m !== undefined && m.start === pos, spoiler: spoilerAt(pos) });
+    const isMention = m !== undefined && m.start === pos;
+    const link = isMention ? -1 : linkAt(pos);
+    out.push({
+      shown: c.text, mention: isMention, spoiler: spoilerAt(pos), styles: stylesAt(pos), link, url: found[link]?.url ?? "",
+    });
     if (c.cut) break;
     budget -= c.bytes;
     pos = end;
@@ -491,67 +615,172 @@ function piecesOf(text: string, ranges: readonly RangeView[]): Piece[] {
 }
 
 /**
- * `text` with its mention and spoiler ranges (invalid ones dropped, as the parser does), as
- * DOM nodes; every string goes through safeText/linkify. A hidden spoiler is an empty span
- * with the cover look: its text is not in the DOM (so neither in textContent nor in the
- * accessibility tree) until revealed. In a body it is a focusable button-like span ("Spoiler",
- * aria-expanded=false) that reveals on click, Enter or Space; in a quote a labelled image that
- * never reveals.
+ * `text` with its mention and style ranges (invalid ones dropped, as the parser does), as
+ * DOM nodes; every string goes through safeText. Links are found before any cut, and bold,
+ * italic, strikethrough and monospace wrap their pieces inside one link button per link and
+ * spoiler part (linkedNodes, styledNodes). A hidden spoiler is an empty span with the cover
+ * look (styled text in it too): its text is not in the DOM (so neither in textContent nor in
+ * the accessibility tree) until revealed. In a body it is a focusable button-like span
+ * ("Spoiler", aria-expanded=false) that reveals on click, Enter or Space; in a quote a
+ * labelled image that never reveals.
  */
 export function renderRich(text: string, ranges: readonly RangeView[], o: RichOptions, doc: Document = document): Node[] {
   const valid = validRanges(text, ranges);
   if (valid.length === 0) return o.onOpenLink ? linkify(text, o.onOpenLink, doc) : [safeText(text, doc)];
+  const pieces = piecesOf(text, valid, o.onOpenLink !== undefined);
+  // Links that cross a spoiler's edge, and the spoilers they overlap, are drawn together
+  // (tiedNodes). A link wholly inside one spoiler stays a link inside it.
+  const spoilerOf = new Map<number, number>();
+  const tiedLinks = new Set<number>();
+  for (const p of pieces) {
+    if (p.link < 0) continue;
+    const was = spoilerOf.get(p.link);
+    if (was === undefined) spoilerOf.set(p.link, p.spoiler);
+    else if (was !== p.spoiler) tiedLinks.add(p.link);
+  }
+  const tiedSpoilers = new Set<number>();
+  for (const p of pieces) if (p.spoiler >= 0 && tiedLinks.has(p.link)) tiedSpoilers.add(p.spoiler);
+  const tied = (p: Piece): boolean => tiedLinks.has(p.link) || tiedSpoilers.has(p.spoiler);
+  const revealed = (i: number): boolean => o.spoilers?.revealed.has(i) ?? false;
   const nodes: Node[] = [];
-  const pieces = piecesOf(text, valid);
+  for (let i = 0; i < pieces.length;) {
+    const t = tied(pieces[i]!);
+    let j = i + 1;
+    while (j < pieces.length && tied(pieces[j]!) === t) j++;
+    const run = pieces.slice(i, j);
+    i = j;
+    if (t) nodes.push(tiedNodes(run, o, doc));
+    else nodes.push(...spoilerGroups(run, o, doc, true, revealed));
+  }
+  return nodes;
+}
+
+/**
+ * `pieces` grouped by spoiler: a group outside any spoiler as linkedNodes (`links`) or
+ * styledNodes; a spoiler group as spoilerSpan, revealed when `revealed(index)`.
+ */
+function spoilerGroups(
+  pieces: readonly Piece[], o: RichOptions, doc: Document, links: boolean, revealed: (i: number) => boolean,
+  onReveal?: (i: number) => void,
+): Node[] {
+  const inner = (g: readonly Piece[]): Node[] => links ? linkedNodes(g, o, doc) : styledNodes(g, new Set(), o, doc);
+  const nodes: Node[] = [];
   for (let i = 0; i < pieces.length;) {
     const idx = pieces[i]!.spoiler;
     let j = i;
     while (j < pieces.length && pieces[j]!.spoiler === idx) j++;
     const group = pieces.slice(i, j);
     i = j;
-    if (idx < 0) {
-      for (const p of group) nodes.push(...pieceNodes(p, o, doc));
-      continue;
-    }
-    const fill = (span: HTMLElement): void => {
-      span.className = "spoiler revealed";
-      for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
-      span.replaceChildren(...group.flatMap((p) => pieceNodes(p, o, doc)));
-    };
-    const span = el("span", "", "", doc);
-    if (o.spoilers?.revealed.has(idx)) {
-      fill(span);
-      nodes.push(span);
-      continue;
-    }
-    const chars = group.reduce((n, p) => n + p.shown.length, 0);
-    span.className = `spoiler w${Math.min(SPOILER_WIDTHS, Math.max(1, Math.ceil(chars / 4)))}`;
-    span.setAttribute("aria-label", SPOILER_LABEL);
-    const sp = o.spoilers;
-    if (sp) {
-      span.setAttribute("role", "button");
-      span.setAttribute("tabindex", "0");
-      span.setAttribute("aria-expanded", "false");
-      const reveal = (): void => {
-        if (span.getAttribute("role") !== "button") return;
-        fill(span);
-        sp.reveal(idx);
-      };
-      span.addEventListener("click", reveal);
-      span.addEventListener("keydown", (e) => {
-        // Only the hidden spoiler itself: once revealed, keys reach what is inside (links).
-        if (e.target !== span || span.getAttribute("role") !== "button") return;
-        const k = (e as KeyboardEvent).key;
-        if (k !== "Enter" && k !== " ") return;
-        e.preventDefault();
-        reveal();
-      });
-    } else {
-      span.setAttribute("role", "img");
-    }
-    nodes.push(span);
+    if (idx < 0) nodes.push(...inner(group));
+    else nodes.push(spoilerSpan(group, idx, o, doc, inner, revealed(idx), onReveal));
   }
   return nodes;
+}
+
+/**
+ * Links crossing spoiler edges, with those spoilers (controller ruling, facts 9.1), in a plain
+ * span that is redrawn on a reveal. A link is no button while any spoiler it overlaps is
+ * hidden (neither the visible part nor the confirm dialog shows the hidden text); as soon as
+ * every spoiler it overlaps itself is revealed it is one button holding its (revealed) parts
+ * and opening its full URL, whatever other links of the run still wait for.
+ */
+function tiedNodes(pieces: readonly Piece[], o: RichOptions, doc: Document): HTMLSpanElement {
+  const wrap = doc.createElement("span");
+  const shown = new Set<number>();
+  // Per link, the spoilers it overlaps.
+  const spoilersOf = new Map<number, Set<number>>();
+  for (const p of pieces) {
+    if (p.spoiler >= 0 && o.spoilers?.revealed.has(p.spoiler)) shown.add(p.spoiler);
+    if (p.link < 0) continue;
+    const set = spoilersOf.get(p.link) ?? new Set<number>();
+    if (p.spoiler >= 0) set.add(p.spoiler);
+    spoilersOf.set(p.link, set);
+  }
+  const ready = (link: number): boolean =>
+    link >= 0 && o.onOpenLink !== undefined && [...(spoilersOf.get(link) ?? [])].every((i) => shown.has(i));
+  // The button of each ready link, as last drawn.
+  const buttons = new Map<number, HTMLButtonElement>();
+  const onReveal = (i: number): void => {
+    // Only a link that overlaps spoiler i can become ready now.
+    const waiting = [...spoilersOf].filter(([l, set]) => set.has(i) && !ready(l)).map(([l]) => l);
+    shown.add(i);
+    const now = waiting.filter(ready);
+    if (now.length === 0) return;
+    const refocus = wrap.contains(doc.activeElement);
+    wrap.replaceChildren(...draw());
+    // The focus follows the revealed spoiler into the (first) link that now holds it.
+    if (refocus) buttons.get(Math.min(...now))?.focus();
+  };
+  const draw = (): Node[] => {
+    const out: Node[] = [];
+    for (let i = 0; i < pieces.length;) {
+      const link = pieces[i]!.link;
+      let j = i + 1;
+      if (ready(link)) {
+        // A ready link: none of its spoilers is hidden, so no hidden spoiler is split.
+        while (j < pieces.length && pieces[j]!.link === link) j++;
+        const button = linkButton(pieces[i]!.url, spoilerGroups(pieces.slice(i, j), o, doc, false, () => true), o.onOpenLink!, doc);
+        buttons.set(link, button);
+        out.push(button);
+      } else {
+        // Everything up to the next ready link, its hidden spoilers whole.
+        while (j < pieces.length && !ready(pieces[j]!.link)) j++;
+        out.push(...spoilerGroups(pieces.slice(i, j), o, doc, false, (k) => shown.has(k), onReveal));
+      }
+      i = j;
+    }
+    return out;
+  };
+  wrap.append(...draw());
+  return wrap;
+}
+
+/**
+ * One spoiler's span: revealed (`spoiler revealed`, `inner(group)` inside), or hidden: an empty
+ * span with the cover look that, in a body, reveals on click, Enter or Space (then tells
+ * `o.spoilers.reveal` and `onReveal`); in a quote a labelled image that never reveals.
+ */
+function spoilerSpan(
+  group: readonly Piece[], idx: number, o: RichOptions, doc: Document, inner: (g: readonly Piece[]) => Node[],
+  revealed: boolean, onReveal?: (i: number) => void,
+): HTMLElement {
+  const fill = (span: HTMLElement): void => {
+    span.className = "spoiler revealed";
+    for (const a of ["role", "tabindex", "aria-label", "aria-expanded"]) span.removeAttribute(a);
+    span.replaceChildren(...inner(group));
+  };
+  const span = el("span", "", "", doc);
+  if (revealed) {
+    fill(span);
+    return span;
+  }
+  const chars = group.reduce((n, p) => n + p.shown.length, 0);
+  span.className = `spoiler w${Math.min(SPOILER_WIDTHS, Math.max(1, Math.ceil(chars / 4)))}`;
+  span.setAttribute("aria-label", SPOILER_LABEL);
+  const sp = o.spoilers;
+  if (sp) {
+    span.setAttribute("role", "button");
+    span.setAttribute("tabindex", "0");
+    span.setAttribute("aria-expanded", "false");
+    const reveal = (): void => {
+      if (span.getAttribute("role") !== "button") return;
+      fill(span);
+      sp.reveal(idx);
+      onReveal?.(idx);
+    };
+    span.addEventListener("click", reveal);
+    span.addEventListener("keydown", (e) => {
+      // Only the hidden spoiler itself: once revealed, keys reach what is inside (links).
+      if (e.target !== span || span.getAttribute("role") !== "button") return;
+      const k = (e as KeyboardEvent).key;
+      if (k !== "Enter" && k !== " ") return;
+      e.preventDefault();
+      reveal();
+    });
+  } else {
+    span.setAttribute("role", "img");
+  }
+  return span;
 }
 
 /** A click on the quote does something: a jump target, or a "not found" toast to show. */
@@ -1624,4 +1853,346 @@ export function mediaProgressText(p: MediaLoadProgress): string {
 /** The finished media load: "Kept N attachments. K could not be loaded." */
 export function mediaDoneText(kept: number, failed: number): string {
   return `Kept ${plural(kept, "attachment", "attachments")}.` + (failed > 0 ? ` ${failed} could not be loaded.` : "");
+}
+
+// ---- the composer's styled mirror (text styles plan R5) ------------------------------------
+
+/** Per measured style: its real look keeps every advance width ("real"), else a stand-in ("neutral"). */
+export type StyleLook = Readonly<Record<LookStyle, "real" | "neutral">>;
+
+/** The styles whose real look may change widths (strikethrough and spoiler never do). */
+export type LookStyle = "bold" | "italic" | "monospace";
+const LOOK_STYLES: readonly LookStyle[] = ["bold", "italic", "monospace"];
+
+/** The mirror's class of each measured style's real look (its `-n` class is the stand-in). */
+const LOOK_CLASS = { bold: "draft-bold", italic: "draft-italic", monospace: "draft-mono" } as const;
+
+/** A text the mirror draws with these measured styles' real looks (outermost first). */
+export interface LookSample { readonly text: string; readonly styles: readonly LookStyle[] }
+
+/** The text `measureStyleLook` measures for each look alone (wide, narrow, digit and space glyphs). */
+export const STYLE_PROBE = "Wjil0Oa mM";
+
+/** Per character: a look may move it by one layout unit (1/64 px) at most. */
+const GLYPH_SLACK = 1 / 64;
+/** Per line of a sample: within 0.5 px (the caret test allows 1 px). */
+const LINE_SLACK = 0.5;
+
+/** Styled text measured per redraw at most (code units); past it those looks are stand-ins. */
+export const LOOK_SAMPLE_CAP = 4096;
+/** The look-width cache's bounds: entries, and bytes of its keys (2 per UTF-16 code unit). */
+export const LOOK_CACHE_ENTRIES = 16384;
+export const LOOK_CACHE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Widths kept between redraws for `measureStyleLook`: only the probe's and single characters'
+ * (a zero width is a known 0), keyed by class set "|" text. A least-recently-used map bounded by
+ * entries and by key bytes, so many distinct characters (CJK) evict the oldest, not all.
+ */
+export class LookWidths {
+  private readonly map = new Map<string, number>();
+  private bytes = 0;
+  constructor(private readonly maxEntries = LOOK_CACHE_ENTRIES, private readonly maxBytes = LOOK_CACHE_BYTES) {}
+  get size(): number { return this.map.size; }
+  get keyBytes(): number { return this.bytes; }
+  keys(): IterableIterator<string> { return this.map.keys(); }
+  get(key: string): number | undefined {
+    const v = this.map.get(key);
+    if (v !== undefined) { this.map.delete(key); this.map.set(key, v); }
+    return v;
+  }
+  set(key: string, v: number): void {
+    if (this.map.delete(key)) this.bytes -= 2 * key.length;
+    if (2 * key.length > this.maxBytes) return;
+    this.map.set(key, v);
+    this.bytes += 2 * key.length;
+    while (this.map.size > this.maxEntries || this.bytes > this.maxBytes) {
+      const oldest = this.map.keys().next().value as string;
+      this.map.delete(oldest);
+      this.bytes -= 2 * oldest.length;
+    }
+  }
+  clear(): void { this.map.clear(); this.bytes = 0; }
+}
+
+/** One width `measureStyleLook` asks for: `text` (one line) in a span of `classes` (none: the textarea's font). */
+export interface LookReq { readonly classes: readonly string[]; readonly text: string }
+
+/**
+ * Which styles may use their real look in the mirror. `widths(reqs)` gives the width of each
+ * request (one batch: the mirror lays out once). Measured: STYLE_PROBE in each look alone, and
+ * each of `samples` (the draft's own styled text, `lookSamples`) in its looks together: every
+ * line whole (kerning, ligatures; LINE_SLACK) and each of its characters alone (GLYPH_SLACK, so
+ * no sum of differing widths hides a drift; CI's DejaVu Sans Mono probe was within 0.11 px of
+ * DejaVu Sans while each glyph differed by up to 5.8 px). A failing sample makes each of its
+ * styles neutral; then samples are measured again with the looks still real, until none fails
+ * (at most one batch per demotion). Bounded work: samples past LOOK_SAMPLE_CAP code units in
+ * all make their styles neutral unmeasured. `cache` keeps the probe's and single characters'
+ * widths between calls (never whole lines); the probe's base width is measured first on every
+ * call and a change (fonts, zoom) clears it. Fails closed: the probe not laid out (zero width), a
+ * non-finite width or a throwing `widths` gives the stand-ins.
+ */
+export function measureStyleLook(
+  widths: (reqs: readonly LookReq[]) => readonly number[], samples: readonly LookSample[] = [], cache: LookWidths = new LookWidths(),
+): StyleLook {
+  const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
+  try {
+    const keyOf = (classes: readonly string[], text: string): string => classes.join(" ") + "|" + text;
+    const kept = (text: string): boolean => text === STYLE_PROBE || (text.length <= 2 && [...text].length === 1);
+    const known = new Map<string, number>(); // this call's widths, lines included
+    const measure = (reqs: LookReq[]): void => {
+      if (reqs.length === 0) return;
+      const got = widths(reqs);
+      reqs.forEach((r, i) => {
+        const v = got[i];
+        const k = keyOf(r.classes, r.text);
+        known.set(k, typeof v === "number" ? v : NaN);
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0 && kept(r.text)) cache.set(k, v);
+      });
+    };
+    const PROBE_KEY = keyOf([], STYLE_PROBE);
+    const before = cache.get(PROBE_KEY);
+    measure([{ classes: [], text: STYLE_PROBE }]);
+    const base = known.get(PROBE_KEY) as number;
+    if (!(Number.isFinite(base) && base > 0)) { cache.clear(); return neutral; }
+    if (before !== base) { cache.clear(); cache.set(PROBE_KEY, base); }
+    const get = (classes: readonly string[], text: string): number | undefined => {
+      const k = keyOf(classes, text);
+      return known.get(k) ?? (kept(text) ? cache.get(k) : undefined);
+    };
+    // The widths `keeps` needs for one text in one class set.
+    const needs = (classes: readonly string[], text: string, out: Map<string, LookReq>): void => {
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        for (const t of [line, ...new Set(line)]) {
+          for (const c of [[], classes]) {
+            if (get(c, t) === undefined) out.set(keyOf(c, t), { classes: c, text: t });
+          }
+        }
+      }
+    };
+    const same = (classes: readonly string[], text: string, slack: number): boolean => {
+      const a = get([], text);
+      const b = get(classes, text);
+      return a !== undefined && b !== undefined && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= slack;
+    };
+    const keeps = (classes: readonly string[], text: string): boolean => {
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        if (!same(classes, line, LINE_SLACK)) return false;
+        for (const ch of new Set(line)) if (!same(classes, ch, GLYPH_SLACK)) return false;
+      }
+      return true;
+    };
+    const real = new Set<LookStyle>(LOOK_STYLES);
+    // Past the cap: those samples' styles are stand-ins, unmeasured.
+    const measured: LookSample[] = [];
+    let units = 0;
+    for (const x of samples) {
+      units += x.text.length;
+      if (units <= LOOK_SAMPLE_CAP) measured.push(x);
+      else for (const k of x.styles) real.delete(k);
+    }
+    const probed = new Set<LookStyle>();
+    for (let changed = true; changed;) {
+      changed = false;
+      const want = new Map<string, LookReq>();
+      for (const k of LOOK_STYLES) if (real.has(k) && !probed.has(k)) needs([LOOK_CLASS[k]], STYLE_PROBE, want);
+      const live = measured.map((x) => LOOK_STYLES.filter((k) => real.has(k) && x.styles.includes(k)));
+      measured.forEach((x, i) => { const on = live[i] as LookStyle[]; if (on.length) needs(on.map((k) => LOOK_CLASS[k]), x.text, want); });
+      measure([...want.values()]);
+      for (const k of LOOK_STYLES) {
+        if (!real.has(k) || probed.has(k)) continue;
+        probed.add(k);
+        if (!keeps([LOOK_CLASS[k]], STYLE_PROBE)) { real.delete(k); changed = true; }
+      }
+      if (changed) continue; // measured again with the looks still real
+      measured.forEach((x, i) => {
+        const on = (live[i] as LookStyle[]).filter((k) => real.has(k));
+        // Fewer looks than measured (another sample just failed): measured again next round.
+        if (on.length !== (live[i] as LookStyle[]).length) return;
+        if (on.length === 0 || keeps(on.map((k) => LOOK_CLASS[k]), x.text)) return;
+        for (const k of on) real.delete(k);
+        changed = true;
+      });
+    }
+    return { bold: real.has("bold") ? "real" : "neutral", italic: real.has("italic") ? "real" : "neutral",
+      monospace: real.has("monospace") ? "real" : "neutral" };
+  } catch {
+    return neutral;
+  }
+}
+
+/**
+ * The draft's text the mirror draws in bold, italic or monospace, for `measureStyleLook`: split
+ * at those styles' edges (composer offsets, clamped and widened to whole surrogate pairs, as
+ * `renderDraftMirror` does), each piece with its measured styles (in LOOK_STYLES order); the
+ * same piece once.
+ */
+export function lookSamples(value: string, spans: readonly DraftSpan[]): LookSample[] {
+  const edges: { at: number; k: number; d: 1 | -1 }[] = [];
+  for (const x of spans) {
+    const k = LOOK_STYLES.indexOf(x.style as LookStyle);
+    if (k < 0) continue;
+    const start = snapIn(value, x.start, true);
+    const end = snapIn(value, x.end, false);
+    if (start < end) edges.push({ at: start, k, d: 1 }, { at: end, k, d: -1 });
+  }
+  edges.sort((p, q) => p.at - q.at);
+  const open = [0, 0, 0];
+  const out: LookSample[] = [];
+  const seen = new Set<string>();
+  let e = 0;
+  while (e < edges.length) {
+    const a = (edges[e] as { at: number }).at;
+    while (e < edges.length && (edges[e] as { at: number }).at === a) {
+      const x = edges[e++] as { k: number; d: number };
+      open[x.k] = (open[x.k] as number) + x.d;
+    }
+    if (e >= edges.length) break;
+    const b = (edges[e] as { at: number }).at;
+    const styles = LOOK_STYLES.filter((_, i) => (open[i] as number) > 0);
+    if (styles.length === 0 || a >= b) continue;
+    const text = value.slice(a, b);
+    const key = styles.join(" ") + "|" + text;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ text, styles });
+  }
+  return out;
+}
+
+const isHighAt = (s: string, i: number): boolean => { const c = s.charCodeAt(i); return c >= 0xd800 && c <= 0xdbff; };
+const isLowAt = (s: string, i: number): boolean => { const c = s.charCodeAt(i); return c >= 0xdc00 && c <= 0xdfff; };
+/** `i` clamped to `value` and, inside a surrogate pair, moved before it (`down`) or after it. */
+function snapIn(value: string, i: number, down: boolean): number {
+  const x = Math.max(0, Math.min(Number.isFinite(i) ? Math.trunc(i) : 0, value.length));
+  if (x > 0 && x < value.length && isHighAt(value, x - 1) && isLowAt(value, x)) return down ? x - 1 : x + 1;
+  return x;
+}
+
+/**
+ * The composer's `value` as mirror nodes (drawn behind the transparent textarea): split at every
+ * edge of `spans` and `mentions` (composer offsets, clamped, widened to whole surrogate pairs),
+ * one text node per piece, inside one span per class it has, outermost first: draft-bold (or
+ * draft-bold-n), draft-italic (-n), draft-strike, draft-mono (-n), draft-spoiler, mention. The
+ * `-n` stand-ins are used where `look` says "neutral". A trailing "\n" gets a zero-width text
+ * node after it so the last line keeps its height. Text nodes and spans with a class only.
+ */
+export function renderDraftMirror(
+  value: string, spans: readonly DraftSpan[], mentions: readonly { start: number; end: number }[], look: StyleLook, doc: Document = document,
+): Node[] {
+  const snap = <T extends { start: number; end: number }>(x: T): { start: number; end: number } =>
+    ({ start: snapIn(value, x.start, true), end: snapIn(value, x.end, false) });
+  const marks: { start: number; end: number; cls: number }[] = [];
+  const cls: string[] = [
+    look.bold === "real" ? "draft-bold" : "draft-bold-n",
+    look.italic === "real" ? "draft-italic" : "draft-italic-n",
+    "draft-strike",
+    look.monospace === "real" ? "draft-mono" : "draft-mono-n",
+    "draft-spoiler",
+    "mention",
+  ];
+  const order: Record<DraftSpan["style"], number> = { bold: 0, italic: 1, strikethrough: 2, monospace: 3, spoiler: 4 };
+  for (const x of spans) {
+    const i = order[x.style];
+    if (i === undefined) continue;
+    const s = snap(x);
+    if (s.start < s.end) marks.push({ ...s, cls: i });
+  }
+  for (const m of mentions) {
+    const s = snap(m);
+    if (s.start < s.end) marks.push({ ...s, cls: 5 });
+  }
+  // One sweep over the sorted edges: a count per class of the marks open at each piece.
+  const edges: { at: number; cls: number; d: 1 | -1 }[] = [];
+  for (const x of marks) edges.push({ at: x.start, cls: x.cls, d: 1 }, { at: x.end, cls: x.cls, d: -1 });
+  edges.sort((p, q) => p.at - q.at);
+  const open = new Array<number>(cls.length).fill(0);
+  const out: Node[] = [];
+  let a = 0;
+  let e = 0;
+  while (a < value.length) {
+    while (e < edges.length && (edges[e] as { at: number }).at <= a) {
+      const x = edges[e++] as { cls: number; d: number };
+      open[x.cls] = (open[x.cls] as number) + x.d;
+    }
+    const b = e < edges.length ? Math.min((edges[e] as { at: number }).at, value.length) : value.length;
+    let node: Node = doc.createTextNode(value.slice(a, b));
+    for (let i = cls.length - 1; i >= 0; i--) {
+      if ((open[i] as number) <= 0) continue;
+      const span = doc.createElement("span");
+      span.className = cls[i] as string;
+      span.appendChild(node);
+      node = span;
+    }
+    out.push(node);
+    a = b;
+  }
+  if (value.endsWith("\n")) out.push(doc.createTextNode("\u200b"));
+  return out;
+}
+
+/** The formatting toolbar's buttons, in Desktop's order (FormatMenu `menu.dom.tsx` L345-387). */
+export const TOOLBAR_STYLES: readonly StyleKind[] = Object.freeze(["bold", "italic", "strikethrough", "monospace", "spoiler"]);
+
+/**
+ * Desktop's shortcut of each style (`menu.dom.tsx` L109-115, `$mod` = ⌘ on macOS, else Ctrl):
+ * its key (the typed letter, matched with `KeyboardEvent.key` case-insensitively, as tinykeys
+ * does) and whether Shift is held.
+ */
+export const STYLE_SHORTCUTS: Readonly<Record<StyleKind, { key: string; shift: boolean }>> = Object.freeze({
+  bold: { key: "B", shift: false },
+  italic: { key: "I", shift: false },
+  strikethrough: { key: "X", shift: true },
+  monospace: { key: "E", shift: false },
+  spoiler: { key: "B", shift: true },
+});
+
+/** A shortcut as Desktop's `formatShortcut` shows it (L40-54): "⌘⇧X" on macOS, else "Ctrl+Shift+X". */
+export function formatShortcut(mac: boolean, key: string, shift: boolean): string {
+  if (mac) return "\u2318" + (shift ? "\u21e7" : "") + key;
+  return FORMAT_TEXT.ctrl + "+" + (shift ? FORMAT_TEXT.shift + "+" : "") + key;
+}
+
+/** Each button's visible glyph (aria-hidden; the label names it), drawn in its style by renderer.css. */
+const TOOLBAR_GLYPH: Readonly<Record<StyleKind, string>> = { bold: "B", italic: "I", strikethrough: "S", monospace: "M", spoiler: "\u2593" };
+
+/**
+ * The composer's formatting toolbar (Desktop's FormatMenu): a `toolbar` of one toggle button per
+ * style in TOOLBAR_STYLES, pressed when `active` has it, titled with its guide and shortcut. A
+ * pointerdown or mousedown anywhere on it never takes focus (the textarea keeps it and its
+ * selection); a click calls `onToggle`. Roving tabindex: one button is a tab stop, ←/→ (Home, End) move between them.
+ */
+export function renderFormatToolbar(
+  active: ReadonlySet<StyleKind>, mac: boolean, onToggle: (s: StyleKind) => void, doc: Document = document,
+): HTMLDivElement {
+  const bar = el("div", "format-toolbar", "", doc);
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", FORMAT_TEXT.toolbar);
+  const items = TOOLBAR_STYLES.map((s, i) => {
+    const b = el("button", "format-" + s, "", doc);
+    b.setAttribute("type", "button");
+    b.setAttribute("aria-label", FORMAT_TEXT.label[s]);
+    b.setAttribute("aria-pressed", active.has(s) ? "true" : "false");
+    const k = STYLE_SHORTCUTS[s];
+    b.setAttribute("title", FORMAT_TEXT.guide[s] + " " + formatShortcut(mac, k.key, k.shift));
+    b.setAttribute("tabindex", i === 0 ? "0" : "-1");
+    const glyph = el("span", "", TOOLBAR_GLYPH[s], doc);
+    glyph.setAttribute("aria-hidden", "true");
+    b.appendChild(glyph);
+    b.addEventListener("click", () => onToggle(s));
+    return b;
+  });
+  items.forEach((b, i) => {
+    b.addEventListener("focus", () => items.forEach((x) => x.setAttribute("tabindex", x === b ? "0" : "-1")));
+    b.addEventListener("keydown", (ev) => {
+      if (rove(items, i, (ev as KeyboardEvent).key, { next: "ArrowRight", prev: "ArrowLeft" })) ev.preventDefault();
+    });
+  });
+  // On the bar, so its padding and gaps take no focus either.
+  bar.addEventListener("pointerdown", (ev) => ev.preventDefault());
+  bar.addEventListener("mousedown", (ev) => ev.preventDefault());
+  bar.append(...items);
+  return bar;
 }

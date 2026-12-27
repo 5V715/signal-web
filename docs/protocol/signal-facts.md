@@ -1542,9 +1542,13 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   apart): Desktop leaves overlapping spoilers in the list and its "current spoiler"
   bookkeeping lets the later one replace the earlier (`BodyRange.std.ts` L301-302), which can
   leave text of the earlier one uncovered; signal-web never shows covered text uncovered
-  (DIFFERS, stricter). Overlap between kinds is legal: a spoiler may cover a mention. Only
-  mentions and spoilers reach the view; other styles stay in the record and are never
-  shown.
+  (DIFFERS, stricter). Overlap between kinds is legal: a spoiler may cover a mention.
+  **Every style reaches the view** (text styles plan, ruling R1; Desktop shows them): bold,
+  italic, strikethrough and monospace are validated as spoilers are (clamped, dropped when
+  empty, at most 250 per kind in list order, overlapping ranges of one style merged, touching
+  ones apart) and shown as §9.1 says. A style covers a mention when it covers the mention's
+  start. Notifications still replace only mentions and spoilers (the other styles leave the
+  text alone).
 - **Direct chats (DIFFERS, controller ruling).** Desktop drops mention ranges when the
   conversation is not a group (`state/selectors/message.preload.ts` L392-395 `processBodyRanges`,
   used at L869-871 for the body and L1027-1029 for the message), leaving the bare U+FFFC
@@ -2539,7 +2543,10 @@ what Desktop **sends** and when.
   (`compose::check_stored_quote`, the resend's check, under the ACI lock; final fix wave), and
   the original's attachment pointers. The core refuses (`bad range`) an edit whose keeps do not
   carry over every stored spoiler of the newest version (final fix wave: backs the renderer's
-  spoiler guard; Desktop's rich editor moves spoilers, ours cannot). An edit that gives
+  spoiler guard; Desktop's rich editor moves spoilers, ours cannot). Text styles plan,
+  controller ruling: only for an edit without explicit `styles` (the older UI's path); an edit
+  that sends its own `styles` (`[]` too) owns its spoilers, and the renderer's shadow guard
+  (plan R7) is the fail-closed check, since the renderer writes the whole text anyway. An edit that gives
   up sets `Message::edit_failed` (V8, its timestamp), apart from the send state, which stays the
   original's (a failed original keeps its own "Not sent" and resend). "Retry Send" of that edit is
   `Client::retry_action`: the same edit timestamp again, the flag cleared, no window or count
@@ -3926,6 +3933,265 @@ signal-web: `ui/src/nav.ts` (`NavHistory`), `web/manifest.webmanifest`, `web/ico
 - **Touch accessibility:** on touch the message "…" is visually hidden but focusable (shown on
   focus), and a contextmenu or accessibility long-click on a message opens the action sheet.
 - **DIFFERS: text selection is off on touch** (no Copy, R6). Signal Android offers copy.
+
+## 9. Text styles
+
+Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3). Desktop
+`signalapp/Signal-Desktop` `main` @ `2ad75a9d` (8.42.0-alpha.1).
+
+### 9.1 Received styles
+
+- **Look, CONFIRMED** (`ts/components/conversation/MessageTextRenderer.dom.tsx` L274-282):
+  bold is `<strong>`, italic `<em>`, strikethrough `<s>`, monospace a span of class
+  `MessageTextRenderer__formatting--monospace` in the monospace font
+  (`stylesheets/components/MessageTextRenderer.scss` L13-15). Links stay links inside
+  formatting (L292-306). signal-web: the same elements, monospace as `span.mono` in the
+  monospace stack of `renderer.css`.
+- **Nesting, INFERRED** (signal-web's own rule, `render.ts` `styledNodes`): one piece with
+  several styles nests `span.mono > s > em > strong` (strong innermost, the order of
+  Desktop's wraps at L274-282), and a style shared by consecutive pieces wraps them once, so a
+  range inside another nests in it as in Desktop's node tree. A style that partly overlaps
+  another, a link or a spoiler edge is split into one wrapper per side (the look is the same).
+- **Links across formatting, INFERRED** (`render.ts` `linkedNodes`): links are found in the
+  text between mentions before any style cut, so a style never shortens or splits a link: one
+  link button holds the styled parts and opens the full URL. Links are found in the text as it
+  is shown (the byte budget and the combining-mark cut applied first), so a link opens exactly
+  what an unstyled text's link opens, and the scan is linear in the shown text.
+- **A URL crossing a spoiler's edge, DIFFERS (controller ruling, `render.ts` `tiedNodes`):**
+  while any spoiler it overlaps is hidden, the URL is no link at all (plain text and the hidden
+  cover), so neither its visible part nor the confirm dialog shows the hidden text. Once every
+  such spoiler is revealed, it is one link button opening the full URL. The tie is per URL:
+  a URL links as soon as the spoilers it overlaps itself are revealed, even when a spoiler it
+  shares with a neighbouring URL leaves that one waiting for another. Desktop keeps the link
+  around the spoiler. A URL wholly inside one spoiler is hidden with it and is a link inside the
+  revealed spoiler (§4.8, as before).
+- **Shown in bodies and quotes (CONFIRMED, `RenderLocation.Quote`)**, and in the reply bar
+  (`replyQuoteOf` keeps the body's ranges and `renderReplyBar` renders them through
+  `renderQuote`/`renderRich`; test `the_reply_bar_shows_the_styles`).
+  A hidden spoiler hides styled text with it (no children until revealed, §4.8); revealed, its
+  pieces carry their styles.
+- **Validation (INFERRED from §4.7, ruling R1):** as spoilers, see §4.7.
+
+### 9.2 Composer styles (`compose.ts` `StyleSpans`)
+
+- **Typing at a run's edge, DIFFERS (plan R3):** an insertion joins a style run only strictly
+  inside it (`start < p < end`); at its start or end it is plain. Desktop's quill continues the
+  style at a run's end and can toggle a style at a collapsed caret; signal-web has no caret
+  formats. A replaced selection is a deletion, then an insertion at its start: typing over a
+  selection that starts at a run's start, or composing a whole new word over a bold word, gives
+  plain text, where Desktop keeps the replaced text's format.
+- **Spoilers in an edit, DIFFERS (fix round 1 ruling):** the edited message's spoiler text is a
+  shadow. Shadow text deleted by anything but a Spoiler toggle-off leaves a gap, and text
+  inserted at a gap (retyping, undo, a paste or an IME commit over it, at once or later) is a
+  spoiler too, as quill keeps a replaced selection's format and undo restores it. The gap then
+  moves to the end of that text, so a word retyped letter by letter stays hidden; that moved gap
+  ends at the next change anywhere else. A gap left by a deletion is never consumed (fix round
+  2): it stays for the whole edit, so step-by-step undo of several deletions, also after other
+  changes, is hidden too. A deletion that swallows such gaps keeps them, and putting the deleted
+  text back puts them back. Any gap goes on a Spoiler toggle-off there.
+  `build` also refuses (the error toast) an edit whose text holds the whole text of one of the
+  message's spoilers anywhere not under a spoiler or toggled off by the user (e.g. the hidden
+  word cut and pasted elsewhere). Text the user toggled off ("freed") follows the text but never
+  grows over an insertion: text typed or pasted into freed text splits it and is not freed (final
+  re-review); only a paste of the composer's own clip of freed text is freed again. Desktop has no
+  such check (its editor moves spoilers with the text).
+  - **Accepted, fail-closed:** the check is by text, so a very short spoiler (one character, or
+    only a mention's U+FFFC) refuses an edit that shows the same text anywhere else, unless the
+    user toggled that spot out of a spoiler.
+  - **Diff check (fix round 3 ruling), the history-free guard:** `build` aligns the message's
+    text with the text to send (Myers' shortest edit script over code points, so halves of two
+    different emoji never match; mentions as their U+FFFC on both sides). Every original spoiler
+    character the alignment keeps unchanged must be under a spoiler or in text the user toggled
+    out of one; else the edit is refused (error toast). It does not depend on how the text got
+    there (undo order, a caret the browser leaves elsewhere, nested deletions), so the shadow and
+    its gaps are only a UX aid that keeps retyped and restored hidden text hidden.
+    - Fail-closed: while original hidden text may still be in the text (the shadow holds some, a
+      deletion left a gap, or hidden text ever left the shadow other than by the user's Spoiler
+      toggle-off: sticky, fix round 5), an edit that changes hidden text and is more than 2000
+      changes away from the message is refused. Only a Spoiler toggle-off with no hidden text
+      ever deleted lifts that bound. Hidden text
+      only in the unchanged start or end needs no alignment.
+    - Cost: O((N+M)·D) with D ≤ 2000; at the 64 Ki limit the worst measured inputs (periodic text
+      with about 2000 scattered changes) take up to about 0.5 s, on the user's own Send only.
+    - Accepted residual: hidden letters retyped one key at a time away from their gap, and
+      alignment-ambiguous single letters (a hidden letter the alignment explains as deleted,
+      with an equal letter typed elsewhere instead). The content check still refuses a spoiler's
+      whole text.
+- **Styles travel with cut, copy, paste and drag inside the composer, INFERRED (Desktop's
+  quill keeps formats on its own clipboard and drag, fix round 4):** a cut, copy or dragstart
+  keeps the selected text and its runs (and text the user toggled out of a spoiler) in renderer
+  memory, relative to the selection. A paste or drop whose own text/plain (CRLF as LF) equals
+  that text gets the runs back at the insertion point; spoiler runs also join the shadow. Other
+  text is plain. The system clipboard is never read beyond the event's own data. A cut or
+  drag-move of spoiler text leaves a gap at the source, as a deletion does.
+- **A paste that misses the clip, INFERRED (fix round 5 ruling, final review C1):** when the
+  edit starts, the composer takes the edited message's original spoiler text (each spoiler run's
+  text as the composer shows it, as its adjacent code-point pairs, in memory, for this edit only;
+  nothing outside an edit, and it never grows). Any one input that inserts 2 or more code points
+  (a paste, drop, IME commit, autocorrect, an X11 middle-click, clipboard history, a redo without
+  a paste event; not one key) has each run of 2 or more of them that equals a part of that text
+  hidden (spoiler and shadow). So hidden text deleted key by key or in pieces and put back, or
+  copied without a copy event (X11 PRIMARY) and pasted, is hidden. Text the user freed by a
+  Spoiler toggle-off is exempt, also when it is cut or copied and pasted back through the clip
+  (the clip's runs and freed text go on first). An unrelated insertion that shares a pair with
+  the original spoiler text (e.g. "re", "ec" in "the record" while editing "secret") gets that
+  pair hidden too (fail-closed; the user can toggle it off).
+  - **Bound, fail-closed:** at most `LIMITS_SPOILER_SOURCE` (= `LIMITS.sendText`, 64 Ki) code
+    points of original spoiler text; past it (only from a view past the core's bound) every edit
+    of that message is refused (error toast).
+  - **Accepted residuals:** hidden letters retyped one key at a time away from their gap, and
+    alignment-ambiguous single letters (see the diff check above); the content check still
+    refuses a spoiler's whole text.
+- **Styles on a mention, INFERRED (Desktop's mention is one atomic embed, final review I1):** a
+  toggle (toolbar or shortcut) on a selection that reaches into a mention snaps outward to the
+  whole "@Name", so a style shown as on is the style sent (R6 maps only the "@" to the mention's
+  U+FFFC). In the mirror the mention's own fill gives way to a spoiler's grey or the monospace
+  stand-in's fill (its text in the mirror's colour).
+- **Where a change was (`Mentions.sync`, final review M1):** an insertion that the textarea
+  leaves selected (undo re-selects the text it restores) is placed at that selection; else one
+  ending at the caret (typing), else one starting at it; else between the common prefix and
+  suffix.
+- **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
+  toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
+  cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,
+  and a text with 251 runs is not sent (error toast) until one goes. Desktop has no cap in the
+  editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar and the shortcuts give no
+  feedback for a refused toggle: the button's `aria-pressed` stays as it was, and a refused
+  shortcut on a usable selection is still `preventDefault`ed (fix round 1), so the browser's own
+  key (Ctrl+E search, Ctrl+Shift+B bookmarks bar) does not run instead.
+- **Shortcuts, CONFIRMED** (`ts/quill/formatting/menu.dom.tsx` L109-115): `$mod+B` bold,
+  `$mod+I` italic, `$mod+E` monospace, `$mod+Shift+X` strikethrough, `$mod+Shift+B` spoiler,
+  `$mod` being ⌘ on macOS and Ctrl elsewhere, bound through tinykeys
+  (`createKeybindingsHandler`). tinykeys' `matchKeybindingPress` compares a key name
+  case-insensitively with `KeyboardEvent.key` (or exactly with `.code`, which "B" never equals),
+  and rejects any modifier among Shift, Meta, Alt and Control that the binding does not list. So
+  Desktop matches the typed letter: on Dvorak, Ctrl+C (physical `KeyI`) stays copy and Ctrl+X
+  (physical `KeyB`) stays cut. signal-web (`main.ts` `formatKey`, first in the composer's
+  keydown) does the same (fix round 1 ruling): `e.key` upper-cased equals the letter, Shift must
+  match, never with Alt, never with ⌘ and Ctrl together, and on macOS Ctrl alone is not `$mod`.
+  No `e.code` fallback: on a layout without Latin letters (e.g. Cyrillic, `e.key` "и") the
+  shortcuts do nothing, as in Desktop. macOS is `/Mac|iPhone|iPad/` on `navigator.platform`
+  (plan R10, read from the renderer's own window).
+- **Shortcuts with no selection, DIFFERS (plan R4):** with a collapsed caret or a newline-only
+  selection a shortcut does nothing and is not `preventDefault`ed, so the browser's own key (e.g.
+  Ctrl+E, Ctrl+I) still runs. Desktop toggles a format at a collapsed caret (quill's caret
+  formats); signal-web has none (R3).
+- **Toolbar, CONFIRMED** (`menu.dom.tsx` L157-186, L345-387, `formatShortcut` L40-54):
+  shown while the editor has focus and a non-empty selection that is not newline-only; buttons
+  Bold, Italic, Strikethrough, Monospace, Spoiler, each with its guide and shortcut (macOS `⌘B`,
+  `⌘⇧X`; else `Ctrl+B`, `Ctrl+Shift+X`). Strings exactly Desktop's (`texts.ts` `FORMAT_TEXT`,
+  icu keys there). A style shows as pressed when the whole selection has it
+  (`isStyleEnabledInSelection`, L260-266); a press sets it on the whole selection when it is off
+  anywhere, else removes it (`toggleForStyle`, L268-270). signal-web (`render.ts`
+  `renderFormatToolbar`): a `div.format-toolbar` `role="toolbar"` of `button`s with
+  `aria-pressed`, `title` "Bold Ctrl+B" etc. and an `aria-hidden` glyph (B, I, S, M, ▓); roving
+  tabindex with ←/→ (Home, End). `pointerdown` and `mousedown` anywhere on the bar (its buttons,
+  padding and gaps) are `preventDefault`ed, so the textarea keeps focus and its selection (also
+  on a tap; headless Chrome e2e `touch_selection_shows_the_toolbar_inside_the_window`).
+- **Toolbar focus, INFERRED:** it shows again when the textarea regains focus with a usable
+  selection (Desktop's `onEditorChange` runs on focus). It is hidden on the textarea's blur unless
+  focus moved into the toolbar (Tab from the textarea reaches it; a keyboard press keeps focus on
+  the same button), when focus leaves the toolbar for anything but the textarea, and when the
+  selection collapses or becomes newline-only.
+- **Escape, DIFFERS (fix round 1 ruling):** Desktop's format menu has no Escape binding
+  (`menu.dom.tsx`), and the composer's `onEscape` (`CompositionInput.dom.tsx`) closes the emoji
+  completion, then the mention completion, then lets the key propagate. signal-web keeps that
+  order: Escape goes to the emoji or member list, an edit (left) or a reply (dropped) as before,
+  one Escape each, the toolbar going with the text or staying while the selection does. Only
+  when none of them is open does Escape in the textarea hide the toolbar (signal-web's own
+  addition). Escape with focus inside the toolbar always hides it, also during an edit or a reply
+  (which it leaves as they are), and focus goes back to the textarea. Either way the toolbar stays
+  hidden until the selection changes.
+- **Toolbar placement, DIFFERS (plan R9):** Desktop centres the menu above the selection
+  (`side="top"`). signal-web: centred over the selection's first line, measured from a `Range`
+  over the mirror's text (the textarea has no selection rects), 8 px above it; below the line
+  when the window has less than the toolbar's height plus 8 px above the line. Its x is clamped
+  inside the composer's box; its y is not (the plan's "clamped inside the composer's box" read
+  with R9): on a one-line composer there is no room above the line inside it, so the toolbar
+  lies over the message list (`z-index: 2`, not clipped), as Desktop's popover lies over the
+  timeline. Not checked: whether Android's own selection bar (Cut, Copy, Paste) overlaps it on a
+  real phone; the e2e uses touch emulation and a programmatic selection. Placed by CSSOM `--fmt-x`/`--fmt-y` (px from `div.compose-input`),
+  re-placed on the textarea's scroll. Nothing new crosses the port.
+
+### 9.3 Encoding on send (`compose.ts` `StyleSpans.list`, core `style_ranges`)
+
+- **Runs, CONFIRMED** (`ts/quill/util.dom.ts` `getTextAndRangesFromOps` L143-250,
+  `extractAllFormats` L97-141): each style is tracked on its own, one range per maximal run of
+  that style, closed when the style ends; styles overlap freely; a newline-only op neither
+  breaks nor ends a run (L159-162); a mention's placeholder inside a run is covered by it.
+  signal-web keeps one sorted, non-overlapping, non-touching list of runs per style, so each run
+  is one range.
+- **Order, DIFFERS (plan R2):** signal-web sends ranges sorted by `(start, style)`, style order
+  bold, italic, spoiler, strikethrough, monospace (the core's `Style` order); Desktop emits them
+  in closing order. Receivers do not depend on the order (Desktop does not sort, §4.7).
+- **Mentions, INFERRED (plan R6):** a style covers a mention's U+FFFC when it covers the
+  mention's first composer character ("@").
+- **Limits, INFERRED:** at most 250 ranges per style (`LIMITS.ranges`), see §9.2.
+- **Typing at a run's edge, DIFFERS (plan R3):** see §9.2; the sent ranges follow the runs.
+
+### 9.4 The composer's styled mirror (`render.ts` `renderDraftMirror`, `measureStyleLook`, `lookSamples`)
+
+- **Composer look, CONFIRMED** (`stylesheets/components/CompositionInput.scss` L523-537):
+  spoiler text stays visible on a grey background, monospace in the monospace font. Desktop's
+  composer is a rich-text editor (quill) that draws the styles itself.
+- **A mirror behind the textarea, DIFFERS (plan R5):** signal-web keeps its plain `<textarea>`
+  (the untrusted renderer gains no editable HTML). Its glyphs are transparent
+  (`caret-color: var(--text)`) over `div.compose-mirror` (`aria-hidden`, `inert`, no pointer
+  events), which draws the same text from text nodes in spans with a class only. The textarea's
+  own box is as before (fix round 1 ruling: line height `normal`, no scrollbar gutter, the same
+  width). The mirror copies it: the same border width, padding, font size and wrapping, the
+  textarea's computed line height, and a right padding grown by the textarea's scrollbar width
+  while one shows (`ta.offsetWidth - ta.clientWidth` minus the borders, set by CSSOM in
+  `refreshMirror`); it follows the textarea's scroll. A trailing newline gets a zero-width space
+  so the last line keeps its height. With no styles, the composer's text and geometry are
+  pixel-identical to before at 1600 and 380 px (one-off headless Chrome comparison against the
+  previous build); only the anti-aliasing of the 12 px rounded corners differs slightly (the
+  mirror's background and the textarea's border are two layers there).
+- **Grapheme clusters, INFERRED (accepted):** style edges are widened to whole surrogate pairs,
+  not to grapheme clusters. A ZWJ emoji sequence (or a base with combining marks) split by a
+  style edge is drawn as separate text nodes in the mirror, so its shaping may differ from the
+  textarea's (the caret can drift within that line). Snapping to clusters would need
+  `Intl.Segmenter`; not done.
+- **Metric-neutral looks, DIFFERS (plan R5):** every mirror style must keep each character's
+  advance width, or the caret drifts from the drawn text. Strikethrough (a decoration) and
+  spoiler (a background) always do. Bold, italic and monospace use their real look only when
+  `measureStyleLook` (on every mirror redraw, in a hidden `span.look-probe` in the mirror) finds
+  that it keeps the widths of the probe `"Wjil0Oa mM"` (each look alone) and of the draft's own
+  text in that look (`lookSamples`: each piece in its looks together, so bold italic is measured
+  as such): every line whole within 0.5 px (kerning, ligatures) and each of its characters alone
+  within one layout unit (1/64 px). A sum alone is not enough: on the CI runner (DejaVu Sans,
+  DejaVu Sans Mono) the monospace probe was 0.11 px from the plain one while each glyph differed
+  by up to 5.8 px, and the caret drifted 5.4 px (CI fix, 2026-12-28). A failing piece makes each
+  of its looks the stand-in, and the rest is measured again. Else bold is a 0.035em text stroke,
+  italic a dotted underline, monospace a `var(--subtle)` background. With the system UI font of
+  headless Chrome on the dev machine all three are the stand-ins; with DejaVu Sans, italic (an
+  oblique of the same widths) is real. Widths are measured in batches (one hidden span per
+  width, appended together, one layout per batch; at most one more batch per look made neutral).
+  The probe's plain width is measured on every redraw, even with no styles: one forced layout
+  of a short span per keystroke (review round 2: accepted; it detects font and zoom changes).
+  Only the probe's and single characters' widths are kept between redraws (`LookWidths`, an LRU
+  of at most 16384 entries and 2 MiB of keys; a zero width is a known 0); whole lines are
+  measured again on each redraw, never kept. Work per redraw is bounded: past
+  `LOOK_SAMPLE_CAP` (4096 code units of bold, italic or monospace text in all) those looks are the
+  stand-ins, unmeasured. The cache is cleared on a composer build, when `document.fonts`
+  finishes loading, and when the probe's own width changes.
+  The measure fails closed: zero or non-finite widths (a mirror not laid out) or a throwing
+  measure give the stand-ins. The sent ranges are the same either way.
+- **Mentions in the mirror, INFERRED:** the "@Name" keeps the mention colours but neither the
+  bubble's 2 px padding nor its bidi isolate (both would move the glyphs).
+- **Spoiler grey, DIFFERS (dark):** Desktop's `$color-gray-25` (`#b9b9b9`, light) and
+  `$color-gray-45` (`#848484`, dark; `stylesheets/_variables.scss` L28/L30). Light keeps
+  `#b9b9b9` (text 8.6:1). Dark `#848484` gives the text 3.0:1, so it is darkened to `#686868`
+  (4.5:1, `test/contrast.test.mjs`).
+- **Selection, INFERRED:** the textarea's `::selection` is see-through (`--draft-selection`,
+  the accent at 28 % dark / 25 % light), as the textarea lies above the mirror: an opaque one
+  (`var(--primary-soft)`) hid the selected text. While selected, the text keeps 4.5:1 on the
+  surface (dark 6.55, light 9.34), the monospace stand-in's subtle fill (5.59 / 8.04) and a
+  mention (`--primary-soft-text` on `--primary-soft`: 4.68 / 4.81). **Named exception:** spoiler
+  text on the dark spoiler grey drops to about **2.98:1** while selected (4.54:1 unselected;
+  light 5.31:1); any accent tint on that mid grey lowers it, and a darker grey no longer reads as a
+  spoiler. Asserted as such in `test/contrast.test.mjs` (`SELECTED_SPOILER_MIN`); owner sign-off
+  in the PR.
 
 ---
 

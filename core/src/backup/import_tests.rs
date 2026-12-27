@@ -4314,7 +4314,7 @@ fn imported_reply_keeps_quote() {
 
 /// Mentions and spoilers of the body, and of a quote's text, are kept as
 /// live receive keeps them: the mention ACI as the canonical service id,
-/// other styles too (the views ignore them), the order of the archive.
+/// other styles too (the views show them), the order of the archive.
 #[test]
 fn imported_mentions_and_spoilers_kept() {
     use proto::body_range::Style as S;

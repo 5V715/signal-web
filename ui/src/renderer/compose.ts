@@ -15,8 +15,8 @@
 
 import {
   LIMITS, MAX_DIMENSION, MAX_FILE_NAME_BYTES, MAX_SEND_ATTACHMENT_BYTES,
-  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, type AttachmentSendError, type EditKeep, type EditRangeView, type MemberView, type MentionOut,
-  type RendererAction,
+  isSendBuffer, isSendCaption, isSendDimension, isSendFileName, STYLE_KINDS, type AttachmentSendError, type EditKeep, type EditRangeView,
+  type MemberView, type MentionOut, type RendererAction, type StyleKind, type StyleOut,
 } from "../protocol.js";
 import { classify, cleanPhoto, type Codec, type Kind, type Quality } from "./clean.js";
 import { ATTACH_AGAIN_TEXT, DRAFT_TEXT, sendErrorText } from "./texts.js";
@@ -40,6 +40,8 @@ export interface Outgoing {
   replyTo?: string;
   /** Mentions of `caption` (only with one; never with a retry). */
   mentions?: MentionOut[];
+  /** Style ranges of `caption` (only with one, non-empty; never with a retry). */
+  styles?: StyleOut[];
 }
 
 /** What the open chat shows for the running send of a conversation. */
@@ -212,7 +214,7 @@ export class SendQueue {
     const k = this.kept.get(key(convId, messageId));
     if (!k) return false;
     this.kept.delete(key(convId, messageId));
-    const { replyTo: _r, mentions: _m, ...out } = k.item.out;
+    const { replyTo: _r, mentions: _m, styles: _s, ...out } = k.item.out;
     this.queue.push({ ...k.item, out, retryOf: messageId });
     this.stalled = false;
     this.pump();
@@ -332,9 +334,10 @@ export class SendQueue {
         posted = this.post({
           t: "sendAttachment", convId: item.convId, bytes, fileName: o.fileName, width: o.w, height: o.h,
           caption: o.caption, retryOf: item.retryOf,
-          // A retry resends the stored quote and mentions: none go with it.
+          // A retry resends the stored quote, mentions and styles: none go with it.
           ...(item.retryOf === null && o.replyTo !== undefined ? { replyTo: o.replyTo } : {}),
           ...(item.retryOf === null && o.mentions !== undefined && o.caption !== null ? { mentions: o.mentions } : {}),
+          ...(item.retryOf === null && o.styles !== undefined && o.styles.length > 0 && o.caption !== null ? { styles: o.styles } : {}),
         }, [bytes]);
       } catch {
         posted = false;
@@ -734,10 +737,464 @@ export class Drafts {
   }
 }
 
+// ---- styles in the composer (text styles plan R2-R4, R6, R7) -----------------------------
+
+/** A style run of the composer: [start, end) of the textarea's value (UTF-16 code units). */
+export interface DraftSpan { start: number; end: number; style: StyleKind }
+
+/** [start, end) of a text. */
+interface Span { start: number; end: number }
+
+const isHigh = (c: number): boolean => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
+
+/** `xs` as a sorted union: overlapping or touching spans merged, empty ones dropped (fresh objects). */
+function union(xs: readonly Span[]): Span[] {
+  const sorted = xs.filter((x) => x.start < x.end).map((x) => ({ start: x.start, end: x.end })).sort((a, b) => a.start - b.start);
+  const out: Span[] = [];
+  for (const x of sorted) {
+    const last = out[out.length - 1];
+    if (last && x.start <= last.end) last.end = Math.max(last.end, x.end);
+    else out.push(x);
+  }
+  return out;
+}
+
+/** `xs` without [a, b). */
+function cut(xs: readonly Span[], a: number, b: number): Span[] {
+  return xs.flatMap((x) => {
+    if (x.end <= a || x.start >= b) return [x];
+    const parts: Span[] = [];
+    if (x.start < a) parts.push({ start: x.start, end: a });
+    if (x.end > b) parts.push({ start: b, end: x.end });
+    return parts;
+  });
+}
+
+/**
+ * Span `x` after the text's [p, oldEnd) was replaced by `n` characters: it loses the deleted
+ * part (null when nothing is left), then the insertion joins it only strictly inside it (R3).
+ */
+function moved(x: Span, p: number, oldEnd: number, n: number): Span | null {
+  const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
+  let start = at(x.start);
+  let end = at(x.end);
+  if (start >= end) return null;
+  if (start < p && p < end) end += n;
+  else if (start >= p) { start += n; end += n; }
+  return { start, end };
+}
+
+/**
+ * A place where an insertion is hidden (see StyleSpans): `left` by a deletion of spoiler text,
+ * with `inner` the deletion gaps that deletion swallowed, each at offset `o` of the deleted text
+ * and with its own swallowed gaps (a tree). A UX aid only: the diff check in `build` is the guard.
+ */
+interface Gap { at: number; left: boolean; inner: Inner[] }
+interface Inner { o: number; inner: Inner[] }
+
+/** Styles of a cut, copied or dragged selection, relative to its start (renderer memory only). */
+export interface StyleClip { spans: DraftSpan[]; freed: Span[] }
+
+/** A style's index in the core's order (the sort key after the start, R2). */
+const styleOrder = (k: StyleKind): number => STYLE_KINDS.indexOf(k);
+
+/**
+ * The style ranges of a text of `cover`'s per-style marks: one per maximal run of each style
+ * (Desktop's `getTextAndRangesFromOps`), a run that covers either half of a surrogate pair
+ * covering both, sorted by start, then the core's style order (R2).
+ */
+function coverRanges(text: string, cover: ReadonlyMap<StyleKind, Uint8Array>): StyleOut[] {
+  const out: StyleOut[] = [];
+  for (const [style, c] of cover) {
+    for (let i = 0; i + 1 < text.length; i++) {
+      if (isHigh(text.charCodeAt(i)) && isLow(text.charCodeAt(i + 1)) && (c[i] === 1 || c[i + 1] === 1)) c[i] = c[i + 1] = 1;
+    }
+    let i = 0;
+    while (i < text.length) {
+      if (c[i] !== 1) { i++; continue; }
+      const start = i;
+      while (i < text.length && c[i] === 1) i++;
+      out.push({ start, length: i - start, style });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start || styleOrder(a.style) - styleOrder(b.style));
+}
+
+/** Marks for `text` of `spans` (each at `out(i)` of its characters; -1: none). */
+function coverOf(text: string, spans: readonly DraftSpan[], out: (i: number) => number): Map<StyleKind, Uint8Array> {
+  const cover = new Map<StyleKind, Uint8Array>();
+  for (const r of spans) {
+    let c = cover.get(r.style);
+    if (!c) { c = new Uint8Array(text.length); cover.set(r.style, c); }
+    for (let i = r.start; i < r.end; i++) {
+      const j = out(i);
+      if (j >= 0 && j < text.length) c[j] = 1;
+    }
+  }
+  return cover;
+}
+
+/**
+ * Whether the whole text of one of `body`'s spoiler runs (`ranges`, merged) occurs in `text`
+ * anywhere not wholly under its spoiler `styles` or text the user toggled out of a spoiler
+ * (`freed`, marks per character of `text`). The content check behind the shadow (fix round 1
+ * ruling), e.g. for hidden text moved elsewhere.
+ */
+function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: string, styles: readonly StyleOut[],
+  freed: Uint8Array | undefined): boolean {
+  const hidden = union(ranges.filter((r) => r.kind === "spoiler").map((r) => ({ start: r.start, end: Math.min(r.start + r.length, body.length) })));
+  if (hidden.length === 0) return false;
+  // covered[i] = characters of text before i that are hidden or freed.
+  const covered = new Uint32Array(text.length + 1);
+  const on = new Uint8Array(text.length);
+  if (freed) on.set(freed.subarray(0, text.length));
+  for (const r of styles) if (r.style === "spoiler") on.fill(1, r.start, r.start + r.length);
+  for (let i = 0; i < text.length; i++) covered[i + 1] = (covered[i] ?? 0) + (on[i] ?? 0);
+  for (const h of hidden) {
+    const secret = body.slice(h.start, h.end);
+    for (let i = text.indexOf(secret); i >= 0; i = text.indexOf(secret, i + 1)) {
+      if ((covered[i + secret.length] ?? 0) - (covered[i] ?? 0) !== secret.length) return true;
+    }
+  }
+  return false;
+}
+
+/** The largest edit distance the diff check aligns (beyond it an edit over hidden text is refused). */
+const MAX_DIFF = 2000;
+
+/** `s` as code points and the UTF-16 index of each. */
+function codePoints(s: string): { cp: Int32Array; at: Int32Array } {
+  const cp = new Int32Array(s.length);
+  const at = new Int32Array(s.length);
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.codePointAt(i) ?? 0;
+    cp[n] = c;
+    at[n++] = i;
+    if (c > 0xffff) i++;
+  }
+  return { cp: cp.subarray(0, n), at: at.subarray(0, n) };
+}
+
+/**
+ * The pairs (i of `a`, j of `b`, UTF-16 indexes) a shortest edit script keeps unchanged: Myers'
+ * O((N+M)D) greedy diff over code points (so no halves of different surrogate pairs match),
+ * after the common prefix and suffix. `visit` is called for each code unit of each kept code
+ * point. The middle is aligned only when `middle(from, to)` (its UTF-16 range in `a`) says it
+ * matters. False when that needs more than `maxD` edits (the middle is not visited then).
+ */
+function alignedPairs(a: string, b: string, maxD: number, visit: (i: number, j: number) => void,
+  middle: (from: number, to: number) => boolean): boolean {
+  const A = codePoints(a);
+  const B = codePoints(b);
+  const keep = (x: number, y: number): void => {
+    const i = A.at[x] ?? 0;
+    const j = B.at[y] ?? 0;
+    visit(i, j);
+    if ((A.cp[x] ?? 0) > 0xffff) visit(i + 1, j + 1);
+  };
+  const na = A.cp.length;
+  const nb = B.cp.length;
+  let s = 0;
+  while (s < na && s < nb && A.cp[s] === B.cp[s]) s++;
+  let e = 0;
+  while (e < na - s && e < nb - s && A.cp[na - 1 - e] === B.cp[nb - 1 - e]) e++;
+  for (let x = 0; x < s; x++) keep(x, x);
+  for (let x = 0; x < e; x++) keep(na - 1 - x, nb - 1 - x);
+  const n = na - s - e;
+  const m = nb - s - e;
+  if (n === 0 || m === 0) return true;
+  if (!middle(A.at[s] ?? 0, s + n < na ? A.at[s + n] ?? a.length : a.length)) return true;
+  const max = Math.min(n + m, maxD);
+  const off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  // trace[d]: v for k in [-d-1, d+1] before step d.
+  const trace: Int32Array[] = [];
+  let found = -1;
+  for (let d = 0; d <= max && found < 0; d++) {
+    trace.push(v.slice(off - d - 1, off + d + 2));
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && (v[off + k - 1] ?? 0) < (v[off + k + 1] ?? 0)) ? v[off + k + 1] ?? 0 : (v[off + k - 1] ?? 0) + 1;
+      let y = x - k;
+      while (x < n && y < m && A.cp[s + x] === B.cp[s + y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) { found = d; break; }
+    }
+  }
+  if (found < 0) return false;
+  let x = n;
+  let y = m;
+  for (let d = found; d >= 0; d--) {
+    const t = trace[d] as Int32Array;
+    const at = (k: number): number => t[k + d + 1] ?? 0;
+    const k = x - y;
+    const prevK = d === 0 ? 0 : k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const prevX = d === 0 ? 0 : at(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) { x--; y--; keep(s + x, s + y); }
+    x = prevX;
+    y = prevY;
+  }
+  return true;
+}
+
+/**
+ * The diff check (fix round 3 ruling, history-free): whether a character of one of `body`'s
+ * spoilers that an alignment of `body` and `text` keeps unchanged would go out neither under a
+ * spoiler of `styles` nor in text the user toggled out of a spoiler (`freed`). With `bounded`
+ * (original hidden text may still be in the text: round 4) it is also true, fail-closed, when
+ * hidden text lies where the texts are too far apart to align (more than MAX_DIFF edits).
+ */
+function keptSpoilerShown(body: string, ranges: readonly EditRangeView[], text: string, styles: readonly StyleOut[],
+  freed: Uint8Array | undefined, bounded: boolean): boolean {
+  const hidden = new Uint8Array(body.length);
+  let any = false;
+  for (const r of ranges) {
+    if (r.kind !== "spoiler") continue;
+    hidden.fill(1, r.start, Math.min(r.start + r.length, body.length));
+    any = any || r.length > 0;
+  }
+  if (!any) return false;
+  const ok = new Uint8Array(text.length);
+  if (freed) ok.set(freed.subarray(0, text.length));
+  for (const r of styles) if (r.style === "spoiler") ok.fill(1, r.start, r.start + r.length);
+  let shown = false;
+  const aligned = alignedPairs(body, text, MAX_DIFF, (i, j) => { if (hidden[i] === 1 && ok[j] !== 1) shown = true; },
+    (from, to) => hidden.subarray(from, to).includes(1));
+  return shown || (!aligned && bounded);
+}
+
+/**
+ * The style runs of the composer's text (memory only), one sorted union per style: styles
+ * overlap freely, runs of one style never overlap or touch. They follow the text (`shift`): a
+ * change loses what it deleted, and an insertion joins a run only strictly inside it (R3).
+ *
+ * In an edit, a shadow of the edited message's spoilers follows the text the same way (R7,
+ * fail-closed; `lostSpoiler` says when a shadow character is not under a spoiler run). Shadow
+ * text deleted by anything but a Spoiler toggle-off leaves a gap where it was (fix round 1
+ * ruling): a gap follows the text as a zero-width run does, and text inserted at it, in the same
+ * change or later, joins the spoiler and the shadow, and a moved gap follows at the end of that
+ * text (round 1b), so retyping letter by letter stays hidden; a moved gap ends at the next change
+ * anywhere else. A gap left by a deletion is never consumed (round 2: stepwise undo of several
+ * deletions there); it ends only on a Spoiler toggle-off at it or with the edit.
+ * So retyping, undo, a paste or an IME commit over hidden text keep what comes back hidden. A
+ * Spoiler toggle-off is the only way out of the shadow; it also drops the gaps at or inside the
+ * selection.
+ *
+ * At most LIMITS.ranges runs of a style after a toggle-on, LIMITS.ranges + 1 after a toggle-off
+ * (one split at the cap stays possible; the send then refuses with tooMany).
+ */
+export class StyleSpans {
+  private runs = new Map<StyleKind, Span[]>();
+  private shadow: Span[] = [];
+  /**
+   * Where an insertion is hidden (sorted, distinct places): `left` where shadow text was deleted
+   * (until a toggle-off there), else the end of text inserted at a gap (until a change elsewhere).
+   */
+  private gaps: Gap[] = [];
+  /** Text the user's Spoiler toggle-off uncovered (follows the text, never grows over an insertion; the content check allows it). */
+  private freed: Span[] = [];
+  /**
+   * Sticky (round 5): original hidden text left the shadow other than by the user's toggle-off
+   * (a delete, cut or drag, or a toggle-off that dropped a deletion gap), so it may be back.
+   */
+  private hiddenLeft = false;
+
+  /** Every run, sorted by start, then STYLE_KINDS order. */
+  list(): DraftSpan[] {
+    const out: DraftSpan[] = [];
+    for (const [style, xs] of this.runs) for (const x of xs) out.push({ start: x.start, end: x.end, style });
+    return out.sort((a, b) => a.start - b.start || styleOrder(a.style) - styleOrder(b.style));
+  }
+
+  /** Every character of [a, b) has `style` (false for an empty selection). */
+  isOn(style: StyleKind, a: number, b: number): boolean {
+    if (a >= b) return false;
+    return (this.runs.get(style) ?? []).some((x) => x.start <= a && b <= x.end);
+  }
+
+  /** The styles on for the selection [a, b). */
+  active(a: number, b: number): Set<StyleKind> {
+    return new Set(STYLE_KINDS.filter((k) => this.isOn(k, a, b)));
+  }
+
+  /**
+   * Toggle `style` on `value`'s [a, b), snapped outward to code points (Desktop's
+   * `toggleForStyle`): removed when the whole selection has it, else set on all of it. False,
+   * and nothing changes, for an empty or newline-only selection (R4) or a change that adds a run
+   * past the cap (LIMITS.ranges after a toggle-on, LIMITS.ranges + 1 after a toggle-off).
+   */
+  toggle(style: StyleKind, a: number, b: number, value: string): boolean {
+    const clamp = (i: number): number => Math.max(0, Math.min(Number.isFinite(i) ? Math.trunc(i) : 0, value.length));
+    let lo = Math.min(clamp(a), clamp(b));
+    let hi = Math.max(clamp(a), clamp(b));
+    if (lo > 0 && lo < value.length && isLow(value.charCodeAt(lo)) && isHigh(value.charCodeAt(lo - 1))) lo--;
+    if (hi > 0 && hi < value.length && isLow(value.charCodeAt(hi)) && isHigh(value.charCodeAt(hi - 1))) hi++;
+    if (lo === hi || /^[\r\n]+$/.test(value.slice(lo, hi))) return false;
+    const cur = this.runs.get(style) ?? [];
+    const off = this.isOn(style, lo, hi);
+    const next = off ? cut(cur, lo, hi) : union([...cur, { start: lo, end: hi }]);
+    if (next.length > cur.length && next.length > LIMITS.ranges + (off ? 1 : 0)) return false;
+    this.put(style, next);
+    // Only the user's toggle-off uncovers spoiler text: it leaves the shadow, gaps there go (R7).
+    if (off && style === "spoiler") {
+      this.shadow = cut(this.shadow, lo, hi);
+      if (this.gaps.some((g) => g.left && g.at >= lo && g.at <= hi)) this.hiddenLeft = true;
+      this.gaps = this.gaps.filter((g) => g.at < lo || g.at > hi);
+      this.freed = union([...this.freed, { start: lo, end: hi }]);
+    }
+    return true;
+  }
+
+  /**
+   * The text's [p, oldEnd) was replaced by `inserted` characters: each run, the shadow and the
+   * gaps follow (R3). Deleted shadow text leaves a gap at `p`; an insertion at a gap is hidden.
+   */
+  shift(p: number, oldEnd: number, inserted: number): void {
+    const follow = (xs: readonly Span[]): Span[] =>
+      union(xs.map((x) => moved(x, p, oldEnd, inserted)).filter((x): x is Span => x !== null));
+    const lostShadow = oldEnd > p && this.shadow.some((x) => x.start < oldEnd && p < x.end);
+    if (lostShadow) this.hiddenLeft = true;
+    const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
+    // Deletion gaps the deletion swallows are kept inside the gap at `p`, by their offset in the
+    // deleted text, so an undo that puts that text back puts them back too (fix round 2).
+    const places: Gap[] = [];
+    const inner: Inner[] = [];
+    for (const g of this.gaps) {
+      if (g.at > p && g.at <= oldEnd) {
+        if (g.left) inner.push({ o: g.at - p, inner: g.inner });
+        continue; // a moved gap there ends (a change not at it)
+      }
+      places.push({ at: at(g.at), left: g.left, inner: g.inner });
+    }
+    if (lostShadow || inner.length > 0) places.push({ at: p, left: true, inner });
+    const fill = inserted > 0 && places.some((g) => g.at === p);
+    for (const [style, xs] of [...this.runs]) this.put(style, follow(xs));
+    this.shadow = follow(this.shadow);
+    // Freed text never grows over an insertion (final re-review): one inside it splits it; only
+    // the clip (`paste`) marks pasted text freed.
+    this.freed = union(this.freed.flatMap((x) => {
+      const start = at(x.start);
+      const end = at(x.end);
+      if (start >= end) return [];
+      if (start < p && p < end) return [{ start, end: p }, { start: p + inserted, end: end + inserted }];
+      return start >= p ? [{ start: start + inserted, end: end + inserted }] : [{ start, end }];
+    }));
+    if (fill) {
+      const hidden = { start: p, end: p + inserted };
+      this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), hidden]));
+      this.shadow = union([...this.shadow, hidden]);
+    }
+    // A deletion gap stays (fix round 2: a fill never consumes it), and a fill brings back the
+    // gaps it held inside the inserted text; a moved gap filled here moves to the end of the
+    // insertion, and one elsewhere ends.
+    const next: Gap[] = [];
+    for (const g of places) {
+      if (!g.left && !(g.at === p && !fill)) continue;
+      if (fill && g.at === p && g.left) {
+        // Each swallowed gap inside the insertion comes back with its own subtree; those past it
+        // stay here, shifted as the deleted text's rest would start after the insertion.
+        for (const e of g.inner) if (e.o <= inserted) next.push({ at: p + e.o, left: true, inner: e.inner });
+        next.push({ at: p, left: true, inner: g.inner.filter((e) => e.o > inserted).map((e) => ({ o: e.o - inserted, inner: e.inner })) });
+      } else {
+        next.push({ at: g.at > p ? g.at + inserted : g.at, left: g.left, inner: g.inner });
+      }
+    }
+    if (fill) next.push({ at: p + inserted, left: false, inner: [] });
+    const byAt = new Map<number, Gap>();
+    for (const g of next) {
+      const was = byAt.get(g.at);
+      byAt.set(g.at, was ? { at: g.at, left: was.left || g.left, inner: [...was.inner, ...g.inner] } : g);
+    }
+    this.gaps = [...byAt.values()].sort((a, b) => a.at - b.at);
+  }
+
+  /** Start again with `spans` (merged per style) and the spoiler `shadow` (none outside an edit). */
+  reset(spans: readonly DraftSpan[] = [], shadow: readonly Span[] = []): void {
+    this.runs = new Map();
+    for (const k of STYLE_KINDS) this.put(k, union(spans.filter((x) => x.style === k)));
+    this.shadow = union(shadow);
+    this.gaps = [];
+    this.freed = [];
+    this.hiddenLeft = false;
+  }
+
+  /**
+   * Original hidden text may still be in the text: the shadow holds some, or a deletion left a
+   * gap where it may come back. False after a full Spoiler toggle-off (round 4).
+   */
+  holdsHidden(): boolean {
+    return this.hiddenLeft || this.shadow.length > 0 || this.gaps.some((g) => g.left);
+  }
+
+  /** The shadow's parts within [a, b) (the hidden text a change there deletes). */
+  shadowWithin(a: number, b: number): Span[] {
+    return this.shadow.flatMap((x) => (x.end <= a || x.start >= b ? [] : [{ start: Math.max(a, x.start), end: Math.min(b, x.end) }]));
+  }
+
+  /** Hide `xs`: they join the spoiler and the shadow (text matching original spoiler text, C1). */
+  hideAll(xs: readonly Span[]): void {
+    const add = xs.filter((x) => x.start < x.end);
+    if (add.length === 0) return;
+    this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), ...add]));
+    this.shadow = union([...this.shadow, ...add]);
+  }
+
+  /** The runs and freed text of [a, b), relative to `a` (a cut, copy or drag source). */
+  clipOf(a: number, b: number): StyleClip {
+    const rel = (xs: readonly Span[]): Span[] => xs.flatMap((x) => {
+      const start = Math.max(x.start, a);
+      const end = Math.min(x.end, b);
+      return start < end ? [{ start: start - a, end: end - a }] : [];
+    });
+    const spans: DraftSpan[] = [];
+    for (const [style, xs] of this.runs) for (const x of rel(xs)) spans.push({ ...x, style });
+    return { spans, freed: rel(this.freed) };
+  }
+
+  /**
+   * Put `clip`'s runs on the text pasted or dropped at `at` (Desktop's editor keeps formats on
+   * cut, copy, paste and drag, round 4). Its spoiler runs join the shadow too.
+   */
+  paste(at: number, clip: StyleClip): void {
+    const place = (x: Span): Span => ({ start: x.start + at, end: x.end + at });
+    for (const k of STYLE_KINDS) {
+      const add = clip.spans.filter((x) => x.style === k).map(place);
+      if (add.length > 0) this.put(k, union([...(this.runs.get(k) ?? []), ...add]));
+    }
+    this.shadow = union([...this.shadow, ...clip.spans.filter((x) => x.style === "spoiler").map(place)]);
+    this.freed = union([...this.freed, ...clip.freed.map(place)]);
+  }
+
+  /** The text uncovered by the user's Spoiler toggle-offs (as it is now). */
+  freedSpans(): DraftSpan[] {
+    return this.freed.map((x) => ({ start: x.start, end: x.end, style: "spoiler" as const }));
+  }
+
+  /** A shadow character is not under a spoiler run: the edit would uncover it (R7). */
+  lostSpoiler(): boolean {
+    const sp = this.runs.get("spoiler") ?? [];
+    return this.shadow.some((x) => !sp.some((r) => r.start <= x.start && x.end <= r.end));
+  }
+
+  private put(style: StyleKind, xs: Span[]): void {
+    if (xs.length > 0) this.runs.set(style, xs);
+    else this.runs.delete(style);
+  }
+}
+
 // ---- mentions in the composer (facts 6.3) -----------------------------------------------
 
 /** The placeholder a mention is sent as (Desktop's quill: one U+FFFC per mention). */
 export const MENTION_PLACEHOLDER = "\uFFFC";
+
+/**
+ * At most this many code points of an edited message's original spoiler text are its pair
+ * source (final review C1): the largest text a send may have (an edited body is one). More
+ * (only from a view past the core's bound) refuses the edit: fail-closed.
+ */
+export const LIMITS_SPOILER_SOURCE = LIMITS.sendText;
 
 /** Desktop's trigger before the caret (`quill/mentions/completion.dom.tsx` L37). */
 const MENTION_TRIGGER = /(?:^|\W)@([-+\p{L}\p{M}\p{N}]*)$/u;
@@ -776,9 +1233,6 @@ export function matchMembers(members: readonly MemberView[], query: string): Mem
 /** A mention in the composer: a picked member's (`handle`) or an edited message's own (`from`). */
 interface DraftMention { start: number; end: number; text: string; handle?: string; from?: number }
 
-/** An edited message's style ranges starting at `from`, as the composer span they cover now. */
-interface DraftStyle { start: number; end: number; text: string; from: number }
-
 /** A mention of the edited body as the composer shows it ("@Name", or its U+FFFC without a name). */
 export interface EditMention {
   /** Where its text starts in the composer value. */
@@ -795,29 +1249,44 @@ export interface EditMention {
 export interface BuiltText {
   text: string;
   mentions: MentionOut[];
-  /** An edit's kept ranges (empty outside an edit). */
+  /** An edit's kept mentions (empty outside an edit): styles are never kept, they are sent (R7). */
   keep: EditKeep[];
-  /** An edit would lose one of the message's spoilers (its text changed): it must not be sent. */
+  /**
+   * The style runs in `text` (each mention one U+FFFC, covered when its "@" is, R6): one range per
+   * maximal run per style, sorted by start, then STYLE_KINDS order (R2). Empty when none.
+   */
+  styles: StyleOut[];
+  /**
+   * An edit would uncover text of one of the message's spoilers (R7: the shadow, the content
+   * check, and the diff check of fix round 3): it must not be sent.
+   */
   lostSpoiler: boolean;
-  /** An edit that changes nothing (Desktop's dirty check: trimEnd, the same ranges, no new mention). */
+  /** An edit that changes nothing (Desktop's dirty check: trimEnd, the same mentions and styles, no new mention). */
   unchanged: boolean;
-  /** More keeps than an edit may send (only from a view past the core's bound): refused, never cut. */
+  /**
+   * More keeps than an edit may send, or more than LIMITS.ranges ranges of a style (only from a
+   * view past the core's bound): refused, never cut.
+   */
   tooMany: boolean;
 }
 
 /**
  * The mentions of the composer's text (memory only): each picked member's "@Name" and where it
  * is. `sync` follows every change of the text: one inside a mention turns it into plain text,
- * one before it moves it (the caret, when known, says where a change was). In an edit (`edit`)
- * it also follows the message's own ranges (mentions and styles, by their start in the body) so
- * that `build` can ask the core to keep them. `build` gives the text to send (each mention one
- * U+FFFC), its new mentions and kept ranges with their UTF-16 offsets. Never more than
+ * one before it moves it (the caret, when known, says where a change was). Its `styles` follow
+ * every change too. In an edit (`edit`) it also follows the message's own mentions (by their
+ * start in the body) so that `build` can ask the core to keep them, and starts `styles` from the
+ * message's style ranges. `build` gives the text to send (each mention one U+FFFC), its new
+ * mentions, kept mentions and style ranges with their UTF-16 offsets. Never more than
  * LIMITS.mentions new mentions.
  */
 export class Mentions {
+  /** The composer's style runs (composer offsets). */
+  readonly styles = new StyleSpans();
   private list: DraftMention[] = [];
-  private styles: DraftStyle[] = [];
   private value = "";
+  /** The last cut, copied or dragged text with its styles (memory only; never the system clipboard). */
+  private clip: { text: string; styles: StyleClip } | null = null;
   /** The edited message's body and its ranges (null outside an edit). */
   private orig: { body: string; ranges: readonly EditRangeView[] } | null = null;
 
@@ -826,18 +1295,32 @@ export class Mentions {
     return this.list.filter((m) => m.handle !== undefined).length;
   }
 
+  /** The text the mentions and style runs follow (the composer's value as last followed). */
+  get text(): string {
+    return this.value;
+  }
+
+  /** Where each mention's "@Name" is in the composer (for the mirror). */
+  mentionSpans(): { start: number; end: number }[] {
+    return this.list.map((m) => ({ start: m.start, end: m.end }));
+  }
+
   /** Forget everything; the composer now holds `value` (with no mentions). */
   reset(value = ""): void {
     this.list = [];
-    this.styles = [];
+    this.styles.reset();
+    this.clip = null;
+    this.hiddenPairs = new Set();
+    this.pairsPast = false;
     this.orig = null;
     this.value = value;
   }
 
   /**
    * Start an edit: the composer holds `value`, made from `body` with `mentions` shown as their
-   * text; `ranges` are the core's editRanges of the body. Each kept mention and each group of
-   * style ranges with one start is followed from now on.
+   * text; `ranges` are the core's editRanges of the body. Each kept mention is followed from now
+   * on; the style ranges start `styles`, the spoilers also as its shadow (R7). A style covering a
+   * mention's U+FFFC covers its whole "@Name".
    */
   edit(value: string, body: string, ranges: readonly EditRangeView[], mentions: readonly EditMention[]): void {
     this.reset(value);
@@ -847,29 +1330,53 @@ export class Mentions {
     for (const m of mentions) {
       if (m.keep) this.list.push({ start: m.at, end: m.at + m.text.length, text: m.text, from: m.from });
     }
-    const froms = [...new Set(ranges.filter((r) => r.kind !== "mention").map((r) => r.start))];
-    for (const from of froms) {
-      const len = Math.max(...ranges.filter((r) => r.kind !== "mention" && r.start === from).map((r) => r.length));
-      const start = at(from);
-      const end = at(from + len);
-      this.styles.push({ start, end, text: value.slice(start, end), from });
+    const spans: DraftSpan[] = [];
+    for (const r of ranges) {
+      if (r.kind === "mention") continue;
+      const start = Math.min(at(r.start), value.length);
+      const end = Math.min(at(r.start + r.length), value.length);
+      spans.push({ start, end, style: r.kind });
     }
+    const hidden = spans.filter((x) => x.style === "spoiler");
+    this.styles.reset(spans, hidden);
     this.list.sort((a, b) => a.start - b.start);
+    // The pair source (final review C1): the original spoiler runs' text as the composer shows
+    // it, taken once here; bounded, fail-closed past the bound.
+    let n = 0;
+    for (const x of this.styles.shadowWithin(0, value.length)) {
+      const cps = Array.from(value.slice(x.start, x.end));
+      n += cps.length;
+      if (n > LIMITS_SPOILER_SOURCE) {
+        this.hiddenPairs = new Set();
+        this.pairsPast = true;
+        break;
+      }
+      for (let i = 0; i + 1 < cps.length; i++) this.hiddenPairs.add((cps[i] ?? "") + (cps[i + 1] ?? ""));
+    }
   }
 
   /**
-   * The text changed to `next` (one edit). With `caret` (where the caret is after it) an insertion
-   * or deletion is placed there; else between the common prefix and suffix.
+   * The text changed to `next` (one edit). With `caret` (selectionStart after it) an insertion
+   * or deletion is placed there: an insertion selected as [caret, selEnd) (undo re-selects the
+   * text it restores), else one ending at the caret (typing), else one starting at it (final
+   * review M1); else between the common prefix and suffix.
    */
-  sync(next: string, caret?: number): void {
+  sync(next: string, caret?: number, selEnd?: number): void {
     const old = this.value;
     if (next === old) return;
     const delta = next.length - old.length;
     let p = -1;
     let oldEnd = -1;
     if (caret !== undefined && caret >= 0 && caret <= next.length) {
-      if (delta > 0 && caret - delta >= 0 && next.slice(0, caret - delta) + next.slice(caret) === old) {
+      const startsAt = (at: number): boolean => next.slice(0, at) + next.slice(at + delta) === old;
+      if (delta > 0 && selEnd === caret + delta && startsAt(caret)) {
+        p = caret;
+        oldEnd = p;
+      } else if (delta > 0 && caret - delta >= 0 && next.slice(0, caret - delta) + next.slice(caret) === old) {
         p = caret - delta;
+        oldEnd = p;
+      } else if (delta > 0 && caret + delta <= next.length && startsAt(caret)) {
+        p = caret;
         oldEnd = p;
       } else if (delta < 0 && next.slice(0, caret) === old.slice(0, caret) && old.slice(caret - delta) === next.slice(caret)) {
         p = caret;
@@ -890,13 +1397,16 @@ export class Mentions {
   /** `value`'s [p, oldEnd) became `next`'s [p, oldEnd + delta): what it touched goes, what follows moves. */
   private shift(p: number, oldEnd: number, next: string): void {
     const delta = next.length - this.value.length;
+    const inserted = oldEnd - p + delta;
+    this.styles.shift(p, oldEnd, inserted);
+    this.inserted = { start: p, end: p + inserted };
+    if (!this.holdHide) this.hideRemembered(next, p, p + inserted);
     const move = <T extends { start: number; end: number }>(xs: T[]): T[] => xs.flatMap((m) => {
       if (m.end <= p) return [m];
       if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
       return []; // the change touched it: plain text from now on
     });
     this.list = move(this.list);
-    this.styles = move(this.styles);
     this.value = next;
   }
 
@@ -930,44 +1440,137 @@ export class Mentions {
     return { value: next, caret: at + text.length + 1 };
   }
 
-  /** The text to send for `value`, its new mentions and (in an edit) the ranges it keeps. */
+  /**
+   * The edited message's original spoiler text (final review C1): its adjacent code-point pairs,
+   * taken when the edit starts (memory only, for this edit; none outside an edit). Never grows.
+   */
+  private hiddenPairs = new Set<string>();
+  /** The original spoiler text is past LIMITS_SPOILER_SOURCE: every edit is refused (fail-closed). */
+  private pairsPast = false;
+  /** Where the last change put its text in (composer offsets). */
+  private inserted: Span = { start: 0, end: 0 };
+  /** A paste whose clip is applied after the change: the match waits for the clip's freed text. */
+  private holdHide = false;
+
+  /**
+   * One change put [a, b) of `next` in (round 5 ruling, final review C1): when it is 2 or more
+   * code points (a paste, drop, IME commit, autocorrect or redo; not one key, which the gaps
+   * cover), each run of 2 or more of them that equals a part of the original spoiler text is
+   * hidden too, except text the user freed by a Spoiler toggle-off. That catches hidden text
+   * deleted key by key or in pieces and put back, and a copy without a copy event (X11 PRIMARY).
+   */
+  private hideRemembered(next: string, a: number, b: number): void {
+    if (this.hiddenPairs.size === 0 || b - a < 2) return;
+    // Freed characters of [a, b) (a mark per offset; the freed spans are few and sorted).
+    const free = new Uint8Array(b - a);
+    for (const x of this.styles.freedSpans()) for (let i = Math.max(a, x.start); i < Math.min(b, x.end); i++) free[i - a] = 1;
+    const out: Span[] = [];
+    let prev = -1; // where the code point before i starts (-1: none)
+    for (let i = a; i < b;) {
+      const n = (next.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+      if (prev >= 0 && free[prev - a] === 0 && free[i - a] === 0 && this.hiddenPairs.has(next.slice(prev, i + n))) {
+        const last = out[out.length - 1];
+        if (last && last.end >= prev) last.end = i + n;
+        else out.push({ start: prev, end: i + n });
+      }
+      prev = i;
+      i += n;
+    }
+    if (out.length > 0) this.styles.hideAll(out);
+  }
+
+  /** A cut, copy or drag of `value`'s [a, b): its text and styles are kept for a paste here. */
+  keepClip(value: string, a: number, b: number): void {
+    this.sync(value);
+    const lo = Math.max(0, Math.min(a, b, value.length));
+    const hi = Math.min(value.length, Math.max(a, b));
+    this.clip = lo < hi ? { text: value.slice(lo, hi), styles: this.styles.clipOf(lo, hi) } : null;
+  }
+
+  /**
+   * `pasted` (the paste's or drop's own text/plain) went in before `caret` of `value`: when it is
+   * the kept clip's text, its styles go with it. False when nothing was applied.
+   */
+  applyClip(value: string, caret: number, pasted: string): boolean {
+    const text = pasted.replace(/\r\n?/g, "\n");
+    const c = this.clip;
+    if (!c || text !== c.text || caret < text.length || value.slice(caret - text.length, caret) !== text) {
+      this.sync(value, caret);
+      return false;
+    }
+    // The clip's styles (its freed text too) go on first, then the match skips freed text.
+    const changed = value !== this.value;
+    this.holdHide = true;
+    try { this.sync(value, caret); } finally { this.holdHide = false; }
+    this.styles.paste(caret - text.length, c.styles);
+    if (changed) this.hideRemembered(value, this.inserted.start, this.inserted.end);
+    return true;
+  }
+
+  /**
+   * Toggle `style` on `value`'s selection [a, b) (see StyleSpans.toggle), after following the
+   * change to `value`. False when nothing changed.
+   */
+  toggleStyle(value: string, a: number, b: number, style: StyleKind): boolean {
+    this.sync(value);
+    // A mention is one unit (Desktop's atomic embed, final review I1): a selection reaching into
+    // one snaps outward to all of it, so what the toolbar says is what is sent (R6).
+    let lo = Math.min(a, b);
+    let hi = Math.max(a, b);
+    if (lo < hi) {
+      for (const m of this.list) {
+        if (value.slice(m.start, m.end) !== m.text) continue;
+        if (m.start < hi && lo < m.end) {
+          lo = Math.min(lo, m.start);
+          hi = Math.max(hi, m.end);
+        }
+      }
+    }
+    return this.styles.toggle(style, lo, hi, value);
+  }
+
+  /** The text to send for `value`, its new mentions, styles and (in an edit) the mentions it keeps. */
   build(value: string): BuiltText {
     this.sync(value);
     let text = "";
     let pos = 0;
     const mentions: MentionOut[] = [];
     const keptAt = new Map<number, number>();
-    const shrink: { end: number; by: number }[] = [];
+    // Where each composer character goes in `text` (-1: a mention's name after its "@", R6).
+    const outAt = new Int32Array(value.length).fill(-1);
+    const plain = (from: number, to: number): void => {
+      for (let i = from; i < to; i++) outAt[i] = text.length + i - from;
+      text += value.slice(from, to);
+    };
     for (const m of this.list) {
       if (value.slice(m.start, m.end) !== m.text || m.start < pos) continue;
-      text += value.slice(pos, m.start);
+      plain(pos, m.start);
       if (m.handle !== undefined) mentions.push({ start: text.length, length: 1, member: m.handle });
       else if (m.from !== undefined) keptAt.set(m.from, text.length);
+      outAt[m.start] = text.length;
       text += MENTION_PLACEHOLDER;
-      shrink.push({ end: m.end, by: m.text.length - 1 });
       pos = m.end;
     }
-    text += value.slice(pos);
+    plain(pos, value.length);
+    const outOf = (i: number): number => (i < value.length ? outAt[i] ?? -1 : -1);
+    const styles = coverRanges(text, coverOf(text, this.styles.list(), outOf));
+    const styleTooMany = STYLE_KINDS.some((k) => styles.filter((r) => r.style === k).length > LIMITS.ranges);
     const o = this.orig;
-    if (!o) return { text, mentions, keep: [], lostSpoiler: false, unchanged: false, tooMany: false };
-    const toOut = (i: number): number => i - shrink.filter((x) => x.end <= i).reduce((n, x) => n + x.by, 0);
-    const keep: EditKeep[] = [];
-    const froms = [...new Set([...keptAt.keys(), ...this.styles.map((g) => g.from)])].sort((a, b) => a - b);
-    for (const from of froms) {
-      const g = this.styles.find((x) => x.from === from);
-      if (g && value.slice(g.start, g.end) !== g.text) continue;
-      const start = keptAt.get(from) ?? (g ? toOut(g.start) : -1);
-      if (start < 0 || keep.some((k) => k.start === start)) continue;
-      const same = o.ranges.filter((r) => r.start === from)
-        .every((r) => text.slice(start, start + r.length) === o.body.slice(from, from + r.length) &&
-          (r.kind !== "mention" || keptAt.get(from) === start));
-      if (same) keep.push({ start, from });
-    }
-    const kept = new Set(keep.map((k) => k.from));
-    const lostSpoiler = o.ranges.some((r) => r.kind === "spoiler" && !kept.has(r.start));
-    const all = new Set(o.ranges.map((r) => r.start));
-    const unchanged = text.trimEnd() === o.body.trimEnd() && mentions.length === 0 && kept.size === all.size &&
-      keep.every((k) => k.start === k.from);
-    return { text, mentions, keep, lostSpoiler, unchanged, tooMany: keep.length > LIMITS.editStarts };
+    if (!o) return { text, mentions, keep: [], styles, lostSpoiler: false, unchanged: false, tooMany: styleTooMany };
+    const keep: EditKeep[] = [...keptAt].sort((x, y) => x[0] - y[0]).map(([from, start]) => ({ start, from }));
+    const freed = coverOf(text, this.styles.freedSpans(), outOf).get("spoiler");
+    // The shadow (with its gaps) keeps hidden text hidden while it is edited; the content check and
+    // the history-free diff check are the guard (fix round 3).
+    const lostSpoiler = this.pairsPast || this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed) ||
+      keptSpoilerShown(o.body, o.ranges, text, styles, freed, this.styles.holdsHidden());
+    // Desktop's dirty check: the same text (trimEnd), every mention where it was, the same styles
+    // (both as per-style unions).
+    const was = coverRanges(o.body, coverOf(o.body,
+      o.ranges.flatMap((r) => (r.kind === "mention" ? [] : [{ start: r.start, end: r.start + r.length, style: r.kind }])), (i) => i));
+    const sameStyles = was.length === styles.length &&
+      was.every((r, i) => r.start === styles[i]?.start && r.length === styles[i]?.length && r.style === styles[i]?.style);
+    const unchanged = text.trimEnd() === o.body.trimEnd() && mentions.length === 0 && sameStyles &&
+      o.ranges.filter((r) => r.kind === "mention").every((r) => keptAt.get(r.start) === r.start);
+    return { text, mentions, keep, styles, lostSpoiler, unchanged, tooMany: keep.length > LIMITS.editStarts || styleTooMany };
   }
 }

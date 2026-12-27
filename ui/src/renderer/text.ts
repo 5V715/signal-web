@@ -18,7 +18,8 @@ const MARK = /^\p{M}$/u;
 // A link: http(s) scheme, then anything but whitespace, quotes, angle
 // brackets and bidi controls (so a control always ends a link).
 const URL_RE = /https?:\/\/[^\s<>"\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]+/giu;
-const TRAILING = /[.,;:!?'\])}]+$/u;
+/** Trailing characters a link drops (trimmed by a loop: a `[…]+$` regex is quadratic). */
+const TRAILING = new Set([".", ",", ";", ":", "!", "?", "'", "]", ")", "}"]);
 
 function utf8Len(cp: number): number {
   return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
@@ -39,21 +40,47 @@ export function clampText(s: string): string {
  * pieces never stack past MAX_COMBINING_RUN on one base.
  */
 export function clampTo(s: string, max: number, carry = 0): { text: string; bytes: number; cut: boolean; run: number } {
+  return clampSpan(s, 0, s.length, max, carry);
+}
+
+/**
+ * clampTo of `s.slice(from, to)` (without copying it). With `offsets`, also pushes for each
+ * UTF-16 unit of the kept text (TRUNCATED_MARK excluded) its offset into `s`, then the offset
+ * where the kept text ends in `s`. Stops at the cut: linear in what it keeps.
+ */
+export function clampSpan(
+  s: string, from: number, to: number, max: number, carry = 0, offsets?: number[],
+): { text: string; bytes: number; cut: boolean; run: number } {
   let out = "";
   let bytes = 0;
   let run = carry;
-  for (const ch of s) {
+  let end = from;
+  for (let i = from; i < to;) {
+    const cp = s.codePointAt(i) ?? 0;
+    const w = cp > 0xffff ? 2 : 1;
+    const ch = s.slice(i, i + w);
     if (MARK.test(ch)) {
       run += 1;
-      if (run > MAX_COMBINING_RUN) continue;
+      if (run > MAX_COMBINING_RUN) {
+        i += w;
+        end = i;
+        continue;
+      }
     } else {
       run = 0;
     }
-    const n = utf8Len(ch.codePointAt(0) ?? 0);
-    if (bytes + n > max) return { text: out + TRUNCATED_MARK, bytes, cut: true, run: 0 };
+    const n = utf8Len(cp);
+    if (bytes + n > max) {
+      offsets?.push(end);
+      return { text: out + TRUNCATED_MARK, bytes, cut: true, run: 0 };
+    }
     bytes += n;
     out += ch;
+    if (offsets) for (let k = 0; k < w; k++) offsets.push(i + k);
+    i += w;
+    end = i;
   }
+  offsets?.push(end);
   return { text: out, bytes, cut: false, run };
 }
 
@@ -88,6 +115,29 @@ export function safeText(s: string, doc: Document = document): HTMLSpanElement {
   return span;
 }
 
+/** The links linkify finds in `s`: each http(s) URL's UTF-16 `start` and the URL itself. */
+export function linkMatches(s: string): { start: number; url: string }[] {
+  const out: { start: number; url: string }[] = [];
+  for (const m of s.matchAll(URL_RE)) {
+    let e = m[0].length;
+    while (e > 0 && TRAILING.has(m[0][e - 1]!)) e--;
+    const url = m[0].slice(0, e);
+    if (url.length <= "https://".length || url.length > LIMITS.url) continue;
+    out.push({ start: m.index ?? 0, url });
+  }
+  return out;
+}
+
+/** A link button showing `content` (nodes built by safeText) that opens `url`. */
+export function linkButton(url: string, content: readonly Node[], onOpen: (url: string) => void, doc: Document = document): HTMLButtonElement {
+  const b = doc.createElement("button");
+  b.setAttribute("type", "button");
+  b.className = "link";
+  b.append(...content);
+  b.addEventListener("click", () => onOpen(url));
+  return b;
+}
+
 /**
  * Split `s` into text spans and link buttons. A link is a <button
  * type="button"> labelled with the URL; clicking calls `onOpen(url)` (the
@@ -97,17 +147,9 @@ export function linkify(s: string, onOpen: (url: string) => void, doc: Document 
   const text = clampText(s);
   const nodes: Node[] = [];
   let last = 0;
-  for (const m of text.matchAll(URL_RE)) {
-    const start = m.index ?? 0;
-    const url = m[0].replace(TRAILING, "");
-    if (url.length <= "https://".length || url.length > LIMITS.url) continue;
+  for (const { start, url } of linkMatches(text)) {
     if (start > last) nodes.push(safeText(text.slice(last, start), doc));
-    const b = doc.createElement("button");
-    b.setAttribute("type", "button");
-    b.className = "link";
-    b.appendChild(safeText(url, doc));
-    b.addEventListener("click", () => onOpen(url));
-    nodes.push(b);
+    nodes.push(linkButton(url, [safeText(url, doc)], onOpen, doc));
     last = start + url.length;
   }
   if (last < text.length || nodes.length === 0) nodes.push(safeText(text.slice(last), doc));

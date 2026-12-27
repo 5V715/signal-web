@@ -351,3 +351,29 @@ export const LAYOUT_TEXT = Object.freeze({
   /** The phone's ← in the conversation's top bar (back to the chat list). */
   back: "Back",
 });
+
+/**
+ * The composer's formatting toolbar and shortcuts (Desktop's FormatMenu,
+ * `_locales/en/messages.json` @ 2ad75a9d; facts 9.2).
+ */
+export const FORMAT_TEXT = Object.freeze({
+  /** icu:FormatMenu__ToolbarLabel (L4649). */
+  toolbar: "Text formatting",
+  label: Object.freeze({
+    bold: "Mark selected text as bold", // icu:Keyboard--composer--bold (L4605)
+    italic: "Mark selected text as italic", // icu:Keyboard--composer--italic (L4609)
+    strikethrough: "Mark selected text as strikethrough", // icu:Keyboard--composer--strikethrough (L4613)
+    monospace: "Mark selected text as monospace", // icu:Keyboard--composer--monospace (L4617)
+    spoiler: "Mark selected text as a spoiler", // icu:Keyboard--composer--spoiler (L4621)
+  }),
+  /** icu:FormatMenu--guide--bold … --spoiler (L4629-4645). */
+  guide: Object.freeze({
+    bold: "Bold",
+    italic: "Italic",
+    strikethrough: "Strikethrough",
+    monospace: "Monospace",
+    spoiler: "Spoiler",
+  }),
+  ctrl: "Ctrl", // icu:Keyboard--Key--ctrl (L4561)
+  shift: "Shift", // icu:Keyboard--Key--shift (L4573)
+});
