@@ -5612,10 +5612,11 @@ test("a_spoiler_follows_an_edit_and_only_a_toggle_off_uncovers_it", async () => 
   key(r.document, ta(r.document), "Enter");
   assert.deepEqual(sentOf(r, "edit")[1].styles, [{ start: 0, length: 3, style: "bold" }, { start: 4, length: 6, style: "spoiler" }]);
   done();
-  // The hidden word moved elsewhere (cut, then pasted at the end): refused with the toast, the text stays.
+  // The hidden word deleted and typed again elsewhere, one key at a time: refused with the toast
+  // (the content check), the text stays.
   openEdit();
   typeIn(r.document, "teh  plan");
-  typeIn(r.document, "teh  plan secret");
+  for (const end of [" ", " s", " se", " sec", " secr", " secre", " secret"]) typeIn(r.document, "teh  plan" + end);
   key(r.document, ta(r.document), "Enter");
   await new Promise((res) => setTimeout(res, 5));
   assert.equal(sentOf(r, "edit").length, 2, "not sent");

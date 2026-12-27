@@ -1363,12 +1363,22 @@ test("text_retyped_at_a_gap_is_spoilered_and_a_toggle_off_frees_it", () => {
   assert.deepEqual(m.build("teh zxy plan").styles, [], "the gap is gone");
 });
 
-test("moving_the_secret_elsewhere_is_refused_by_the_content_check", () => {
-  const m = secretEdit();
+test("moving_the_secret_elsewhere_is_hidden_or_refused_by_the_content_check", () => {
+  // Pasted in one input: hidden as deleted hidden text (round 5).
+  let m = secretEdit();
   m.sync("teh  plan", 4);
-  const v = "teh  plan secret";
+  let v = "teh  plan secret";
   m.sync(v, 16);
-  const b = m.build(v);
+  let b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 10, 16));
+  // Typed back one key at a time away from its gap: the content check refuses it.
+  m = secretEdit();
+  m.sync("teh  plan", 4);
+  v = "teh  plan ";
+  m.sync(v, 10);
+  for (const ch of "secret") { v += ch; m.sync(v, v.length); }
+  b = m.build(v);
   assert.equal(b.lostSpoiler, true);
 });
 
@@ -1723,7 +1733,8 @@ test("cut_and_paste_moves_never_send_two_hidden_letters_in_a_row_visible", () =>
         chars = [...chars.slice(0, c), ...cut, ...chars.slice(c)];
         const v = str();
         m.sync(v, c + cut.length);
-        m.applyClip(v, c + cut.length, cut.map((x) => x.c).join(""));
+        // Sometimes the paste misses the clip (middle-click, clipboard history, redo): no applyClip.
+        if (rnd() < 0.6) m.applyClip(v, c + cut.length, cut.map((x) => x.c).join(""));
       } else if (r < 0.8 && chars.length > 0) {
         const a = Math.floor(rnd() * chars.length);
         const n = Math.min(chars.length - a, 1 + Math.floor(rnd() * 5));
@@ -1789,4 +1800,47 @@ test("the_alignment_never_pairs_halves_of_different_emoji", () => {
   assert.equal(m.build("x \u{1F601} y").lostSpoiler, false);
   // The same emoji kept and uncovered: refused.
   assert.equal(m.build("x \u{1F600} y!").lostSpoiler, true);
+});
+
+// ---- Task 4 fix round 5: a sticky bound, and pastes that miss the clip -------------------
+
+test("the_alignment_bound_stays_once_hidden_text_left_the_shadow", () => {
+  // Repro A: delete "t", then "secre"; type "q" there and toggle it off; undo twice; rewrite
+  // more than 2000 changes around it.
+  const A = "a".repeat(2500), body = A + " secret " + A, p = 2501;
+  const m = new C.Mentions();
+  m.edit(body, body, [{ start: p, length: 6, kind: "spoiler" }], []);
+  let v = body.slice(0, p + 5) + body.slice(p + 6); m.sync(v, p + 5);
+  v = v.slice(0, p) + v.slice(p + 5); m.sync(v, p);
+  v = v.slice(0, p) + "q" + v.slice(p); m.sync(v, p + 1);
+  assert.equal(m.toggleStyle(v, p, p + 1, "spoiler"), true);
+  v = v.slice(0, p) + v.slice(p + 1); m.sync(v, p);
+  v = v.slice(0, p) + "secre" + v.slice(p); m.sync(v, p + 5);
+  v = "z".repeat(2500) + v.slice(2500); m.sync(v, 2500);
+  v = v.slice(0, v.length - 2500) + "z".repeat(2500); m.sync(v, v.length);
+  assert.equal(m.styles.holdsHidden(), true);
+  assert.equal(m.build(v).lostSpoiler, true);
+});
+
+test("a_paste_that_misses_the_clip_still_hides_deleted_hidden_text", () => {
+  // Repro D: "secr" deleted (no cut event, so no clip), then inserted elsewhere in one input
+  // (X11 middle-click, clipboard history, redo).
+  const m = secretEdit();
+  m.sync("teh et plan", 4);
+  const v = "teh et plan secr";
+  m.sync(v, 16);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 12, 16), JSON.stringify(b.styles));
+  assert.ok(!spoilered(b, 11, 12), "the space is no part of it");
+  // An unrelated paste sharing no 2-character run with it stays plain.
+  const w = v + " hello world";
+  m.sync(w, w.length);
+  assert.deepEqual(m.build(w).styles.filter((s) => s.start >= 16), []);
+  // Typing one key at a time away from the gap is not watched (the accepted residual).
+  const n = secretEdit();
+  n.sync("teh et plan", 4);
+  n.sync("teh et plans", 12);
+  n.sync("teh et planse", 13);
+  assert.ok(!spoilered(n.build("teh et planse"), 11, 13));
 });

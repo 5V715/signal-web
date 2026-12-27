@@ -995,6 +995,11 @@ export class StyleSpans {
   private gaps: Gap[] = [];
   /** Text the user's Spoiler toggle-off uncovered (follows the text; the content check allows it). */
   private freed: Span[] = [];
+  /**
+   * Sticky (round 5): original hidden text left the shadow other than by the user's toggle-off
+   * (a delete, cut or drag, or a toggle-off that dropped a deletion gap), so it may be back.
+   */
+  private hiddenLeft = false;
 
   /** Every run, sorted by start, then STYLE_KINDS order. */
   list(): DraftSpan[] {
@@ -1035,6 +1040,7 @@ export class StyleSpans {
     // Only the user's toggle-off uncovers spoiler text: it leaves the shadow, gaps there go (R7).
     if (off && style === "spoiler") {
       this.shadow = cut(this.shadow, lo, hi);
+      if (this.gaps.some((g) => g.left && g.at >= lo && g.at <= hi)) this.hiddenLeft = true;
       this.gaps = this.gaps.filter((g) => g.at < lo || g.at > hi);
       this.freed = union([...this.freed, { start: lo, end: hi }]);
     }
@@ -1049,6 +1055,7 @@ export class StyleSpans {
     const follow = (xs: readonly Span[]): Span[] =>
       union(xs.map((x) => moved(x, p, oldEnd, inserted)).filter((x): x is Span => x !== null));
     const lostShadow = oldEnd > p && this.shadow.some((x) => x.start < oldEnd && p < x.end);
+    if (lostShadow) this.hiddenLeft = true;
     const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
     // Deletion gaps the deletion swallows are kept inside the gap at `p`, by their offset in the
     // deleted text, so an undo that puts that text back puts them back too (fix round 2).
@@ -1102,6 +1109,7 @@ export class StyleSpans {
     this.shadow = union(shadow);
     this.gaps = [];
     this.freed = [];
+    this.hiddenLeft = false;
   }
 
   /**
@@ -1109,7 +1117,19 @@ export class StyleSpans {
    * gap where it may come back. False after a full Spoiler toggle-off (round 4).
    */
   holdsHidden(): boolean {
-    return this.shadow.length > 0 || this.gaps.some((g) => g.left);
+    return this.hiddenLeft || this.shadow.length > 0 || this.gaps.some((g) => g.left);
+  }
+
+  /** The shadow's parts within [a, b) (the hidden text a change there deletes). */
+  shadowWithin(a: number, b: number): Span[] {
+    return this.shadow.flatMap((x) => (x.end <= a || x.start >= b ? [] : [{ start: Math.max(a, x.start), end: Math.min(b, x.end) }]));
+  }
+
+  /** Hide [a, b): it joins the spoiler and the shadow (text matching deleted hidden text, round 5). */
+  hide(a: number, b: number): void {
+    if (a >= b) return;
+    this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), { start: a, end: b }]));
+    this.shadow = union([...this.shadow, { start: a, end: b }]);
   }
 
   /** The runs and freed text of [a, b), relative to `a` (a cut, copy or drag source). */
@@ -1264,6 +1284,7 @@ export class Mentions {
     this.list = [];
     this.styles.reset();
     this.clip = null;
+    this.hiddenPairs = new Set();
     this.orig = null;
     this.value = value;
   }
@@ -1326,7 +1347,10 @@ export class Mentions {
   /** `value`'s [p, oldEnd) became `next`'s [p, oldEnd + delta): what it touched goes, what follows moves. */
   private shift(p: number, oldEnd: number, next: string): void {
     const delta = next.length - this.value.length;
-    this.styles.shift(p, oldEnd, oldEnd - p + delta);
+    const inserted = oldEnd - p + delta;
+    for (const x of this.styles.shadowWithin(p, oldEnd)) this.rememberHidden(this.value.slice(x.start, x.end));
+    this.styles.shift(p, oldEnd, inserted);
+    this.hideRemembered(next, p, p + inserted);
     const move = <T extends { start: number; end: number }>(xs: T[]): T[] => xs.flatMap((m) => {
       if (m.end <= p) return [m];
       if (m.start >= oldEnd) return [{ ...m, start: m.start + delta, end: m.end + delta }];
@@ -1364,6 +1388,36 @@ export class Mentions {
     this.list.push({ start: at, end: at + text.length, text, handle: m.handle });
     this.list.sort((a, b) => a.start - b.start);
     return { value: next, caret: at + text.length + 1 };
+  }
+
+  /** Deleted hidden text: its adjacent code-point pairs (memory only, for this edit). */
+  private hiddenPairs = new Set<string>();
+
+  private rememberHidden(text: string): void {
+    const cps = Array.from(text);
+    for (let i = 0; i + 1 < cps.length; i++) this.hiddenPairs.add((cps[i] ?? "") + (cps[i + 1] ?? ""));
+  }
+
+  /**
+   * One change put [a, b) of `next` in (round 5 ruling): when it is 2 or more code points (a
+   * paste, drop, IME commit, autocorrect or redo; not one key, which the gaps cover), each run
+   * of 2 or more of them that equals a part of deleted hidden text is hidden too. That catches a
+   * paste that misses the clip (a middle-click, clipboard history, a redo without a paste event).
+   */
+  private hideRemembered(next: string, a: number, b: number): void {
+    if (this.hiddenPairs.size === 0 || b - a < 2) return;
+    const cps: { c: string; at: number }[] = [];
+    for (let i = a; i < b;) {
+      const c = String.fromCodePoint(next.codePointAt(i) ?? 0);
+      cps.push({ c, at: i });
+      i += c.length;
+    }
+    if (cps.length < 2) return;
+    for (let i = 0; i + 1 < cps.length; i++) {
+      const x = cps[i] as { c: string; at: number };
+      const y = cps[i + 1] as { c: string; at: number };
+      if (this.hiddenPairs.has(x.c + y.c)) this.styles.hide(x.at, y.at + y.c.length);
+    }
   }
 
   /** A cut, copy or drag of `value`'s [a, b): its text and styles are kept for a paste here. */
