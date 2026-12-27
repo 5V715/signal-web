@@ -1878,33 +1878,103 @@ const GLYPH_SLACK = 1 / 64;
 /** Per line of a sample: within 0.5 px (the caret test allows 1 px). */
 const LINE_SLACK = 0.5;
 
+/** Styled text measured per redraw at most (code units); past it those looks are stand-ins. */
+export const LOOK_SAMPLE_CAP = 4096;
+/** The look-width cache's bounds: entries, and bytes of its keys (2 per UTF-16 code unit). */
+export const LOOK_CACHE_ENTRIES = 16384;
+export const LOOK_CACHE_BYTES = 2 * 1024 * 1024;
+
 /**
- * Which styles may use their real look in the mirror. `width(classes, text)` is the width of
- * `text` (one line, no "\n") in a span of those classes in the mirror (none: the textarea's font).
- * Measured: STYLE_PROBE in each look alone, and each of `samples` (the draft's own styled text,
- * `lookSamples`) in its looks together: every line whole (kerning, ligatures; LINE_SLACK) and each
- * of its characters alone (GLYPH_SLACK, so no sum of differing widths hides a drift; CI's DejaVu
- * Sans Mono probe was within 0.11 px of DejaVu Sans while each glyph differed by up to 5.8 px).
- * A failing sample makes each of its styles neutral; then samples are measured again with the
- * looks still real, until none fails. Fails closed: the probe not laid out (zero width), a
- * non-finite width or a throwing `width` gives the stand-ins.
+ * Widths kept between redraws for `measureStyleLook`: only the probe's and single characters'
+ * (a zero width is a known 0), keyed by class set "|" text. A least-recently-used map bounded by
+ * entries and by key bytes, so many distinct characters (CJK) evict the oldest, not all.
  */
-export function measureStyleLook(width: (classes: readonly string[], text: string) => number, samples: readonly LookSample[] = []): StyleLook {
+export class LookWidths {
+  private readonly map = new Map<string, number>();
+  private bytes = 0;
+  constructor(private readonly maxEntries = LOOK_CACHE_ENTRIES, private readonly maxBytes = LOOK_CACHE_BYTES) {}
+  get size(): number { return this.map.size; }
+  get keyBytes(): number { return this.bytes; }
+  keys(): IterableIterator<string> { return this.map.keys(); }
+  get(key: string): number | undefined {
+    const v = this.map.get(key);
+    if (v !== undefined) { this.map.delete(key); this.map.set(key, v); }
+    return v;
+  }
+  set(key: string, v: number): void {
+    if (this.map.delete(key)) this.bytes -= 2 * key.length;
+    if (2 * key.length > this.maxBytes) return;
+    this.map.set(key, v);
+    this.bytes += 2 * key.length;
+    while (this.map.size > this.maxEntries || this.bytes > this.maxBytes) {
+      const oldest = this.map.keys().next().value as string;
+      this.map.delete(oldest);
+      this.bytes -= 2 * oldest.length;
+    }
+  }
+  clear(): void { this.map.clear(); this.bytes = 0; }
+}
+
+/** One width `measureStyleLook` asks for: `text` (one line) in a span of `classes` (none: the textarea's font). */
+export interface LookReq { readonly classes: readonly string[]; readonly text: string }
+
+/**
+ * Which styles may use their real look in the mirror. `widths(reqs)` gives the width of each
+ * request (one batch: the mirror lays out once). Measured: STYLE_PROBE in each look alone, and
+ * each of `samples` (the draft's own styled text, `lookSamples`) in its looks together: every
+ * line whole (kerning, ligatures; LINE_SLACK) and each of its characters alone (GLYPH_SLACK, so
+ * no sum of differing widths hides a drift; CI's DejaVu Sans Mono probe was within 0.11 px of
+ * DejaVu Sans while each glyph differed by up to 5.8 px). A failing sample makes each of its
+ * styles neutral; then samples are measured again with the looks still real, until none fails
+ * (at most one batch per demotion). Bounded work: samples past LOOK_SAMPLE_CAP code units in
+ * all make their styles neutral unmeasured. `cache` keeps the probe's and single characters'
+ * widths between calls (never whole lines); the probe's base width is measured first on every
+ * call and a change (fonts, zoom) clears it. Fails closed: the probe not laid out (zero width), a
+ * non-finite width or a throwing `widths` gives the stand-ins.
+ */
+export function measureStyleLook(
+  widths: (reqs: readonly LookReq[]) => readonly number[], samples: readonly LookSample[] = [], cache: LookWidths = new LookWidths(),
+): StyleLook {
   const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
   try {
-    const memo = new Map<string, number>();
-    const w = (classes: readonly string[], text: string): number => {
-      const key = classes.join(" ") + "|" + text;
-      let v = memo.get(key);
-      if (v === undefined) { v = width(classes, text); memo.set(key, v); }
-      return v;
+    const keyOf = (classes: readonly string[], text: string): string => classes.join(" ") + "|" + text;
+    const kept = (text: string): boolean => text === STYLE_PROBE || (text.length <= 2 && [...text].length === 1);
+    const known = new Map<string, number>(); // this call's widths, lines included
+    const measure = (reqs: LookReq[]): void => {
+      if (reqs.length === 0) return;
+      const got = widths(reqs);
+      reqs.forEach((r, i) => {
+        const v = got[i];
+        const k = keyOf(r.classes, r.text);
+        known.set(k, typeof v === "number" ? v : NaN);
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0 && kept(r.text)) cache.set(k, v);
+      });
     };
-    const base = w([], STYLE_PROBE);
-    if (!(Number.isFinite(base) && base > 0)) return neutral;
+    const PROBE_KEY = keyOf([], STYLE_PROBE);
+    const before = cache.get(PROBE_KEY);
+    measure([{ classes: [], text: STYLE_PROBE }]);
+    const base = known.get(PROBE_KEY) as number;
+    if (!(Number.isFinite(base) && base > 0)) { cache.clear(); return neutral; }
+    if (before !== base) { cache.clear(); cache.set(PROBE_KEY, base); }
+    const get = (classes: readonly string[], text: string): number | undefined => {
+      const k = keyOf(classes, text);
+      return known.get(k) ?? (kept(text) ? cache.get(k) : undefined);
+    };
+    // The widths `keeps` needs for one text in one class set.
+    const needs = (classes: readonly string[], text: string, out: Map<string, LookReq>): void => {
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        for (const t of [line, ...new Set(line)]) {
+          for (const c of [[], classes]) {
+            if (get(c, t) === undefined) out.set(keyOf(c, t), { classes: c, text: t });
+          }
+        }
+      }
+    };
     const same = (classes: readonly string[], text: string, slack: number): boolean => {
-      const a = w([], text);
-      const b = w(classes, text);
-      return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= slack;
+      const a = get([], text);
+      const b = get(classes, text);
+      return a !== undefined && b !== undefined && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= slack;
     };
     const keeps = (classes: readonly string[], text: string): boolean => {
       for (const line of text.split("\n")) {
@@ -1914,15 +1984,37 @@ export function measureStyleLook(width: (classes: readonly string[], text: strin
       }
       return true;
     };
-    const real = new Set<LookStyle>(LOOK_STYLES.filter((k) => keeps([LOOK_CLASS[k]], STYLE_PROBE)));
+    const real = new Set<LookStyle>(LOOK_STYLES);
+    // Past the cap: those samples' styles are stand-ins, unmeasured.
+    const measured: LookSample[] = [];
+    let units = 0;
+    for (const x of samples) {
+      units += x.text.length;
+      if (units <= LOOK_SAMPLE_CAP) measured.push(x);
+      else for (const k of x.styles) real.delete(k);
+    }
+    const probed = new Set<LookStyle>();
     for (let changed = true; changed;) {
       changed = false;
-      for (const x of samples) {
-        const on = LOOK_STYLES.filter((k) => real.has(k) && x.styles.includes(k));
-        if (on.length === 0 || keeps(on.map((k) => LOOK_CLASS[k]), x.text)) continue;
+      const want = new Map<string, LookReq>();
+      for (const k of LOOK_STYLES) if (real.has(k) && !probed.has(k)) needs([LOOK_CLASS[k]], STYLE_PROBE, want);
+      const live = measured.map((x) => LOOK_STYLES.filter((k) => real.has(k) && x.styles.includes(k)));
+      measured.forEach((x, i) => { const on = live[i] as LookStyle[]; if (on.length) needs(on.map((k) => LOOK_CLASS[k]), x.text, want); });
+      measure([...want.values()]);
+      for (const k of LOOK_STYLES) {
+        if (!real.has(k) || probed.has(k)) continue;
+        probed.add(k);
+        if (!keeps([LOOK_CLASS[k]], STYLE_PROBE)) { real.delete(k); changed = true; }
+      }
+      if (changed) continue; // measured again with the looks still real
+      measured.forEach((x, i) => {
+        const on = (live[i] as LookStyle[]).filter((k) => real.has(k));
+        // Fewer looks than measured (another sample just failed): measured again next round.
+        if (on.length !== (live[i] as LookStyle[]).length) return;
+        if (on.length === 0 || keeps(on.map((k) => LOOK_CLASS[k]), x.text)) return;
         for (const k of on) real.delete(k);
         changed = true;
-      }
+      });
     }
     return { bold: real.has("bold") ? "real" : "neutral", italic: real.has("italic") ? "real" : "neutral",
       monospace: real.has("monospace") ? "real" : "neutral" };

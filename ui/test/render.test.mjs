@@ -8589,6 +8589,9 @@ function widths(base, by = {}, pair = {}) {
   };
   return { width, asked };
 }
+// measureStyleLook measures in batches (one layout each): a per-request width as a batch.
+const each = (w) => (reqs) => reqs.map((r) => w(r.classes, r.text));
+const lookOf = (w, samples, cache) => R.measureStyleLook(each(w), samples, cache);
 const NEUTRAL = { bold: "neutral", italic: "neutral", monospace: "neutral" };
 const REAL = { bold: "real", italic: "real", monospace: "real" };
 // DejaVu Sans (system-ui on the CI runner) and its looks at 15 px, as headless Chrome measured them.
@@ -8598,49 +8601,131 @@ const DEJAVU_BOLD = { W: 16.546875, j: 5.15625, i: 5.15625, l: 5.15625, 0: 10.43
 
 test("neutral_look_when_a_style_changes_widths", () => {
   const same = widths(DEJAVU);
-  assert.deepEqual(R.measureStyleLook(same.width), REAL, "every look keeps every width");
-  assert.deepEqual(R.measureStyleLook(widths(DEJAVU, { "draft-bold": DEJAVU_BOLD }).width), { ...REAL, bold: "neutral" });
+  assert.deepEqual(lookOf(same.width), REAL, "every look keeps every width");
+  assert.deepEqual(lookOf(widths(DEJAVU, { "draft-bold": DEJAVU_BOLD }).width), { ...REAL, bold: "neutral" });
   // CI (ubuntu, DejaVu): monospace's probe width is within 0.11 px of the base's, yet every glyph
   // differs (W 5.8 px narrower, i 4.9 px wider): the sum hid it. Each character is measured.
   const ci = widths(DEJAVU, { "draft-bold": DEJAVU_BOLD, "draft-mono": DEJAVU_MONO });
   assert.ok(Math.abs(ci.width(["draft-mono"], R.STYLE_PROBE) - ci.width([], R.STYLE_PROBE)) < 0.5, "the sums agree");
-  assert.deepEqual(R.measureStyleLook(ci.width), { bold: "neutral", italic: "real", monospace: "neutral" });
+  assert.deepEqual(lookOf(ci.width), { bold: "neutral", italic: "real", monospace: "neutral" });
   // Tiny per-glyph drifts are a doubt too: one layout unit (1/64 px) at most per character.
   const drift = Object.fromEntries(Object.entries(DEJAVU).map(([k, v]) => [k, v + 0.05]));
-  assert.deepEqual(R.measureStyleLook(widths(DEJAVU, { "draft-italic": drift }).width), { ...REAL, italic: "neutral" });
+  assert.deepEqual(lookOf(widths(DEJAVU, { "draft-italic": drift }).width), { ...REAL, italic: "neutral" });
   // Each look is asked alone, for the probe and each of its characters.
   const asked = new Set(same.asked.map(([k]) => k));
   assert.deepEqual([...asked].sort(), ["", "draft-bold", "draft-italic", "draft-mono"]);
   for (const ch of R.STYLE_PROBE) assert.ok(same.asked.some(([k, t]) => k === "draft-mono" && t === ch), "asked " + ch);
   assert.ok(same.asked.some(([k, t]) => k === "draft-mono" && t === R.STYLE_PROBE));
   // Fails closed: a mirror not laid out (zero widths) or a broken measure gives the stand-ins.
-  assert.deepEqual(R.measureStyleLook(() => 0), NEUTRAL, "not laid out");
-  assert.deepEqual(R.measureStyleLook((c) => (c.length ? 0.3 : 0)), NEUTRAL);
-  assert.deepEqual(R.measureStyleLook(() => NaN), NEUTRAL, "not a number");
-  assert.deepEqual(R.measureStyleLook((c, t) => (c.length ? NaN : t.length * 9)), NEUTRAL);
-  assert.deepEqual(R.measureStyleLook(() => { throw new Error("gone"); }), NEUTRAL, "a throwing measure");
+  assert.deepEqual(lookOf(() => 0), NEUTRAL, "not laid out");
+  assert.deepEqual(lookOf((c) => (c.length ? 0.3 : 0)), NEUTRAL);
+  assert.deepEqual(lookOf(() => NaN), NEUTRAL, "not a number");
+  assert.deepEqual(lookOf((c, t) => (c.length ? NaN : t.length * 9)), NEUTRAL);
+  assert.deepEqual(lookOf(() => { throw new Error("gone"); }), NEUTRAL, "a throwing measure");
 });
 
 test("look_is_measured_on_the_drafts_own_styled_text", () => {
   const base = { ...DEJAVU, c: 7.5, f: 5, "\u00e9": 9.2, A: 10.25, V: 10.25, x: 8 };
   // Italic keeps the probe's widths but not é's: only a draft with an italic é makes it neutral.
   const it = widths(base, { "draft-italic": { ...base, "\u00e9": 8.1 } });
-  assert.deepEqual(R.measureStyleLook(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "bold" }])), REAL);
-  assert.deepEqual(R.measureStyleLook(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "italic" }])), { ...REAL, italic: "neutral" });
+  assert.deepEqual(lookOf(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "bold" }])), REAL);
+  assert.deepEqual(lookOf(it.width, R.lookSamples("caf\u00e9 x", [{ start: 0, end: 4, style: "italic" }])), { ...REAL, italic: "neutral" });
   // Every glyph keeps its width but the look's kerning of "AV" differs: each line is measured whole.
   const kern = widths(base, {}, { "draft-bold|AV": 19 });
-  assert.deepEqual(R.measureStyleLook(kern.width, R.lookSamples("AV x", [{ start: 0, end: 2, style: "bold" }])), { ...REAL, bold: "neutral" });
+  assert.deepEqual(lookOf(kern.width, R.lookSamples("AV x", [{ start: 0, end: 2, style: "bold" }])), { ...REAL, bold: "neutral" });
   // A multi-line run is measured per line (a width of pre text is its widest line).
   const lines = widths(base);
-  R.measureStyleLook(lines.width, R.lookSamples("AV\nx", [{ start: 0, end: 4, style: "monospace" }]));
+  lookOf(lines.width, R.lookSamples("AV\nx", [{ start: 0, end: 4, style: "monospace" }]));
   assert.ok(lines.asked.some(([k, t]) => k === "draft-mono" && t === "AV"));
   assert.ok(lines.asked.some(([k, t]) => k === "draft-mono" && t === "x"));
   assert.ok(!lines.asked.some(([, t]) => t.includes("\n")), "no newline is measured");
   // Bold and italic each keep widths, bold italic does not: a draft with both gives both stand-ins.
   const both = widths(base, {}, { "draft-bold draft-italic|x": 9 });
   const bi = R.lookSamples("x x", [{ start: 0, end: 1, style: "bold" }, { start: 0, end: 1, style: "italic" }]);
-  assert.deepEqual(R.measureStyleLook(both.width, bi), { ...REAL, bold: "neutral", italic: "neutral" });
-  assert.deepEqual(R.measureStyleLook(both.width, R.lookSamples("x x", [{ start: 0, end: 1, style: "bold" }, { start: 2, end: 3, style: "italic" }])), REAL);
+  assert.deepEqual(lookOf(both.width, bi), { ...REAL, bold: "neutral", italic: "neutral" });
+  assert.deepEqual(lookOf(both.width, R.lookSamples("x x", [{ start: 0, end: 1, style: "bold" }, { start: 2, end: 3, style: "italic" }])), REAL);
+});
+
+test("look_width_cache_is_an_lru_bounded_by_entries_and_key_bytes", () => {
+  const c = new R.LookWidths(3, 1000);
+  c.set("a", 1); c.set("b", 2); c.set("c", 3);
+  assert.equal(c.get("a"), 1, "a is now the most recent");
+  c.set("d", 4);
+  assert.equal(c.get("b"), undefined, "the least recently used goes");
+  assert.deepEqual([c.get("a"), c.get("c"), c.get("d")], [1, 3, 4]);
+  assert.equal(c.size, 3);
+  c.set("a", 0);
+  assert.equal(c.get("a"), 0, "a zero width is a known 0");
+  const bytes = new R.LookWidths(100, 40); // key bytes: 2 per UTF-16 code unit
+  bytes.set("x".repeat(10), 1); bytes.set("y".repeat(10), 2); bytes.set("z".repeat(5), 3);
+  assert.equal(bytes.get("x".repeat(10)), undefined, "over 40 bytes: the oldest goes");
+  assert.ok(bytes.keyBytes <= 40);
+  assert.equal(bytes.size, 2);
+  bytes.clear();
+  assert.deepEqual([bytes.size, bytes.keyBytes], [0, 0]);
+});
+
+test("look_width_cache_stays_bounded_after_many_distinct_long_lines", () => {
+  // Review round 2 (Important): whole lines were cache keys. Now only the probe and single
+  // characters are kept; lines are measured per redraw.
+  const cache = new R.LookWidths();
+  const base = { ...DEJAVU, b: 9, c: 8, d: 9, e: 9 };
+  const w = widths(base);
+  for (let i = 0; i < 300; i++) {
+    const line = "abcde".repeat(400) + i.toString(36).replace(/[^a-e]/g, "a") + "W".repeat(i % 7);
+    lookOf(w.width, R.lookSamples(line, [{ start: 0, end: line.length, style: "bold" }]), cache);
+  }
+  assert.ok(cache.size <= 64, "the probe and some characters: " + cache.size);
+  assert.ok(cache.keyBytes <= 4096, "bytes " + cache.keyBytes);
+  for (const k of cache.keys()) {
+    const text = k.slice(k.indexOf("|") + 1);
+    assert.ok(text === R.STYLE_PROBE || [...text].length === 1, "kept " + JSON.stringify(k.slice(0, 40)));
+  }
+  assert.ok(R.LOOK_CACHE_ENTRIES > 0 && R.LOOK_CACHE_BYTES > 0);
+  const def = new R.LookWidths();
+  for (let i = 0; i < R.LOOK_CACHE_ENTRIES + 500; i++) def.set("draft-bold draft-italic draft-mono|" + String.fromCodePoint(0x4e00 + i), 15);
+  assert.ok(def.size <= R.LOOK_CACHE_ENTRIES && def.keyBytes <= R.LOOK_CACHE_BYTES, "default bounds hold");
+});
+
+test("a_large_styled_draft_redraws_in_bounded_work", () => {
+  // Review round 2 (Minor): per redraw at most a few batches (one layout each) and at most
+  // LOOK_SAMPLE_CAP code units of styled text measured; past the cap its looks are stand-ins.
+  const base = { ...DEJAVU, b: 9, c: 8, d: 9, e: 9, "\n": 0 };
+  const count = () => {
+    const w = widths(base);
+    let batches = 0, units = 0;
+    const batch = (reqs) => { batches++; for (const r of reqs) units += r.text.length; return each(w.width)(reqs); };
+    return { batch, get batches() { return batches; }, get units() { return units; } };
+  };
+  const big = ("abcde ".repeat(20) + "\n").repeat(600); // ~72 Ki code units, 600 lines, all bold
+  const cache = new R.LookWidths();
+  const m = count();
+  const t = performance.now();
+  const look = R.measureStyleLook(m.batch, R.lookSamples(big, [{ start: 0, end: big.length, style: "bold" }]), cache);
+  const ms = performance.now() - t;
+  assert.equal(look.bold, "neutral", "past the cap: the stand-in");
+  assert.ok(m.batches <= 5, "batches " + m.batches);
+  assert.ok(m.units <= 4 * R.LOOK_SAMPLE_CAP, "measured " + m.units);
+  assert.ok(ms < 200, `${ms.toFixed(1)} ms`);
+  // Under the cap it is measured (and real); many pieces still take a few batches.
+  const many = Array.from({ length: 500 }, (_, i) => "ab" + "cde".slice(0, i % 3)).join(" ");
+  const spans = [];
+  for (let i = 0; i < many.length; i += 6) spans.push({ start: i, end: i + 2, style: i % 12 ? "bold" : "italic" });
+  const m2 = count();
+  assert.deepEqual(R.measureStyleLook(m2.batch, R.lookSamples(many, spans), cache), REAL);
+  assert.ok(m2.batches <= 5, "batches " + m2.batches);
+  // CJK: 3000 distinct characters in bold, all kept; the next keystroke measures no character again.
+  const cjk = Array.from({ length: 3000 }, (_, i) => String.fromCodePoint(0x4e00 + i)).join("");
+  const wide = Object.fromEntries([...cjk, "x"].map((ch) => [ch, 15]));
+  const wc = widths({ ...DEJAVU, ...wide });
+  const asked = [];
+  const cb = (reqs) => { for (const r of reqs) asked.push(r.text); return each(wc.width)(reqs); };
+  const cjkCache = new R.LookWidths();
+  assert.equal(R.measureStyleLook(cb, R.lookSamples(cjk, [{ start: 0, end: 3000, style: "bold" }]), cjkCache).bold, "real");
+  asked.length = 0;
+  assert.equal(R.measureStyleLook(cb, R.lookSamples(cjk + "x", [{ start: 0, end: 3001, style: "bold" }]), cjkCache).bold, "real");
+  const chars = asked.filter((t) => [...t].length === 1);
+  assert.deepEqual(chars.sort(), ["x", "x"], "only the new character, base and bold");
 });
 
 test("look_samples_are_the_drafts_measured_style_pieces", () => {

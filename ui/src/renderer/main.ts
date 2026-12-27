@@ -24,7 +24,7 @@ import {
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
-  renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, STYLE_PROBE, type StyleLook,
+  renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
@@ -3773,12 +3773,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   /**
-   * Widths measured in the mirror for `measureStyleLook` (class set "|" text → px, positive ones
-   * only). Cleared on a composer build, when the document's fonts finish loading, and when the
-   * probe's own width (measured on every redraw) changes, e.g. a font or zoom change.
+   * The probe's and single characters' widths for `measureStyleLook` (LookWidths: an LRU bounded
+   * by entries and key bytes; never whole lines). Cleared on a composer build and when the
+   * document's fonts finish loading; `measureStyleLook` also clears it when the probe's own
+   * width (measured on every redraw) changes, e.g. a font or zoom change.
    */
-  const lookWidths = new Map<string, number>();
-  const PROBE_KEY = "|" + STYLE_PROBE;
+  const lookWidths = new LookWidths();
   const fonts = (doc as Document & { fonts?: { addEventListener?: (t: string, f: () => void) => void; ready?: Promise<unknown> } }).fonts;
   const fontsChanged = (): void => { lookWidths.clear(); refreshMirror(); };
   try {
@@ -3788,39 +3788,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /**
    * How the mirror draws bold, italic and monospace for this draft (R5): `measureStyleLook` on the
-   * draft's own styled text, measured in a hidden span in the mirror (fails closed: neutral while
-   * the mirror is not laid out).
+   * draft's own styled text. Each batch of widths is one hidden `span.look-probe` per request in
+   * the mirror, appended together and read after one layout, then removed (fails closed: neutral
+   * while the mirror is not laid out).
    */
   function mirrorLook(mirror: HTMLElement, value: string, spans: readonly DraftSpan[]): StyleLook {
     const neutral: StyleLook = { bold: "neutral", italic: "neutral", monospace: "neutral" };
     if (!mirror.isConnected) return neutral;
-    const probe = el("span", "look-probe", "", doc);
-    probe.setAttribute("aria-hidden", "true");
-    mirror.appendChild(probe);
-    const measure = (classes: readonly string[], text: string): number => {
-      probe.className = ["look-probe", ...classes].join(" ");
-      probe.textContent = text;
-      return probe.getBoundingClientRect().width;
-    };
-    try {
-      const now = measure([], STYLE_PROBE);
-      if (lookWidths.get(PROBE_KEY) !== now) lookWidths.clear();
-      return measureStyleLook((classes, text) => {
-        const key = classes.join(" ") + "|" + text;
-        const hit = lookWidths.get(key);
-        if (hit !== undefined) return hit;
-        const v = measure(classes, text);
-        if (Number.isFinite(v) && v > 0) {
-          if (lookWidths.size >= 4096) lookWidths.clear();
-          lookWidths.set(key, v);
-        }
-        return v;
-      }, lookSamples(value, spans));
-    } catch {
-      return neutral;
-    } finally {
-      probe.remove();
-    }
+    return measureStyleLook((reqs) => {
+      const probes = reqs.map((r) => {
+        const probe = el("span", ["look-probe", ...r.classes].join(" "), r.text, doc);
+        probe.setAttribute("aria-hidden", "true");
+        return probe;
+      });
+      try {
+        for (const p of probes) mirror.appendChild(p);
+        return probes.map((p) => p.getBoundingClientRect().width);
+      } finally {
+        for (const p of probes) p.remove();
+      }
+    }, lookSamples(value, spans), lookWidths);
   }
 
   /**

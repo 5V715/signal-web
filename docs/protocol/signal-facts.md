@@ -4165,8 +4165,16 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   of its looks the stand-in, and the rest is measured again. Else bold is a 0.035em text stroke,
   italic a dotted underline, monospace a `var(--subtle)` background. With the system UI font of
   headless Chrome on the dev machine all three are the stand-ins; with DejaVu Sans, italic (an
-  oblique of the same widths) is real. Widths are cached per looks and text, cleared on a
-  composer build, when `document.fonts` finishes loading, and when the probe's own width changes.
+  oblique of the same widths) is real. Widths are measured in batches (one hidden span per
+  width, appended together, one layout per batch; at most one more batch per look made neutral).
+  The probe's plain width is measured on every redraw, even with no styles: one forced layout
+  of a short span per keystroke (review round 2: accepted; it detects font and zoom changes).
+  Only the probe's and single characters' widths are kept between redraws (`LookWidths`, an LRU
+  of at most 16384 entries and 2 MiB of keys; a zero width is a known 0); whole lines are
+  measured again on each redraw, never kept. Work per redraw is bounded: past
+  `LOOK_SAMPLE_CAP` (4096 code units of bold, italic or monospace text in all) those looks are the
+  stand-ins, unmeasured. The cache is cleared on a composer build, when `document.fonts`
+  finishes loading, and when the probe's own width changes.
   The measure fails closed: zero or non-finite widths (a mirror not laid out) or a throwing
   measure give the stand-ins. The sent ranges are the same either way.
 - **Mentions in the mirror, INFERRED:** the "@Name" keeps the mention colours but neither the
