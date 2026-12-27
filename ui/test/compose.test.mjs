@@ -1427,3 +1427,75 @@ test("a_toggle_off_may_split_a_run_at_the_cap_once", () => {
   assert.equal(s.styles.list().length, 250);
   assert.equal(s.build(v).tooMany, false);
 });
+
+// ---- Task 4 fix round 2: a fill never consumes a deletion gap ---------------------------
+
+test("stepwise_undo_of_three_deletions_keeps_every_letter_hidden", () => {
+  // Repro 1: "s", "e", "c" deleted at 4, then two undos.
+  let m = secretEdit();
+  m.sync("teh ecret plan", 4);
+  m.sync("teh cret plan", 4);
+  m.sync("teh ret plan", 4);
+  m.sync("teh cret plan", 5);
+  m.sync("teh ecret plan", 5);
+  let b = m.build("teh ecret plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 5, style: "spoiler" }], "the restored \"e\" is hidden");
+  m.sync(SECRET_BODY, 5);
+  assert.deepEqual(m.build(SECRET_BODY).styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // Repro 2: "t" at 9, then "s" and "e" at 4, then two undos.
+  m = secretEdit();
+  m.sync("teh secre plan", 9);
+  m.sync("teh ecre plan", 4);
+  m.sync("teh cre plan", 4);
+  m.sync("teh ecre plan", 5);
+  m.sync("teh secre plan", 5);
+  b = m.build("teh secre plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 5, style: "spoiler" }], "the restored \"s\" is hidden");
+  m.sync(SECRET_BODY, 10);
+  assert.deepEqual(m.build(SECRET_BODY).styles, [{ start: 4, length: 6, style: "spoiler" }]);
+});
+
+test("stepwise_deletes_and_partial_undos_never_show_a_restored_secret_character", () => {
+  // Each character carries an id; an undo puts the deleted ids back where they were. Every
+  // original spoiler character present in the sent text must be under a spoiler (or refused).
+  const body = "ab secret cd hidden ef";
+  const ranges = [{ start: 3, length: 6, kind: "spoiler" }, { start: 13, length: 6, kind: "spoiler" }];
+  const secretIds = new Set([...Array(6).keys()].map((i) => 3 + i).concat([...Array(6).keys()].map((i) => 13 + i)));
+  for (let seed = 1; seed <= 300; seed++) {
+    const rnd = prng(seed * 104729);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let chars = [...body].map((c, id) => ({ c, id }));
+    const history = [];
+    let nextId = 1000;
+    for (let step = 0; step < 20; step++) {
+      const r = rnd();
+      if (history.length > 0 && r < 0.4) {
+        const h = history.pop();
+        chars = [...chars.slice(0, h.at), ...h.removed, ...chars.slice(h.at + h.added)];
+        m.sync(chars.map((x) => x.c).join(""), h.at + h.removed.length);
+      } else if (r < 0.85 && chars.length > 0) {
+        // Backspace or Delete of 1-2 characters (mostly in the hidden words).
+        const at = Math.floor(rnd() * chars.length);
+        const n = Math.min(chars.length - at, 1 + Math.floor(rnd() * 2));
+        history.push({ at, removed: chars.slice(at, at + n), added: 0 });
+        chars = [...chars.slice(0, at), ...chars.slice(at + n)];
+        m.sync(chars.map((x) => x.c).join(""), at);
+      } else {
+        const at = Math.floor(rnd() * (chars.length + 1));
+        history.push({ at, removed: [], added: 1 });
+        chars = [...chars.slice(0, at), { c: "x", id: nextId++ }, ...chars.slice(at)];
+        m.sync(chars.map((x) => x.c).join(""), at + 1);
+      }
+      const built = m.build(chars.map((x) => x.c).join(""));
+      if (built.lostSpoiler) continue;
+      const hidden = built.styles.filter((s) => s.style === "spoiler");
+      chars.forEach((x, i) => {
+        if (secretIds.has(x.id)) {
+          assert.ok(hidden.some((s) => s.start <= i && i < s.start + s.length),
+            `seed ${seed} step ${step}: secret "${x.c}" at ${i} visible in ${JSON.stringify(built.text)}`);
+        }
+      });
+    }
+  }
+});

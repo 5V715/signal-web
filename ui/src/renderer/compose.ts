@@ -785,6 +785,12 @@ function moved(x: Span, p: number, oldEnd: number, n: number): Span | null {
   return { start, end };
 }
 
+/**
+ * A place where an insertion is hidden (see StyleSpans): `left` by a deletion of spoiler text,
+ * with `inner` the offsets (in the deleted text) of deletion gaps that deletion swallowed.
+ */
+interface Gap { at: number; left: boolean; inner: number[] }
+
 /** A style's index in the core's order (the sort key after the start, R2). */
 const styleOrder = (k: StyleKind): number => STYLE_KINDS.indexOf(k);
 
@@ -858,9 +864,10 @@ function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: 
  * fail-closed; `lostSpoiler` says when a shadow character is not under a spoiler run). Shadow
  * text deleted by anything but a Spoiler toggle-off leaves a gap where it was (fix round 1
  * ruling): a gap follows the text as a zero-width run does, and text inserted at it, in the same
- * change or later, joins the spoiler and the shadow. The gap then moves to the end of that text
- * (round 1b), so retyping letter by letter stays hidden; that moved gap ends at the next change
- * anywhere else. A gap left by a deletion stays until text fills it (undo after other changes).
+ * change or later, joins the spoiler and the shadow, and a moved gap follows at the end of that
+ * text (round 1b), so retyping letter by letter stays hidden; a moved gap ends at the next change
+ * anywhere else. A gap left by a deletion is never consumed (round 2: stepwise undo of several
+ * deletions there); it ends only on a Spoiler toggle-off at it or with the edit.
  * So retyping, undo, a paste or an IME commit over hidden text keep what comes back hidden. A
  * Spoiler toggle-off is the only way out of the shadow; it also drops the gaps at or inside the
  * selection.
@@ -873,9 +880,9 @@ export class StyleSpans {
   private shadow: Span[] = [];
   /**
    * Where an insertion is hidden (sorted, distinct places): `left` where shadow text was deleted
-   * (until filled), else the end of text inserted at a gap (until a change elsewhere).
+   * (until a toggle-off there), else the end of text inserted at a gap (until a change elsewhere).
    */
-  private gaps: { at: number; left: boolean }[] = [];
+  private gaps: Gap[] = [];
   /** Text the user's Spoiler toggle-off uncovered (follows the text; the content check allows it). */
   private freed: Span[] = [];
 
@@ -933,8 +940,18 @@ export class StyleSpans {
       union(xs.map((x) => moved(x, p, oldEnd, inserted)).filter((x): x is Span => x !== null));
     const lostShadow = oldEnd > p && this.shadow.some((x) => x.start < oldEnd && p < x.end);
     const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
-    const places = this.gaps.map((g) => ({ at: at(g.at), left: g.left }));
-    if (lostShadow) places.push({ at: p, left: true });
+    // Deletion gaps the deletion swallows are kept inside the gap at `p`, by their offset in the
+    // deleted text, so an undo that puts that text back puts them back too (fix round 2).
+    const places: Gap[] = [];
+    const inner: number[] = [];
+    for (const g of this.gaps) {
+      if (g.at > p && g.at <= oldEnd) {
+        if (g.left) inner.push(g.at - p, ...g.inner.map((o) => g.at - p + o));
+        continue; // a moved gap there ends (a change not at it)
+      }
+      places.push({ at: at(g.at), left: g.left, inner: g.inner });
+    }
+    if (lostShadow || inner.length > 0) places.push({ at: p, left: true, inner });
     const fill = inserted > 0 && places.some((g) => g.at === p);
     for (const [style, xs] of [...this.runs]) this.put(style, follow(xs));
     this.shadow = follow(this.shadow);
@@ -944,13 +961,26 @@ export class StyleSpans {
       this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), hidden]));
       this.shadow = union([...this.shadow, hidden]);
     }
-    // Filled gaps move to the end of the insertion; a moved gap ends at a change elsewhere.
-    const next = places.filter((g) => !(fill && g.at === p) && (g.left || g.at === p))
-      .map((g) => ({ at: g.at > p ? g.at + inserted : g.at, left: g.left }));
-    if (fill) next.push({ at: p + inserted, left: false });
-    const byAt = new Map<number, boolean>();
-    for (const g of next) byAt.set(g.at, (byAt.get(g.at) ?? false) || g.left);
-    this.gaps = [...byAt].sort((a, b) => a[0] - b[0]).map(([at, left]) => ({ at, left }));
+    // A deletion gap stays (fix round 2: a fill never consumes it), and a fill brings back the
+    // gaps it held inside the inserted text; a moved gap filled here moves to the end of the
+    // insertion, and one elsewhere ends.
+    const next: Gap[] = [];
+    for (const g of places) {
+      if (!g.left && !(g.at === p && !fill)) continue;
+      if (fill && g.at === p && g.left) {
+        for (const o of g.inner) if (o > 0 && o <= inserted) next.push({ at: p + o, left: true, inner: [] });
+        next.push({ at: p, left: true, inner: g.inner.filter((o) => o > inserted) });
+      } else {
+        next.push({ at: g.at > p ? g.at + inserted : g.at, left: g.left, inner: g.inner });
+      }
+    }
+    if (fill) next.push({ at: p + inserted, left: false, inner: [] });
+    const byAt = new Map<number, Gap>();
+    for (const g of next) {
+      const was = byAt.get(g.at);
+      byAt.set(g.at, was ? { at: g.at, left: was.left || g.left, inner: [...new Set([...was.inner, ...g.inner])] } : g);
+    }
+    this.gaps = [...byAt.values()].sort((a, b) => a.at - b.at);
   }
 
   /** Start again with `spans` (merged per style) and the spoiler `shadow` (none outside an edit). */

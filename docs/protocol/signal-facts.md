@@ -3985,8 +3985,10 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   inserted at a gap (retyping, undo, a paste or an IME commit over it, at once or later) is a
   spoiler too, as quill keeps a replaced selection's format and undo restores it. The gap then
   moves to the end of that text, so a word retyped letter by letter stays hidden; that moved gap
-  ends at the next change anywhere else. A gap left by a deletion stays until text fills it (so
-  an undo after other changes is hidden too), and any gap goes on a Spoiler toggle-off there.
+  ends at the next change anywhere else. A gap left by a deletion is never consumed (fix round
+  2): it stays for the whole edit, so step-by-step undo of several deletions, also after other
+  changes, is hidden too. A deletion that swallows such gaps keeps them, and putting the deleted
+  text back puts them back. Any gap goes on a Spoiler toggle-off there.
   `build` also refuses (the error toast) an edit whose text holds the whole text of one of the
   message's spoilers anywhere not under a spoiler or toggled off by the user (e.g. the hidden
   word cut and pasted elsewhere). Desktop has no such check (its editor moves spoilers with the
