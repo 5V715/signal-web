@@ -226,8 +226,9 @@ export const SEND_FAILURE_TEXTS: readonly string[] = [
   "group state unavailable", "unknown group", "identity changed", "recipient not found",
   // Another retry of the message, or its removal, runs (retryGroupSend).
   "retry in progress",
-  // A reply to a message that cannot be replied to; a malformed, forged or stale mention.
-  "bad reply target", "bad mention",
+  // A reply to a message that cannot be replied to; a malformed, forged or stale mention; a
+  // malformed or misplaced style range (one splitting a surrogate pair).
+  "bad reply target", "bad mention", "bad range",
 ];
 
 /**

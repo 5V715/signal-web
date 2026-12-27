@@ -1336,9 +1336,9 @@ function mentionsOf(o: Rec, text: string | null): MentionOut[] | null | undefine
 /**
  * Own `styles` of `o` for `text` (see StyleOut): undefined when absent; null when invalid (not
  * 1..STYLE_KINDS.length * LIMITS.ranges entries, or 0.. with `allowEmpty` (an edit), of exactly
- * start, length and style, a length
- * below 1, a range past the end of `text`, more than LIMITS.ranges of one style, two ranges of
- * one style that overlap, or no text); else fresh entries.
+ * start, length and style; a length below 1, a range past the end of `text`, more than
+ * LIMITS.ranges of one style, two ranges of one style that overlap, or no text); else fresh
+ * entries.
  */
 function stylesOf(o: Rec, text: string | null, allowEmpty = false): StyleOut[] | null | undefined {
   if (!Reflect.ownKeys(o).includes("styles")) return undefined;

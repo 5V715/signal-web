@@ -2055,6 +2055,14 @@ test("styles_reach_the_core_as_json", async () => {
   assert.deepEqual(atts, [[null, null, json], [null, null, null]]);
 });
 
+// The core's refusal of a style range (one that splits a surrogate pair) crosses as its fixed text.
+test("a_core_bad_range_on_send_text_crosses_as_its_text", async () => {
+  const { core, out, h } = await boot();
+  core.client.sendText = async () => { throw new Error("protocol error: bad range"); };
+  await h({ t: "sendText", convId: "g:1", text: "\u{1F600}", styles: [{ start: 0, length: 1, style: "bold" }] });
+  assert.deepEqual(out.at(-1), { t: "error", where: "send", code: "failed", message: "bad range" });
+});
+
 test("message_actions_map_to_the_core_and_answer_with_fixed_codes", async () => {
   const { core, out, h } = await boot();
   const got = [];

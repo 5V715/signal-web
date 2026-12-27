@@ -2850,6 +2850,7 @@ test("shell_forwards_styles_unchanged", async () => {
   // A malformed one never reaches the worker.
   const n = w.sent.length;
   r.act({ t: "sendText", convId: "g:abc", text: "hi", styles: [{ start: 0, length: 9, style: "bold" }] });
+  r.act({ t: "edit", convId: "g:abc", msgId: "me.1", text: "hi", styles: [{ start: 0, length: 9, style: "bold" }] });
   assert.equal(w.sent.length, n);
 });
 
