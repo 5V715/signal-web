@@ -1177,11 +1177,20 @@ test("edit_never_uncovers_spoiler_text_without_a_toggle", () => {
     for (const r of built.styles) assert.ok(r.length >= 1 && r.start + r.length <= built.text.length);
   }
   // A toggle-off over part of a spoiler takes those characters out of the shadow: not lost.
+  const other = "a ΩΩΩ b ΨΨ c";
   const m = new C.Mentions();
-  m.edit(body, body, ranges, []);
-  assert.equal(m.toggleStyle(body, 3, 5, "spoiler"), true);
+  m.edit(other, other, ranges, []);
+  assert.equal(m.toggleStyle(other, 3, 5, "spoiler"), true);
   assert.deepEqual(spans(m).filter((r) => r[2] === "spoiler"), [[2, 3, "spoiler"], [8, 10, "spoiler"]]);
-  assert.equal(m.build(body).lostSpoiler, false);
+  assert.equal(m.build(other).lostSpoiler, false);
+  // The content check allows text the user toggled out (here equal to the other spoiler's text).
+  const same = new C.Mentions();
+  same.edit(body, body, ranges, []);
+  same.toggleStyle(body, 2, 5, "spoiler");
+  assert.equal(same.build(body).lostSpoiler, false, "a whole spoiler toggled off");
+  // But the same text typed elsewhere is not freed: refused.
+  same.sync(body + " ΩΩ", body.length + 3);
+  assert.equal(same.build(body + " ΩΩ").lostSpoiler, true);
   // Fail-closed: a shadow character not under a spoiler is reported.
   const g = new C.StyleSpans();
   g.reset([{ start: 0, end: 2, style: "spoiler" }], [{ start: 0, end: 3 }]);
@@ -1234,4 +1243,166 @@ test("an_edit_sends_a_style_that_starts_at_a_kept_mention_and_keeps_only_the_men
   assert.deepEqual(b.styles, [{ start: 0, length: 5, style: "bold" }]);
   m.toggleStyle("@Bo was here", 0, 7, "bold");
   assert.deepEqual(m.build("@Bo was here").styles, [], "toggled off: sent without it");
+});
+
+// ---- Task 4 fix round 1: spoiler text deleted and brought back (shadow gaps, content check) ----
+
+const SECRET_BODY = "teh secret plan";
+/** An edit of SECRET_BODY with its spoiler over "secret" [4, 10). */
+const secretEdit = () => {
+  const m = new C.Mentions();
+  m.edit(SECRET_BODY, SECRET_BODY, [{ start: 4, length: 6, kind: "spoiler" }], []);
+  return m;
+};
+/** Whether [a, b) of the sent text is under one spoiler range. */
+const spoilered = (b, a, e) => b.styles.some((r) => r.style === "spoiler" && r.start <= a && e <= r.start + r.length);
+/** Never sent with "secret" uncovered: refused, or every occurrence spoilered. */
+function neverUncovered(b, why) {
+  if (b.lostSpoiler) return;
+  for (let i = b.text.indexOf("secret"); i >= 0; i = b.text.indexOf("secret", i + 1)) {
+    assert.ok(spoilered(b, i, i + 6), `${why}: "secret" at ${i} uncovered in ${JSON.stringify(b)}`);
+  }
+}
+
+test("undo_after_select_all_delete_keeps_the_secret_spoilered", () => {
+  const m = secretEdit();
+  m.sync("", 0);
+  m.sync(SECRET_BODY, 15); // Ctrl+Z: the value comes back in one input
+  const b = m.build(SECRET_BODY);
+  neverUncovered(b, "undo");
+  assert.equal(b.lostSpoiler, false, "sent, spoilered");
+  assert.ok(spoilered(b, 4, 10));
+});
+
+test("a_deleted_spoiler_word_brought_back_is_spoilered_or_refused", () => {
+  // Pasted or undone back in one input: it lands at the gap and joins the spoiler.
+  let m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync(SECRET_BODY, 10);
+  let b = m.build(SECRET_BODY);
+  assert.equal(b.lostSpoiler, false);
+  assert.ok(spoilered(b, 4, 10));
+  // Typed back letter by letter: the first letter takes the gap, the content check refuses the rest.
+  m = secretEdit();
+  m.sync("teh  plan", 4);
+  let v = "teh  plan";
+  for (const [i, ch] of [..."secret"].entries()) {
+    v = v.slice(0, 4 + i) + ch + v.slice(4 + i);
+    m.sync(v, 5 + i);
+  }
+  assert.equal(v, SECRET_BODY);
+  b = m.build(v);
+  neverUncovered(b, "retyped");
+  assert.equal(b.lostSpoiler, true);
+});
+
+test("backspace_and_retype_the_last_secret_character_stays_spoilered", () => {
+  for (const [gone, at] of [["teh secre plan", 9], ["teh ecret plan", 4]]) {
+    const m = secretEdit();
+    m.sync(gone, at);
+    m.sync(SECRET_BODY, at + 1);
+    const b = m.build(SECRET_BODY);
+    neverUncovered(b, gone);
+    assert.equal(b.lostSpoiler, false);
+    assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }], gone);
+  }
+});
+
+test("typing_or_pasting_over_the_spoiler_keeps_what_replaces_it_spoilered", () => {
+  // Select "secret" and type "x" (one input: the prefix/suffix diff).
+  let m = secretEdit();
+  let b = m.build("teh x plan");
+  assert.equal(b.lostSpoiler, false);
+  assert.deepEqual(b.styles, [{ start: 4, length: 1, style: "spoiler" }], "the replacement is hidden too");
+  // An IME commit with no shared prefix ("sacred" over "secret").
+  m = secretEdit();
+  b = m.build("teh sacred plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 6, style: "spoiler" }]);
+  // "secret" pasted over itself: nothing changes.
+  m = secretEdit();
+  m.sync(SECRET_BODY, 10);
+  b = m.build(SECRET_BODY);
+  neverUncovered(b, "paste over itself");
+  assert.equal(b.unchanged, true);
+});
+
+test("text_retyped_at_a_gap_is_spoilered_and_a_toggle_off_frees_it", () => {
+  const m = secretEdit();
+  m.sync("teh  plan", 4);
+  m.sync("teh x plan", 5);
+  let b = m.build("teh x plan");
+  assert.deepEqual(b.styles, [{ start: 4, length: 1, style: "spoiler" }]);
+  // The user's toggle-off: plain, no gap left, nothing lost.
+  assert.equal(m.toggleStyle("teh x plan", 4, 5, "spoiler"), true);
+  b = m.build("teh x plan");
+  assert.deepEqual(b.styles, []);
+  assert.equal(b.lostSpoiler, false);
+  m.sync("teh xy plan", 6);
+  m.sync("teh zxy plan", 5);
+  assert.deepEqual(m.build("teh zxy plan").styles, [], "the gap is gone");
+});
+
+test("moving_the_secret_elsewhere_is_refused_by_the_content_check", () => {
+  const m = secretEdit();
+  m.sync("teh  plan", 4);
+  const v = "teh  plan secret";
+  m.sync(v, 16);
+  const b = m.build(v);
+  assert.equal(b.lostSpoiler, true);
+});
+
+test("edit_never_uncovers_spoiler_text_through_undo", () => {
+  // As the property test above, with Ctrl+Z steps: each undoes the last change (its inverse input).
+  const body = "a ΩΩΩ b ΩΩ c";
+  const ranges = [{ start: 2, length: 3, kind: "spoiler" }, { start: 8, length: 2, kind: "spoiler" }];
+  const pieces = ["", "x", "yz", "\n", "\u{1F600}"];
+  for (let seed = 1; seed <= 200; seed++) {
+    const rnd = prng(seed * 7919);
+    const m = new C.Mentions();
+    m.edit(body, body, ranges, []);
+    let v = body;
+    const history = [];
+    for (let step = 0; step < 16; step++) {
+      if (history.length > 0 && rnd() < 0.35) {
+        const h = history.pop();
+        v = h.value;
+        m.sync(v, h.caret);
+      } else {
+        const a = Math.floor(rnd() * (v.length + 1));
+        const e = rnd() < 0.5 ? a : Math.min(v.length, a + 1 + Math.floor(rnd() * 3));
+        const ins = pieces[Math.floor(rnd() * pieces.length)];
+        if (a === e && ins === "") continue;
+        // The undo puts back v.slice(a, e) at a: the caret after it.
+        history.push({ value: v, caret: a + (e - a) });
+        v = v.slice(0, a) + ins + v.slice(e);
+        m.sync(v, a + ins.length);
+      }
+      const built = m.build(v);
+      if (built.lostSpoiler) continue;
+      const runs = built.styles.filter((r) => r.style === "spoiler");
+      for (let i = 0; i < built.text.length; i++) {
+        if (built.text[i] === "Ω") assert.ok(runs.some((r) => r.start <= i && i < r.start + r.length), `seed ${seed} step ${step}: Ω at ${i} sent visible (${JSON.stringify(built.text)})`);
+      }
+    }
+  }
+});
+
+test("a_toggle_off_may_split_a_run_at_the_cap_once", () => {
+  // Rule: a toggle-on may leave at most 250 runs of a style, a toggle-off at most 251 (the send
+  // then refuses with tooMany): the user can always un-spoiler a part once.
+  const v = "x".repeat(600);
+  const s = styled(v);
+  for (let i = 0; i < 248; i++) assert.equal(s.toggleStyle(v, 2 * i, 2 * i + 1, "spoiler"), true);
+  s.toggleStyle(v, 496, 499, "spoiler");
+  s.toggleStyle(v, 500, 503, "spoiler");
+  assert.equal(s.styles.list().length, 250);
+  assert.equal(s.toggleStyle(v, 504, 505, "spoiler"), false, "a 251st run by a toggle-on is refused");
+  assert.equal(s.toggleStyle(v, 497, 498, "spoiler"), true, "a split at the cap is allowed");
+  assert.equal(s.styles.list().length, 251);
+  assert.equal(s.build(v).tooMany, true, "not sent that way");
+  assert.equal(s.toggleStyle(v, 501, 502, "spoiler"), false, "a split past 251 is refused");
+  assert.equal(s.toggleStyle(v, 502, 503, "spoiler"), true, "a toggle-off that adds no run is allowed");
+  assert.equal(s.toggleStyle(v, 497, 498, "spoiler"), true, "merging back");
+  assert.equal(s.styles.list().length, 250);
+  assert.equal(s.build(v).tooMany, false);
 });

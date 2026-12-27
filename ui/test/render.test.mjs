@@ -5589,29 +5589,42 @@ test("an_edit_keeps_mentions_by_their_place_also_when_names_repeat_or_before_the
   assert.ok(![HA, HB].some((h) => r.document.body.toString().includes(h)));
 });
 
-test("a_spoiler_follows_an_edit_and_only_a_toggle_off_uncovers_it", () => {
+test("a_spoiler_follows_an_edit_and_only_a_toggle_off_uncovers_it", async () => {
   const ranges = [{ start: 4, length: 6, kind: "spoiler" }];
   const editRanges = [{ start: 0, length: 3, kind: "bold" }, { start: 4, length: 6, kind: "spoiler" }];
   const r = actionChat([mine({ body: "teh secret plan", ranges, editRanges })]);
-  click(r.document, r.document.querySelector(".msg-actions"));
-  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  const openEdit = () => {
+    click(r.document, r.document.querySelector(".msg-actions"));
+    click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  };
+  const done = () => r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
+  openEdit();
   assert.equal(ta(r.document).value, "teh secret plan", "the spoiler's text, ours to edit");
-  // A typo fixed outside it: the spoiler goes along; the bold keeps what is left of its run (R3).
-  typeIn(r.document, "the secret plan");
+  // A change after both runs: they go along unchanged.
+  typeIn(r.document, "teh secret plans");
   key(r.document, ta(r.document), "Enter");
-  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "the secret plan",
-    styles: [{ start: 0, length: 1, style: "bold" }, { start: 4, length: 6, style: "spoiler" }] }]);
-  r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
+  assert.deepEqual(sentOf(r, "edit"), [{ t: "edit", convId: CONV.id, msgId: "me.1", text: "teh secret plans",
+    styles: [{ start: 0, length: 3, style: "bold" }, { start: 4, length: 6, style: "spoiler" }] }]);
+  done();
   // A change inside the spoiler: it covers the changed text too.
-  click(r.document, r.document.querySelector(".msg-actions"));
-  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  openEdit();
   typeIn(r.document, "teh sekret plan");
   key(r.document, ta(r.document), "Enter");
   assert.deepEqual(sentOf(r, "edit")[1].styles, [{ start: 0, length: 3, style: "bold" }, { start: 4, length: 6, style: "spoiler" }]);
-  r.h.apply({ t: "actionDone", action: "edit", convId: CONV.id, msgId: "me.1", status: "sent" });
+  done();
+  // The hidden word moved elsewhere (cut, then pasted at the end): refused with the toast, the text stays.
+  openEdit();
+  typeIn(r.document, "teh  plan");
+  typeIn(r.document, "teh  plan secret");
+  key(r.document, ta(r.document), "Enter");
+  await new Promise((res) => setTimeout(res, 5));
+  assert.equal(sentOf(r, "edit").length, 2, "not sent");
+  assert.equal(r.document.querySelector(".toast").textContent, "An error has occurred");
+  assert.ok(r.document.querySelector(".edit-bar"), "still editing");
+  assert.equal(ta(r.document).value, "teh  plan secret");
+  click(r.document, r.document.querySelector(".edit-discard"));
   // The user's Spoiler toggle-off: sent without it (the core leaves the spoilers to us, R7).
-  click(r.document, r.document.querySelector(".msg-actions"));
-  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  openEdit();
   const t = ta(r.document);
   t.selectionStart = 4;
   t.selectionEnd = 10;

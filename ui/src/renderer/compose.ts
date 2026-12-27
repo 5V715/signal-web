@@ -825,16 +825,53 @@ function coverOf(text: string, spans: readonly DraftSpan[], out: (i: number) => 
 }
 
 /**
+ * Whether the whole text of one of `body`'s spoiler runs (`ranges`, merged) occurs in `text`
+ * anywhere not wholly under its spoiler `styles` or text the user toggled out of a spoiler
+ * (`freed`, marks per character of `text`). The content check behind the shadow (fix round 1
+ * ruling), e.g. for hidden text moved elsewhere.
+ */
+function spoilerTextShown(body: string, ranges: readonly EditRangeView[], text: string, styles: readonly StyleOut[],
+  freed: Uint8Array | undefined): boolean {
+  const hidden = union(ranges.filter((r) => r.kind === "spoiler").map((r) => ({ start: r.start, end: Math.min(r.start + r.length, body.length) })));
+  if (hidden.length === 0) return false;
+  // covered[i] = characters of text before i that are hidden or freed.
+  const covered = new Uint32Array(text.length + 1);
+  const on = new Uint8Array(text.length);
+  if (freed) on.set(freed.subarray(0, text.length));
+  for (const r of styles) if (r.style === "spoiler") on.fill(1, r.start, r.start + r.length);
+  for (let i = 0; i < text.length; i++) covered[i + 1] = (covered[i] ?? 0) + (on[i] ?? 0);
+  for (const h of hidden) {
+    const secret = body.slice(h.start, h.end);
+    for (let i = text.indexOf(secret); i >= 0; i = text.indexOf(secret, i + 1)) {
+      if ((covered[i + secret.length] ?? 0) - (covered[i] ?? 0) !== secret.length) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * The style runs of the composer's text (memory only), one sorted union per style: styles
  * overlap freely, runs of one style never overlap or touch. They follow the text (`shift`): a
  * change loses what it deleted, and an insertion joins a run only strictly inside it (R3).
- * In an edit, a shadow of the edited message's spoilers follows the text the same way, and only
- * a Spoiler toggle-off takes text out of it: `lostSpoiler` says when a shadow character is not
- * under a spoiler run (R7, fail-closed). At most LIMITS.ranges runs of a style.
+ *
+ * In an edit, a shadow of the edited message's spoilers follows the text the same way (R7,
+ * fail-closed; `lostSpoiler` says when a shadow character is not under a spoiler run). Shadow
+ * text deleted by anything but a Spoiler toggle-off leaves a gap where it was (fix round 1
+ * ruling): a gap follows the text as a zero-width run does, and text inserted at it, in the same
+ * change or later, joins the spoiler and the shadow and fills the gap. So retyping, undo, a paste
+ * or an IME commit over hidden text keep what comes back hidden. A Spoiler toggle-off is the only
+ * way out of the shadow; it also drops the gaps at or inside the selection.
+ *
+ * At most LIMITS.ranges runs of a style after a toggle-on, LIMITS.ranges + 1 after a toggle-off
+ * (one split at the cap stays possible; the send then refuses with tooMany).
  */
 export class StyleSpans {
   private runs = new Map<StyleKind, Span[]>();
   private shadow: Span[] = [];
+  /** Where shadow text was deleted (sorted, distinct): an insertion there is hidden. */
+  private gaps: number[] = [];
+  /** Text the user's Spoiler toggle-off uncovered (follows the text; the content check allows it). */
+  private freed: Span[] = [];
 
   /** Every run, sorted by start, then STYLE_KINDS order. */
   list(): DraftSpan[] {
@@ -857,8 +894,8 @@ export class StyleSpans {
   /**
    * Toggle `style` on `value`'s [a, b), snapped outward to code points (Desktop's
    * `toggleForStyle`): removed when the whole selection has it, else set on all of it. False,
-   * and nothing changes, for an empty or newline-only selection (R4) or a change that would
-   * leave more than LIMITS.ranges runs of the style.
+   * and nothing changes, for an empty or newline-only selection (R4) or a change that adds a run
+   * past the cap (LIMITS.ranges after a toggle-on, LIMITS.ranges + 1 after a toggle-off).
    */
   toggle(style: StyleKind, a: number, b: number, value: string): boolean {
     const clamp = (i: number): number => Math.max(0, Math.min(Number.isFinite(i) ? Math.trunc(i) : 0, value.length));
@@ -870,19 +907,38 @@ export class StyleSpans {
     const cur = this.runs.get(style) ?? [];
     const off = this.isOn(style, lo, hi);
     const next = off ? cut(cur, lo, hi) : union([...cur, { start: lo, end: hi }]);
-    if (next.length > LIMITS.ranges) return false;
+    if (next.length > cur.length && next.length > LIMITS.ranges + (off ? 1 : 0)) return false;
     this.put(style, next);
-    // Only the user's toggle-off uncovers spoiler text: it leaves the shadow (R7).
-    if (off && style === "spoiler") this.shadow = cut(this.shadow, lo, hi);
+    // Only the user's toggle-off uncovers spoiler text: it leaves the shadow, gaps there go (R7).
+    if (off && style === "spoiler") {
+      this.shadow = cut(this.shadow, lo, hi);
+      this.gaps = this.gaps.filter((g) => g < lo || g > hi);
+      this.freed = union([...this.freed, { start: lo, end: hi }]);
+    }
     return true;
   }
 
-  /** The text's [p, oldEnd) was replaced by `inserted` characters: each run and the shadow follow (R3). */
+  /**
+   * The text's [p, oldEnd) was replaced by `inserted` characters: each run, the shadow and the
+   * gaps follow (R3). Deleted shadow text leaves a gap at `p`; an insertion at a gap is hidden.
+   */
   shift(p: number, oldEnd: number, inserted: number): void {
     const follow = (xs: readonly Span[]): Span[] =>
       union(xs.map((x) => moved(x, p, oldEnd, inserted)).filter((x): x is Span => x !== null));
+    const lostShadow = oldEnd > p && this.shadow.some((x) => x.start < oldEnd && p < x.end);
+    const at = (i: number): number => (i <= p ? i : i >= oldEnd ? i - (oldEnd - p) : p);
+    const gaps = this.gaps.map(at);
+    if (lostShadow) gaps.push(p);
+    const fill = inserted > 0 && gaps.includes(p);
     for (const [style, xs] of [...this.runs]) this.put(style, follow(xs));
     this.shadow = follow(this.shadow);
+    this.freed = follow(this.freed);
+    if (fill) {
+      const hidden = { start: p, end: p + inserted };
+      this.put("spoiler", union([...(this.runs.get("spoiler") ?? []), hidden]));
+      this.shadow = union([...this.shadow, hidden]);
+    }
+    this.gaps = [...new Set(gaps.filter((g) => !(fill && g === p)).map((g) => (g > p ? g + inserted : g)))].sort((a, b) => a - b);
   }
 
   /** Start again with `spans` (merged per style) and the spoiler `shadow` (none outside an edit). */
@@ -890,6 +946,13 @@ export class StyleSpans {
     this.runs = new Map();
     for (const k of STYLE_KINDS) this.put(k, union(spans.filter((x) => x.style === k)));
     this.shadow = union(shadow);
+    this.gaps = [];
+    this.freed = [];
+  }
+
+  /** The text uncovered by the user's Spoiler toggle-offs (as it is now). */
+  freedSpans(): DraftSpan[] {
+    return this.freed.map((x) => ({ start: x.start, end: x.end, style: "spoiler" as const }));
   }
 
   /** A shadow character is not under a spoiler run: the edit would uncover it (R7). */
@@ -1141,12 +1204,14 @@ export class Mentions {
       pos = m.end;
     }
     plain(pos, value.length);
-    const styles = coverRanges(text, coverOf(text, this.styles.list(), (i) => (i < value.length ? outAt[i] ?? -1 : -1)));
+    const outOf = (i: number): number => (i < value.length ? outAt[i] ?? -1 : -1);
+    const styles = coverRanges(text, coverOf(text, this.styles.list(), outOf));
     const styleTooMany = STYLE_KINDS.some((k) => styles.filter((r) => r.style === k).length > LIMITS.ranges);
     const o = this.orig;
     if (!o) return { text, mentions, keep: [], styles, lostSpoiler: false, unchanged: false, tooMany: styleTooMany };
     const keep: EditKeep[] = [...keptAt].sort((x, y) => x[0] - y[0]).map(([from, start]) => ({ start, from }));
-    const lostSpoiler = this.styles.lostSpoiler();
+    const freed = coverOf(text, this.styles.freedSpans(), outOf).get("spoiler");
+    const lostSpoiler = this.styles.lostSpoiler() || spoilerTextShown(o.body, o.ranges, text, styles, freed);
     // Desktop's dirty check: the same text (trimEnd), every mention where it was, the same styles
     // (both as per-style unions).
     const was = coverRanges(o.body, coverOf(o.body,

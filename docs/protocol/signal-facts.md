@@ -3972,6 +3972,29 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   pieces carry their styles.
 - **Validation (INFERRED from §4.7, ruling R1):** as spoilers, see §4.7.
 
+### 9.2 Composer styles (`compose.ts` `StyleSpans`)
+
+- **Typing at a run's edge, DIFFERS (plan R3):** an insertion joins a style run only strictly
+  inside it (`start < p < end`); at its start or end it is plain. Desktop's quill continues the
+  style at a run's end and can toggle a style at a collapsed caret; signal-web has no caret
+  formats. A replaced selection is a deletion, then an insertion at its start: typing over a
+  selection that starts at a run's start, or composing a whole new word over a bold word, gives
+  plain text, where Desktop keeps the replaced text's format.
+- **Spoilers in an edit, DIFFERS (fix round 1 ruling):** the edited message's spoiler text is a
+  shadow. Shadow text deleted by anything but a Spoiler toggle-off leaves a gap, and text
+  inserted at a gap (retyping, undo, a paste or an IME commit over it, at once or later) is a
+  spoiler too, as quill keeps a replaced selection's format and undo restores it. A gap goes
+  when text fills it or on a Spoiler toggle-off there. `build` also refuses (the error toast) an
+  edit whose text holds the whole text of one of the message's spoilers anywhere not under a
+  spoiler or toggled off by the user (e.g. the hidden word cut and pasted elsewhere). Desktop
+  has no such check (its editor moves spoilers with the text).
+- **At most 250 runs of a style (`LIMITS.ranges`, the core's `MAX_RANGES`), INFERRED:** a
+  toggle-on that would make a 251st run does nothing. A toggle-off may split a run once at the
+  cap (251 runs, so a part can always be un-spoilered); a further split past 251 does nothing,
+  and a text with 251 runs is not sent (error toast) until one goes. Desktop has no cap in the
+  editor (its sender drops ranges past `MAX_PER_TYPE`). The toolbar gives no feedback for a
+  refused toggle (Task 6 may add it).
+
 ---
 
 ## Design deltas

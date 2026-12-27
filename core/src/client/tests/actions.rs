@@ -3146,3 +3146,39 @@ fn an_edit_without_styles_still_copies_the_style_at_a_kept_mention() {
     assert_eq!(c.stored(&g), before, "nothing stored");
     c.pool.run_until(c.client.lock());
 }
+
+#[test]
+fn an_edit_with_styles_keeps_a_mention_without_the_spoiler_that_starts_there() {
+    use super::compose::style_in;
+    let mut c = connected();
+    let me = c.me();
+    let x = random_aci();
+    let gid = c.group([0xa6; 32], &[x], |_| {});
+    let mut g = msg(&gid, &me, T0 - 100, "\u{FFFC} is here", true);
+    let mention = BodyRange::Mention {
+        start: 0,
+        length: 1,
+        aci: x.service_id_string(),
+    };
+    g.ranges = vec![mention.clone(), spoiler(0, 4)];
+    c.put_group_msg(&g);
+    // The text under the spoiler changes: the spoiler is the explicit one, not a copy.
+    status(c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} was here",
+        &[],
+        &[keep(0, 0)],
+        Some(&[style_in(0, 5, Style::Spoiler)]),
+    )));
+    assert_eq!(c.stored(&g).ranges, vec![mention.clone(), spoiler(0, 5)]);
+    // Toggled off (the renderer's guard allowed it): not copied back, and no spoiler guard here.
+    status(c.pool.run_until(c.client.send_edit_keeping(
+        &g.id,
+        "\u{FFFC} was here",
+        &[],
+        &[keep(0, 0)],
+        Some(&[]),
+    )));
+    assert_eq!(c.stored(&g).ranges, vec![mention]);
+    c.pool.run_until(c.client.lock());
+}

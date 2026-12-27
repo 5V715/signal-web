@@ -484,11 +484,12 @@ where
     /// owns the edit's styles: a keep carries only its mention (the styles
     /// starting at its `from` are neither copied nor compared, and a keep
     /// without a mention is refused; Task 4 ruling), the target's spoilers
-    /// need not be kept, and the renderer's shadow guard (plan R7) is the fail-closed
-    /// check (controller ruling: the renderer writes the whole text, so the
-    /// core guard could not protect against it). `None` is the older UI's
-    /// path, with the spoiler guard as before. Nothing is stored or sent
-    /// when refused.
+    /// need not be kept, and the renderer's spoiler guard (plan R7: the
+    /// shadow, its gaps and the content check) is the fail-closed check
+    /// (controller ruling: the renderer writes the whole text, so the core
+    /// guard could not protect against it). `None` is the older UI's path,
+    /// with the spoiler guard as before. Nothing is stored or sent when
+    /// refused.
     pub async fn send_edit_keeping(
         &self,
         msg_id: &str,
