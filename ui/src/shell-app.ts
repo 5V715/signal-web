@@ -534,6 +534,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   let dialogCancel: (() => void | false) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */
   let closingFromHistory = false;
+  /** The worker was terminated under the open voice strip: its close forces the locked view. */
+  let lockOnDialogClose = false;
 
   /** A user back removed the dialog's entry: its Cancel ("Not now" for notifications). */
   function cancelDialog(): void {
@@ -571,6 +573,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // The voice strip closed (Cancel, Discard, OK, Send, Escape, a back, a lock, a stop): the
     // recorder stops and what it kept is zero-filled.
     if (closed !== null) voice.closed(closed);
+    // The worker was terminated under the strip's error: a dead core serves nothing, so its
+    // close (OK, Escape, a back) shows the locked view (every pending set goes with it).
+    if (closed !== null && lockOnDialogClose) {
+      lockOnDialogClose = false;
+      forceLock();
+      return;
+    }
     refreshMic();
   }
 
@@ -655,18 +664,24 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     close.focus?.();
   }
 
+  /** Reset with no worker: the locked view, saying the reset failed. */
+  function resetWithoutWorker(): void {
+    forceLock();
+    tellNotice("resetFailed");
+  }
+
   /**
    * Ask before a reset: a shell-owned dialog (a compromised renderer can neither
    * fill nor click it). The user types RESET; the input is never prefilled and
-   * never autocompleted, and the button works only for exactly that text. With no live worker
-   * (it failed, or was terminated) nothing could reset: no dialog; the locked view says the
-   * reset failed (forceLock: the next unlock's fresh worker can reset).
+   * never autocompleted, and the button works only for exactly that text. With no worker
+   * (worker === null) nothing could reset: no dialog (or, at the click, nothing sent); the
+   * locked view says the reset failed (forceLock: the next unlock's fresh worker can reset). A
+   * worker that was slow to start or reported an error is still asked.
    */
   function confirmReset(): void {
     if (dialog) return;
-    if (!worker || coreBroken) {
-      forceLock();
-      tellNotice("resetFailed");
+    if (!worker) {
+      resetWithoutWorker();
       return;
     }
     const overlay = doc.createElement("div");
@@ -711,7 +726,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     reset.addEventListener("click", () => {
       if (dialog !== overlay || input.value !== RESET_CONFIRM || screen !== "chats") return;
       closeDialog();
-      if (!worker) return;
+      if (!worker) {
+        resetWithoutWorker();
+        return;
+      }
       resetInFlight = true;
       toWorker({ t: "resetData", confirm: RESET_CONFIRM });
     });
@@ -1873,7 +1891,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * screen. Nothing is wiped here, and the worker is terminated only when a lock waits for it
    * (forceLock), on the pair screen (pairBroken), or when a voice note the core has not stored
    * waits for it; then what the shell still waited for is answered as failed
-   * (answerTerminated). Otherwise the session's own events decide.
+   * (answerTerminated), and closing the strip's error shows the locked view. Otherwise the
+   * session's own events decide.
    */
   function onWorkerFail(): void {
     if (stopped) return;
@@ -1895,6 +1914,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (voiceWaiting) {
       terminateWorker();
       answerTerminated();
+      // The strip shows the error and stays modal; closing it shows the locked view.
+      if (dialog !== null) lockOnDialogClose = true;
+      else forceLock();
     }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
   }
@@ -2040,6 +2062,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    */
   function forceLock(): void {
     clearLockTimer();
+    lockOnDialogClose = false;
     if (stopped) return;
     terminateWorker();
     showState("pair");

@@ -5417,22 +5417,52 @@ test("a_worker_failure_while_sending_shows_the_error_and_ok_closes", async () =>
 });
 
 test("a_worker_failure_while_a_voice_note_waits_terminates_the_worker", async () => {
-  // Final Ruling: a failed worker may still run (an error event is not its end); with the voice
-  // note waiting it is terminated, so it can never store the note behind the error. The shell's
-  // path for a broken worker holds: a lock shows the locked view at once, an unlock a fresh one.
+  // Final Rulings: a failed worker may still run (an error event is not its end); with the voice
+  // note waiting it is terminated, so it can never store the note behind the error. The strip
+  // stays modal with the error; closing it (OK, Escape or a back) shows the locked view at once
+  // (forceLock: every pending set goes), and the next unlock starts a fresh worker.
   const c = await voiceChat();
-  const { env, w, h } = c;
+  const { env, w, h, r } = c;
+  // Pending work of the renderer meanwhile: a text send (with its token), a group retry, a view.
+  w.emit({ t: "conversations", items: [group("ok")] });
+  const failedGroupMsg = { id: "me.5", convId: "g:abc", sender: "me", ts: 5, body: "hi", outgoing: true, status: "sent",
+    attachments: [], notDelivered: 1, notDeliveredNames: ["Unknown member"] };
+  r.act({ t: "openConversation", id: "g:abc" });
+  w.emit({ t: "messages", convId: "g:abc", append: false, items: [failedGroupMsg] });
+  r.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "messages", convId: "a", items: [voiceMsg, msgWith("m1", "a", att(0, "a.png"))], append: false });
+  r.act({ t: "sendText", convId: "a", text: "hi", token: TK(1) });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "voiceSlot", convId: "a", show: true });
+  assert.deepEqual(w.sent.map((x) => x.t).filter((t) => t !== "openConversation"), ["retryGroupSend", "sendText", "openAttachment"]);
   await sentAndWaiting(c);
   w.fail();
   assert.equal(w.terminated, true, "terminated");
-  assert.equal(phaseOf(env), "error", "the strip says so");
+  assert.equal(phaseOf(env), "error", "the strip says so (modal until closed)");
+  assert.equal(h.screen, "chats", "not yet locked: the error shows first");
   trusted(env, inStrip(env, ".voice-ok"));
   assert.ok(stripOf(env) === null);
-  env.renderers.at(-1).act({ t: "lock" });
-  assert.equal(h.screen, "pair");
+  assert.equal(h.screen, "pair", "the locked view at once");
   assert.ok(lockedShown(env.renderers.at(-1)));
+  // The next unlock: a fresh worker, and nothing of the old session's pending work remains.
   env.renderers.at(-1).act({ t: "retryPair" });
-  assert.equal(env.workers.length, 2, "a fresh worker on the next unlock");
+  assert.equal(env.workers.length, 2, "a fresh worker");
+  const w2 = env.workers[1];
+  w2.emit({ t: "state", state: "pair" });
+  w2.emit({ t: "state", state: "chats" });
+  w2.emit(convs("a"));
+  w2.emit({ t: "conversations", items: [group("ok")] });
+  const r2 = env.renderers.at(-1);
+  r2.act({ t: "openConversation", id: "g:abc" });
+  w2.emit({ t: "messages", convId: "g:abc", append: false, items: [failedGroupMsg] });
+  r2.act({ t: "retryGroupSend", convId: "g:abc", messageId: "me.5" });
+  r2.act({ t: "openConversation", id: "a" });
+  w2.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "a.png"))], append: false });
+  r2.act({ t: "sendText", convId: "a", text: "hi", token: TK(1) });
+  r2.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.deepEqual(w2.sent.map((x) => x.t).filter((t) => t !== "openConversation"), ["retryGroupSend", "sendText", "openAttachment"],
+    "the retry, the token and the view are free again (cleared with the session)");
   // Nothing waiting (no voice send, or one the core already stored): not terminated, as before.
   const d = await voiceChat();
   d.w.fail();
@@ -5452,9 +5482,9 @@ test("a_worker_failure_while_a_voice_note_waits_terminates_the_worker", async ()
 });
 
 test("a_terminated_workers_pending_views_saves_and_keeps_are_answered_as_failed", async () => {
-  // Final Ruling: when onWorkerFail terminates the worker, the shell answers what it waited for
-  // as the worker does with no session, so the in-flight budget is freed and no tile stays
-  // Loading.
+  // When onWorkerFail terminates the worker, the shell answers what it waited for as the worker
+  // does with no session (no tile stays Loading behind the strip's error; the lock that follows
+  // clears the rest).
   const c = await voiceChat();
   const { env, w, r } = c;
   w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "a.png"), att(1, "b.png"), att(2, "c.png"))], append: true });
@@ -5469,38 +5499,36 @@ test("a_terminated_workers_pending_views_saves_and_keeps_are_answered_as_failed"
   const errs = r.got.slice(before).filter((u) => u.t === "attachmentError");
   assert.deepEqual(errs.map((u) => [u.index, u.code]).sort(), [[0, "network"], [1, "network"], [2, "network"]],
     "the view, the save and the keep are answered");
-  // The budget is free: a new request is not refused for the cap. (No worker gets it now: the
-  // shell has none until the next unlock.)
-  trusted(env, inStrip(env, ".voice-ok"));
-  const refusedBefore = r.got.filter((u) => u.t === "attachmentError").length;
-  for (const index of [0, 1, 2]) r.act({ t: "openAttachment", msgId: "m1", index });
-  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
-  assert.equal(r.got.filter((u) => u.t === "attachmentError").length, refusedBefore, "no cap refusal");
-  // The voice send is answered too: the mic is free (a new send finds no worker: "failed").
-  assert.equal(micOf(env).getAttribute("aria-disabled"), null);
+  // The strip stays modal with its error; closing it shows the locked view
+  // (a_worker_failure_while_a_voice_note_waits_terminates_the_worker).
+  assert.equal(phaseOf(env), "error");
 });
 
-test("reset_with_no_live_worker_opens_no_dialog_and_says_reset_failed", async () => {
-  // Final Ruling: after a worker failure (or its termination) the confirm dialog does not open;
-  // the shell goes to the locked view (a fresh worker can reset) and says the reset failed.
-  for (const terminated of [false, true]) {
-    const c = await voiceChat();
-    const { env, w, h } = c;
-    if (terminated) await sentAndWaiting(c);
-    w.fail();
-    assert.equal(w.terminated, terminated);
-    if (terminated) trusted(env, inStrip(env, ".voice-ok"));
-    env.renderers.at(-1).act({ t: "resetData" });
-    assert.ok(resetDialog(env) === null, `${terminated}: no dialog`);
-    assert.ok(!w.sent.some((x) => x.t === "resetData"), "nothing sent");
-    assert.equal(h.screen, "pair", "the locked view");
-    assert.equal(w.terminated, true, "a broken worker is terminated");
-    const fresh = env.renderers.at(-1);
-    assert.ok(lockedShown(fresh));
-    assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "resetFailed"), `${terminated}: resetFailed`);
-  }
+test("reset_is_refused_only_with_no_live_worker", async () => {
+  // Final Ruling: Reset (the dialog and its click) is refused only when there is no worker
+  // (worker === null), not because the core was slow to start or reported an error.
+  // A slow start: the start timeout fired, then the state came. Reset still works.
+  const env = fakeEnv();
+  env.coreStartTimeoutMs = 5;
+  await S.startShell(env);
+  const [w] = env.workers;
+  await sleep(20);
+  w.emit({ t: "state", state: "pair" });
+  w.emit({ t: "state", state: "chats" });
+  const r = env.renderers.at(-1);
+  r.act({ t: "resetData" });
+  const d = resetDialog(env);
+  assert.ok(d !== null, "the dialog opens after a slow start");
+  typeInto(env, d.querySelector("input"), "RESET");
+  click(env, d.querySelector("button.danger"));
+  assert.ok(w.sent.some((x) => x.t === "resetData" && x.confirm === "RESET"), "the reset is sent");
+  // A worker that reported an error but still runs: still a live worker, the dialog opens.
+  const c = await voiceChat();
+  c.w.fail();
+  assert.equal(c.w.terminated, false);
+  c.env.renderers.at(-1).act({ t: "resetData" });
+  assert.ok(resetDialog(c.env) !== null, "an erroring but live worker may still reset");
 });
-
 test("a_worker_failure_while_sending_shows_the_error_on_a_phone_back_too", async () => {
   const N = await import("../build/nav.js");
   const history = fakeHistory();
@@ -5513,6 +5541,7 @@ test("a_worker_failure_while_sending_shows_the_error_on_a_phone_back_too", async
   history.flush();
   assert.ok(stripOf(env) === null, "a back closes it");
   assert.deepEqual(voiceStates(r).at(-1), IDLE);
+  assert.equal(c.h.screen, "pair", "and shows the locked view (the worker was terminated)");
 });
 
 test("a_locked_answer_while_sending_offers_send_again", async () => {
