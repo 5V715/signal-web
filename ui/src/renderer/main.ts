@@ -2182,6 +2182,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // never while editing; "empty" once after a "has text" was reported. Only for a chat that
     // may send and is not Note to Self. Only a report: the core owns every timer and send.
     let composingAt = Number.NEGATIVE_INFINITY;
+    // A send clears the textarea without an input event, so it reports no "empty": on purpose,
+    // the core clears its timers on a send (Desktop sends no STOPPED for it).
     let composingText = false;
     const reportComposing = (): void => {
       const cur = st.convs.get(convId);

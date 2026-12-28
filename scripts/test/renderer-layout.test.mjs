@@ -1034,7 +1034,7 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         { t: "typing", convId: ana.id, sender: s[0], on }, ...s.map((x) => ({ t: "typing", convId: crew.id, sender: x, on })),
       ];
       const rows = `Object.fromEntries([...document.querySelectorAll(".conv")].map((r) => [r.querySelector(".name").textContent,
-        { h: r.getBoundingClientRect().height, anim: !!r.querySelector(".typing-anim.row"), kind: !!r.querySelector(".kind") }]))`;
+        { h: r.getBoundingClientRect().height, anim: !!r.querySelector(".typing-anim.bare"), kind: !!r.querySelector(".kind") }]))`;
       await post({ t: "layout", mode, touch });
       await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
       await post({ t: "screen", screen: "chats" });
@@ -1042,7 +1042,7 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
       await until(`document.querySelectorAll(".conv").length === 6`, "rows drawn");
       const before = await inR(rows);
       for (const u of typingAll(true)) await post(u);
-      await until(`document.querySelectorAll(".conv .typing-anim.row").length === 2`, "row animations");
+      await until(`document.querySelectorAll(".conv .typing-anim.bare").length === 2`, "row animations");
       const during = await inR(rows);
       for (const t of ["Ana", "Crew"]) {
         assert.deepEqual({ anim: during[t].anim, kind: during[t].kind }, { anim: true, kind: false }, `${mode}: ${t}'s row`);
@@ -1056,27 +1056,75 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
       await sleep(100);
       const g = await inR(`(() => {
         const sec = document.querySelector(".messages"), bub = sec.lastElementChild, app = document.querySelector(".app");
-        const r = bub.getBoundingClientRect(), dot = bub.querySelector(".dot"), rowDot = document.querySelector(".conv .typing-anim.row .dot");
+        const r = bub.getBoundingClientRect(), dot = bub.querySelector(".dot"), rowDot = document.querySelector(".conv .typing-anim.bare .dot");
+        const rowAnim = document.querySelector(".conv .typing-anim.bare");
+        // Pitch from layout boxes (offsetLeft ignores the dots' scale animation).
+        const pitch = (a) => { const d = [...a.querySelectorAll(".dot")]; return [d[1].offsetLeft - d[0].offsetLeft, d[2].offsetLeft - d[1].offsetLeft]; };
+        // Left to right on screen: the avatars and "+N" by their left edge.
+        const order = [...bub.querySelectorAll(".typing-avs > .av")].sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left)
+          .map((e) => e.classList.contains("typing-more") ? "+" : e.textContent || "?");
+        const bubBox = bub.querySelector(".bubble").getBoundingClientRect();
+        const more = bub.querySelector(".typing-more"), newest = bub.querySelector(".typing-avs").lastElementChild;
+        // The avatar just left of "+N" (its DOM successor in the row-reverse box) covers at most 4 px of it.
+        const moreCover = more.nextElementSibling.getBoundingClientRect().right - more.getBoundingClientRect().left;
         return { last: bub.matches(".msg.in.typing"), avs: bub.querySelectorAll(".av:not(.typing-more)").length,
           more: bub.querySelector(".typing-more")?.textContent ?? null, label: bub.querySelector(".typing-more")?.getAttribute("aria-label") ?? null,
           inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0,
           sw: app.scrollWidth, cw: app.clientWidth, ssw: sec.scrollWidth, scw: sec.clientWidth,
           dot: getComputedStyle(dot).width, rowDot: rowDot ? getComputedStyle(rowDot).width : null,
-          bubbleH: bub.querySelector(".bubble").getBoundingClientRect().height, title: bub.querySelector(".typing-anim").title };
+          bubbleH: bub.querySelector(".bubble").getBoundingClientRect().height, title: bub.querySelector(".typing-anim").title,
+          rowW: rowAnim ? rowAnim.getBoundingClientRect().width : null, rowPitch: rowAnim ? pitch(rowAnim) : null, bubPitch: pitch(bub.querySelector(".typing-anim")),
+          order, moreNextToBubble: more.getBoundingClientRect().right > newest.getBoundingClientRect().right, gap: bubBox.left - more.getBoundingClientRect().right,
+          dotColor: getComputedStyle(dot).backgroundColor, rowDotColor: rowDot ? getComputedStyle(rowDot).backgroundColor : null,
+          moreBg: getComputedStyle(more).backgroundColor, moreColor: getComputedStyle(more).color, ring: getComputedStyle(newest).outlineWidth, moreCover,
+          dbg: [...bub.querySelector(".typing-avs").children].map((e) => [e.className, Math.round(e.getBoundingClientRect().left), Math.round(e.getBoundingClientRect().width)]).concat([["bubble", Math.round(bubBox.left), 0]]) };
       })()`);
       assert.deepEqual({ last: g.last, avs: g.avs, more: g.more, label: g.label, inside: g.inside },
         { last: true, avs: 3, more: "+2", label: "2 others are typing.", inside: true }, `${mode}: ${JSON.stringify(g)}`);
       assert.equal(g.sw, g.cw, `${mode}: no sideways scroll`);
       assert.equal(g.ssw, g.scw, `${mode}: no sideways scroll in the messages`);
       assert.equal(g.dot, mode === "phone" ? "10px" : "6px", `${mode}: dot size`);
+      // Desktop: the newest avatar leftmost, "+N" next to the bubble (TypingBubble L206-238).
+      assert.equal(g.order.at(-1), "+", `${mode}: "+N" next to the bubble ${JSON.stringify(g.order)}`);
+      assert.ok(g.moreNextToBubble, `${mode}: "+N" right of the avatars`);
+      assert.equal(g.ring, "3px", `${mode}: the 3 px avatar ring`);
+      assert.ok(g.moreCover <= 4.5, `${mode}: "+N" readable (covered ${g.moreCover} px)`);
+      assert.deepEqual({ dot: g.dotColor, row: g.rowDotColor, bg: g.moreBg, fg: g.moreColor },
+        { dot: "rgb(255, 255, 255)", row: "rgb(255, 255, 255)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" },
+        `${mode}: Desktop's dark theme colours`);
       if (mode !== "phone") {
         assert.equal(g.rowDot, "6px", `${mode}: the row's dots`);
-        assert.equal(g.bubbleH, 44, `${mode}: Desktop's 44 px bubble`);
+        assert.equal(g.bubbleH, 32, `${mode}: Desktop's 32 px bubble`);
+        assert.ok(Math.abs(g.rowW - 38) <= 0.5, `${mode}: the row animation is 38 px wide (${g.rowW})`);
+        // 38 px with 1 px padding: (36 - 3 × 6) / 2 + 6 = 15 px from dot to dot, in the row and in the 30 px bubble (11 px).
+        assert.deepEqual(g.rowPitch, [15, 15], `${mode}: row dot pitch`);
+        assert.deepEqual(g.bubPitch, [11, 11], `${mode}: bubble dot pitch`);
+        // Desktop's CSS: the box's 8 px margin, and its `flex: 0 1 24px` spacer, which an empty item
+        // gets none of in Chromium's max-content width of the box (as in Desktop's own Chromium).
+        assert.ok(Math.abs(g.gap - 8) <= 0.5, `${mode}: "+N" to bubble ${g.gap} ${JSON.stringify(g.dbg)}`);
+      } else {
+        // Android: 10 px dots with 2 px margins, 14 px from dot to dot.
+        assert.deepEqual(g.bubPitch, [14, 14], `${mode}: Android's dot pitch`);
       }
       assert.equal(g.title, "Typing animation for this chat");
       if (process.env.TYPING_SHOT) {
         const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
         writeFileSync(join(process.env.TYPING_SHOT, `typing-${mode}.png`), Buffer.from(shot.data, "base64"));
+      }
+      // Desktop's light theme: gray-60 dots, a gray-05 / gray-60 "+N".
+      await post({ t: "theme", mode: "light" });
+      await sleep(50);
+      const light = await inR(`(() => { const b = document.querySelector(".messages > .msg.in.typing"), more = b.querySelector(".typing-more");
+        const row = document.querySelector(".conv .typing-anim.bare .dot");
+        return { dot: getComputedStyle(b.querySelector(".dot")).backgroundColor, row: getComputedStyle(row).backgroundColor,
+          bg: getComputedStyle(more).backgroundColor, fg: getComputedStyle(more).color }; })()`);
+      assert.deepEqual(light, { dot: "rgb(94, 94, 94)", row: "rgb(94, 94, 94)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }, `${mode}: light theme`);
+      await post({ t: "theme", mode: "dark" });
+      if (mode === "phone") {
+        // The row's dots (the list is covered on the phone: measured all the same).
+        const rp = await inR(`(() => { const d = [...document.querySelector(".conv .typing-anim.bare").querySelectorAll(".dot")];
+          return [d[1].offsetLeft - d[0].offsetLeft, d[2].offsetLeft - d[1].offsetLeft]; })()`);
+        assert.deepEqual(rp, [14, 14], "phone: Android's row dot pitch");
       }
       // All off: the bubble and the row animations go.
       for (const u of typingAll(false)) await post(u);
@@ -1092,7 +1140,7 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         await inR(`document.querySelector(".nav-back").click()`);
         await sleep(300);
       } else await open("Crew");
-      await until(`!!document.querySelector(".conv .typing-anim.row")`, "Ana's row keeps it");
+      await until(`!!document.querySelector(".conv .typing-anim.bare")`, "Ana's row keeps it");
       await open("Ana");
       await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
       await until(`document.querySelector(".messages")?.lastElementChild?.matches(".msg.in.typing") === true`, "bubble_shows_again_on_return");

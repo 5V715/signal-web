@@ -10208,7 +10208,7 @@ test("typing_animation_has_three_dots_and_the_desktop_title", () => {
   for (const variant of ["bubble", "row"]) {
     const a = R.renderTypingAnimation(variant, document);
     assert.ok(a.tagName === "DIV");
-    assert.deepEqual(clsOf(a), variant === "row" ? ["typing-anim", "row"] : ["typing-anim"]);
+    assert.deepEqual(clsOf(a), variant === "row" ? ["typing-anim", "bare"] : ["typing-anim"]);
     assert.ok(a.getAttribute("title") === TYPING_ALT, variant);
     assert.ok(a.getAttribute("aria-label") === TYPING_ALT, variant);
     assert.ok(a.getAttribute("role") === "img", variant);
@@ -10225,9 +10225,12 @@ test("typing_bubble_group_shows_three_avatars_and_overflow", () => {
   assert.deepEqual(clsOf(b), ["msg", "in", "typing"]);
   const avs = [...b.querySelectorAll(".av:not(.typing-more)")];
   assert.ok(avs.length === 3, "three avatars");
-  // The newest three by arrival, newest first (drawn right to left: the newest next to the bubble).
-  assert.deepEqual(avs.map((a) => a.getAttribute("class")), [s[4], s[3], s[2]].map((x) => R.avatarClass(x)));
-  assert.deepEqual(avs.map((a) => a.textContent), ["", "D", "C"], "the initial of a known name, else blank");
+  // Desktop's DOM (TypingBubble L206-238), shown right to left by row-reverse: the spacer, the
+  // "+N", then the newest three in arrival order. On screen: newest leftmost, ..., "+N" by the bubble.
+  const box = b.querySelector(".typing-avs");
+  assert.deepEqual([...box.children].map((e) => e.getAttribute("class")),
+    ["typing-spacer", "av typing-more", ...[s[2], s[3], s[4]].map((x) => R.avatarClass(x))]);
+  assert.deepEqual(avs.map((a) => a.textContent), ["C", "D", ""], "the initial of a known name, else blank");
   for (const a of avs) assert.ok(a.getAttribute("aria-hidden") === "true");
   const over = b.querySelector(".av.typing-more");
   assert.ok(over && over.tagName === "SPAN");
@@ -10260,14 +10263,14 @@ test("row_shows_the_animation_instead_of_the_kind", () => {
     assert.ok(plain.querySelector(".kind") !== null && plain.querySelector(".typing-anim") === null);
     const row = R.renderConversationRow(c, false, () => {}, document, null, () => {}, true);
     assert.ok(row.querySelector(".kind") === null, c.title);
-    const anim = row.querySelector(".col > .row > .typing-anim.row");
+    const anim = row.querySelector(".col > .row > .typing-anim.bare");
     assert.ok(anim !== null, c.title);
     assert.ok(anim.getAttribute("title") === TYPING_ALT);
   }
   // The unread badge stays beside it.
   const unread = R.renderConversationRow({ ...CONV, unread: 3 }, false, () => {}, document, null, () => {}, true);
   const line = unread.querySelectorAll(".col > .row")[1];
-  assert.deepEqual([...line.children].map((e) => e.getAttribute("class")), ["typing-anim row", "badge"]);
+  assert.deepEqual([...line.children].map((e) => e.getAttribute("class")), ["typing-anim bare", "badge"]);
   // Note to Self: typing never applies (no second line to replace).
   const nts = R.renderConversationRow({ ...CONV, noteToSelf: true }, false, () => {}, document, null, () => {}, true);
   assert.ok(nts.querySelector(".typing-anim") === null);
@@ -10334,7 +10337,7 @@ test("renderer_shows_typing_in_the_row_and_the_open_chat", () => {
   r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
   for (const x of s) r.h.apply({ t: "typing", convId: CREW.id, sender: x, on: true });
   for (const t of ["Ana", "Crew"]) {
-    assert.ok(r.rowOf(t).querySelector(".typing-anim.row") !== null, t);
+    assert.ok(r.rowOf(t).querySelector(".typing-anim.bare") !== null, t);
     assert.ok(r.rowOf(t).querySelector(".kind") === null, t);
   }
   const sec = r.document.querySelector(".messages");
@@ -10346,7 +10349,7 @@ test("renderer_shows_typing_in_the_row_and_the_open_chat", () => {
   r.h.apply({ t: "typing", convId: CREW.id, sender: s[4], on: false });
   r.h.apply({ t: "typing", convId: CREW.id, sender: s[3], on: false });
   r.h.apply({ t: "typing", convId: CREW.id, sender: s[2], on: false });
-  assert.deepEqual([...bubbleOf(r.document).querySelectorAll(".av")].map((a) => a.textContent), ["T", "S"]);
+  assert.deepEqual([...bubbleOf(r.document).querySelectorAll(".av")].map((a) => a.textContent), ["S", "T"]);
   // A new message keeps the bubble last.
   r.h.apply({ t: "messages", convId: CREW.id, append: true, items: [{ ...typingMsgs(s)[0], id: "s1.2", ts: 3 }] });
   assert.ok(sec.lastElementChild === bubbleOf(r.document));
@@ -10392,7 +10395,7 @@ test("bubble_shows_again_on_return", () => {
   r.open("Crew");
   r.h.apply({ t: "messages", convId: CREW.id, append: true, first: true, items: [] });
   assert.ok(bubbleOf(r.document) === null, "not in the other chat");
-  assert.ok(r.rowOf("Ana").querySelector(".typing-anim.row") !== null, "the left chat's row keeps it");
+  assert.ok(r.rowOf("Ana").querySelector(".typing-anim.bare") !== null, "the left chat's row keeps it");
   r.open("Ana");
   r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [] });
   assert.ok(bubbleOf(r.document) !== null, "back: the bubble is there");
@@ -10439,15 +10442,18 @@ test("composer_reports_composing_throttled_and_only_where_it_may_send", () => {
   type("", 1000);
   const n = comp().length;
   key(r.document, ta(r.document), "ArrowUp");
-  assert.ok(r.document.querySelector(".compose-bar:not([hidden])") !== null || ta(r.document).value === "my text", "editing");
+  assert.ok(r.document.querySelector(".compose-bar").hidden === false, "the edit bar shows");
+  assert.ok(ta(r.document).value === "my text", "editing our message");
   type("my text!", 1000);
   assert.equal(comp().length, n, "no report while editing");
   // A chat that may not send, and Note to Self: nothing.
-  for (const t of ["Invite", "x"]) {
-    r.open(t === "x" ? "Note to Self" : t);
-    if (ta(r.document)) type("hi", 1000);
-  }
-  assert.equal(comp().length, n);
+  r.open("Invite");
+  assert.ok(ta(r.document) === null, "an invite has no composer");
+  r.open("Note to Self");
+  assert.ok(ta(r.document) !== null, "Note to Self has a composer");
+  type("hi", 1000);
+  type("", 1000);
+  assert.equal(comp().length, n, "nothing for Note to Self");
 });
 
 test("typing_redraw_keeps_a_focused_row_focused", () => {

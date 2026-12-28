@@ -945,38 +945,47 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 }
 
 /* Typing indicators (facts 11.4). Desktop's TypingAnimation (_modules.scss L2121-2210): three
-   6 px dots at .4, each scaled to 1.3 and fully opaque at 20 % of a 1600 ms cycle, the second and
-   third 160 / 320 ms later; 38 px wide (30 px in the bubble) and 8 px high. The chat list's is
-   opacity only (typing-animation-bare). The colour: the bubble's text colour, --muted in the row. */
-.typing-anim { display: flex; align-items: center; flex: none; width: 38px; height: 8px; }
+   6 px dots at .4 with growing spacers, 38 px wide (30 px in the bubble) with 1 px inline padding,
+   8 px high; each dot fully opaque and scaled to 1.3 at 20 % of a 1600 ms cycle (only the opacity
+   returns at 40 %), the second and third 160 / 320 ms later. The chat list's (`bare`,
+   typing-animation-bare) is opacity only. White in the dark theme, gray-60 in the light one. */
+.typing-anim {
+  display: flex; align-items: center; flex: none; box-sizing: border-box; width: 38px; height: 8px; padding: 0 1px;
+}
 .typing-anim .dot {
-  flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .4;
+  flex: none; width: 6px; height: 6px; border-radius: 50%; background: #fff; opacity: .4;
   animation: typing 1600ms ease infinite;
 }
-.typing-anim .spacer { flex: 1 1 0; }
+:root[data-theme="light"] .typing-anim .dot { background: #5e5e5e; }
+.typing-anim .spacer { flex-grow: 1; }
 .typing-anim .dot.second { animation-delay: 160ms; }
 .typing-anim .dot.third { animation-delay: 320ms; }
-.typing-anim.row { color: var(--muted); }
-.typing-anim.row .dot { animation-name: typing-bare; }
+.typing-anim.bare .dot { animation-name: typing-bare; }
 @keyframes typing {
-  0% { opacity: .4; transform: scale(1); }
+  0% { opacity: .4; }
   20% { opacity: 1; transform: scale(1.3); }
-  40%, 100% { opacity: .4; transform: scale(1); }
+  40% { opacity: .4; }
 }
 @keyframes typing-bare {
   0% { opacity: .4; }
   20% { opacity: 1; }
-  40%, 100% { opacity: .4; }
+  40% { opacity: .4; }
 }
-/* Desktop's TypingBubble (L208-279, _modules.scss L1228-1279, L1532-1539): an incoming row, in a
-   group up to three 28 px avatars drawn right to left, each overlapping the next by 4 px, then a
-   "+N"; the bubble holds the animation in a 16 px high container, 44 px tall in all. */
-.msg.typing { flex-direction: row; align-items: flex-end; gap: 8px; }
-.typing-avs { display: flex; flex-direction: row-reverse; align-items: center; flex: none; }
-.typing-avs > .av { width: 28px; height: 28px; font-size: 12px; }
-.typing-avs > .av + .av { margin-right: -4px; }
-.typing-avs > .av.typing-more { background: var(--subtle); color: var(--text); font-size: 11px; font-weight: 600; }
-.msg.typing .bubble { flex: none; padding: 13px 12px; display: flex; align-items: center; }
+/* Desktop's TypingBubble (L206-238, _modules.scss L1218-1279, L1532-1539, L316-329): in a group a
+   row-reverse box (8 px before the bubble) of a 24 px spacer, the "+N" and the newest three 28 px
+   avatars, each but the leftmost 4 px under its left neighbour (DOM order paints the leftmost on
+   top), with a 3 px ring in the conversation's background; the "+N" in gray-75 / gray-25
+   (light: gray-05 / gray-60), caption bold. The bubble pads 8 px (7 px plus its 1 px border) around the 16 px animation: 32 px. */
+.msg.typing { flex-direction: row; align-items: flex-end; }
+.typing-avs { display: flex; flex-direction: row-reverse; align-items: center; flex: none; margin-right: 8px; min-width: 28px; }
+.typing-spacer { flex: 0 1 24px; }
+.typing-avs > .av { width: 28px; height: 28px; font-size: 12px; outline: 3px solid var(--bg); }
+.typing-avs > .av:not(:last-child) { margin-left: -4px; }
+.typing-avs > .av.typing-more {
+  background: #3b3b3b; color: #b9b9b9; font-size: 11px; line-height: 14px; letter-spacing: 0.06px; font-weight: 600;
+}
+:root[data-theme="light"] .typing-avs > .av.typing-more { background: #e9e9e9; color: #5e5e5e; }
+.msg.typing .bubble { flex: none; padding: 7px 12px; display: flex; align-items: center; }
 .msg.typing .bubble > .typing-anim { width: 30px; height: 16px; }
 /* Reduced motion: still dots at rest (INFERRED); the phone's below. */
 @media (prefers-reduced-motion: reduce) {
@@ -1094,18 +1103,20 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
    over 300 ms and falling over 300 ms of a 1500 ms cycle, offset 0 / 150 / 300 ms; the bubble's
    card pads 12 px; avatars 28 px, each the next 16 px further along; the row's dots 4 px down. */
 :root[data-layout="phone"] .typing-anim,
-:root[data-layout="phone"] .msg.typing .bubble > .typing-anim { width: auto; height: auto; }
+:root[data-layout="phone"] .msg.typing .bubble > .typing-anim { width: auto; height: auto; padding: 0; }
 :root[data-layout="phone"] .typing-anim .spacer { display: none; }
 :root[data-layout="phone"] .typing-anim .dot,
-:root[data-layout="phone"] .typing-anim.row .dot {
+:root[data-layout="phone"] .typing-anim.bare .dot {
   width: 10px; height: 10px; margin: 0 2px; transform: scale(.75); animation: typing-android 1500ms linear infinite;
 }
 :root[data-layout="phone"] .typing-anim .dot.second { animation-delay: 150ms; }
 :root[data-layout="phone"] .typing-anim .dot.third { animation-delay: 300ms; }
-:root[data-layout="phone"] .typing-anim.row { margin-top: 4px; }
+:root[data-layout="phone"] .typing-anim.bare { margin-top: 4px; }
 :root[data-layout="phone"] .msg.typing .bubble { padding: 12px; }
-:root[data-layout="phone"] .typing-avs > .av + .av { margin-right: -12px; }
+:root[data-layout="phone"] .typing-avs > .av:not(:last-child) { margin-left: -12px; }
+/* The "+N" keeps Desktop's 4 px: the 12 px step would hide its "+" under the oldest avatar. */
+:root[data-layout="phone"] .typing-avs > .av.typing-more { margin-left: -4px; }
 @media (prefers-reduced-motion: reduce) {
   :root[data-layout="phone"] .typing-anim .dot,
-  :root[data-layout="phone"] .typing-anim.row .dot { animation: none; }
+  :root[data-layout="phone"] .typing-anim.bare .dot { animation: none; }
 }

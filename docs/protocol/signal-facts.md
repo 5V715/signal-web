@@ -5109,19 +5109,34 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
 (`renderTypingAnimation`, `renderTypingBubble`, `renderConversationRow`), `main.ts`,
 `renderer.css`; the boundary in `ui/src/protocol.ts`, `worker-logic.ts`, `shell-app.ts`.
 
-- **CONFIRMED: the bubble** (`conversation/TypingBubble.dom.tsx` L19, L55-67, L208-245,
-  L247-279, L384-421; `stylesheets/_modules.scss` L1228-1279, L1532-1539): an incoming message
-  row (`.msg.in.typing`) under the newest messages (Timeline L1356; signal-web always holds the
-  newest page, so the bubble is the messages section's last child). In a group, up to **3**
-  avatars of **28 px**, the newest typers by arrival, drawn right to left and overlapping by
-  4 px, then the overflow "+N"; a direct chat has none. The bubble holds the animation in a
-  16 px high container; 44 px tall in all.
+- **CONFIRMED: the bubble** (`conversation/TypingBubble.dom.tsx` L19, L55-67, L206-245,
+  L247-279, L384-421; `stylesheets/_modules.scss` L316-329, L1218-1279, L1532-1539;
+  `_variables.scss` L313): an incoming message row (`.msg.in.typing`) under the newest messages
+  (Timeline L1356; signal-web always holds the newest page, so the bubble is the messages
+  section's last child). In a group, Desktop's DOM in a `row-reverse` box with an 8 px end
+  margin: a spacer (`flex: 0 1 24px`), the "+N" (past **3** typers), then the avatars of the
+  newest 3 typers in arrival order, **28 px** each with a 3 px ring in the conversation's
+  background, each but the last DOM child 4 px under its neighbour. On screen: the newest
+  avatar leftmost (painted on top), the older ones, "+N" next to the bubble. A direct chat has
+  none. The "+N": `$color-gray-75` / `$color-gray-25` (#3b3b3b / #b9b9b9) in the dark theme,
+  `$color-gray-05` / `$color-gray-60` (#e9e9e9 / #5e5e5e) in the light one, caption bold
+  (11 px / 14 px, 600). The bubble pads 8 px (`$message-padding-vertical`; 7 px plus its 1 px
+  border) around the 16 px animation container: **32 px**. Desktop's 44 px is the outer row
+  (the 32 px bubble and its 6 px margins, TypingBubble L249-252).
+- **INFERRED: the spacer lays out at 0 px.** An empty `flex: 0 1 24px` item adds nothing to
+  its box's max-content width in Chromium, so it shrinks to 0 and "+N" sits 8 px (the box's
+  margin) from the bubble; signal-web uses Desktop's CSS, so Desktop's own Chromium draws it
+  the same (not checked in a running Desktop). The e2e test measures 8 px.
+- **DIFFERS (place only): the outer row.** signal-web's messages are 10 px apart (the section's
+  gap), not 6 px margins, so the typing row is the bubble's 32 px plus that gap.
 - **CONFIRMED: the animation** (`conversation/TypingAnimation.dom.tsx` L21-47; `_modules.scss`
-  L2121-2210): three 6 px dots at opacity .4 with spacers, `@keyframes typing` 1600 ms ease
-  infinite (20 %: `scale(1.3)`, opacity 1; 40 %: back to .4), delays 160 / 320 ms; 38 px wide
-  (30 px in the bubble), 8 px high. The chat list's (`typing-animation-bare`) animates opacity
-  only. Colour: the bubble's text colour, `--muted` in the row (Desktop: white in the dark
-  theme, `$color-gray-60` in the light one).
+  L2121-2210): three 6 px dots at opacity .4 with growing spacers, `@keyframes typing` 1600 ms
+  ease infinite (20 %: `scale(1.3)`, opacity 1; 40 %: opacity .4 only, so the scale eases back
+  over the rest of the cycle), delays 160 / 320 ms; 38 px wide (30 px in the bubble) with 1 px
+  inline padding, 8 px high: 15 px from dot to dot (11 px in the bubble). The chat list's
+  (`typing-animation-bare`; signal-web's class `typing-anim bare`) animates opacity only. Colour,
+  in the row and the bubble alike: white in the dark theme, `$color-gray-60` (#5e5e5e) in the
+  light one (L2141-2146, L2166-2172).
 - **CONFIRMED: the copy** (`_locales/en/messages.json`): `icu:typingAlt` "Typing animation for
   this chat" (L1305-1308) is the `title` and `aria-label` of every animation (signal-web adds
   `role="img"`, as the element has no text); the overflow avatar is labelled
@@ -5141,7 +5156,9 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   L109-118): in `[data-layout="phone"]` the dots are 10 px with 2 px margins, at rest alpha .4
   and scale .75, each rising to full over 300 ms and falling over 300 ms of a 1500 ms linear
   cycle (`@keyframes typing-android`), offsets 0 / 150 / 300 ms; the bubble's card pads 12 px;
-  avatars 28 px, each the next 16 px further along; the row's dots 4 px down.
+  avatars 28 px, each the next 16 px further along; the row's dots 4 px down. Dot to dot: 14 px.
+- **DIFFERS: the phone's "+N" overlaps by 4 px, as Desktop's.** Android's 16 px step (12 px
+  overlap) would hide its "+" under the oldest avatar in Desktop's order.
 - **The boundary.** The worker forwards the core's `typing` event strictly parsed
   (`parseCoreTyping`: exactly `type`, `convId`, `sender`, `on`, own data properties; `sender`
   a lowercase canonical UUID) and never as `incoming` (no notification, badge or unread
@@ -5160,8 +5177,10 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   picture; the renderer holds pictures per chat only, so a typer shows Desktop's coloured
   circle with the initial of the name from the loaded messages, blank when no loaded message
   names them.
-- **DIFFERS (place only): the overflow avatar's class** is `av typing-more` (the plan's
-  `overflow` is the ⋮ button's class, styled in phone and tablet).
+- **DIFFERS (place only): two class names.** The overflow avatar is `av typing-more` (the
+  plan's `overflow` is the ⋮ button's class, styled in phone and tablet); the row animation is
+  `typing-anim bare` (the plan's `row` also matched the list row's `.conv .row`, whose 8 px gap
+  and `space-between` spread the dots to a 22 px pitch).
 - **DIFFERS (place only): "hidden when the only typer sent the last item".** Desktop hides the
   bubble when its only typer's message came after the STARTED (TypingBubble L384-421); the core
   clears a typer whose message arrives (11.1), so the renderer needs no check of its own.

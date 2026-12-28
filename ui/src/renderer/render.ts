@@ -1598,10 +1598,11 @@ export function renderConversationRow(
 /**
  * Desktop's TypingAnimation (TypingAnimation.dom.tsx L21-47, facts 11.4): three dots with
  * spacers, named by `icu:typingAlt` (title and label; role img, as it has no text). `row`: the
- * chat list's opacity-only variant (Desktop's `typing-animation-bare`). Fixed classes only.
+ * chat list's opacity-only variant (class `bare`, Desktop's `typing-animation-bare`). Fixed classes only.
  */
 export function renderTypingAnimation(variant: "bubble" | "row", doc: Document = document): HTMLDivElement {
-  const a = el("div", variant === "row" ? "typing-anim row" : "typing-anim", "", doc);
+  // "bare", Desktop's own name: a "row" class would also match the list row's `.conv .row`.
+  const a = el("div", variant === "row" ? "typing-anim bare" : "typing-anim", "", doc);
   a.setAttribute("role", "img");
   a.setAttribute("title", TYPING_TEXT.alt);
   a.setAttribute("aria-label", TYPING_TEXT.alt);
@@ -1614,11 +1615,12 @@ export function renderTypingAnimation(variant: "bubble" | "row", doc: Document =
 const TYPING_AVATARS = 3;
 
 /**
- * Desktop's TypingBubble (TypingBubble.dom.tsx, facts 11.4): an incoming message row with, in a
- * group, the avatars of the newest TYPING_AVATARS typers of `senders` (in arrival order),
- * newest first (drawn right to left, the newest next to the bubble), each its colour and the
- * initial of its name in `names` (else blank); past them a "+N" with Desktop's count label;
- * then the bubble with the animation. Names are text only; ids only choose a fixed colour class.
+ * Desktop's TypingBubble (TypingBubble.dom.tsx L206-238, facts 11.4): an incoming message row
+ * with, in a group, Desktop's DOM in a row-reverse box: a spacer, past TYPING_AVATARS typers a
+ * "+N" with Desktop's count label, then the avatars of the newest TYPING_AVATARS of `senders`
+ * in arrival order, each its colour and the initial of its name in `names` (else blank). On
+ * screen: the newest leftmost (painted on top), the older ones, "+N" next to the bubble; then
+ * the bubble with the animation. Names are text only; ids only choose a fixed colour class.
  */
 export function renderTypingBubble(
   kind: "direct" | "group", senders: readonly string[], names: ReadonlyMap<string, string>, doc: Document = document,
@@ -1626,19 +1628,20 @@ export function renderTypingBubble(
   const row = el("div", "msg in typing", "", doc);
   if (kind === "group" && senders.length > 0) {
     const avs = el("div", "typing-avs", "", doc);
-    const shown = senders.slice(-TYPING_AVATARS).reverse();
-    for (const s of shown) {
-      const name = names.get(s);
-      const av = el("span", avatarClass(s), name !== undefined ? initialOf(name) : "", doc);
-      av.setAttribute("aria-hidden", "true");
-      avs.appendChild(av);
-    }
+    avs.appendChild(el("div", "typing-spacer", "", doc));
+    const shown = senders.slice(-TYPING_AVATARS);
     const rest = senders.length - shown.length;
     if (rest > 0) {
       const over = el("span", "av typing-more", TYPING_TEXT.plus(rest), doc);
       over.setAttribute("role", "img");
       over.setAttribute("aria-label", TYPING_TEXT.overflow(rest));
       avs.appendChild(over);
+    }
+    for (const s of shown) {
+      const name = names.get(s);
+      const av = el("span", avatarClass(s), name !== undefined ? initialOf(name) : "", doc);
+      av.setAttribute("aria-hidden", "true");
+      avs.appendChild(av);
     }
     row.appendChild(avs);
   }
