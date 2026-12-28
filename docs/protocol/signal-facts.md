@@ -3626,7 +3626,9 @@ not in the local sparse checkout).
   our ACI, and our own contact record can carry a profile key), so a record of our own picture
   may be in the vault, counted against `TOTAL_BYTES` and never served: each connection deletes
   it before the picture worker starts (`forget_own_picture`; test
-  `own_picture_from_an_earlier_build_is_dropped`).
+  `own_picture_from_an_earlier_build_is_dropped`). If signal-web ever shows our own picture
+  (as Desktop's settings do), it must not be stored under our ACI in the `picture` namespace:
+  each connection would delete it.
 - An unread badge alone on Note to Self's second line keeps to the right edge, lined up with
   the other rows' badges (e2e `note_to_self_unread_badge_lines_up_with_the_others`).
 - Notifications are unchanged (`core/src/notify.rs` and the notifier do not use the

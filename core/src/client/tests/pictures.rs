@@ -755,20 +755,88 @@ fn own_picture_from_an_earlier_build_is_dropped() {
         SERVER_NOW / 1000,
     ))
     .unwrap();
+    // Another contact's picture next to it: never touched.
+    let other = Aci::from_uuid_bytes([2; 16]).service_id_string();
+    let theirs = crate::pictures::PictureRecord {
+        source_tag: profile_tag(&KEY),
+        fetched_at_secs: SERVER_NOW / 1000,
+        bytes: Some(zeroize::Zeroizing::new(jpeg(2))),
+    };
+    pool.run_until(crate::pictures::store_record(
+        &store,
+        &other,
+        &theirs,
+        SERVER_NOW / 1000,
+    ))
+    .unwrap();
     pool.run_until(store.flush()).unwrap();
     let total = |pool: &mut LocalPool, store| {
         pool.run_until(crate::pictures::load_index(store))
             .unwrap()
             .total()
     };
-    assert_eq!(total(&mut pool, &store), jpeg(9).len() as u64);
+    assert_eq!(
+        total(&mut pool, &store),
+        (jpeg(9).len() + jpeg(2).len()) as u64
+    );
+    // The step itself, alone (a connection's other commits would flush its
+    // writes too, so a connection's ops alone would not tell): exactly the
+    // record's delete and the index's put, then its own vault commit.
+    let record_key = kept_key(&client, crate::pictures::NS_PICTURE, &me);
+    let index_key = kept_key(
+        &client,
+        crate::pictures::NS_PICTURE_INDEX,
+        crate::pictures::K_INDEX,
+    );
+    let session = client.inner.session.borrow().clone().unwrap();
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.inner.forget_own_picture(&session));
+    assert_eq!(
+        *e.backend.ops.borrow(),
+        vec![
+            ("delete", record_key),
+            ("put", index_key),
+            ("flush", vec![])
+        ],
+        "deleted, indexed, then committed"
+    );
+    // Nothing left to drop: no write, no commit.
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.inner.forget_own_picture(&session));
+    assert!(e.backend.ops.borrow().is_empty());
+    drop(session);
+    assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+    assert_eq!(
+        total(&mut pool, &store),
+        jpeg(2).len() as u64,
+        "only the other picture is counted"
+    );
+    let kept = pool
+        .run_until(read_record(&store, &other))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.bytes.as_deref().map(|b| b.to_vec()), Some(jpeg(2)));
+    // Each connection runs it: a record put back is gone after connecting.
+    pool.run_until(crate::pictures::store_record(
+        &store,
+        &me,
+        &record,
+        SERVER_NOW / 1000,
+    ))
+    .unwrap();
+    pool.run_until(store.flush()).unwrap();
     let (_push, events, _done) = connect(&mut pool, &e, &client);
     assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
-    assert_eq!(total(&mut pool, &store), 0, "no longer counted");
-    // Committed: still gone after a restart.
+    assert_eq!(total(&mut pool, &store), jpeg(2).len() as u64);
+    // Still gone after a restart; the other one stays.
     pool.run_until(client.lock());
     let reopened = reopen(&mut pool, &e);
     let store = reopened.store().unwrap();
     assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+    assert!(
+        pool.run_until(read_record(&store, &other))
+            .unwrap()
+            .is_some()
+    );
     assert!(updated(&events).is_empty());
 }
