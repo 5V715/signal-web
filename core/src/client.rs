@@ -4778,8 +4778,10 @@ where
     /// typing worker sends the STARTED, its refreshes and the STOPPED at
     /// the pause. An empty draft does nothing at once, as Desktop (its
     /// STOPPED comes at the pause). Nothing happens with no session, with
-    /// the typing setting off, or for an id longer than any chat id. The
-    /// core decides every send; this only reports a keystroke.
+    /// the typing setting off, or for a chat the core does not have (not
+    /// stored and no pinned placeholder, or an id longer than any chat id),
+    /// so junk ids never take one of the tracked chats. The core decides
+    /// every send; this only reports a keystroke.
     pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError> {
         if !has_text || conv_id.len() > MAX_CONV_ID_LEN {
             return Ok(());
@@ -4788,6 +4790,13 @@ where
             return Ok(());
         };
         if !session.receiver.typing_enabled().await? {
+            return Ok(());
+        }
+        let own = session.account.aci.service_id_string();
+        if crate::receive::titled_or_placeholder(&session.store, &own, conv_id)
+            .await?
+            .is_none()
+        {
             return Ok(());
         }
         let now = self.inner.clock.now_ms();
@@ -7506,67 +7515,121 @@ where
         }
     }
 
-    /// While the connection is up (`ended` not fired), sleep until the next
-    /// typing deadline or a change, then expire incoming typers, run our
-    /// own send timers ([`crate::typing::Outgoing::tick`]) and send what
-    /// they queued, one at a time ([`Sender::send_typing`]; a failure is
-    /// dropped, the next refresh tries again). At the end of the
+    /// While the connection is up (`ended` not fired): incoming typers
+    /// expire on their deadlines ([`Self::typing_expiry`]) and, apart from
+    /// that, our own typing is sent ([`Self::typing_sends`]), so a slow or
+    /// waiting send never holds an expiry back. At the end of the
     /// connection every typer goes off at once and our timers are dropped
-    /// (nothing can be sent). The first round runs at once: a STARTED
-    /// queued while there was no connection goes now.
+    /// (nothing can be sent).
     async fn typing_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
+        // Boxed: the send half holds the send paths, a large future.
+        futures::future::join(
+            self.typing_expiry(s, sink, ended),
+            Box::pin(self.typing_sends(s, ended)),
+        )
+        .await;
+    }
+
+    /// Sleep until `due` (`None`: forever) or a `typing_wake` change from
+    /// `seen`; `false` once `ended` fired.
+    async fn typing_wait(
+        &self,
+        s: &Session<B>,
+        due: Option<u64>,
+        seen: u64,
+        ended: &Signal,
+    ) -> bool {
+        let sleep = async {
+            match due {
+                Some(t) => {
+                    self.clock
+                        .sleep_ms(t.saturating_sub(self.clock.now_ms()))
+                        .await;
+                }
+                None => futures::future::pending::<()>().await,
+            }
+        };
+        let wake = s.typing_wake.after(seen);
+        pin_mut!(sleep, wake);
+        unless_stopped(select(sleep, wake), ended).await.is_some()
+    }
+
+    /// Expire incoming typers at their deadlines; at the end of the
+    /// connection every typer goes off at once.
+    async fn typing_expiry(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
+        let mut seen = s.typing_wake.count();
+        loop {
+            let due = s.typing_in.borrow().next_due();
+            let up = self.typing_wait(s, due, seen, ended).await;
+            seen = s.typing_wake.count();
+            let off = if up {
+                s.typing_in.borrow_mut().expire(self.clock.now_ms())
+            } else {
+                s.typing_in.borrow_mut().clear_all()
+            };
+            for e in &off {
+                emit(sink, e);
+            }
+            if !up {
+                return;
+            }
+        }
+    }
+
+    /// Run our own send timers ([`crate::typing::Outgoing::tick`]) at their
+    /// deadlines and send what they queued, one at a time
+    /// ([`Sender::send_typing_if`]; a failure is dropped, the next refresh
+    /// tries again). A STARTED goes only while its chat's tracking is the
+    /// one it was taken from: a message sent meanwhile ended it. The first
+    /// round runs at once: a STARTED queued while there was no connection
+    /// goes now. At the end of the connection the timers are dropped.
+    async fn typing_sends(&self, s: &Session<B>, ended: &Signal) {
         let mut seen = s.typing_wake.count();
         let mut first = true;
         loop {
             let due = if std::mem::take(&mut first) {
                 Some(self.clock.now_ms())
             } else {
-                let incoming = s.typing_in.borrow().next_due();
-                let outgoing = s.typing_out.borrow().next_due();
-                incoming.into_iter().chain(outgoing).min()
+                s.typing_out.borrow().next_due()
             };
-            let sleep = async {
-                match due {
-                    Some(t) => {
-                        self.clock
-                            .sleep_ms(t.saturating_sub(self.clock.now_ms()))
-                            .await;
-                    }
-                    None => futures::future::pending::<()>().await,
-                }
-            };
-            let wake = s.typing_wake.after(seen);
-            pin_mut!(sleep, wake);
-            let stopped = unless_stopped(select(sleep, wake), ended).await.is_none();
-            // Read before the work below: a change during the sends wakes
-            // the next round at once.
+            let up = self.typing_wait(s, due, seen, ended).await;
+            // Read before the sends: a change during them wakes the next
+            // round at once.
             seen = s.typing_wake.count();
-            if stopped {
+            if !up {
                 s.typing_out.borrow_mut().clear_all();
-                let off = s.typing_in.borrow_mut().clear_all();
-                for e in &off {
-                    emit(sink, e);
-                }
                 return;
             }
-            let now = self.clock.now_ms();
-            let off = s.typing_in.borrow_mut().expire(now);
-            for e in &off {
-                emit(sink, e);
-            }
-            let pending = {
+            let pending: Vec<(String, bool, Option<u64>)> = {
                 let mut out = s.typing_out.borrow_mut();
-                out.tick(now);
+                out.tick(self.clock.now_ms());
                 out.take_pending()
+                    .into_iter()
+                    .map(|(c, v)| {
+                        let g = out.generation(&c);
+                        (c, v, g)
+                    })
+                    .collect()
             };
-            for (conv_id, started) in pending {
+            for (conv_id, started, generation) in pending {
                 if ended.is_set() {
                     break;
                 }
+                // A STOPPED is never held back (it only ever clears).
+                let current =
+                    || !started || s.typing_out.borrow().generation(&conv_id) == generation;
                 // Boxed: the send paths are a large future. A failure is
                 // dropped (no event, no record, no retry queue).
-                let _ =
-                    Box::pin(s.sender.send_typing(&conv_id, started, self.clock.now_ms())).await;
+                let sent = Box::pin(s.sender.send_typing_if(
+                    &conv_id,
+                    started,
+                    self.clock.now_ms(),
+                    &current,
+                ))
+                .await;
+                if matches!(sent, Ok(true)) {
+                    s.typing_out.borrow_mut().sent(&conv_id, started);
+                }
             }
         }
     }

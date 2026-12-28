@@ -358,6 +358,8 @@ struct Ctx<'a> {
     now_secs: u64,
     unauth: &'a dyn Requester,
     cert: &'a SenderCertificate,
+    /// The send's content hint (`Implicit` for typing, else `Default`).
+    hint: ContentHint,
     /// Members that will not get the message.
     not_delivered: Vec<Aci>,
     /// Devices that got this send's distribution message, per member.
@@ -633,11 +635,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         started: bool,
         now_ms: u64,
+        current: &dyn Fn() -> bool,
     ) -> Result<bool, CoreError> {
         let lock = self.group_lock(conv_id);
         let result = {
             let _one = lock.lock().await;
-            self.group_typing_serialized(conv_id, started, now_ms).await
+            self.group_typing_serialized(conv_id, started, now_ms, current)
+                .await
         };
         self.release_group_lock(conv_id, lock);
         result
@@ -649,6 +653,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         started: bool,
         now_ms: u64,
+        current: &dyn Fn() -> bool,
     ) -> Result<bool, CoreError> {
         let group = match get_group(self.receiver.store(), conv_id).await {
             Ok(Some(g)) => g,
@@ -689,7 +694,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        if !self.typing_allowed(started).await? {
+        // Not after a message that cleared the chat (module `typing`).
+        if !current() || !self.typing_allowed(started).await? {
             return Ok(false);
         }
         let ts = self.next_ts(now_ms);
@@ -1410,6 +1416,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             now_secs: t.now_secs,
             unauth,
             cert,
+            hint: self.content_hint(),
             not_delivered: vec![],
             skdm_got: HashMap::new(),
             identity_changed: vec![],
@@ -1639,7 +1646,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             CiphertextMessageType::SenderKey,
             ctx.cert.clone(),
             skm.serialized().to_vec(),
-            ContentHint::Default,
+            ctx.hint,
             Some(group_id.to_vec()),
         )
         .map_err(|_| perr("sealed encrypt failed"))?;

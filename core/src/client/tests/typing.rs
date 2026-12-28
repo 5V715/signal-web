@@ -763,3 +763,105 @@ fn composing_before_the_connection_sends_started_at_connect_run() {
     assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
     c.pool.run_until(c.client.lock());
 }
+
+// ---- Fix round 1 ----
+
+#[test]
+fn composing_ignores_chats_the_core_does_not_have() {
+    on_big_stack(composing_ignores_chats_the_core_does_not_have_run);
+}
+
+fn composing_ignores_chats_the_core_does_not_have_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    // A hostile renderer reports junk: unknown contacts and groups, and
+    // ids that are no chat id at all. None of them takes a slot.
+    let mut junk: Vec<String> = (0..4).map(|_| random_aci().service_id_string()).collect();
+    junk.extend((0..4u8).map(|i| crate::receive::group_conversation_id(&[i; 32])));
+    junk.extend(["x".to_owned(), String::new()]);
+    for id in &junk {
+        c.compose(id, true);
+    }
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    let typing_puts =
+        c.e.world
+            .requests
+            .borrow()
+            .iter()
+            .filter(|r| r.0 == "PUT" && r.1.starts_with("/v1/messages/"))
+            .count();
+    assert_eq!(typing_puts, 1, "nothing for the junk ids");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn a_started_in_flight_is_dropped_when_a_send_clears_the_chat() {
+    on_big_stack(a_started_in_flight_is_dropped_when_a_send_clears_the_chat_run);
+}
+
+fn a_started_in_flight_is_dropped_when_a_send_clears_the_chat_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    let s = c.client.session().unwrap();
+    // Another send holds the ACI lock: the worker's STARTED waits for it.
+    let guard = c.pool.run_until(s.receiver.aci_lock().lock());
+    c.compose(&conv, true);
+    // The text clears the chat while the STARTED waits, then waits too.
+    let client = c.client.clone();
+    let text_conv = conv.clone();
+    c.pool
+        .spawner()
+        .spawn_local(async move {
+            client
+                .send_text(&text_conv, "sent", None, &[], &[])
+                .await
+                .unwrap();
+        })
+        .unwrap();
+    c.pool.run_until_stalled();
+    drop(guard);
+    c.pool.run_until_stalled();
+    // Only the text: a STARTED after it would show Bob a typer that
+    // never stops (his client clears it when the message arrives).
+    assert_eq!(c.sent_to_bob(&mut bob), vec![None]);
+    c.pass(PAUSE_MS);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![None]);
+    drop(s);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn incoming_expiry_runs_while_a_send_waits() {
+    on_big_stack(incoming_expiry_runs_while_a_send_waits_run);
+}
+
+fn incoming_expiry_runs_while_a_send_waits_run() {
+    let (mut c, tx, mut bob) = Chat::typing_bob(true);
+    let a = c.pool.run_until(Alice::new());
+    let aid = a.aci.service_id_string();
+    c.push_from(&tx, &a, 0, 1, &text("hi", T0 - 1000), T0 - 1000);
+    c.push_from(&tx, &a, 0, 2, &started(T0), T0);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&aid, true)]
+    );
+    let s = c.client.session().unwrap();
+    // Our STARTED to Bob is stuck behind a held ACI lock.
+    let guard = c.pool.run_until(s.receiver.aci_lock().lock());
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    c.pass(TYPING_TIMEOUT_MS);
+    // Alice still goes off on time.
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&aid, false)]
+    );
+    drop(guard);
+    c.pool.run_until_stalled();
+    // Then it goes, followed by its STOPPED.
+    assert_eq!(c.sent_to_bob(&mut bob).first(), Some(&STARTED));
+    drop(s);
+    c.pool.run_until(c.client.lock());
+}

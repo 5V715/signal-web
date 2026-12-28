@@ -10,7 +10,7 @@ use super::*;
 use crate::groups::state::MembershipStatus;
 use crate::model::{Conversation, ConversationKind};
 use libsignal_protocol::{
-    SealedSenderV2SentMessage, SenderKeyDistributionMessage, group_decrypt,
+    ContentHint, SealedSenderV2SentMessage, SenderKeyDistributionMessage, group_decrypt,
     process_sender_key_distribution_message, sealed_sender_decrypt_to_usmc,
 };
 use sp::typing_message::Action;
@@ -63,6 +63,24 @@ fn typing_of(c: &sp::Content) -> sp::TypingMessage {
     tm.clone()
 }
 
+/// The content hint of the sealed message for `device` in `put` (the
+/// sealed layer only; the session message inside is not opened).
+async fn sealed_hint(remote: &Remote, device: u32, put: &Put) -> ContentHint {
+    let m = put.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["destinationDeviceId"] == device)
+        .unwrap();
+    assert_eq!(m["type"], 6, "sealed");
+    let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+    sealed_sender_decrypt_to_usmc(&bytes, &remote.dev(device).stores)
+        .await
+        .unwrap()
+        .content_hint()
+        .unwrap()
+}
+
 /// Every request either socket saw (PUTs and GETs).
 fn request_count(us: &Us) -> usize {
     us.server.puts.borrow().len()
@@ -100,6 +118,14 @@ fn typing_direct_is_online_not_urgent_and_sealed() {
         assert_eq!(p.body["urgent"], json!(false));
         assert_eq!(devices_of(p), vec![1, 3]);
         let remotes = us.server.remotes.borrow();
+        // Desktop's typing hint (conv L1553, L1566): no delivery issue
+        // shows when it fails to decrypt.
+        for d in [1, 3] {
+            assert_eq!(
+                sealed_hint(&remotes[&bob], d, p).await,
+                ContentHint::Implicit
+            );
+        }
         let (sender, _, c) = open_sealed(&us, &remotes[&bob], 1, p).await;
         assert_eq!(sender, us.aci_str());
         let tm = typing_of(&c);
@@ -153,6 +179,16 @@ fn normal_sends_stay_offline_urgent() {
         assert_eq!(puts.len(), 2);
         assert_eq!(puts[1].body["online"], json!(false));
         assert_eq!(puts[1].body["urgent"], json!(true));
+        let remotes = us.server.remotes.borrow();
+        assert_eq!(
+            sealed_hint(&remotes[&bob], 1, &puts[0]).await,
+            ContentHint::Implicit
+        );
+        assert_eq!(
+            sealed_hint(&remotes[&bob], 1, &puts[1]).await,
+            ContentHint::Default,
+            "the text after it"
+        );
         // The transcript too.
         let own = auth_puts_to(&us, &us.aci_str());
         assert_eq!(own.len(), 1);
@@ -273,9 +309,9 @@ async fn typing_world(n: usize) -> World {
 }
 
 /// Member `i`'s device 1 opens every delivery to it, in order (the
-/// distribution messages first): the `Content` and `ts` of each
-/// multi-recipient payload, checking its sealed group id.
-async fn group_contents(w: &World, i: usize) -> Vec<(sp::Content, u64)> {
+/// distribution messages first): the `Content`, `ts` and content hint of
+/// each multi-recipient payload, checking its sealed group id.
+async fn group_contents(w: &World, i: usize) -> Vec<(sp::Content, u64, ContentHint)> {
     let sid = w.sid(i);
     let remotes = w.us.server.remotes.borrow();
     let mut stores = remotes[&sid].dev(1).stores.clone();
@@ -312,7 +348,11 @@ async fn group_contents(w: &World, i: usize) -> Vec<(sp::Content, u64)> {
                     .unwrap();
                 let end = plain.iter().rposition(|b| *b != 0).unwrap();
                 assert_eq!(plain[end], 0x80);
-                out.push((sp::Content::decode(&plain[..end]).unwrap(), *ts));
+                out.push((
+                    sp::Content::decode(&plain[..end]).unwrap(),
+                    *ts,
+                    usmc.content_hint().unwrap(),
+                ));
             }
             Delivery::Skdm(_) => {}
         }
@@ -350,6 +390,7 @@ fn typing_group_uses_multi_recipient_online() {
             assert_eq!(tm.timestamp, Some(ts));
             let gid = crate::receive::group_identifier(&w.master_key);
             assert_eq!(tm.group_id.as_deref(), Some(&gid[..]));
+            assert_eq!(got[0].2, ContentHint::Implicit, "member {i}");
         }
         // Stored state only: no refresh. No transcript, nothing stored.
         assert_eq!(w.refresh.calls.get(), 0);
@@ -375,6 +416,13 @@ fn typing_skdm_goes_online_false() {
             assert_eq!(p.status, 200);
             assert_eq!(p.body["online"], json!(false), "distribution message");
             assert_eq!(p.body["urgent"], json!(false));
+            // The send's hint (Desktop `sendToGroupViaSenderKey` passes its
+            // `contentHint` to the distribution message too).
+            let remotes = w.us.server.remotes.borrow();
+            assert_eq!(
+                sealed_hint(&remotes[&p.sid], 1, p).await,
+                ContentHint::Implicit
+            );
         }
         let log = w.gs.log.borrow().clone();
         assert!(
@@ -394,6 +442,12 @@ fn typing_skdm_goes_online_false() {
                 .path
                 .ends_with("&online=false&urgent=true")
         );
+        let hints: Vec<ContentHint> = group_contents(&w, 0)
+            .await
+            .into_iter()
+            .map(|(_, _, h)| h)
+            .collect();
+        assert_eq!(hints, vec![ContentHint::Implicit, ContentHint::Default]);
     });
 }
 
@@ -466,5 +520,32 @@ fn typing_group_started_when_setting_off_is_not_sent() {
         assert!(w.sender.send_typing(&w.conv, false, T0 + 1).await.unwrap());
         let got = group_contents(&w, 0).await;
         assert_eq!(typing_of(&got[0].0).action, Some(Action::Stopped as i32));
+    });
+}
+
+#[test]
+fn typing_to_a_pinned_chat_without_a_record_is_sent() {
+    block_on(async {
+        let us = sealed_us().await;
+        us.sender.receiver.set_typing_enabled(true).await;
+        // A v4 UUID (pins hold valid ACIs only).
+        let mut b = [0u8; 16];
+        SystemRng.fill_bytes(&mut b);
+        let carol = Aci::from(uuid::Builder::from_random_bytes(b).into_uuid()).service_id_string();
+        add_bob(&us, &carol, &[1], Some(BOB_PROFILE_KEY)).await;
+        // Pinned on the phone, no conversation stored yet: the core shows
+        // its placeholder, so it is a chat we have.
+        crate::storage_service::pinned::store_pinned(&us.store, std::slice::from_ref(&carol))
+            .await
+            .unwrap();
+        assert!(us.sender.send_typing(&carol, true, T0).await.unwrap());
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1);
+        assert!(
+            crate::receive::get_conversation(&us.store, &carol)
+                .await
+                .unwrap()
+                .is_none(),
+            "still no record"
+        );
     });
 }

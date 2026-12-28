@@ -4941,12 +4941,20 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `typing_started_when_setting_off_is_not_sent`, `typing_stopped_goes_with_the_setting_off`,
   `setting_off_sends_nothing`).
 - **Recipients, CONFIRMED** (conv L1497-1604): never to ourselves (Note to Self); a group with no
-  other member or that we are not a member of gets nothing. signal-web also skips a chat that is
-  not stored, a blocked contact or group, an ended group and one we may not send to
-  (`send_state` not `Ok`) (tests `typing_to_note_to_self_is_never_sent`,
-  `typing_to_unknown_chat_is_not_sent`, `typing_to_blocked_contact_is_not_sent`,
-  `typing_to_blocked_group_is_not_sent`, `typing_to_a_group_we_left_is_not_sent`,
-  `typing_to_ended_group_is_not_sent`).
+  other member or that we are not a member of gets nothing (tests
+  `typing_to_note_to_self_is_never_sent`, `typing_to_a_group_we_left_is_not_sent`).
+- **DIFFERS: signal-web's own skips** (signal-web rule). Desktop's `sendTypingMessage` checks none
+  of these; its composer is simply absent there. signal-web also skips a chat the core does not
+  have (not stored and no pinned placeholder, §7.8), a blocked contact or group, an ended group,
+  one we may not send to (`send_state` not `Ok`), and, in `composing`, any id that is no chat it
+  has, so junk ids never take one of the 8 tracked chats (tests
+  `typing_to_unknown_chat_is_not_sent`, `typing_to_a_pinned_chat_without_a_record_is_sent`,
+  `typing_to_blocked_contact_is_not_sent`, `typing_to_blocked_group_is_not_sent`,
+  `typing_to_ended_group_is_not_sent`, `composing_ignores_chats_the_core_does_not_have`).
+- **DIFFERS: no captcha-challenge drop.** Desktop drops typing while a captcha challenge is
+  registered and sealed sending is off (conv L1522-1527). signal-web has no challenge handler: a
+  challenged send fails (428) and the typing message is dropped like any failure (below); the
+  next refresh tries again.
 - **Content, CONFIRMED** (`ts/textsecure/SendMessage.preload.ts` L1150-1192): `Content {
   typingMessage { timestamp, action, groupId } }`, `groupId` the GV2 identifier (32 bytes) or
   absent; the envelope timestamp is the typing timestamp. No sync transcript and nothing stored
@@ -4971,9 +4979,24 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
 - **DIFFERS: expired endorsements skip the send.** With no endorsements valid at server time (or
   no fresh server time), the typing message is not sent (test
   `typing_with_expired_endorsements_is_not_sent`).
-- **DIFFERS: content hint.** Desktop sends typing with `ContentHint.Implicit` (conv
-  L1497-1604); signal-web's sealed paths (`sealed_sender_encrypt`, the group fan-out's
-  `UnidentifiedSenderMessageContent`) use `ContentHint::Default` for every send, typing included.
+- **Content hint, CONFIRMED** (conv L1553, L1566; `ts/jobs/helpers/sendResendRequest.preload.ts`
+  L129-160): typing goes `ContentHint.Implicit`, so a recipient that cannot decrypt it adds no
+  timeline item (a `Default` message would show a delivery issue). signal-web seals the 1:1 send
+  through `message_encrypt`, a `UnidentifiedSenderMessageContent` with the hint and
+  `sealed_sender_encrypt_from_usmc`; the group fan-out takes the hint for its sender key payload,
+  and its distribution messages carry the send's hint too (`sendToGroupViaSenderKey` passes its
+  `contentHint` to `sendSenderKeyDistributionMessage`). Every other send stays `Default`
+  (tests `typing_direct_is_online_not_urgent_and_sealed`, `normal_sends_stay_offline_urgent`,
+  `typing_group_uses_multi_recipient_online`, `typing_skdm_goes_online_false`).
+- **INFERRED: a typing message never lands after the message that cleared it** (Desktop orders
+  the conversation's sends; the exact path was not re-read for this row): a STARTED taken before a send cleared the
+  chat is checked under the ACI lock, which every message send holds for its whole send, and is
+  dropped once the chat's tracking ended (test
+  `a_started_in_flight_is_dropped_when_a_send_clears_the_chat`, `clear_ends_the_generation`).
+- **signal-web rule: incoming expiry never waits for a send.** The typing worker expires incoming
+  typers in its own loop, apart from our sends (test `incoming_expiry_runs_while_a_send_waits`).
+- **signal-web rule: only a STARTED that went out owes a STOPPED** after the setting goes off; a
+  skipped or failed one told nobody (test `started_out_only_after_a_successful_send`).
 - **INFERRED: the 300 ms throttle is leading-edge only.** lodash `throttle` also runs a trailing
   call; signal-web ignores a bump within 300 ms of the last one that counted (its pause starts
   from that one, at most 300 ms earlier).

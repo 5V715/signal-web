@@ -9,8 +9,8 @@
 //!
 //! - **Direct**: sealed when possible, else identified, as other 1:1 sends
 //!   ([`Sender::deliver`], the access-key and certificate rules included).
-//!   Not to ourselves (Note to Self), not to a chat that is not stored, not
-//!   to a blocked contact.
+//!   Not to ourselves (Note to Self), not to a chat the core does not have
+//!   (stored, or a pinned placeholder), not to a blocked contact.
 //! - **Group**: the stored group state only (never a refresh, DIFFERS), with
 //!   our send rules ([`crate::model::send_state`] `Ok`), endorsements still
 //!   valid by server time (else skipped, DIFFERS), at least one other
@@ -20,6 +20,12 @@
 //! - A STARTED goes only while the typing setting is on; a STOPPED is never
 //!   held back by it (Desktop's pause timeout does not check it, conv
 //!   L1344-1349).
+//!
+//! A typing message and a message to the same chat never cross: the caller
+//! passes `current`, asked under the ACI lock (which every message send
+//! holds for its whole send) right before the typing message goes; once a
+//! send cleared the chat it says no, so a STARTED never lands after the
+//! message that ended it.
 //!
 //! Nothing is stored: no message, conversation, queue entry, `Failed`
 //! record or sync transcript (Desktop sends none for typing). A failure is
@@ -54,19 +60,36 @@ pub(super) fn typing_content(started: bool, ts: u64, group_id: Option<[u8; 32]>)
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
-    /// Tell chat `conv_id` that we `started` (else stopped) typing, at
-    /// `now_ms` (module docs). `Ok(true)`: it was sent; `Ok(false)`: it was
-    /// skipped and no message went out.
+    /// [`Self::send_typing_if`], always current (tests).
+    #[cfg(test)]
     pub(crate) async fn send_typing(
         &self,
         conv_id: &str,
         started: bool,
         now_ms: u64,
     ) -> Result<bool, CoreError> {
+        self.send_typing_if(conv_id, started, now_ms, &|| true)
+            .await
+    }
+
+    /// Tell chat `conv_id` that we `started` (else stopped) typing, at
+    /// `now_ms` (module docs), if `current()` still says so under the ACI
+    /// lock. `Ok(true)`: it was sent; `Ok(false)`: it was skipped and no
+    /// message went out.
+    pub(crate) async fn send_typing_if(
+        &self,
+        conv_id: &str,
+        started: bool,
+        now_ms: u64,
+        current: &dyn Fn() -> bool,
+    ) -> Result<bool, CoreError> {
         if conv_id.starts_with("g:") {
-            return self.send_group_typing(conv_id, started, now_ms).await;
+            return self
+                .send_group_typing(conv_id, started, now_ms, current)
+                .await;
         }
-        self.send_direct_typing(conv_id, started, now_ms).await
+        self.send_direct_typing(conv_id, started, now_ms, current)
+            .await
     }
 
     /// Whether a typing message may go now: a STARTED only while the
@@ -81,6 +104,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         conv_id: &str,
         started: bool,
         now_ms: u64,
+        current: &dyn Fn() -> bool,
     ) -> Result<bool, CoreError> {
         let Some(aci) = Aci::parse_from_service_id_string(conv_id) else {
             return Ok(false);
@@ -91,7 +115,13 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if dest_str != conv_id || dest_str == self.our_name() {
             return Ok(false);
         }
-        match crate::receive::get_conversation(self.receiver.store(), conv_id).await {
+        match crate::receive::titled_or_placeholder(
+            self.receiver.store(),
+            &self.our_name(),
+            conv_id,
+        )
+        .await
+        {
             Ok(Some(c)) if c.kind == ConversationKind::Direct => {}
             Ok(_) | Err(CoreError::Decode(_)) => return Ok(false),
             Err(e) => return Err(e),
@@ -108,8 +138,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        // Again right before it goes (a sync meanwhile; store reads only).
-        if !self.typing_allowed(started).await? || self.receiver.is_blocked(&aci).await? {
+        // Again right before it goes (a sync or a send meanwhile; store
+        // reads only).
+        if !current()
+            || !self.typing_allowed(started).await?
+            || self.receiver.is_blocked(&aci).await?
+        {
             return Ok(false);
         }
         let ts = self.next_ts(now_ms);

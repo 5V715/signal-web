@@ -262,8 +262,11 @@ struct Slot {
     /// The value to send, coalesced (`true` STARTED; Desktop's
     /// `#lastIsTyping`, the last wins).
     pending: Option<bool>,
-    /// A STARTED of this chat was taken to be sent and no STOPPED since.
+    /// A STARTED of this chat went out ([`Outgoing::sent`]) and no
+    /// STOPPED since.
     started_out: bool,
+    /// Which tracking of the chat this is ([`Outgoing::generation`]).
+    generation: u64,
 }
 
 impl Slot {
@@ -277,6 +280,8 @@ impl Slot {
 #[derive(Default)]
 pub(crate) struct Outgoing {
     chats: BTreeMap<String, Slot>,
+    /// The generation the next new slot gets.
+    next_generation: u64,
 }
 
 impl fmt::Debug for Outgoing {
@@ -306,12 +311,15 @@ impl Outgoing {
                 if self.chats.len() >= MAX_TYPING_OUT {
                     return false;
                 }
+                let generation = self.next_generation;
+                self.next_generation = generation.wrapping_add(1);
                 self.chats.entry(conv_id.to_owned()).or_insert(Slot {
                     refresh_due: None,
                     pause_due: None,
                     last_bump: now_ms,
                     pending: None,
                     started_out: false,
+                    generation,
                 })
             }
         };
@@ -379,12 +387,28 @@ impl Outgoing {
         let mut out = vec![];
         for (conv_id, slot) in &mut self.chats {
             if let Some(v) = slot.pending.take() {
-                slot.started_out = v;
                 out.push((conv_id.clone(), v));
             }
         }
         self.chats.retain(|_, s| !s.idle());
         out
+    }
+
+    /// A value taken from [`Self::take_pending`] for `conv_id` went out
+    /// (`started`: a STARTED). Only then does the chat owe a STOPPED after
+    /// [`Self::setting_off`]; a skipped or failed STARTED told nobody.
+    pub(crate) fn sent(&mut self, conv_id: &str, started: bool) {
+        if let Some(slot) = self.chats.get_mut(conv_id) {
+            slot.started_out = started;
+        }
+    }
+
+    /// The generation of `conv_id`'s tracking, `None` when it is not
+    /// tracked. A [`Self::clear`] (a message sent) ends it, and a later
+    /// bump starts a new one: a STARTED taken before the clear is no longer
+    /// current, so it is not sent after the message.
+    pub(crate) fn generation(&self, conv_id: &str) -> Option<u64> {
+        self.chats.get(conv_id).map(|s| s.generation)
     }
 
     /// The earliest timer, if any chat has one.

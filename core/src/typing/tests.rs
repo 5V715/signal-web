@@ -325,6 +325,7 @@ fn setting_off_keeps_one_stopped_at_the_pause() {
     // C: its STARTED went out at 0.
     out.bump(C, 0);
     assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    out.sent(C, true);
     // D: bumped, its STARTED still pending (not taken).
     out.bump(D, 1_000);
     out.setting_off();
@@ -381,4 +382,41 @@ fn outgoing_debug_is_redacted() {
     let s = format!("{out:?}");
     assert!(!s.contains(C), "{s}");
     assert!(s.contains("count"), "{s}");
+}
+
+#[test]
+fn started_out_only_after_a_successful_send() {
+    let mut out = Outgoing::default();
+    // C's STARTED was taken but did not go (skipped or failed).
+    out.bump(C, 0);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    // D's went.
+    out.bump(D, 0);
+    assert_eq!(out.take_pending(), vec![(D.to_owned(), true)]);
+    out.sent(D, true);
+    out.setting_off();
+    // Only D owes a STOPPED: C never told anybody it typed.
+    let mut sent = vec![];
+    for t in (0..=PAUSE_MS).step_by(500) {
+        out.tick(t);
+        sent.extend(out.take_pending());
+    }
+    assert_eq!(sent, vec![(D.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+}
+
+#[test]
+fn clear_ends_the_generation() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let g = out.generation(C).unwrap();
+    assert_eq!(out.generation(C), Some(g), "stable while tracked");
+    out.take_pending();
+    out.clear(C);
+    assert_eq!(out.generation(C), None);
+    // Typed again after the send: a new generation, so a STARTED taken
+    // before the clear is not current any more.
+    out.bump(C, 1);
+    assert_ne!(out.generation(C), Some(g));
+    assert!(out.generation(C).is_some());
 }
