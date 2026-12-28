@@ -312,3 +312,20 @@ test("mirror_matches_the_textarea_box", () => {
     }
   }
 });
+
+test("every_spoiler_cover_is_lifted_when_revealed", () => {
+  // A hidden spoiler is a solid cover; once revealed its text must sit on the bubble itself.
+  // Every rule that paints a cover on a spoiler needs a `.revealed` rule at least as specific
+  // (an outgoing bubble's cover once outranked `.spoiler.revealed`: white text on a light cover).
+  const rules = rulesOf(CSS);
+  const covers = [];
+  for (const [sels, decls] of rules) {
+    if (!decls.has("background")) continue;
+    for (const s of sels) if (/\.spoiler\b/.test(s) && !s.includes(".revealed") && !s.includes(":") && !s.includes("draft")) covers.push(s);
+  }
+  assert.ok(covers.includes(".msg.out .spoiler"), "the outgoing cover is checked");
+  for (const s of covers) {
+    const revealed = s.replace(/\.spoiler\b/, ".spoiler.revealed");
+    assert.equal(valIn(rules, revealed, "background"), "none", `${revealed} lifts the cover`);
+  }
+});

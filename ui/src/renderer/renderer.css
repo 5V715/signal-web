@@ -266,6 +266,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .spoiler.w1 { width: 2ch; } .spoiler.w2 { width: 4ch; } .spoiler.w3 { width: 6ch; } .spoiler.w4 { width: 8ch; }
 .spoiler.w5 { width: 10ch; } .spoiler.w6 { width: 12ch; } .spoiler.w7 { width: 14ch; } .spoiler.w8 { width: 16ch; }
 .spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; }
+/* The outgoing cover above outranks `.spoiler.revealed`; lift it there too (white on a light cover). */
+.msg.out .spoiler.revealed { background: none; }
 .spoiler[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }
 /* received monospace (Desktop MessageTextRenderer.scss L13-15); bold, italic, strikethrough are
