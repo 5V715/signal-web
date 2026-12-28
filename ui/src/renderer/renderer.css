@@ -255,18 +255,53 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .mention { padding: 0 2px; border-radius: 4px; unicode-bidi: isolate; background: var(--primary-soft); color: var(--primary-soft-text); }
 .msg.out .mention { background: var(--primary-hover); color: var(--on-primary); }
 .quote .mention { padding: 0; background: none; color: inherit; }
-/* A hidden spoiler: a solid cover with no text inside (the text is added on reveal). No
-   opacity (Desktop uses 50 %): faded, the cover would miss 3:1 on the outgoing bubble. */
+/* A hidden spoiler: a cover of sparkle dots, as Signal's apps draw it (Android SpoilerPaint.kt:
+   three layers of 1.5 dp round dots in the text colour at 90/70/50 % alpha, drifting at up to
+   16 dp/s, each respawning after 0.35-1.1 s, redrawn about every 48 ms), with no text inside
+   (the text is added on reveal). Pure CSS, cheap with many on screen: nine radial-gradient dot
+   layers on three tile sizes (about 0.056 dots per square px, Android's density on a 3x screen) drift
+   in 50 ms steps (sp-drift, a whole number of tiles per loop) and twinkle by their radius (a
+   registered length, sp-tw1-3, out of phase). No alpha (faded dots would miss their measured
+   pairs): the bright dots are the bubble's text colour, the dim ones its muted colour, both
+   measured on the bubble and the quote box in test/contrast.test.mjs. Desktop draws no
+   particles (a solid 50 % cover, MessageTextRenderer.scss). */
+@property --sp-r1 { syntax: "<length>"; inherits: false; initial-value: 0.9px; }
+@property --sp-r2 { syntax: "<length>"; inherits: false; initial-value: 0.9px; }
+@property --sp-r3 { syntax: "<length>"; inherits: false; initial-value: 0.9px; }
 .spoiler {
   display: inline-block; max-width: 100%; height: 1em; vertical-align: -0.1em; border-radius: 4px;
-  cursor: pointer; background: var(--muted);
+  cursor: pointer; --sp-dot: var(--text); --sp-dot-2: var(--muted);
+  background-image:
+    radial-gradient(circle at 2px 2px, var(--sp-dot) var(--sp-r1), transparent calc(var(--sp-r1) * 1.5)),
+    radial-gradient(circle at 8px 6px, var(--sp-dot-2) var(--sp-r2), transparent calc(var(--sp-r2) * 1.5)),
+    radial-gradient(circle at 12px 3px, var(--sp-dot) var(--sp-r3), transparent calc(var(--sp-r3) * 1.5)),
+    radial-gradient(circle at 5px 8px, var(--sp-dot-2) var(--sp-r3), transparent calc(var(--sp-r3) * 1.5)),
+    radial-gradient(circle at 11px 2px, var(--sp-dot) var(--sp-r1), transparent calc(var(--sp-r1) * 1.5)),
+    radial-gradient(circle at 15px 7px, var(--sp-dot-2) var(--sp-r2), transparent calc(var(--sp-r2) * 1.5)),
+    radial-gradient(circle at 3px 5px, var(--sp-dot) var(--sp-r2), transparent calc(var(--sp-r2) * 1.5)),
+    radial-gradient(circle at 7px 11px, var(--sp-dot-2) var(--sp-r1), transparent calc(var(--sp-r1) * 1.5)),
+    radial-gradient(circle at 10px 1px, var(--sp-dot-2) var(--sp-r3), transparent calc(var(--sp-r3) * 1.5));
+  background-size: 15px 9px, 15px 9px, 15px 9px, 17px 11px, 17px 11px, 17px 11px, 13px 13px, 13px 13px, 13px 13px;
+  background-repeat: repeat;
+  animation: sp-drift 2.4s steps(48) infinite, sp-tw1 0.9s steps(18) infinite,
+    sp-tw2 1.3s steps(26) -0.4s infinite, sp-tw3 1.1s steps(22) -0.7s infinite;
 }
-.msg.out .spoiler { background: var(--on-primary-muted); }
+/* Each layer moves a whole number of its tiles per loop (seamless), 4-14 px/s on each axis. */
+@keyframes sp-drift {
+  to { background-position: 30px -18px, -15px -9px, 15px 18px, -17px 22px, 34px 11px, -34px -11px, 13px -26px, -26px 13px, 13px 13px; }
+}
+@keyframes sp-tw1 { 0%, 100% { --sp-r1: 0.9px; } 50% { --sp-r1: 0px; } }
+@keyframes sp-tw2 { 0%, 100% { --sp-r2: 0.9px; } 50% { --sp-r2: 0px; } }
+@keyframes sp-tw3 { 0%, 100% { --sp-r3: 0.9px; } 50% { --sp-r3: 0px; } }
+@media (prefers-reduced-motion: reduce) {
+  .spoiler { animation: none; }
+}
+.msg.out .spoiler { --sp-dot: var(--on-primary); --sp-dot-2: var(--on-primary-muted); }
 .quote .spoiler { cursor: inherit; }
 .spoiler.w1 { width: 2ch; } .spoiler.w2 { width: 4ch; } .spoiler.w3 { width: 6ch; } .spoiler.w4 { width: 8ch; }
 .spoiler.w5 { width: 10ch; } .spoiler.w6 { width: 12ch; } .spoiler.w7 { width: 14ch; } .spoiler.w8 { width: 16ch; }
-.spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; }
-/* The outgoing cover above outranks `.spoiler.revealed`; lift it there too (white on a light cover). */
+.spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; animation: none; }
+/* Lift the outgoing cover too, at its specificity (it once outranked `.spoiler.revealed`). */
 .msg.out .spoiler.revealed { background: none; }
 .spoiler[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }

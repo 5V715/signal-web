@@ -1585,8 +1585,25 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   spoiler has `color: transparent`, `opacity: 50%`, `border-radius: 4px`, a pointer
   cursor and a **solid background colour per location** (gray-90/gray-05 in a quote and in
   an incoming bubble, translucent white in an outgoing one, other greys in the left pane).
-  **There is no blur.** (Earlier text here said "blurred": wrong.) signal-web: a solid
-  box, hidden text kept out of the accessible name as below.
+  **There is no blur.** (Earlier text here said "blurred": wrong.) **Desktop draws no
+  particles** either: no animation, keyframes or background image in that file, and no
+  particle code in `MessageTextRenderer.dom.tsx` (checked 2026-12-28 on `main`).
+- **Sparkle, DIFFERS from Desktop, follows Android** (Signal-Android
+  `lib/ui-components/src/main/java/org/signal/uicomponents/spoiler/SpoilerPaint.kt`, drawn by
+  `app/.../components/spoiler/SpoilerDrawable.kt` tinted with the text colour,
+  `SpoilerRendererDelegate.kt` L49, L77-80; CONFIRMED there): a 100x40 dp tile repeated over
+  the spoiler (L31-32), three layers of round 1.5 dp dots (L50-51, L62-67) at 90/70/50 % alpha,
+  0.002 dots per physical pixel each (L33, so about 0.05 per square dp on a 3x screen), moving at
+  16 dp/s times a per-axis direction of 0.1-1 (L59, L145-152) and each respawning at a random
+  spot after 350-1100 ms (L128), redrawn at most every 48 ms (L87-91). One shared shader, so
+  every spoiler on screen sparkles in step. iOS: not checked. signal-web (INFERRED as close as
+  pure CSS allows, `renderer.css`): no fill, nine radial-gradient dot layers on three tile
+  sizes (about 0.056 dots per square px), dots of 1.8 px (soft edge to 2.7 px), drifting 4-14 px/s per axis in 50 ms
+  steps and twinkling by their radius (0.9-1.3 s, out of phase) instead of respawning; no
+  alpha: bright dots in the bubble's text colour, dim ones in its muted colour (both measured
+  in `ui/test/contrast.test.mjs`); still dots under `prefers-reduced-motion: reduce`; a
+  revealed spoiler shows none. signal-web keeps the hidden text out of the accessible name
+  as below.
 - **Quotes, CONFIRMED:** spoilers in a quote are never revealable
   (`isSpoilerExpanded` always empty and `disableLinks`, `Quote.dom.tsx` L389-397, so the
   spoiler is non-interactive, `MessageTextRenderer.dom.tsx` L213, L224-226).
