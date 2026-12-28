@@ -12,11 +12,12 @@ use super::*;
 use crate::accept::{Acceptance, Blocked, MrrType, NS_ACCEPT, RemovalStage};
 use crate::model::{ConversationKind, MessageStatus};
 use crate::storage_service::keys::{K_ACCOUNT_KEYS, KeysRecord, StorageKey, master_from_aep};
+use crate::storage_service::pinned::{K_PINNED, load_pinned};
 use crate::storage_service::proto;
 use crate::storage_service::proto::manifest_record::Identifier;
 use crate::storage_service::proto::manifest_record::identifier::Type;
 use crate::storage_service::proto::storage_record::Record;
-use crate::storage_service::sync::K_STORAGE_STATE;
+use crate::storage_service::sync::{K_STORAGE_STATE, store_version};
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
@@ -73,6 +74,72 @@ enum Rec {
     },
     /// A record whose authenticated plaintext does not decode.
     Garbage,
+    /// The ACCOUNT record, with these pins only.
+    Account { pins: Vec<Pin> },
+    /// An ACCOUNT identifier whose authenticated plaintext does not
+    /// decode.
+    GarbageAccount,
+}
+
+/// One pin of [`Rec::Account`].
+enum Pin {
+    Aci(Aci),
+    Group([u8; 32]),
+    /// An e164-only contact (hand-encoded: the trimmed proto has no e164).
+    E164(&'static str),
+}
+
+/// A protobuf varint.
+fn varint(mut n: usize) -> Vec<u8> {
+    let mut out = vec![];
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// A length-delimited field `field` holding `payload`.
+fn len_field(field: usize, payload: &[u8]) -> Vec<u8> {
+    let mut out = varint(field << 3 | 2);
+    out.extend(varint(payload.len()));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The `StorageRecord` plaintext of an ACCOUNT record with `pins`.
+fn account_plaintext(pins: &[Pin]) -> Vec<u8> {
+    use proto::account_record::PinnedConversation;
+    use proto::account_record::pinned_conversation::{Contact, Identifier};
+    let mut account = vec![];
+    for p in pins {
+        let identifier = match p {
+            Pin::Aci(aci) => Identifier::Contact(Contact {
+                service_id_binary: uuid::Uuid::from(*aci).into_bytes().to_vec(),
+                ..Default::default()
+            }),
+            Pin::Group(k) => Identifier::GroupMasterKey(k.to_vec()),
+            Pin::E164(e) => {
+                // pinnedConversations (14) { contact (1) { e164 (2) } }
+                account.extend(len_field(14, &len_field(1, &len_field(2, e.as_bytes()))));
+                continue;
+            }
+        };
+        account.extend(
+            proto::AccountRecord {
+                pinned_conversations: vec![PinnedConversation {
+                    identifier: Some(identifier),
+                }],
+            }
+            .encode_to_vec(),
+        );
+    }
+    // StorageRecord.account (4).
+    len_field(4, &account)
 }
 
 fn contact(aci: Aci, blocked: bool, whitelisted: bool, hidden: bool) -> Rec {
@@ -141,6 +208,8 @@ fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Publishe
                 .encode_to_vec(),
             ),
             Rec::Garbage => (Type::Contact, vec![0xff; 7]),
+            Rec::Account { pins } => (Type::Account, account_plaintext(pins)),
+            Rec::GarbageAccount => (Type::Account, vec![0xff; 7]),
         };
         let value = seal(&k.item_key(&raw, Some(&IKM)), &plain);
         out.plaintexts.push(plain);
@@ -227,6 +296,21 @@ impl Chat {
                 manifest_version
             },
         )
+    }
+
+    /// The stored pins (`None`: none read yet).
+    fn pinned(&self) -> Option<Vec<String>> {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(load_pinned(&store)).unwrap()
+    }
+
+    /// The ids of the `conversationUpdated` events from the `from`th on.
+    fn updated_since(&self, from: usize) -> Vec<String> {
+        self.events.borrow()[from..]
+            .iter()
+            .filter(|e| e["type"] == "conversationUpdated")
+            .map(|e| e["conversation"]["id"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     fn keys_record(&self) -> Option<KeysRecord> {
@@ -873,22 +957,25 @@ fn credentials_and_keys_never_reach_the_vault_or_events_run() {
     c.sync();
     assert_eq!(c.version(), Some(3));
 
-    // What the sync wrote: the two acceptance records, the block lists and
-    // the version, nothing else.
+    // What the sync wrote: the two acceptance records, the block lists,
+    // the version and the pins (an empty list: the first applied manifest
+    // stores it), nothing else.
     let store = c.client.store().unwrap();
     let allowed = [
         store.physical_key_for_test(NS_ACCEPT, &a_id),
         store.physical_key_for_test(NS_ACCEPT, &b.service_id_string()),
         store.physical_key_for_test(NS, crate::accept::K_BLOCKED),
         store.physical_key_for_test(NS, K_STORAGE_STATE),
+        store.physical_key_for_test(NS, K_PINNED),
     ];
     let written: Vec<Vec<u8>> = c.e.backend.ops.borrow()[from..]
         .iter()
         .filter(|(op, _)| *op == "put")
         .map(|(_, k)| k.clone())
         .collect();
-    assert_eq!(written.len(), 4, "{written:?}");
+    assert_eq!(written.len(), 5, "{written:?}");
     assert!(written.iter().all(|k| allowed.contains(k)));
+    assert_eq!(c.pinned(), Some(vec![]));
 
     let k = StorageKey::from_master(&MASTER);
     let mut secrets: Vec<Vec<u8>> = vec![
@@ -912,6 +999,7 @@ fn credentials_and_keys_never_reach_the_vault_or_events_run() {
         (NS_ACCEPT, b.service_id_string().as_str()),
         (NS, crate::accept::K_BLOCKED),
         (NS, K_STORAGE_STATE),
+        (NS, K_PINNED),
     ] {
         let v = plain(ns, key);
         for s in &secrets {
@@ -1453,5 +1541,342 @@ fn storage_after_a_pending_group_response_wins_at_adoption_run() {
     );
     assert!(!got.profile_sharing);
     assert_eq!(c.acceptance(&pending), None);
+    c.pool.run_until(c.client.lock());
+}
+
+// ---------------------------------------------------------------------------
+// Pinned chats (the ACCOUNT record, signal-facts §7.8)
+
+/// A group chat `g` that exists (its group record and a message).
+fn put_group_chat(c: &mut Chat, g: &[u8; 32]) {
+    let id = group_id(g);
+    put_msg(
+        &mut c.pool,
+        &c.client,
+        &msg(&id, &v4_aci().service_id_string(), T0 - 1000, "hi", false),
+        ConversationKind::Group,
+    );
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: *g,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+/// A direct chat with `aci` that exists (a message).
+fn put_direct_chat(c: &mut Chat, aci: Aci) {
+    let id = aci.service_id_string();
+    put_msg(
+        &mut c.pool,
+        &c.client,
+        &msg(&id, &id, T0 - 1000, "hi", false),
+        ConversationKind::Direct,
+    );
+}
+
+#[test]
+fn account_record_pins_are_stored_and_reported() {
+    on_big_stack(account_record_pins_are_stored_and_reported_run);
+}
+
+fn account_record_pins_are_stored_and_reported_run() {
+    let mut c = storage_chat();
+    let (a, unknown) = (v4_aci(), v4_aci());
+    let me = c.phone.aci;
+    let g = [0x48; 32];
+    put_direct_chat(&mut c, a);
+    put_group_chat(&mut c, &g);
+    let flags = || {
+        vec![
+            contact(a, false, true, false),
+            Rec::Group {
+                master_key: g,
+                blocked: false,
+                whitelisted: true,
+            },
+        ]
+    };
+    // v2 applies the flags (and stores an empty pin list).
+    publish(&c.e.world, &MASTER, 2, &flags());
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.version(), Some(2));
+    assert_eq!(c.pinned(), Some(vec![]));
+    // v3: the same flags, and the pins.
+    let mut recs = flags();
+    recs.push(Rec::Account {
+        pins: vec![Pin::Group(g), Pin::Aci(me), Pin::Aci(a), Pin::Aci(unknown)],
+    });
+    publish(&c.e.world, &MASTER, 3, &recs);
+    let from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(
+        c.pinned(),
+        Some(vec![
+            group_id(&g),
+            me.service_id_string(),
+            a.service_id_string(),
+            unknown.service_id_string(),
+        ])
+    );
+    // Each existing chat once, though its flags did not change; the ones
+    // without a chat are not reported here.
+    let mut updated = c.updated_since(from);
+    updated.sort();
+    let mut want = vec![a.service_id_string(), group_id(&g)];
+    want.sort();
+    assert_eq!(updated, want);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn pin_removed_on_phone_unpins() {
+    on_big_stack(pin_removed_on_phone_unpins_run);
+}
+
+fn pin_removed_on_phone_unpins_run() {
+    let mut c = storage_chat();
+    let (a, b) = (v4_aci(), v4_aci());
+    put_direct_chat(&mut c, a);
+    put_direct_chat(&mut c, b);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            pins: vec![Pin::Aci(a), Pin::Aci(b)],
+        }],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    let (a_id, b_id) = (a.service_id_string(), b.service_id_string());
+    assert_eq!(c.pinned(), Some(vec![a_id.clone(), b_id.clone()]));
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[Rec::Account {
+            pins: vec![Pin::Aci(b)],
+        }],
+    );
+    let from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.pinned(), Some(vec![b_id.clone()]));
+    // A is unpinned, B moved from index 1 to 0.
+    let mut updated = c.updated_since(from);
+    updated.sort();
+    let mut want = vec![a_id, b_id];
+    want.sort();
+    assert_eq!(updated, want);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn manifest_without_account_keeps_pins() {
+    on_big_stack(manifest_without_account_keeps_pins_run);
+}
+
+fn manifest_without_account_keeps_pins_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    put_direct_chat(&mut c, a);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            pins: vec![Pin::Aci(a)],
+        }],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    let a_id = a.service_id_string();
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    assert!(!c.updated_since(from).contains(&a_id));
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn undecodable_account_record_keeps_pins() {
+    on_big_stack(undecodable_account_record_keeps_pins_run);
+}
+
+fn undecodable_account_record_keeps_pins_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            pins: vec![Pin::Aci(a)],
+        }],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    let a_id = a.service_id_string();
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    publish(&c.e.world, &MASTER, 4, &[Rec::GarbageAccount]);
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    // Done: the version moved on, the pins stayed.
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.pinned(), Some(vec![a_id]));
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn existing_install_reads_the_account_record_once() {
+    on_big_stack(existing_install_reads_the_account_record_once_run);
+}
+
+fn existing_install_reads_the_account_record_once_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let a_id = a.service_id_string();
+    // An install that synced version 3 before pins were read, whose
+    // record of A changed since.
+    let local = Acceptance {
+        response: Some(MrrType::Block),
+        live: true,
+        ..Default::default()
+    };
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store_version(&store, 3).await.unwrap();
+        crate::accept::put_acceptance(&store, &a_id, &local)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    drop(store);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, false, true, false),
+            Rec::Account {
+                pins: vec![Pin::Aci(a)],
+            },
+        ],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    // The latest manifest (not one after 3), then only its ACCOUNT record.
+    assert_eq!(
+        c.storage_lines(),
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ]
+    );
+    let body = c.e.world.storage.log.borrow()[1].2.clone();
+    let op = proto::ReadOperation::decode(&body[..]).unwrap();
+    assert_eq!(op.read_key.len(), 1);
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    // Flags not re-applied, the version not lowered.
+    assert_eq!(c.acceptance(&a_id), Some(local));
+    assert_eq!(c.version(), Some(3));
+    // Once: the next sync asks for a manifest after 3 again.
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
+    assert_eq!(c.storage_lines().len(), 3);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn pinned_keys_never_reach_the_vault_or_events() {
+    on_big_stack(pinned_keys_never_reach_the_vault_or_events_run);
+}
+
+fn pinned_keys_never_reach_the_vault_or_events_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let g = [0x49; 32];
+    const E164: &str = "+4930123456";
+    put_group_chat(&mut c, &g);
+    let published = publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            pins: vec![Pin::Group(g), Pin::E164(E164), Pin::Aci(a)],
+        }],
+    );
+    let _tx = c.connect_pushing();
+    let from = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(c.pinned(), Some(vec![group_id(&g), a.service_id_string()]));
+
+    // What the sync wrote: the version and the pins, nothing else.
+    let store = c.client.store().unwrap();
+    let allowed = [
+        store.physical_key_for_test(NS, K_STORAGE_STATE),
+        store.physical_key_for_test(NS, K_PINNED),
+    ];
+    let written: Vec<Vec<u8>> = c.e.backend.ops.borrow()[from..]
+        .iter()
+        .filter(|(op, _)| *op == "put")
+        .map(|(_, k)| k.clone())
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written.iter().all(|k| allowed.contains(k)));
+
+    let mut secrets: Vec<Vec<u8>> = vec![g.to_vec(), E164.as_bytes().to_vec()];
+    for text in [STANDARD.encode(g), crate::receive::hex(&g)] {
+        secrets.push(text.into_bytes());
+    }
+    secrets.extend(published.plaintexts.iter().cloned());
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    for key in [K_STORAGE_STATE, K_PINNED] {
+        let v = futures::executor::block_on(store.get_with(NS, key, |v| Ok(v.to_vec())))
+            .unwrap()
+            .unwrap();
+        for s in &secrets {
+            assert!(!contains(&v, s), "{key}");
+        }
+    }
+    // The events: the group's update, without its key or the number.
+    let ev = serde_json::to_string(&*c.events.borrow()).unwrap();
+    assert!(ev.contains("conversationUpdated"), "{ev}");
+    for s in &secrets[1..4] {
+        assert!(!ev.contains(std::str::from_utf8(s).unwrap()), "{ev}");
+    }
+    drop(store);
     c.pool.run_until(c.client.lock());
 }

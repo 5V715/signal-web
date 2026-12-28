@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One read-only storage service sync (research §1.6-§1.8, signal-facts
-//! §7.5): [`run_sync`] reads the phone's contact and group flags and
-//! applies them to the acceptance records and the block lists.
+//! §7.5, §7.8): [`run_sync`] reads the phone's contact and group flags and
+//! applies them to the acceptance records and the block lists, and stores
+//! the ACCOUNT record's pinned list ([`super::pinned`]).
 //!
 //! The network work (credentials, manifest, records) runs with no lock
 //! held. Only then are the commit gate and the persist lock taken (lock
 //! order keep → aci → gate → read-sync → persist), the records applied
-//! ([`crate::accept::apply_remote`]), the block lists and the manifest
-//! version ([`StorageStateRecord`]) staged and committed. A failure after
+//! ([`crate::accept::apply_remote`]), the block lists, the pins
+//! ([`super::pinned::PinnedRecord`]) and the manifest version
+//! ([`StorageStateRecord`]) staged and committed. A failure after
 //! the first staged write ends the session uncommitted
 //! (`SyncEnv::end_uncommitted`). The credentials and the [`StorageKey`]
 //! are dropped (zeroized) when [`run_sync`] returns; neither is stored or
@@ -26,6 +28,8 @@ use super::http::{
     read_items, read_items_with,
 };
 use super::keys::{StorageKey, effective_master};
+use super::pinned::{K_PINNED, load_pinned, pin_index, store_pinned};
+use super::proto::manifest_record::identifier::Type;
 use super::records::{ItemsError, ManifestError, Remote, decode_items, decode_manifest};
 use crate::CoreError;
 use crate::account::Account;
@@ -184,17 +188,22 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 ///
 /// 1. The effective master key; none, or dropped: [`SyncOutcome::NoKey`].
 /// 2. Fresh credentials, then the manifest newer than the stored version
-///    (204 [`SyncOutcome::Same`], 404 [`SyncOutcome::NoManifest`]).
-/// 3. The CONTACT and GROUPV2 records, in sequential batches of
-///    [`MAX_READ_KEYS`]. The connection's end (`SyncEnv::ended`) cancels
-///    steps 2-3: [`SyncOutcome::Failed`].
+///    (204 [`SyncOutcome::Same`], 404 [`SyncOutcome::NoManifest`]). With
+///    no pins stored yet (an install that synced before pins were read),
+///    the latest manifest; when it is not newer than the stored version,
+///    only its ACCOUNT record is read and the version is kept (INFERRED,
+///    signal-facts §7.8).
+/// 3. The CONTACT and GROUPV2 records and the ACCOUNT one, in sequential
+///    batches of [`MAX_READ_KEYS`]. The connection's end
+///    (`SyncEnv::ended`) cancels steps 2-3: [`SyncOutcome::Failed`].
 /// 4. What the apply reads prefetched in one round, then under the commit
-///    gate and the persist lock: each record applied, the
-///    block lists and the version staged, then committed. Nothing is
-///    applied when the effective key changed meanwhile (a `Keys` sync; its
-///    own sync follows) or the store was wiped.
+///    gate and the persist lock: each record applied, the block lists,
+///    the pins and the version staged, then committed. Without an ACCOUNT
+///    record that decodes the stored pins stay. Nothing is applied when
+///    the effective key changed meanwhile (a `Keys` sync; its own sync
+///    follows) or the store was wiped.
 /// 5. After the commit: `ConversationUpdated` for each changed chat that
-///    has a conversation.
+///    has a conversation: changed flags, or a changed pin index.
 ///
 /// Only a manifest or record that does not decrypt is
 /// [`SyncOutcome::Undecryptable`]; a stale or malformed manifest and an
@@ -219,7 +228,7 @@ where
         Some(Err(outcome)) => return outcome,
         None => return SyncOutcome::Failed,
     };
-    let changed = apply(s, &master, fetched.version, &fetched.remotes).await;
+    let changed = apply(s, &master, &fetched).await;
     drop(fetched);
     drop(master);
     match changed {
@@ -231,11 +240,12 @@ where
     }
 }
 
-/// What steps 2-3 of [`run_sync`] read: the manifest's version and its
-/// records.
+/// What steps 2-3 of [`run_sync`] read: the version to store, the
+/// records and the pinned list (`None`: no ACCOUNT record that decodes).
 struct Fetched {
     version: u64,
     remotes: Vec<Remote>,
+    pinned: Option<Vec<String>>,
 }
 
 /// Steps 2-3 of [`run_sync`] with the storage key of `master`; the
@@ -251,9 +261,15 @@ where
     R: Requester,
 {
     let key = StorageKey::from_master(master);
-    let local = load_version(s.store)
+    let stored = load_version(s.store)
         .await
         .map_err(|_| SyncOutcome::Failed)?;
+    let pins_read = load_pinned(s.store)
+        .await
+        .map_err(|_| SyncOutcome::Failed)?
+        .is_some();
+    // No pins read yet: the latest manifest, for its ACCOUNT record.
+    let local = if pins_read { stored } else { 0 };
     let creds = credentials(s.chat).await.map_err(|_| SyncOutcome::Failed)?;
     let answer = match &s.roots {
         Some(r) => fetch_manifest_with(r.clone(), s.factory, s.clock, &creds, local).await,
@@ -271,21 +287,41 @@ where
         Err(ManifestError::Stale | ManifestError::Malformed) => return Err(SyncOutcome::Failed),
     };
     drop(sealed);
-    let ids: Vec<Vec<u8>> = manifest.wanted.iter().map(|(raw, _)| raw.clone()).collect();
+    // Not newer than what was applied: its flags are, only the pins are
+    // new (the version is kept, never lowered).
+    let account_only = !pins_read && stored > 0 && manifest.version <= stored;
+    let ids: Vec<Vec<u8>> = manifest
+        .wanted
+        .iter()
+        .filter(|(_, ty)| !account_only || *ty == Type::Account)
+        .map(|(raw, _)| raw.clone())
+        .collect();
     let mut remotes = Vec::new();
+    let mut pinned = None;
     for batch in ids.chunks(MAX_READ_KEYS) {
         let items = read(s, &creds, batch)
             .await
             .map_err(|_| SyncOutcome::Failed)?;
         match decode_items(&key, &manifest, batch, items, s.account.aci) {
-            Ok(r) => remotes.extend(r),
+            Ok(d) => {
+                remotes.extend(d.remotes);
+                // The manifest names one ACCOUNT record: the first wins.
+                if pinned.is_none() {
+                    pinned = d.pinned;
+                }
+            }
             Err(ItemsError::Undecryptable) => return Err(SyncOutcome::Undecryptable),
             Err(ItemsError::Unrequested) => return Err(SyncOutcome::Failed),
         }
     }
     Ok(Fetched {
-        version: manifest.version,
+        version: if account_only {
+            stored
+        } else {
+            manifest.version
+        },
         remotes,
+        pinned,
     })
 }
 
@@ -306,16 +342,20 @@ async fn read<B: KvBackend + Clone, F: TransportFactory, C: Clock, R>(
 async fn apply<B, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
     master: &[u8; 32],
-    version: u64,
-    remotes: &[Remote],
+    fetched: &Fetched,
 ) -> Option<BTreeSet<String>>
 where
     B: KvBackend + Clone,
 {
+    let Fetched {
+        version,
+        remotes,
+        pinned,
+    } = fetched;
     // One round for the reads under the locks, before the gate: a read
     // there would hold off receiving for a round trip each. Nothing is
     // staged yet.
-    crate::accept::prefetch_remotes(s.store, remotes)
+    crate::accept::prefetch_remotes(s.store, remotes, &[(crate::client::NS, K_PINNED)])
         .await
         .ok()?;
     let gate = s.receiver.commit_gate().lock().await;
@@ -333,6 +373,14 @@ where
             return None;
         };
         let before = blocked.clone();
+        let Ok(old_pins) = load_pinned(s.store).await else {
+            return None;
+        };
+        // No ACCOUNT record that decodes: the stored pins stay.
+        let new_pins = pinned
+            .clone()
+            .or_else(|| old_pins.clone())
+            .unwrap_or_default();
         let written = async {
             let mut changed = BTreeSet::new();
             for r in remotes {
@@ -343,7 +391,17 @@ where
             if blocked != before {
                 crate::accept::store_blocked(s.store, &blocked).await?;
             }
-            store_version(s.store, version).await?;
+            if old_pins.as_ref() != Some(&new_pins) {
+                store_pinned(s.store, &new_pins).await?;
+                // Each chat whose index changed (pinned, unpinned, moved).
+                let old_pins = old_pins.as_deref().unwrap_or_default();
+                for id in old_pins.iter().chain(&new_pins) {
+                    if pin_index(old_pins, id) != pin_index(&new_pins, id) {
+                        changed.insert(id.clone());
+                    }
+                }
+            }
+            store_version(s.store, *version).await?;
             Ok::<_, CoreError>(changed)
         }
         .await;

@@ -929,6 +929,10 @@ impl Phone {
         let mut b = [0u8; 16];
         SystemRng.fill_bytes(&mut a);
         SystemRng.fill_bytes(&mut b);
+        // A version-4 UUID, as real ACIs are (Desktop's `isValidUuid`
+        // rejects others, e.g. as a pin of Note to Self).
+        a[6] = (a[6] & 0x0f) | 0x40;
+        a[8] = (a[8] & 0x3f) | 0x80;
         Self {
             aci: Aci::from_uuid_bytes(a),
             aci_bytes: a,

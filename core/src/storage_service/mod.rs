@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Read-only storage service reader (signal-facts §7.4; research §1): the
-//! phone's contact and group flags (blocked, whitelisted, hidden) from
+//! phone's contact and group flags (blocked, whitelisted, hidden) and,
+//! from the ACCOUNT record, the pinned chats only (§7.8) from
 //! `storage.signal.org`.
 //!
 //! - [`keys`]: the key chain (master key → storage key → manifest and item
@@ -11,6 +12,8 @@
 //!   `GET /v1/storage/manifest[/version/{v}]` and `PUT /v1/storage/read`
 //!   (a read, despite the verb) on `storage.signal.org`.
 //! - [`records`]: decrypting and decoding the manifest and the records.
+//! - [`pinned`]: the pinned list's vault record ([`pinned::PinnedRecord`])
+//!   and its safety bound.
 //! - [`sync`]: one sync (network outside every lock, then the records
 //!   applied in one commit) and Desktop's backoff for decrypt failures.
 //!
@@ -23,6 +26,7 @@
 
 pub(crate) mod http;
 pub(crate) mod keys;
+pub(crate) mod pinned;
 pub(crate) mod records;
 pub(crate) mod sync;
 
