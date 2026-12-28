@@ -7250,8 +7250,8 @@ where
                 futures::future::join5(
                     self.after_connect(s, &chat),
                     async {
-                        self.serve(s, &chat, incoming, sink, wake_tx, groups_tx)
-                            .await;
+                        // Boxed: kept off the connection future's stack.
+                        Box::pin(self.serve(s, &chat, incoming, sink, wake_tx, groups_tx)).await;
                         // The worker's wake-ups end with this connection.
                         *self.keep_wake.borrow_mut() = None;
                         served.fire();
@@ -7367,6 +7367,9 @@ where
             let started = self.clock.now_ms();
             let mut acks = Vec::new();
             let mut events = Vec::new();
+            // This batch's typing work, in envelope order; applied after
+            // the commit.
+            let mut typing = crate::typing::Batch::default();
             let mut ended = false;
             let mut cur = req;
             loop {
@@ -7386,8 +7389,12 @@ where
                 s.receiver
                     .set_server_now(self.server_offset_ms.fresh_now_ms(self.clock.now_ms()));
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
+                    note_typing(&mut typing, &evs, s.receiver.take_typing_seen());
                     events.extend(evs);
                     acks.push(cur.id);
+                } else {
+                    // Not acked: redelivered (a typing message is not).
+                    s.receiver.take_typing_seen();
                 }
                 if acks.len() >= BATCH_MAX
                     || self.clock.now_ms().saturating_sub(started) >= BATCH_WINDOW_MS
@@ -7434,7 +7441,7 @@ where
                 // A reaction notification a later envelope of this batch
                 // took back (removal, delete for everyone) is not shown.
                 crate::receive::drop_taken_back(&mut events);
-                let typing = self.apply_typing(s, &events);
+                let typing = typing.apply(&mut s.typing_in.borrow_mut(), self.clock.now_ms());
                 for e in events.iter().chain(&typing) {
                     emit(sink, e);
                 }
@@ -7457,30 +7464,6 @@ where
                 return;
             }
         }
-    }
-
-    /// After a batch's commit: apply its validated typing messages to the
-    /// session's typing state, then clear the typers whose message the
-    /// batch brought (`events`, Desktop `onNewMessage`). The `typing`
-    /// changes, in order; nothing is stored.
-    fn apply_typing(&self, s: &Session<B>, events: &[Event]) -> Vec<Event> {
-        let now = self.clock.now_ms();
-        let mut typing_in = s.typing_in.borrow_mut();
-        let mut out: Vec<Event> = s
-            .receiver
-            .take_typing_seen()
-            .into_iter()
-            .filter_map(|seen| typing_in.apply(seen, now))
-            .collect();
-        for e in events {
-            if let Event::MessageAdded { message } = e
-                && !message.outgoing
-                && let Some(off) = typing_in.message_from(&message.conv_id, &message.sender)
-            {
-                out.push(off);
-            }
-        }
-        out
     }
 
     /// Expire typers while the connection is up (`ended` not fired),
@@ -7536,6 +7519,26 @@ where
                 let _ = chat.respond(req.id, 200).await;
             }
         }
+    }
+}
+
+/// Note one handled envelope's typing work in `batch`, in its order: the
+/// typers its incoming messages clear (Desktop `onNewMessage`), then its
+/// validated typing messages.
+fn note_typing(
+    batch: &mut crate::typing::Batch,
+    evs: &[Event],
+    seen: Vec<crate::typing::TypingSeen>,
+) {
+    for e in evs {
+        if let Event::MessageAdded { message } = e
+            && !message.outgoing
+        {
+            batch.message_from(&message.conv_id, &message.sender);
+        }
+    }
+    for t in seen {
+        batch.seen(t);
     }
 }
 

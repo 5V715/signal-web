@@ -4846,9 +4846,15 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `typing_from_a_non_member_is_ignored`, `typing_in_an_ended_group_is_ignored`,
   `typing_in_blocked_group_is_ignored`, `typing_from_blocked_sender_is_ignored`.
 - **Envelope checks, CONFIRMED** (MR L2699-2702, L2919-2973, L2927-2938): a typing timestamp
-  that is not the envelope's is dropped; the sender is an ACI with a device. Test
-  `typing_with_mismatched_timestamp_is_ignored`. INFERRED: signal-web compares only when both
-  timestamps are set (an absent one is not checked).
+  that is not the envelope's is dropped, compared only when both are truthy
+  (`if (envelope.timestamp && typingMessage.timestamp)`, L2927): an absent or zero typing
+  timestamp is not checked. The sender is an ACI with a device. Tests
+  `typing_with_mismatched_timestamp_is_ignored`, `typing_with_zero_timestamp_is_not_compared`.
+- **Action, CONFIRMED** (MR L2966-2968; bg L2507, L2587-2592): `started` is
+  `action === STARTED`, so an absent or unknown action is a STOP (it only ever clears) (tests
+  `typing_without_action_is_stopped`, `typing_with_unknown_action_is_stopped`).
+- **An empty `groupId` is a direct chat, CONFIRMED** (MR L2951, `if (groupId?.byteLength)`):
+  absent and empty mean the same (test `typing_with_an_empty_group_id_is_direct`).
 - **`notifyTyping`, CONFIRMED** (conv L6191-6267: L6199-6202, L6214-6222, L6224, L6233-6249):
   an announcement-only group drops a non-admin's typing; one token per `senderId.senderDevice`;
   a STARTED (re)arms a **15 s** timer (`TYPING_TIMEOUT_MS = 15_000`), a STOPPED clears it; a
@@ -4859,8 +4865,13 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `storm_of_started_emits_once_and_stays_bounded`, `started_without_stopped_expires_after_15s`,
   `refresh_keeps_the_typer_on`, `devices_count_separately`.
 - **A message clears its typer, CONFIRMED** (conv `onNewMessage` L1606-1624): applied after the
-  batch commit, the `typing off` after the batch's `messageAdded` (test
-  `message_from_the_typer_clears_it`).
+  batch commit, the `typing off` after the batch's `messageAdded`, in groups too (tests
+  `message_from_the_typer_clears_it`, `group_message_clears_its_typer`).
+- **Envelope order, CONFIRMED** (Desktop handles each envelope in turn: `onTyping`, then
+  `onNewMessage`): the client notes each envelope's clears and typing messages in the batch's
+  order and applies them in that order after the commit, so a batch of [text from A, STARTED
+  from A] ends with A typing and the reverse ends with A off (tests
+  `batch_keeps_envelope_order`, `batch_applies_in_envelope_order`).
 - **UI keys typers by sender, CONFIRMED** (`ts/util/getConversation.preload.ts` L88-94): the
   event is `{"type":"typing","convId","sender","on"}`, `sender` a canonical ACI (in a direct
   chat equal to `convId`).
@@ -4872,8 +4883,9 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
 - **DIFFERS: a `groupId` that is not 32 bytes is dropped** (owner ruling 2026-12-28, security).
   Desktop logs and falls back to the direct chat (MR L2950-2957); signal-web never shows a
   malformed group message's typing in a different chat (test
-  `typing_with_bad_group_id_length_is_ignored`, which also checks the 1:1 chat; an empty
-  `groupId` too).
+  `typing_with_bad_group_id_length_is_ignored`, which also checks the 1:1 chat). Only a
+  non-empty `groupId` of another length is dropped; an empty one is a direct chat, as Desktop
+  (above).
 - **DIFFERS: a message clears every device of its sender** in that chat; Desktop clears that
   device's token only. A stored message (`MessageView`) has no device.
 - **DIFFERS: our own typing from any of our devices is dropped.** Desktop ignores `fromMe`
@@ -4883,17 +4895,18 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
 - **DIFFERS: a direct chat must already be stored.** Desktop's `maybeMergeContacts` creates one;
   signal-web never creates a conversation for typing (test
   `typing_for_unknown_direct_chat_is_ignored`).
-- **INFERRED: an absent or unknown action is dropped** (tests `typing_without_action_is_ignored`,
-  `typing_with_unknown_action_is_ignored`).
 - **INFERRED: the bound of 64** (`MAX_TYPING`): at most 64 (chat, sender, device) entries; a
-  new typer past that is ignored, an existing one still refreshes; at most 64 typing messages
-  are queued per receive batch. Desktop shows 3 avatars and "+N"
+  new typer past that is ignored, an existing one still refreshes. A receive batch takes typing
+  messages of at most 64 distinct (chat, sender) pairs, so one sender's flood never crowds out
+  the others. Desktop shows 3 avatars and "+N"
   (`ts/components/conversation/TypingBubble.dom.tsx` L19), so 64 covers any real chat (tests
-  `incoming_ignores_new_typers_when_full`, `batch_queues_at_most_max_typing`).
+  `incoming_ignores_new_typers_when_full`, `batch_queues_at_most_max_typing`,
+  `typing_queue_cap_counts_distinct_pairs`, `batch_cap_counts_distinct_pairs`).
 - **INFERRED: clearing at connection end.** When the chat connection ends, every typer goes off
   at once: no STOPPED can arrive until the next connection (test
   `connection_end_clears_all_typers`).
-- **Redaction:** `TypingSeen` and `Incoming` print no id in `Debug` (test `debug_is_redacted`).
+- **Redaction:** `TypingSeen`, `Incoming`, `Batch` and the event's `TypingChange` print no id
+  in `Debug` (tests `debug_is_redacted`, `event_debug_is_redacted`).
 
 ---
 

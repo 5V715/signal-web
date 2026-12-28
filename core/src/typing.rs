@@ -15,10 +15,10 @@
 //! Bounded: at most [`MAX_TYPING`] entries; a new typer past that is
 //! ignored, an existing one still refreshes. `Debug` prints counts only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::model::Event;
+use crate::model::{Event, TypingChange};
 
 /// A typer goes off this long after its last STARTED (Desktop conv
 /// L6233-6249; Android `TypingStatusRepository` L31).
@@ -66,11 +66,11 @@ impl fmt::Debug for Incoming {
 }
 
 fn event(conv_id: &str, sender: &str, on: bool) -> Event {
-    Event::Typing {
+    Event::Typing(TypingChange {
         conv_id: conv_id.to_owned(),
         sender: sender.to_owned(),
         on,
-    }
+    })
 }
 
 impl Incoming {
@@ -161,6 +161,64 @@ impl Incoming {
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.due.len()
+    }
+}
+
+/// One receive batch's typing work, in envelope order (Desktop handles
+/// each envelope in turn: `onTyping`, then `onNewMessage` clears its
+/// sender, conv L1606-1624), applied after the batch's commit
+/// ([`Self::apply`]). A typing message of a (conversation, sender) pair new
+/// to the batch is dropped once [`MAX_TYPING`] pairs are in it, so one
+/// sender's flood cannot crowd the others out; the ops are bounded by the
+/// batch's envelopes. `Debug` prints counts only.
+#[derive(Default)]
+pub(crate) struct Batch {
+    ops: Vec<Op>,
+    pairs: BTreeSet<(String, String)>,
+}
+
+enum Op {
+    Seen(TypingSeen),
+    MessageFrom(String, String),
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batch")
+            .field("ops", &self.ops.len())
+            .field("pairs", &self.pairs.len())
+            .finish()
+    }
+}
+
+impl Batch {
+    /// A validated typing message, next in the batch.
+    pub(crate) fn seen(&mut self, seen: TypingSeen) {
+        let pair = (seen.conv_id.clone(), seen.sender.clone());
+        if !self.pairs.contains(&pair) {
+            if self.pairs.len() >= MAX_TYPING {
+                return;
+            }
+            self.pairs.insert(pair);
+        }
+        self.ops.push(Op::Seen(seen));
+    }
+
+    /// A message from `sender` in `conv_id`, next in the batch.
+    pub(crate) fn message_from(&mut self, conv_id: &str, sender: &str) {
+        self.ops
+            .push(Op::MessageFrom(conv_id.to_owned(), sender.to_owned()));
+    }
+
+    /// Apply the ops in order at `now_ms`; the `typing` changes, in order.
+    pub(crate) fn apply(self, incoming: &mut Incoming, now_ms: u64) -> Vec<Event> {
+        self.ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Seen(seen) => incoming.apply(seen, now_ms),
+                Op::MessageFrom(c, s) => incoming.message_from(&c, &s),
+            })
+            .collect()
     }
 }
 

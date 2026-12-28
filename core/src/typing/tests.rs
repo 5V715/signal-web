@@ -16,11 +16,11 @@ fn seen(conv: &str, sender: &str, device: u32, started: bool) -> TypingSeen {
 }
 
 fn ev(conv: &str, sender: &str, on: bool) -> Event {
-    Event::Typing {
+    Event::Typing(crate::model::TypingChange {
         conv_id: conv.into(),
         sender: sender.into(),
         on,
-    }
+    })
 }
 
 #[test]
@@ -141,9 +141,9 @@ fn clear_all_emits_off_per_pair() {
     inc.apply(seen(C, A, 2, true), 0);
     inc.apply(seen(C, B, 1, true), 0);
     let mut off = inc.clear_all();
-    off.sort_by_key(|e| format!("{e:?}"));
+    off.sort_by_key(|e| serde_json::to_string(e).unwrap());
     let mut want = vec![ev(C, A, false), ev(C, B, false)];
-    want.sort_by_key(|e| format!("{e:?}"));
+    want.sort_by_key(|e| serde_json::to_string(e).unwrap());
     assert_eq!(off, want);
     assert_eq!(inc.len(), 0);
     assert!(inc.clear_all().is_empty());
@@ -167,4 +167,65 @@ fn debug_is_redacted() {
     let s = format!("{inc:?}");
     assert!(!s.contains(A) && !s.contains(C), "{s}");
     assert!(s.contains('1'), "{s}");
+}
+
+#[test]
+fn event_debug_is_redacted() {
+    let s = format!("{:?}", ev(C, A, true));
+    assert!(!s.contains(A) && !s.contains(C), "{s}");
+    assert!(s.contains("Typing") && s.contains("true"), "{s}");
+}
+
+#[test]
+fn event_serializes_as_the_ui_expects() {
+    let v = serde_json::to_value(ev(C, A, true)).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"type": "typing", "convId": C, "sender": A, "on": true})
+    );
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, ev(C, A, true));
+}
+
+#[test]
+fn batch_applies_in_envelope_order() {
+    // [text from A, STARTED from A]: A ends on.
+    let mut inc = Incoming::default();
+    let mut b = Batch::default();
+    b.message_from(C, A);
+    b.seen(seen(C, A, 1, true));
+    assert_eq!(b.apply(&mut inc, 0), vec![ev(C, A, true)]);
+    assert_eq!(inc.len(), 1);
+    // [STARTED from B, text from B]: B ends off.
+    let mut b = Batch::default();
+    b.seen(seen(C, B, 1, true));
+    b.message_from(C, B);
+    assert_eq!(b.apply(&mut inc, 1), vec![ev(C, B, true), ev(C, B, false)]);
+    assert_eq!(inc.len(), 1);
+    assert!(Batch::default().apply(&mut inc, 2).is_empty());
+}
+
+#[test]
+fn batch_cap_counts_distinct_pairs() {
+    let mut b = Batch::default();
+    // One sender's flood takes one slot only.
+    for _ in 0..500 {
+        b.seen(seen(C, A, 1, true));
+    }
+    for i in 1..MAX_TYPING {
+        b.seen(seen(&format!("c{i}"), B, 1, true));
+    }
+    // Full: a new pair is dropped, a known one still goes.
+    b.seen(seen("late", B, 1, true));
+    b.seen(seen(C, A, 1, false));
+    let mut inc = Incoming::default();
+    let evs = b.apply(&mut inc, 0);
+    assert_eq!(evs.len(), MAX_TYPING + 1, "one `on` per pair, A's `off`");
+    assert!(!evs.contains(&ev("late", B, true)));
+    assert_eq!(
+        evs.last(),
+        Some(&ev(C, A, false)),
+        "the known pair's STOPPED went"
+    );
+    assert_eq!(inc.len(), MAX_TYPING - 1);
 }

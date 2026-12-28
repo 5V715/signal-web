@@ -12910,19 +12910,51 @@ fn typing_with_mismatched_timestamp_is_ignored() {
     });
 }
 
+/// `c` from Alice at `T0` is queued for her direct chat, as `started`.
+async fn assert_typing_direct(
+    us: &Us,
+    rx: &Receiver<MemoryBackend>,
+    a: &Peer,
+    c: sp::Content,
+    started: bool,
+) {
+    let ev = take(rx, a, us, c, T0).await;
+    assert!(ev.is_empty(), "{ev:?}");
+    assert_eq!(
+        rx.take_typing_seen(),
+        vec![crate::typing::TypingSeen {
+            conv_id: a.aci(),
+            sender: a.aci(),
+            device: 1,
+            started,
+        }]
+    );
+}
+
+/// Desktop MR L2927 compares only when both timestamps are truthy.
 #[test]
-fn typing_without_action_is_ignored() {
+fn typing_with_zero_timestamp_is_not_compared() {
     block_on(async {
         let (us, rx, a) = typing_setup().await;
-        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), None, None)).await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(0), STARTED, None), true).await;
+    });
+}
+
+/// Desktop MR L2966-2968: `started` is `action === STARTED`, so anything
+/// else stops.
+#[test]
+fn typing_without_action_is_stopped() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), None, None), false).await;
     });
 }
 
 #[test]
-fn typing_with_unknown_action_is_ignored() {
+fn typing_with_unknown_action_is_stopped() {
     block_on(async {
         let (us, rx, a) = typing_setup().await;
-        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), Some(7), None)).await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), Some(7), None), false).await;
     });
 }
 
@@ -12944,11 +12976,12 @@ fn typing_with_bad_group_id_length_is_ignored() {
     });
 }
 
+/// Desktop MR L2951 (`groupId?.byteLength`): an empty one is absent.
 #[test]
-fn typing_with_an_empty_group_id_is_ignored() {
+fn typing_with_an_empty_group_id_is_direct() {
     block_on(async {
         let (us, rx, a) = typing_setup().await;
-        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(vec![]))).await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), STARTED, Some(vec![])), true).await;
     });
 }
 
@@ -12966,23 +12999,13 @@ fn typing_for_a_group_we_left_is_ignored() {
     block_on(async {
         let (us, rx, a) = typing_setup().await;
         let aci = parsed(&a.aci());
-        for (i, status) in [MembershipStatus::NotMember, MembershipStatus::Pending]
-            .into_iter()
-            .enumerate()
-        {
+        for status in [MembershipStatus::NotMember, MembershipStatus::Pending] {
             let mut s = typing_group_state(vec![(aci, false)]);
             s.our_status = status;
             put_typing_group(&us, Some(s)).await;
-            let ts = T0 + i as u64;
-            take(
-                &rx,
-                &a,
-                &us,
-                typing(Some(ts), STARTED, Some(typing_gid())),
-                ts,
-            )
-            .await;
-            assert!(rx.take_typing_seen().is_empty(), "{i}");
+            // No event, nothing queued, no conversation created.
+            assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid())))
+                .await;
         }
         // No fetched state: not known to be a member.
         let store = &us.store;
@@ -12998,15 +13021,7 @@ fn typing_for_a_group_we_left_is_ignored() {
                 .state
                 .is_none()
         );
-        take(
-            &rx,
-            &a,
-            &us,
-            typing(Some(T0 + 5), STARTED, Some(typing_gid())),
-            T0 + 5,
-        )
-        .await;
-        assert!(rx.take_typing_seen().is_empty());
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
     });
 }
 
@@ -13232,5 +13247,32 @@ fn batch_queues_at_most_max_typing() {
         }
         assert_eq!(rx.take_typing_seen().len(), crate::typing::MAX_TYPING);
         assert!(rx.take_typing_seen().is_empty());
+    });
+}
+
+/// The queue's cap counts (conversation, sender) pairs: one sender's
+/// flood keeps one entry per device and never crowds out another.
+#[test]
+fn typing_queue_cap_counts_distinct_pairs() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        for i in 0..(crate::typing::MAX_TYPING as u64 + 10) {
+            let ts = T0 + i;
+            take(&rx, &a, &us, typing(Some(ts), STARTED, None), ts).await;
+        }
+        let b = alice().await;
+        establish_last_resort(&b, &us).await;
+        take(&rx, &b, &us, text("hi", T0 - 500), T0 - 500).await;
+        take(
+            &rx,
+            &b,
+            &us,
+            typing(Some(T0 + 100), STARTED, None),
+            T0 + 100,
+        )
+        .await;
+        let seen = rx.take_typing_seen();
+        let who: Vec<String> = seen.iter().map(|s| s.sender.clone()).collect();
+        assert_eq!(who, vec![a.aci(), b.aci()]);
     });
 }

@@ -3017,14 +3017,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// queue it ([`Self::take_typing_seen`]); a dropped one leaves nothing.
     /// Blocked senders and groups were dropped before
     /// ([`Self::is_blocked_content`]). Never writes: no conversation is
-    /// created. Dropped when the setting is off; from our own account
-    /// (any device); with a timestamp that is not the envelope's; with an
-    /// absent or unknown action; with a `groupId` that is not 32 bytes
+    /// created. An absent or unknown action is a STOP, an empty `groupId`
+    /// is a direct chat (as Desktop). Dropped when the setting is off; from
+    /// our own account (any device); with a non-zero timestamp that is not
+    /// the envelope's; with a non-empty `groupId` that is not 32 bytes
     /// (never shown in the 1:1 chat instead, DIFFERS); for a group not
     /// stored, without a fetched state, that ended, that we are not a full
     /// member of, that the sender is not a member of, or that is
     /// announcement-only while the sender is no admin; for a direct chat
-    /// not stored. At most [`crate::typing::MAX_TYPING`] queued.
+    /// not stored. The queue keeps each typer's newest only, and at most
+    /// [`crate::typing::MAX_TYPING`] (conversation, sender) pairs.
     async fn on_typing(
         &self,
         d: &Decrypted,
@@ -3033,9 +3035,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<(), CoreError> {
         use crate::groups::state::MembershipStatus;
         use sp::typing_message::Action;
-        if self.typing_seen.borrow().len() >= crate::typing::MAX_TYPING
-            || !self.typing_enabled().await?
-        {
+        if !self.typing_enabled().await? {
             return Ok(());
         }
         let Some(sender) = Aci::parse_from_service_id_string(&d.sender) else {
@@ -3044,18 +3044,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if sender == self.our_aci {
             return Ok(());
         }
+        // Desktop compares only when both are set and non-zero (MR L2927).
         if tm
             .timestamp
+            .filter(|&t| t != 0)
             .is_some_and(|t| client_ts != 0 && t != client_ts)
         {
             return Ok(());
         }
-        let started = match tm.action.and_then(|a| Action::try_from(a).ok()) {
-            Some(Action::Started) => true,
-            Some(Action::Stopped) => false,
-            None => return Ok(()),
-        };
-        let conv_id = match tm.group_id.as_deref() {
+        // `started: action === STARTED` (MR L2966-2968): anything else
+        // stops.
+        let started = tm.action.and_then(|a| Action::try_from(a).ok()) == Some(Action::Started);
+        // An empty `groupId` is absent (MR L2951, `groupId?.byteLength`).
+        let conv_id = match tm.group_id.as_deref().filter(|g| !g.is_empty()) {
             None => {
                 let id = sender.service_id_string();
                 match get_conversation(&self.store, &id).await {
@@ -3093,14 +3094,28 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 conv
             }
         };
+        let seen = crate::typing::TypingSeen {
+            conv_id,
+            sender: sender.service_id_string(),
+            device: u32::from(d.device),
+            started,
+        };
         let mut queue = self.typing_seen.borrow_mut();
-        if queue.len() < crate::typing::MAX_TYPING {
-            queue.push(crate::typing::TypingSeen {
-                conv_id,
-                sender: sender.service_id_string(),
-                device: u32::from(d.device),
-                started,
-            });
+        // The same typer again: only its newest counts (it moves to the end).
+        queue.retain(|q| {
+            (q.conv_id.as_str(), q.sender.as_str(), q.device)
+                != (seen.conv_id.as_str(), seen.sender.as_str(), seen.device)
+        });
+        let pair_known = queue
+            .iter()
+            .any(|q| q.conv_id == seen.conv_id && q.sender == seen.sender);
+        let pairs = queue
+            .iter()
+            .map(|q| (q.conv_id.as_str(), q.sender.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if pair_known || pairs < crate::typing::MAX_TYPING {
+            queue.push(seen);
         }
         Ok(())
     }

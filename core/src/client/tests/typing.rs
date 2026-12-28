@@ -261,3 +261,134 @@ fn typing_never_notifies_run() {
     assert_eq!(after, unread);
     c.pool.run_until(c.client.lock());
 }
+
+impl Chat {
+    /// Push `envs` (id, bytes) together, so `serve` takes them in one
+    /// batch (one commit), and run until all are acked.
+    fn push_batch(&mut self, tx: &Push, envs: Vec<(u64, Vec<u8>)>) {
+        let before = self.e.backend.flushes.get();
+        let ids: Vec<u64> = envs.iter().map(|(id, _)| *id).collect();
+        for (id, bytes) in envs {
+            tx.unbounded_send(WebSocketRequestMessage {
+                verb: Some("PUT".into()),
+                path: Some("/api/v1/message".into()),
+                body: Some(bytes),
+                headers: vec![format!("X-Signal-Timestamp:{}", SERVER_NOW + id)],
+                id: Some(id),
+            })
+            .unwrap();
+        }
+        self.pool.run_until_stalled();
+        for id in ids {
+            assert!(self.e.world.acks.borrow().contains(&(id, 200)), "{id}");
+        }
+        assert_eq!(self.e.backend.flushes.get(), before + 1, "one batch");
+    }
+
+    /// `c` from `from` at `ts`, encrypted now (not pushed).
+    fn envelope_from(&mut self, from: &Alice, at: usize, c: &sp::Content, ts: u64) -> Vec<u8> {
+        self.pool
+            .run_until(from.content_to_at(&self.e.world, &self.phone, c, ts, at))
+    }
+}
+
+fn typing_events(evs: &[Value]) -> Vec<Value> {
+    evs.iter()
+        .filter(|e| e["type"] == "typing")
+        .cloned()
+        .collect()
+}
+
+/// Review I1 (Desktop wins): typing and the clearing by a message apply
+/// in envelope order within one batch.
+#[test]
+fn batch_keeps_envelope_order() {
+    on_big_stack(batch_keeps_envelope_order_run);
+}
+
+fn batch_keeps_envelope_order_run() {
+    let (mut c, tx, peers) = typing_chat(1);
+    let (a, id) = &peers[0];
+    // [text from A, STARTED from A]: A types (the next line).
+    let text_env = c.envelope_from(a, 0, &text("sent", T0), T0);
+    let typing_env = c.envelope_from(a, 0, &started(T0 + 1), T0 + 1);
+    c.push_batch(&tx, vec![(100, text_env), (101, typing_env)]);
+    let evs = c.take_events();
+    assert!(evs.iter().any(|e| e["type"] == "messageAdded"), "{evs:?}");
+    assert_eq!(typing_events(&evs), vec![typing_json(id, true)]);
+    // Still on: the expiry is 15 s after the STARTED.
+    c.e.clock.advance(TYPING_TIMEOUT_MS - 1);
+    c.pool.run_until_stalled();
+    assert!(typing_events(&c.take_events()).is_empty());
+
+    // [STARTED from A, text from A]: A is off at the end.
+    let typing_env = c.envelope_from(a, 0, &started(T0 + 2), T0 + 2);
+    let text_env = c.envelope_from(a, 0, &text("again", T0 + 3), T0 + 3);
+    c.push_batch(&tx, vec![(102, typing_env), (103, text_env)]);
+    let evs = c.take_events();
+    // The refresh of a typer already on emits nothing; the text clears it.
+    assert_eq!(typing_events(&evs), vec![typing_json(id, false)]);
+    c.e.clock.advance(TYPING_TIMEOUT_MS);
+    c.pool.run_until_stalled();
+    assert!(typing_events(&c.take_events()).is_empty(), "nothing left");
+    c.pool.run_until(c.client.lock());
+}
+
+/// Review M8: a group message clears its sender's group typing (the
+/// message's `sender` and the typer's are the same canonical ACI).
+#[test]
+fn group_message_clears_its_typer() {
+    on_big_stack(group_message_clears_its_typer_run);
+}
+
+fn group_message_clears_its_typer_run() {
+    const KEY: [u8; 32] = [0x4e; 32];
+    let (mut c, tx, peers) = typing_chat(1);
+    let (a, aid) = &peers[0];
+    let me = c.phone.aci;
+    let store = c.client.store().unwrap();
+    let gid = crate::receive::group_conversation_id(&KEY);
+    let mut s = crate::testutil::sample_group_state();
+    s.announcements_only = false;
+    s.our_status = crate::groups::state::MembershipStatus::Member { admin: false };
+    s.members = vec![(me, false), (a.aci, false)];
+    s.endorsements = None;
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: KEY,
+                state: Some(s),
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    let group_typing = sp::Content {
+        content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
+            timestamp: Some(T0),
+            action: Some(0),
+            group_id: Some(crate::receive::group_identifier(&KEY).to_vec()),
+        })),
+        ..Default::default()
+    };
+    c.push_from(&tx, a, 0, 100, &group_typing, T0);
+    let on = json!({"type": "typing", "convId": gid, "sender": aid, "on": true});
+    assert_eq!(c.take_events(), vec![on]);
+    let bytes = c
+        .pool
+        .run_until(a.group_message_to(&c.e.world, &c.phone, KEY, 7, T0 + 1));
+    c.push(&tx, 101, bytes);
+    let evs = c.take_events();
+    let added = evs
+        .iter()
+        .position(|e| e["type"] == "messageAdded" && e["message"]["convId"] == gid)
+        .expect("group messageAdded");
+    let off = json!({"type": "typing", "convId": gid, "sender": aid, "on": false});
+    let at = evs.iter().position(|e| *e == off).expect("typing off");
+    assert!(added < at, "{evs:?}");
+    assert_eq!(typing_events(&evs).len(), 1);
+    c.pool.run_until(c.client.lock());
+}
