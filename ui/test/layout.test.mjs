@@ -361,8 +361,8 @@ test("hidden_spoiler_dots_drift_on_the_compositor", () => {
     tiles[pe] = size.split(" ").map((x) => parseInt(x));
   }
   // Density stays nearly constant while the blinking layer is off: the always-on ::before holds
-  // most dots, on a tile no spoiler shows twice across (16ch) and taller than a line, so it
-  // never visibly repeats; ::after (which blinks) holds a minority.
+  // most dots, on a 128 px wide tile taller than a line (the longest spoilers, w8 at about 150 px,
+  // repeat only a small part of it); ::after (which blinks) holds a minority.
   const count = (pe) => (own(".spoiler" + pe, "background-image") ?? "").split("radial-gradient(").length - 1;
   const dens = (pe) => count(pe) / (tiles[pe][0] * tiles[pe][1]);
   assert.ok(tiles["::before"][0] >= 128 && tiles["::before"][1] >= 32, `the always-on tile is large: ${tiles["::before"]}`);
