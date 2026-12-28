@@ -381,6 +381,6 @@ export const FORMAT_TEXT = Object.freeze({
 /**
  * Our own conversation (facts 6.16): Desktop's `icu:noteToSelf` as its title everywhere, and
  * `icu:ConversationHero--signal-official-chat-title`, which Desktop's header shows under it
- * (here also the chat list's kind line, where other chats read "Direct chat" or "Group").
+ * (the header only: its chat list row has no second line here, as Desktop's empty chat).
  */
 export const NOTE_TO_SELF_TEXT = Object.freeze({ title: "Note to Self", official: "Official chat" });

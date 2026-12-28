@@ -2189,7 +2189,7 @@ fn conversation_title_computed_from_contact_record() {
         };
         let before = raw(store.clone(), aci.clone()).await;
         // No name record: the stored title.
-        let listed = list_titled_conversations(&store, None).await.unwrap();
+        let listed = list_titled_conversations(&store, "").await.unwrap();
         assert_eq!(listed, vec![conv.clone()]);
 
         // A contact record written after the conversation exists.
@@ -2198,7 +2198,7 @@ fn conversation_title_computed_from_contact_record() {
         names.system_given = Some("Alice".into());
         names.system_family = Some("Example".into());
         put_contact(&store, &aci, &names).await.unwrap();
-        let listed = list_titled_conversations(&store, None).await.unwrap();
+        let listed = list_titled_conversations(&store, "").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title, "Alice Example");
         assert_eq!(
@@ -2213,7 +2213,7 @@ fn conversation_title_computed_from_contact_record() {
         names.nickname_given = Some("Ally".into());
         put_contact(&store, &aci, &names).await.unwrap();
         assert_eq!(
-            list_titled_conversations(&store, None).await.unwrap()[0].title,
+            list_titled_conversations(&store, "").await.unwrap()[0].title,
             "Ally"
         );
         assert_eq!(get_contact(&store, &aci).await.unwrap(), Some(names));
@@ -2244,7 +2244,7 @@ fn conversation_title_computed_from_contact_record() {
         };
         put_group(&store, &info).await.unwrap();
         assert_eq!(get_group(&store, &gid).await.unwrap(), Some(info));
-        let mut listed = list_titled_conversations(&store, None).await.unwrap();
+        let mut listed = list_titled_conversations(&store, "").await.unwrap();
         listed.sort_by_key(|c| c.last_ts);
         assert_eq!(listed[0].title, "Book club");
         assert_eq!(raw(store.clone(), gid.clone()).await, before);
@@ -2281,7 +2281,7 @@ fn own_conversation_is_note_to_self() {
         names.profile_given = Some("Our Name".into());
         put_contact(&store, &me, &names).await.unwrap();
 
-        let mut listed = list_titled_conversations(&store, Some(&me)).await.unwrap();
+        let mut listed = list_titled_conversations(&store, &me).await.unwrap();
         listed.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
         assert_eq!(listed[0].id, me);
         assert_eq!(listed[0].title, crate::names::NOTE_TO_SELF);
@@ -2302,28 +2302,28 @@ fn own_conversation_is_note_to_self() {
         let mut back: Conversation = serde_json::from_value(j[0].clone()).unwrap();
         assert_eq!(back.note_to_self, None);
         back.note_to_self = Some(true);
-        assert_eq!(titled(&store, None, back).await.unwrap().note_to_self, None);
+        assert_eq!(titled(&store, "", back).await.unwrap().note_to_self, None);
 
         // Without a known account (or under another one) nobody is Note to
         // Self: the usual name.
-        let c = titled(&store, None, mine.clone()).await.unwrap();
+        let c = titled(&store, "", mine.clone()).await.unwrap();
         assert_eq!((c.title.as_str(), c.note_to_self), ("Our Name", None));
-        let c = titled(&store, Some(&other), mine.clone()).await.unwrap();
+        let c = titled(&store, &other, mine.clone()).await.unwrap();
         assert_eq!((c.title.as_str(), c.note_to_self), ("Our Name", None));
         // Our id in another spelling (upper case) is still us; our PNI is
         // not a Note to Self conversation id.
-        let c = titled(&store, Some(&me.to_uppercase()), mine.clone())
+        let c = titled(&store, &me.to_uppercase(), mine.clone())
             .await
             .unwrap();
         assert_eq!(c.note_to_self, Some(true));
         let pni = direct(&format!("PNI:{me}"), "+4930999", T0);
-        let c = titled(&store, Some(&me), pni).await.unwrap();
+        let c = titled(&store, &me, pni).await.unwrap();
         assert_eq!(c.note_to_self, None);
         // A group is never Note to Self.
         let gid = group_conversation_id(&[7; 32]);
         let mut g = direct(&gid, "Group x", T0);
         g.kind = ConversationKind::Group;
-        let c = titled(&store, Some(&me), g).await.unwrap();
+        let c = titled(&store, &me, g).await.unwrap();
         assert_eq!(c.note_to_self, None);
     });
 }
@@ -2435,7 +2435,7 @@ fn bad_name_records_fall_back_and_never_block() {
             assert_eq!(conv.title, short, "fallback: shortened id");
             assert_eq!(us.messages(&a.aci()).await.len(), i + 1);
 
-            let mut listed = list_titled_conversations(&us.store, None)
+            let mut listed = list_titled_conversations(&us.store, "")
                 .await
                 .expect("a bad name record does not block listing");
             listed.sort_by_key(|c| c.last_ts);
@@ -2501,11 +2501,11 @@ fn name_lookup_io_errors_surface() {
         )
         .await
         .unwrap();
-        let r = list_titled_conversations(&store, None).await;
+        let r = list_titled_conversations(&store, "").await;
         assert!(matches!(r, Err(CoreError::Storage(_))), "{r:?}");
         let conv = get_conversation(&store, &a.aci()).await.unwrap().unwrap();
         assert!(matches!(
-            titled(&store, None, conv).await,
+            titled(&store, "", conv).await,
             Err(CoreError::Storage(_))
         ));
 
@@ -2536,7 +2536,7 @@ fn name_lookup_io_errors_surface() {
             note_to_self: None,
         };
         assert!(matches!(
-            titled(&store, None, g).await,
+            titled(&store, "", g).await,
             Err(CoreError::Storage(_))
         ));
     });
@@ -3695,7 +3695,7 @@ fn server_title_wins() {
         .await
         .unwrap();
         let title = |store: Rc<EncryptedStore<MemoryBackend>>| async move {
-            list_titled_conversations(&store, None).await.unwrap()[0]
+            list_titled_conversations(&store, "").await.unwrap()[0]
                 .title
                 .clone()
         };
@@ -8638,7 +8638,7 @@ fn an_expired_original_wipes_the_copied_quotes_of_its_replies() {
         orig.expires_at = Some(T0 + 10);
         put_message(&us.store, &orig).await.unwrap();
         crate::expiry::track(&us.store, &orig).await.unwrap();
-        let out = crate::expiry::sweep_with(&us.store, T0 + 20, 1024, None)
+        let out = crate::expiry::sweep_with(&us.store, T0 + 20, 1024, "")
             .await
             .unwrap();
         assert_eq!(out.removed, vec![orig.id.clone()]);
@@ -11675,7 +11675,7 @@ fn deleted_chat_hidden_until_new_message() {
         let (a, ph) = alice_and_phone(&us).await;
         take(&rx, &a, &us, text("one", T0), T0).await;
         let c = us.conversation(&a.aci()).await.unwrap();
-        assert_eq!(titled(&us.store, None, c).await.unwrap().hidden, None);
+        assert_eq!(titled(&us.store, "", c).await.unwrap().hidden, None);
         take(
             &rx,
             &ph,
@@ -11685,7 +11685,7 @@ fn deleted_chat_hidden_until_new_message() {
         )
         .await;
         let c = us.conversation(&a.aci()).await.unwrap();
-        assert_eq!(titled(&us.store, None, c).await.unwrap().hidden, Some(true));
+        assert_eq!(titled(&us.store, "", c).await.unwrap().hidden, Some(true));
         // Desktop: an empty direct chat counts as accepted.
         let c = us.conversation(&a.aci()).await.unwrap();
         let me = us.aci_str();
@@ -11701,7 +11701,7 @@ fn deleted_chat_hidden_until_new_message() {
         assert_eq!(updates[0].hidden, None);
         assert!(!acceptance(&us, &a.aci()).await.unwrap().cleared);
         let c = us.conversation(&a.aci()).await.unwrap();
-        assert_eq!(titled(&us.store, None, c).await.unwrap().hidden, None);
+        assert_eq!(titled(&us.store, "", c).await.unwrap().hidden, None);
         assert_eq!(us.messages(&a.aci()).await.len(), 1);
     });
 }
@@ -11734,7 +11734,7 @@ fn removed_contact_stays_listed_and_incoming_makes_it_a_message_request() {
                 .unwrap()
         );
         assert_eq!(
-            titled(&us.store, None, c).await.unwrap().hidden,
+            titled(&us.store, "", c).await.unwrap().hidden,
             None,
             "listed"
         );
@@ -11768,7 +11768,7 @@ fn removed_contact_stays_listed_and_incoming_makes_it_a_message_request() {
                 .await
                 .unwrap()
         );
-        assert_eq!(titled(&us.store, None, c).await.unwrap().hidden, None);
+        assert_eq!(titled(&us.store, "", c).await.unwrap().hidden, None);
     });
 }
 
@@ -11797,6 +11797,39 @@ fn stored_conversation_record_never_carries_hidden() {
     back["hidden"] = serde_json::json!(true);
     let read: Conversation = serde_json::from_value(back).unwrap();
     assert_eq!(read.hidden, None);
+}
+
+/// Note to Self (signal-facts 6.16) is display only: a conversation with
+/// the flag is stored byte for byte as without it, and never read back.
+#[test]
+fn stored_conversation_record_never_carries_note_to_self() {
+    let mut c = Conversation {
+        id: "c".into(),
+        kind: ConversationKind::Direct,
+        title: "t".into(),
+        last_ts: 1,
+        unread: 2,
+        auto_keep: false,
+        expire_timer_s: Some(60),
+        expire_timer_version: 3,
+        send_state: None,
+        hidden: None,
+        note_to_self: None,
+    };
+    let plain = crate::model::encode_conversation(&c).unwrap();
+    c.note_to_self = Some(true);
+    let flagged = crate::model::encode_conversation(&c).unwrap();
+    assert_eq!(flagged, plain);
+    assert_eq!(
+        crate::model::decode_conversation(&flagged)
+            .unwrap()
+            .note_to_self,
+        None
+    );
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["noteToSelf"], serde_json::json!(true));
+    let read: Conversation = serde_json::from_value(json).unwrap();
+    assert_eq!(read.note_to_self, None);
 }
 
 /// Fix M2: a wiped message's copied quote goes from a private reply in

@@ -406,10 +406,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (picturesLocked) return;
     const ids: string[] = [];
     const seen = new Set<string>();
+    // Note to Self's avatar is the notepad, never our picture (facts 6.16): never asked for.
     const add = (id: string): void => {
-      if (ids.length < MAX_PICTURE_IDS && !seen.has(id)) { seen.add(id); ids.push(id); }
+      if (ids.length < MAX_PICTURE_IDS && !seen.has(id) && st.convs.get(id)?.noteToSelf !== true) {
+        seen.add(id);
+        ids.push(id);
+      }
     };
-    const open = st.current !== null && st.convs.has(st.current) ? st.current : null;
+    const cur = st.current !== null ? st.convs.get(st.current) : undefined;
+    const open = st.current !== null && cur !== undefined && cur.noteToSelf !== true ? st.current : null;
     if (open !== null) add(open);
     for (const id of drawn) add(id);
     const key = JSON.stringify([open, [...seen].sort()]);

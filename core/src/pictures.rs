@@ -1498,7 +1498,7 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
             return;
         }
         let conversation = match get_conversation(self.store, id).await {
-            Ok(Some(c)) => titled(self.store, Some(&self.receiver.our_aci_str()), c)
+            Ok(Some(c)) => titled(self.store, &self.receiver.our_aci_str(), c)
                 .await
                 .ok(),
             _ => None,

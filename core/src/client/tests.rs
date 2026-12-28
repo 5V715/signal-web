@@ -1410,11 +1410,16 @@ fn link_flow_end_to_end() {
     assert_eq!(mine["noteToSelf"], true);
     let theirs = convs.iter().find(|c| c["id"] == alice_id).unwrap();
     assert!(theirs.get("noteToSelf").is_none(), "{theirs}");
-    for e in events.borrow().iter() {
-        if e["type"] == "conversationUpdated" && e["conversation"]["id"] == me {
-            assert_eq!(e["conversation"]["title"], "Note to Self", "{e}");
-            assert_eq!(e["conversation"]["noteToSelf"], true, "{e}");
-        }
+    let ours: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == me)
+        .cloned()
+        .collect();
+    assert!(!ours.is_empty(), "the send reported our conversation");
+    for e in &ours {
+        assert_eq!(e["conversation"]["title"], "Note to Self", "{e}");
+        assert_eq!(e["conversation"]["noteToSelf"], true, "{e}");
     }
 
     pool.run_until(client.lock());

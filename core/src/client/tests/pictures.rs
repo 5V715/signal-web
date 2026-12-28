@@ -675,3 +675,40 @@ fn open_group_queues_its_senders() {
     get(&mut pool, &client, &[&sender(2), &gid]);
     assert_eq!(client.inner.pictures.queued(), vec![sender(2)]);
 }
+
+/// Note to Self (signal-facts 6.16): our own ACI is never looked up,
+/// fetched or served as a picture, wherever it stands in the request (the
+/// renderer does not ask for it either). Dropped as the open chat, the
+/// view has no open chat.
+#[test]
+fn own_aci_is_never_a_picture() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    let served = get(&mut pool, &client, &[&me, &a]);
+    assert_eq!(served, vec![(a.clone(), None)]);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone()]);
+    assert!(
+        !client.inner.pictures.view_open(),
+        "our chat was the open one"
+    );
+    let served = get(&mut pool, &client, &[&a, &me.to_uppercase()]);
+    assert_eq!(served.len(), 1);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone()]);
+    assert!(client.inner.pictures.view_open());
+    assert!(serve(&mut pool, &client, &[&me]).is_empty());
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert!(!client.inner.pictures.queued().contains(&me));
+    let own_fetches = e
+        .world
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with(&format!("/v1/profile/{me}")))
+        .count();
+    assert_eq!(own_fetches, 0);
+    assert!(updated(&events).iter().all(|v| v["convId"] != me.as_str()));
+}

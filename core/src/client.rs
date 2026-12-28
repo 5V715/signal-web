@@ -3142,8 +3142,10 @@ where
     /// signal-facts 7.3) are not listed.
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
-        let own = self.inner.own_aci();
-        let mut convs = list_titled_conversations(&store, own.as_deref()).await?;
+        // No session (no account linked): no conversation is ours ("" is
+        // no ACI).
+        let own = self.inner.own_aci().unwrap_or_default();
+        let mut convs = list_titled_conversations(&store, &own).await?;
         convs.retain(|c| c.hidden != Some(true));
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
@@ -3253,9 +3255,7 @@ where
         // stands and is reported as done; only the event is skipped (never
         // a fallback title).
         let conv = match self.store() {
-            Ok(store) => titled(&store, Some(&s.receiver.our_aci_str()), conv)
-                .await
-                .ok(),
+            Ok(store) => titled(&store, &s.receiver.our_aci_str(), conv).await.ok(),
             Err(_) => Some(conv),
         };
         if conv.is_none() {
@@ -4356,7 +4356,7 @@ where
         // The title is read after the commit: a failed name read must not
         // hide the committed removal's event.
         let titled = match conversation {
-            Some(c) => Some(titled(store, inner.own_aci().as_deref(), c).await),
+            Some(c) => Some(titled(store, &session.receiver.our_aci_str(), c).await),
             None => None,
         };
         let sink = inner.sink.borrow().clone();
@@ -4587,7 +4587,8 @@ where
     /// changes neither. Without it (the answer to `pictureUpdated`) the
     /// call only serves: view and queue are left as they are. A changed
     /// picture is reported later as `{"type":"pictureUpdated","convId"}`,
-    /// a changed profile name as `conversationUpdated`. Errors are fixed strings
+    /// a changed profile name as `conversationUpdated`. Our own ACI (Note
+    /// to Self) is dropped from `ids`: never served or fetched. Errors are fixed strings
     /// (too many ids, locked, not linked, storage); never an id, path or
     /// key.
     pub async fn get_pictures(
@@ -4600,6 +4601,15 @@ where
             return Err(CoreError::Protocol("pictures: too many ids".into()));
         }
         let session = self.session()?;
+        // Our own ACI is Note to Self, whose avatar is never a picture
+        // (signal-facts 6.16): never looked up, queued or served (the
+        // renderer does not ask for it either). Dropped as the open chat
+        // (`ids[0]`), the view has no open chat.
+        let me = session.account.aci;
+        let not_me = |id: &String| Aci::parse_from_service_id_string(id) != Some(me);
+        let open = open && ids.first().is_some_and(not_me);
+        let ids: Vec<String> = ids.iter().filter(|id| not_me(id)).cloned().collect();
+        let ids = ids.as_slice();
         let now_secs = self
             .inner
             .server_offset_ms
@@ -6111,7 +6121,7 @@ where
                 return Ok(false);
             };
             let own = s.receiver.our_aci_str();
-            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get(), Some(&own)).await;
+            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get(), &own).await;
             // Kept media of deleted messages may have gone.
             if swept.as_ref().map_or(true, |w| !w.is_empty()) {
                 self.kept_total.set(None);
@@ -6570,7 +6580,7 @@ where
             // that cannot be read (the conversation or its name record):
             // not shown either (never a fallback title), but counted.
             let c = match get_conversation(store, id).await {
-                Ok(Some(c)) => titled(store, Some(&s.receiver.our_aci_str()), c).await,
+                Ok(Some(c)) => titled(store, &s.receiver.our_aci_str(), c).await,
                 Ok(None) => continue,
                 Err(e) => Err(e),
             };

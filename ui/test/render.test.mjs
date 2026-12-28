@@ -3682,7 +3682,10 @@ test("note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id", () => 
     assert.ok(!row.textContent.includes("ed83051d"), "no id anywhere in the row");
     assert.ok(!row.textContent.includes("Our Name"));
     assert.ok(!row.textContent.includes("Direct chat"), "not a direct chat with someone");
-    assert.equal(row.querySelector(".kind").textContent, "Official chat");
+    // Desktop's empty chat (facts 6.16): no second line at all, so no "Official chat" here.
+    assert.ok(!row.querySelector(".kind"), "no kind line");
+    assert.ok(!row.textContent.includes("Official chat"));
+    assert.equal(row.querySelectorAll(".col > .row").length, 1, "the name line only");
     // The notepad avatar: an icon, no initial, never our own picture (Desktop hasLocalImage).
     const av = row.querySelector(".av");
     assert.ok(av.classList.contains("nts"), av.className);
@@ -3695,7 +3698,19 @@ test("note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id", () => 
     assert.ok(badge, "badge");
     assert.equal(badge.getAttribute("aria-hidden"), "true");
     assert.equal(badge.querySelector("svg").getAttribute("data-icon"), "official");
+    // Desktop's seal-check shape (our own drawing): a scalloped seal, not a disc, and a check.
+    assert.ok(!badge.querySelector("circle"), "not a disc");
+    assert.ok(badge.querySelector("path.official-seal"));
+    assert.ok(badge.querySelector("path.official-check"));
   }
+  // Unread: the second line holds the badge only (Desktop: messageText || isUnread).
+  const unread = R.renderConversationRow({ ...NTS, unread: 4 }, false, () => {});
+  const lines = unread.querySelectorAll(".col > .row");
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1].textContent, "4");
+  assert.ok(!lines[1].querySelector(".kind"));
+  assert.equal(R.renderConversationRow({ ...NTS, unread: 4 }, true, () => {}).querySelectorAll(".col > .row").length, 1,
+    "selected: no badge, no second line");
   // Every other chat as before: no badge, its initial, "Direct chat".
   const plain = R.renderConversationRow(CONV, false, () => {});
   assert.equal(plain.querySelector(".official"), null);
@@ -3902,6 +3917,27 @@ test("the_pictures_request_says_open_only_when_its_first_id_is_the_open_chat", (
     "the same ids, now open: sent again");
   r.click(rowOf(r.document, "Chat 1"));
   assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1", "g:top"], open: true });
+});
+
+test("note_to_self_is_never_in_a_pictures_request", () => {
+  // Its avatar is the notepad (facts 6.16): our own picture is never asked for, open or not.
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  const convs = [NTS, { id: "aci:1", kind: "direct", title: "Chat 1", lastTs: 2, unread: 0, autoKeep: false }];
+  r.h.apply({ t: "conversations", items: convs });
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: false });
+  r.click(rowOf(r.document, "Note to Self"));
+  assert.ok(r.document.querySelector(".pane-head .av.nts"), "our chat is open");
+  for (const a of r.sent.filter((x) => x.t === "pictures")) {
+    assert.ok(!a.ids.includes(NTS.id), JSON.stringify(a));
+  }
+  // Moving between the two: our chat open is never "open" in a request.
+  r.h.apply({ t: "conversations", items: [NTS], complete: true });
+  r.click(rowOf(r.document, "Chat 1"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: true });
+  r.click(rowOf(r.document, "Note to Self"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: false });
+  for (const a of r.sent.filter((x) => x.t === "pictures")) assert.ok(!a.ids.includes(NTS.id));
 });
 
 test("review_focus_4_wipe_lock_pagehide_and_screen_change_revoke_every_picture_url", () => {

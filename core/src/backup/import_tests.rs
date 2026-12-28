@@ -5380,11 +5380,7 @@ fn listed_conversations_prefetch_their_acceptance_records() {
     });
     // A new session over the committed data: an empty cache.
     let vault = TestVault::new(first.backend.reopen().with_cache());
-    let listed = block_on(crate::receive::list_titled_conversations(
-        &vault.store,
-        None,
-    ))
-    .unwrap();
+    let listed = block_on(crate::receive::list_titled_conversations(&vault.store, "")).unwrap();
     assert_eq!(listed.len(), 20);
     let hidden: Vec<&str> = listed
         .iter()

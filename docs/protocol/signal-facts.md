@@ -3586,25 +3586,43 @@ not in the local sparse checkout).
   `icu:ConversationHero--signal-official-chat-title` "Official chat" (`isOfficialChat`,
   L565-586; `messages.json` L5061-5064).
 - **CONFIRMED** The row's second line is the last message preview as for any chat
-  (ConversationListItem L132-224); sorting is the same as for any chat.
+  (ConversationListItem L132-230: blocked, message request, typing, draft, deleted, or the
+  last message with its status icon; else `null`, with no Note to Self or "Official chat"
+  case). An empty chat has no second line at all: `BaseConversationListItem.dom.tsx` L221-232
+  renders the message line only for `messageText || isUnread`. Sorting is the same as for any
+  chat.
+- **CONFIRMED** Pickers and contact lists (`ContactListItem.dom.tsx`): the title "Note to
+  Self" through `ContactName isMe`, so with the official-chat badge (L89-93); no About text for
+  `isMe` (L104); the call, remove and block buttons hidden for it (L128-152); the
+  `noteToSelf` avatar (L255). signal-web has no picker (no forward, no contact list).
 
 **signal-web.**
 - The core flags the conversation whose id is our ACI (`receive::is_note_to_self`, both ids
   parsed; never a group or a `PNI:` id; no account known: none) with `noteToSelf: true` and the
   title `names::NOTE_TO_SELF`, where every conversation the UI gets is titled
-  (`receive::titled_with`; `own` from the session's receiver). Display only: never persisted,
-  never read back (serde skip), the stored record untouched. Core tests
-  `own_conversation_is_note_to_self`, `link_flow_end_to_end_with_fake_server`.
+  (`receive::titled_with`; `own`, a required argument of `titled`, `list_titled_conversations`
+  and `expiry::sweep_with`, from the session's receiver). Display only: never persisted, never
+  read back (serde skip), the stored record byte for byte the same. Core tests
+  `own_conversation_is_note_to_self`, `stored_conversation_record_never_carries_note_to_self`,
+  `sweep_update_of_our_own_conversation_is_note_to_self`,
+  `link_flow_end_to_end_with_fake_server`.
 - `parseConversation` accepts `noteToSelf` only as exactly `true` and only on a direct chat;
   the renderer shows "Note to Self" for a flagged chat whatever its title (`conversationTitle`),
   in the row, the header, the reply bar's author fallback and the list search (which finds it as
   "note", not by its id).
 - The avatar: our own notepad drawing (`noteIcon`, the line-icon style, white on the chat's
-  colour, 62.5 % as Desktop), no initial, never our picture. The badge: our own drawing
-  (`officialBadge`, an accent disc with a check), decorative. No Desktop asset is copied.
-- **INFERRED** The chat list's kind line (our stand-in for Desktop's message preview, which
-  signal-web does not show; "Direct chat" / "Group") reads "Official chat" for Note to Self,
-  Desktop's own word for this chat in its header.
+  colour, 62.5 % as Desktop), no initial, never our picture. The badge: our own drawing of the
+  seal-check shape (`officialBadge`: ten rounded scallops in the accent colour, a white check),
+  decorative. No Desktop asset is copied.
+- **DIFFERS** signal-web shows no message previews; the row's second line of other chats is
+  our kind stand-in ("Direct chat" / "Group"). Note to Self shows Desktop's empty-chat state
+  instead: no second line, only the unread badge when there is one (render test
+  `note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id`). "Official chat" is
+  only in the header, as Desktop.
+- Our own picture is never asked for: the renderer leaves Note to Self out of its pictures
+  request (open chat and rows), and the core drops our own ACI from any request
+  (`Client::get_pictures`; tests `note_to_self_is_never_in_a_pictures_request`,
+  `own_aci_is_never_a_picture`).
 - Notifications are unchanged (`core/src/notify.rs` and the notifier do not use the
   conversation's title or flag); a quote of our own message is "You" as before (`names::YOU`).
 

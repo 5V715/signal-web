@@ -360,9 +360,12 @@ export function noteIcon(doc: Document = document): SVGElement {
   return svg;
 }
 
+/** The badge's seal outline (computed once, rounded to 0.01; our own drawing). */
+const SEAL_PATH = "M8.0 1.7Q10.66 -0.18 11.7 2.9Q14.96 2.95 13.99 6.05Q16.6 8.0 13.99 9.95Q14.96 13.05 11.7 13.1Q10.66 16.18 8.0 14.3Q5.34 16.18 4.3 13.1Q1.04 13.05 2.01 9.95Q-0.6 8.0 2.01 6.05Q1.04 2.95 4.3 2.9Q5.34 -0.18 8.0 1.7Z";
+
 /**
  * Desktop's official-chat badge after Note to Self's name (`OfficialChatInlineBadge`, facts
- * 6.16): our own drawing, a filled disc in the accent colour with a check in the on-accent
+ * 6.16): our own drawing of its seal-check, a scalloped seal in the accent colour with a check in the on-accent
  * colour (white, as Desktop). Decorative (Desktop's label is null).
  */
 export function officialBadge(doc: Document = document): HTMLSpanElement {
@@ -372,7 +375,8 @@ export function officialBadge(doc: Document = document): HTMLSpanElement {
     viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", focusable: "false",
     "data-icon": "official",
   }, doc);
-  svg.appendChild(svgEl("circle", { cx: "8", cy: "8", r: "7", class: "official-disc" }, doc));
+  // Ten rounded scallops around (8, 8): quadratic curves between radius 6.3, bulging to 8.6.
+  svg.appendChild(svgEl("path", { d: SEAL_PATH, class: "official-seal" }, doc));
   svg.appendChild(svgEl("path", {
     d: "M4.8 8.2l2.1 2.1 4.3-4.5", fill: "none", "stroke-width": "1.8", "stroke-linecap": "round",
     "stroke-linejoin": "round", class: "official-check",
@@ -1472,7 +1476,10 @@ export function conversationTitle(c: Conversation): string {
   return c.noteToSelf === true ? NOTE_TO_SELF_TEXT.title : displayTitle(c.title);
 }
 
-/** The kind line under a chat's name: "Group", "Direct chat", or "Official chat" (Note to Self). */
+/**
+ * The kind line under a chat's name in the header: "Group", "Direct chat", or "Official chat"
+ * (Note to Self, Desktop's header subtitle). The list row shows none for Note to Self.
+ */
 export function conversationKind(c: Conversation | undefined): string {
   if (c?.kind === "group") return "Group";
   return c?.noteToSelf === true ? NOTE_TO_SELF_TEXT.official : "Direct chat";
@@ -1532,10 +1539,15 @@ export function renderConversationRow(
     top.append(name, el("span", "time", formatTime(c.lastTs), doc));
   }
   col.appendChild(top);
-  const bottom = el("span", "row", "", doc);
-  bottom.appendChild(el("span", "kind", conversationKind(c), doc));
-  if (c.unread > 0 && !selected) bottom.appendChild(el("span", "badge", String(Math.min(c.unread, 999)), doc));
-  col.appendChild(bottom);
+  const badge = c.unread > 0 && !selected;
+  // Note to Self: Desktop's second line is the preview, which signal-web does not show, and an
+  // empty chat has none (`messageText || isUnread`, facts 6.16): only the unread badge, if any.
+  if (!nts || badge) {
+    const bottom = el("span", "row", "", doc);
+    if (!nts) bottom.appendChild(el("span", "kind", conversationKind(c), doc));
+    if (badge) bottom.appendChild(el("span", "badge", String(Math.min(c.unread, 999)), doc));
+    col.appendChild(bottom);
+  }
   b.append(av, col);
   b.addEventListener("click", () => onPick(c.id));
   return b;

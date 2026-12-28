@@ -277,7 +277,7 @@ pub(crate) async fn sweep<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
 ) -> Result<Swept, CoreError> {
-    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES, None).await
+    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES, "").await
 }
 
 /// [`sweep`] with the kept chunk size (tests lower it) and our ACI `own`
@@ -287,7 +287,7 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
     chunk: usize,
-    own: Option<&str>,
+    own: &str,
 ) -> Result<Swept, CoreError> {
     let mut out = Swept::default();
     // Unread incoming messages removed, by conversation.

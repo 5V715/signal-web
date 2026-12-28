@@ -512,7 +512,7 @@ fn not_member_stored_and_chat_readable() {
         assert_eq!(s.timer_revision, 7);
         assert_eq!(f.conv().await.expire_timer_s, Some(600));
         // Readable: listed, with its last title.
-        let listed = list_titled_conversations(&f.store, None).await.unwrap();
+        let listed = list_titled_conversations(&f.store, "").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title, "Server Secret Title");
         // No retry storm: opening again within 24 h fetches nothing.
