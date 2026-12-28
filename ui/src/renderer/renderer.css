@@ -426,6 +426,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   display: flex; align-items: center; justify-content: center;
 }
 .audio-rate::after { content: "×"; }
+/* Shown only while playing (Desktop scales it to 0 in place): the slot keeps its size. */
+.audio-rate:not(.shown) { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .audio-bars .bar { transition: none; }
 }

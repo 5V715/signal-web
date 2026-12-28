@@ -462,6 +462,22 @@ test("unlinked_shows_notice_on_the_fresh_pair_screen", async () => {
   assert.equal(env.renderers.at(-1).got.filter((u) => u.t === "notice").length, 1);
 });
 
+test("unlink_wipes_the_old_renderer_so_its_audio_and_urls_go", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("c"));
+  const [r] = env.renderers;
+  w.emit({ t: "unlinked" });
+  w.emit({ t: "state", state: "pair" });
+  // The renderer's "wipe" runs revokeAll (render.test wipe_stops_audio_and_revokes_the_url).
+  assert.deepEqual(r.got.at(-1), { t: "wipe" });
+  assert.equal(r.destroyed, false, "the wipe runs before the destroy");
+  await sleep(0);
+  assert.equal(r.destroyed, true);
+});
+
 const group = (sendState) => ({ id: "g:abc", kind: "group", title: "Team", lastTs: 1, unread: 0, autoKeep: false, sendState });
 
 test("send_to_a_group_is_forwarded_only_when_its_state_is_ok", async () => {

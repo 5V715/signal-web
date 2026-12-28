@@ -9289,8 +9289,9 @@ test("player_has_desktops_controls_and_labels", () => {
   assert.equal(seek.getAttribute("min"), "0");
   assert.equal(seek.getAttribute("max"), "1000");
   assert.equal(seek.getAttribute("aria-label"), "Playback time of audio attachment");
-  assert.equal(p.querySelector(".audio-time").textContent, "1:05", "the duration before playing");
+  assert.equal(p.querySelector(".audio-time").textContent, Y.formatSize(52_000), "the size before the download (Desktop)");
   assert.equal(p.querySelector(".audio-rate").textContent, "1");
+  assert.ok(!p.querySelector(".audio-rate").classList.contains("shown"), "the rate only while playing");
   assert.equal(p.querySelectorAll(".att-name").length, 0, "a voice note shows no file name");
   assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Save"), "Save stays");
   assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Keep"), "Keep stays");
@@ -9360,7 +9361,8 @@ test("first_play_fetches_and_plays_from_a_blob_url", async () => {
     const played = document.querySelectorAll(".bar.played").length;
     assert.equal(played, Math.ceil(47 * 20.4 / 65));
     assert.equal(document.querySelector(".audio-seek").value, String(Math.round(20.4 / 65 * 1000)));
-    // Rate: 1 -> 1.5 on the element and the button.
+    // Rate: 1 -> 1.5 on the element and the button (shown while playing).
+    assert.ok(document.querySelector(".audio-rate").classList.contains("shown"));
     click(document.querySelector(".audio-rate"));
     assert.equal(a.playbackRate, 1.5);
     assert.equal(document.querySelector(".audio-rate").textContent, "1.5");
@@ -9518,7 +9520,7 @@ test("audio_without_a_waveform_draws_no_bars", () => {
   assert.equal(p.querySelectorAll(".bar").length, 0);
   assert.equal(p.querySelectorAll(".audio-bars").length, 0);
   assert.ok(p.querySelector("input.audio-seek"), "a plain seek bar");
-  assert.equal(p.querySelector(".audio-time").textContent, "", "no duration known yet");
+  assert.equal(p.querySelector(".audio-time").textContent, Y.formatSize(52_000), "no duration known: the size");
   // The element's duration fills in once the bytes are loaded.
   const u = trackUrls();
   try {
@@ -9531,10 +9533,157 @@ test("audio_without_a_waveform_draws_no_bars", () => {
     assert.equal(r.document.querySelector(".audio-time").textContent, "1:02:05");
     audios[0].duration = Infinity;
     audios[0].fire("durationchange");
-    assert.equal(r.document.querySelector(".audio-time").textContent, "");
+    assert.equal(r.document.querySelector(".audio-time").textContent, Y.formatSize(52_000));
     // Bytes the browser cannot play: the URL goes, the tile says Damaged.
     audios[0].fire("error");
     assert.ok(u.revoked.includes(u.made[0].url));
     assert.match(r.document.querySelector(".tile.audio .att-error").textContent, /Damaged/);
+  } finally { u.restore(); }
+});
+
+test("player_time_slot_and_rate_follow_desktop", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const time = () => document.querySelector(".audio-time").textContent;
+    const rate = () => document.querySelector(".audio-rate");
+    // Not downloaded: the size, and the rate button does nothing (MessageAudio `if (active)`).
+    assert.equal(time(), "52.0 kB");
+    const before = sent.length;
+    click(rate());
+    assert.equal(sent.length, before);
+    assert.equal(rate().textContent, "1");
+    // Loading: still the size.
+    click(playBtn(document));
+    assert.equal(time(), "52.0 kB");
+    h.apply(audioBytes());
+    await settle();
+    assert.equal(time(), "1:05", "downloaded: the countdown");
+    assert.ok(rate().classList.contains("shown"));
+    click(rate());
+    assert.equal(audios[0].playbackRate, 1.5);
+    // Paused: hidden again, its rate kept.
+    click(playBtn(document));
+    assert.ok(!rate().classList.contains("shown"));
+    assert.equal(rate().textContent, "1.5");
+  } finally { u.restore(); }
+  // Under one second, or zero: the size even when downloaded (L341-348).
+  for (const durationMs of [900, 0]) {
+    const u2 = trackUrls();
+    try {
+      const r = chatWith([voiceAtt({ durationMs })]);
+      fakeAudio(r.document);
+      r.click(playBtn(r.document));
+      r.h.apply(audioBytes());
+      assert.equal(r.document.querySelector(".audio-time").textContent, "52.0 kB", String(durationMs));
+    } finally { u2.restore(); }
+  }
+});
+
+test("seek_keys_move_by_desktops_steps", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const seek = () => document.querySelector(".audio-seek");
+    // Before the download nothing moves (no duration to step in).
+    const early = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(early, { key: "ArrowRight" });
+    seek().dispatchEvent(early);
+    assert.equal(audios.length, 0);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const a = audios[0];
+    const press = (key) => {
+      const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(ev, { key });
+      seek().dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    // WaveformScrubber: arrows ±1 s, PageUp/PageDown ±5 s; the player is left-to-right.
+    for (const [key, at] of [["ArrowRight", 1], ["ArrowUp", 2], ["PageUp", 7], ["PageDown", 2], ["ArrowLeft", 1],
+      ["ArrowDown", 0], ["ArrowDown", 0], ["PageDown", 0]]) {
+      assert.equal(press(key), true, key);
+      assert.equal(a.currentTime, at, key);
+    }
+    // Clamped at the end.
+    a.currentTime = 64.5;
+    a.fire("timeupdate");
+    press("PageUp");
+    assert.equal(a.currentTime, 65);
+    // Other keys stay the range's own.
+    for (const key of ["Home", "End", "Enter", "a"]) assert.equal(press(key), false, key);
+  } finally { u.restore(); }
+});
+
+test("a_drag_on_the_seek_range_is_not_overwritten_by_time_updates", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const seek = document.querySelector(".audio-seek");
+    fire(document, seek, "pointerdown");
+    seek.value = "800";
+    audios[0].currentTime = 6.5;
+    audios[0].fire("timeupdate");
+    assert.equal(seek.value, "800", "the thumb stays under the pointer");
+    assert.equal(document.querySelector(".audio-time").textContent, "0:58", "the time still follows");
+    fire(document, seek, "pointerup");
+    audios[0].fire("timeupdate");
+    assert.equal(seek.value, "100");
+  } finally { u.restore(); }
+});
+
+test("play_while_loading_asks_only_once", () => {
+  const u = trackUrls();
+  try {
+    const { document, sent, click } = chatWith([voiceAtt()]);
+    click(playBtn(document));
+    click(playBtn(document));
+    click(playBtn(document));
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 1);
+    // After Cancel, Play asks again.
+    click(button(document, "Cancel"));
+    click(playBtn(document));
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 2);
+  } finally { u.restore(); }
+});
+
+test("dropped_audio_bytes_are_zero_filled", () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt()]);
+    const drop = (ct = "audio/mpeg", msgId = "m1") => {
+      const buf = new Uint8Array([1, 2, 3]).buffer;
+      r.h.apply({ t: "attachment", msgId, index: 0, contentType: ct, bytes: buf });
+      return [...new Uint8Array(buf)];
+    };
+    assert.deepEqual(drop(), [0, 0, 0], "nobody waits");
+    r.click(playBtn(r.document));
+    assert.deepEqual(drop("image/png"), [0, 0, 0], "the wrong type for a waiting player");
+    assert.deepEqual(drop("audio/mpeg", "zz"), [0, 0, 0], "audio for a message not shown");
+    assert.equal(u.made.length, 0);
+  } finally { u.restore(); }
+});
+
+test("wipe_stops_audio_and_revokes_the_url", async () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt()]);
+    const audios = fakeAudio(r.document);
+    r.click(playBtn(r.document));
+    r.h.apply(audioBytes());
+    await settle();
+    assert.ok(!audios[0].paused);
+    // The shell retires the renderer on lock, stop and unlink: "wipe" comes first.
+    r.h.apply({ t: "wipe" });
+    assert.ok(audios[0].paused);
+    assert.equal(audios[0].src, "");
+    assert.ok(u.revoked.includes(u.made[0].url));
   } finally { u.restore(); }
 });

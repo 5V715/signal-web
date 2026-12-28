@@ -4295,12 +4295,18 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
 - **Rates, CONFIRMED** (`ts/components/PlaybackRateButton.dom.tsx` L85-123,
   `stylesheets/components/PlaybackRateButton.scss` L52-53): `1, 1.5, 2, 0.5`, cycled; the texts are
   "1", "1.5", "2", ".5" with a CSS "×". signal-web: `PLAYBACK_RATES`, `nextRate`.
+- **Rate button only while playing, CONFIRMED** (`MessageAudio.dom.tsx` L368-377): it is
+  shown while the player plays and acts only on a loaded player (`if (active)`); Desktop scales
+  it to 0 in place. signal-web hides it in place (`visibility: hidden`), so its slot stays.
 - **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
-  L9-27): the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:
-  `playbackText` (`ui/src/playback.ts`).
-  - **DIFFERS: before the download** Desktop shows the file size in place of the time.
-    signal-web shows the sender's duration (R8: the countdown from the whole length) and keeps
-    the size on the tile's line below.
+  L9-27): the file size until the bytes are downloaded, or when the duration is under 1 s or not
+  valid; otherwise the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:
+  `playbackText` (`ui/src/playback.ts`) and `formatSize`.
+- **Seek keys, CONFIRMED** (`ts/components/conversation/WaveformScrubber.dom.tsx` L35-36,
+  L86-93): ArrowUp and the arrow towards the end +1 s, ArrowDown and the arrow towards the start
+  −1 s, PageUp +5 s, PageDown −5 s. The player is left-to-right, so ArrowRight is forward. Moving
+  the position plays a paused player (`MessageAudio.dom.tsx` `updatePosition`). Test
+  `seek_keys_move_by_desktops_steps`.
 - **Labels, CONFIRMED** (`_locales/en/messages.json` L7646, L7650, L7662): "Play audio
   attachment", "Pause audio attachment", "Playback time of audio attachment".
 - **One at a time, CONFIRMED** (`ts/services/globalMessageAudio.std.ts`, one global `Audio`):
@@ -4308,11 +4314,11 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
 - **DIFFERS (R9): no computed waveform.** Desktop decodes audio without a waveform
   (`computeWaveform`) to draw its bars; signal-web draws a plain seek bar instead, so untrusted
   bytes are never decoded by WebAudio in the renderer.
-- **DIFFERS: the rate button is always shown.** Desktop shows it only while playing (and the
-  played dot is gone); signal-web keeps it in place so the tile does not change size.
 - **signal-web only: memory.** The bytes come from `openAttachment` ("view") and play from a
-  `blob:` URL (renderer CSP `media-src blob:`) on an `<audio>` element that is never in the DOM.
-  A chat switch, lock, wipe or screen change pauses it and revokes the URL (`revokeAll`). A
+  `blob:` URL (renderer CSP `media-src blob:`) on an `<audio>` element that is never in the DOM
+  (`ui/src/renderer/audio.ts`). A chat switch, lock, screen change or the shell's `wipe` (lock,
+  stop, unlink) pauses it and revokes the URL (`revokeAll`). Bytes no player waits for are
+  zero-filled. A
   `play()` refused after a slow download (the click's activation expired; `autoplay=()` stays)
   returns the button to Play with the bytes kept, and the next click plays at once.
 

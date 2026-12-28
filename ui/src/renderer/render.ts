@@ -1622,6 +1622,50 @@ function button(label: string, cls: string, onClick: () => void, doc: Document):
   return b;
 }
 
+/** The tile's actions every attachment has (TileHandlers' share, also the player's). */
+export type TileActions = Pick<TileHandlers, "save" | "keep" | "unkeep" | "cancel">;
+
+/**
+ * A tile's text column, shared by the image/file tile and the audio player: the file name
+ * (when `name`), one meta line (`meta`, then Loading… / Keeping…; left out when empty), the
+ * caption, the error line, and the actions: `lead` first, then Cancel (while loading or
+ * keeping), Save, and Keep or "Kept ✓ (remove)".
+ */
+function tileInfo(a: AttachmentView, v: Pick<TileView, "loading" | "keeping" | "error">, h: TileActions, doc: Document,
+  { name, meta, lead = [] }: { name: boolean; meta: string[]; lead?: HTMLElement[] }): HTMLDivElement {
+  const info = el("div", "att-info", "", doc);
+  if (name && a.fileName !== null) {
+    const n = safeText(a.fileName, doc);
+    n.className = "att-name";
+    n.setAttribute("dir", "auto");
+    info.appendChild(n);
+  }
+  const lines = [...meta];
+  if (v.loading) lines.push("Loading…");
+  if (v.keeping) lines.push("Keeping…");
+  if (lines.length > 0) info.appendChild(el("span", "att-meta", lines.join(" · "), doc));
+  if (a.caption !== null) {
+    const cap = safeText(a.caption, doc);
+    cap.className = "att-caption";
+    cap.setAttribute("dir", "auto");
+    info.appendChild(cap);
+  }
+  if (v.error !== null && ATTACHMENT_ERROR_TEXT[v.error] !== "") {
+    const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
+    err.setAttribute("role", "status");
+    info.appendChild(err);
+  }
+  const actions = el("div", "att-actions", "", doc);
+  actions.append(...lead);
+  if (v.loading || v.keeping) actions.appendChild(button("Cancel", "secondary att-cancel", h.cancel, doc));
+  // Every type can be saved (the shell confirms; no acknowledgement is awaited).
+  actions.appendChild(button("Save", "secondary", h.save, doc));
+  if (a.kept) actions.appendChild(button("Kept ✓ (remove)", "secondary", h.unkeep, doc));
+  else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
+  info.appendChild(actions);
+  return info;
+}
+
 /**
  * One attachment: preview (or the shown image), file name, dimensions, size and
  * caption as text, an error line, and the actions. Images (the four decoded types)
@@ -1642,47 +1686,19 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   } else {
     media.appendChild(renderPreview(a, doc));
   }
-  const info = el("div", "att-info", "", doc);
-  if (a.fileName !== null) {
-    const name = safeText(a.fileName, doc);
-    name.className = "att-name";
-    name.setAttribute("dir", "auto");
-    info.appendChild(name);
-  }
   const meta: string[] = [];
   if (a.width > 0 && a.height > 0) meta.push(`${a.width}×${a.height}`);
   meta.push(formatSize(a.size));
-  if (v.loading) meta.push("Loading…");
-  if (v.keeping) meta.push("Keeping…");
-  info.appendChild(el("span", "att-meta", meta.join(" · "), doc));
-  if (a.caption !== null) {
-    const cap = safeText(a.caption, doc);
-    cap.className = "att-caption";
-    cap.setAttribute("dir", "auto");
-    info.appendChild(cap);
-  }
-  if (v.error !== null && ATTACHMENT_ERROR_TEXT[v.error] !== "") {
-    const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
-    err.setAttribute("role", "status");
-    info.appendChild(err);
-  }
-  const actions = el("div", "att-actions", "", doc);
+  const lead: HTMLElement[] = [];
   if (imageType(a.contentType) !== null) {
     if (v.url !== null) {
-      actions.appendChild(button("Full screen", "secondary att-full", h.full, doc));
-      actions.appendChild(button("Close", "secondary", h.close, doc));
+      lead.push(button("Full screen", "secondary att-full", h.full, doc), button("Close", "secondary", h.close, doc));
     } else if (v.error === null || !FINAL.has(v.error)) {
       // Stays enabled while loading: a dropped request can be asked for again.
-      actions.appendChild(button("Show", "secondary", h.show, doc));
+      lead.push(button("Show", "secondary", h.show, doc));
     }
   }
-  if (v.loading || v.keeping) actions.appendChild(button("Cancel", "secondary att-cancel", h.cancel, doc));
-  // Every type can be saved (the shell confirms; no acknowledgement is awaited).
-  actions.appendChild(button("Save", "secondary", h.save, doc));
-  if (a.kept) actions.appendChild(button("Kept ✓ (remove)", "secondary", h.unkeep, doc));
-  else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
-  info.appendChild(actions);
-  tile.append(media, info);
+  tile.append(media, tileInfo(a, v, h, doc, { name: true, meta, lead }));
   return tile;
 }
 
@@ -1746,19 +1762,24 @@ export interface AudioView {
   keeping?: boolean;
 }
 
-export interface AudioHandlers {
+export interface AudioHandlers extends TileActions {
   play(): void;
   pause(): void;
   /** Move to `fraction` (0..1) of the duration. */
   seek(fraction: number): void;
+  /** Move by `seconds` (negative: back), within the duration: the seek keys. */
+  step(seconds: number): void;
   /** The rate button: the next of PLAYBACK_RATES. */
   rate(): void;
-  save(): void;
-  keep(): void;
-  unkeep(): void;
-  /** Cancel the running open or keep. */
-  cancel(): void;
 }
+
+/**
+ * The seek keys and their steps in seconds (WaveformScrubber.dom.tsx L35-36, L86-93: arrows
+ * 1 s, PageUp/PageDown 5 s). The player is always left-to-right, so ArrowRight is forward.
+ */
+const SEEK_KEYS: Readonly<Record<string, number>> = Object.freeze({
+  ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 5, PageDown: -5,
+});
 
 /** The rate button's text (`icu:MessageAudio--playbackRate*`); CSS adds the "×". */
 function rateText(r: number): string {
@@ -1797,7 +1818,8 @@ export function updateAudioPlayer(node: HTMLElement, a: AttachmentView, v: Audio
   const seek = node.querySelector<HTMLInputElement>(".audio-seek");
   if (seek) {
     const value = String(Math.round(f * SEEK_STEPS));
-    if (seek.value !== value) seek.value = value;
+    // Not under a dragging pointer: the thumb stays where the user holds it.
+    if (seek.value !== value && !seek.hasAttribute("data-drag")) seek.value = value;
     seek.setAttribute("aria-valuetext", playbackText(v.duration === null ? 0 : f * v.duration));
     seek.disabled = v.url === null || v.duration === null || !(v.duration > 0);
   }
@@ -1815,10 +1837,19 @@ export function updateAudioPlayer(node: HTMLElement, a: AttachmentView, v: Audio
     });
   }
   const time = node.querySelector<HTMLElement>(".audio-time");
-  // R8: the countdown (duration - position), as Desktop; the whole duration before playing.
-  if (time) time.textContent = v.duration === null ? "" : playbackText(Math.max(0, v.duration - v.position));
+  // MessageAudio L341-348: the file size until the bytes are here, or with a duration under
+  // 1 s or none; else the countdown (R8: duration - position, the whole length before playing).
+  if (time) {
+    const d = v.duration;
+    time.textContent = v.url === null || d === null || !Number.isFinite(d) || d < 1
+      ? formatSize(a.size) : playbackText(Math.max(0, d - v.position));
+  }
   const rate = node.querySelector<HTMLButtonElement>(".audio-rate");
-  if (rate) rate.textContent = rateText(v.rate);
+  if (rate) {
+    rate.textContent = rateText(v.rate);
+    // Only while playing (MessageAudio L368-377); hidden in place, so its slot stays.
+    rate.classList.toggle("shown", v.playing);
+  }
 }
 
 /**
@@ -1831,7 +1862,7 @@ export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandl
   const row = el("div", "audio-row", "", doc);
   const play = el("button", "audio-play", "", doc);
   play.setAttribute("type", "button");
-  // Pause only while playing; anything else is a Play (which also asks for the bytes again).
+  // Pause only while playing; anything else is a Play (the first one asks for the bytes).
   play.addEventListener("click", () => {
     if (play.getAttribute("data-state") === "pause") h.pause();
     else h.play();
@@ -1854,6 +1885,18 @@ export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandl
     const n = Number(seek.value);
     if (Number.isFinite(n)) h.seek(Math.min(1, Math.max(0, n / SEEK_STEPS)));
   });
+  seek.addEventListener("keydown", (e) => {
+    const by = SEEK_KEYS[(e as KeyboardEvent).key];
+    if (by === undefined) return;
+    e.preventDefault();
+    e.stopPropagation();
+    h.step(by);
+  });
+  // A pointer drag owns the thumb until it ends (updateAudioPlayer leaves seek.value alone).
+  seek.addEventListener("pointerdown", () => seek.setAttribute("data-drag", ""));
+  for (const end of ["pointerup", "pointercancel", "lostpointercapture", "change"]) {
+    seek.addEventListener(end, () => seek.removeAttribute("data-drag"));
+  }
   track.appendChild(seek);
   row.append(play, track);
   const meta = el("div", "audio-meta", "", doc);
@@ -1864,34 +1907,8 @@ export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandl
   rate.setAttribute("type", "button");
   rate.addEventListener("click", h.rate);
   meta.append(time, rate);
-  const info = el("div", "att-info", "", doc);
-  if (!a.voice && a.fileName !== null) {
-    const name = safeText(a.fileName, doc);
-    name.className = "att-name";
-    name.setAttribute("dir", "auto");
-    info.appendChild(name);
-  }
-  const lines: string[] = [formatSize(a.size)];
-  if (v.loading) lines.push("Loading…");
-  if (v.keeping) lines.push("Keeping…");
-  info.appendChild(el("span", "att-meta", lines.join(" · "), doc));
-  if (a.caption !== null) {
-    const cap = safeText(a.caption, doc);
-    cap.className = "att-caption";
-    cap.setAttribute("dir", "auto");
-    info.appendChild(cap);
-  }
-  if (v.error !== null && ATTACHMENT_ERROR_TEXT[v.error] !== "") {
-    const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
-    err.setAttribute("role", "status");
-    info.appendChild(err);
-  }
-  const actions = el("div", "att-actions", "", doc);
-  if (v.loading || v.keeping) actions.appendChild(button("Cancel", "secondary att-cancel", h.cancel, doc));
-  actions.appendChild(button("Save", "secondary", h.save, doc));
-  if (a.kept) actions.appendChild(button("Kept ✓ (remove)", "secondary", h.unkeep, doc));
-  else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
-  info.appendChild(actions);
+  // The size is in the time slot (Desktop): the meta line only says Loading… / Keeping….
+  const info = tileInfo(a, v, h, doc, { name: !a.voice, meta: [] });
   // An error after which opening cannot succeed: no Play.
   if (v.error !== null && FINAL.has(v.error) && v.url === null) play.disabled = true;
   tile.append(row, meta, info);
