@@ -4299,6 +4299,11 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
   shown while the player plays and acts only on a loaded player (`if (active)`); Desktop scales
   it to 0 in place. signal-web does the same (`transform: scale(0)`): it stays focusable, so
   focus on it is kept when a note ends, and its slot stays.
+  - **DIFFERS (a11y): no hidden tab stop.** Desktop's button is always `tabIndex 0`, so the
+    scaled-away button is an invisible tab stop that screen readers announce. signal-web gives
+    the hidden button `tabindex="-1"` and `aria-hidden="true"`, and removes both when it shows. A
+    button that has focus when it hides keeps it, and gets both on blur. Test
+    `a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus`.
 - **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
   L9-27): the file size until the bytes are downloaded, or when the duration is under 1 s or not
   valid; otherwise the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:

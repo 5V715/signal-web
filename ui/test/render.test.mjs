@@ -9713,10 +9713,52 @@ test("a_hidden_rate_button_keeps_its_focus_as_desktops_scaled_button", async () 
     assert.ok(rate.classList.contains("shown"));
     audios[0].paused = true;
     audios[0].fire("ended");
-    // Hidden in place: the same node, still focusable and in the tab order.
+    // Hidden in place: the same node, never `hidden` or disabled (a focused one keeps focus;
+    // tabindex/aria-hidden for an unfocused one: a_hidden_rate_button_is_no_tab_stop_…).
     assert.equal(document.querySelector(".audio-rate"), rate);
     assert.ok(!rate.classList.contains("shown"));
-    assert.ok(!rate.hidden && !rate.disabled && rate.getAttribute("tabindex") !== "-1");
+    assert.ok(!rate.hidden && !rate.disabled);
     assert.ok(document.body.contains(rate));
+  } finally { u.restore(); }
+});
+
+test("a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const rate = () => document.querySelector(".audio-rate");
+    const hiddenAttrs = (b) => b.getAttribute("tabindex") === "-1" && b.getAttribute("aria-hidden") === "true";
+    const noAttrs = (b) => !b.hasAttribute("tabindex") && !b.hasAttribute("aria-hidden");
+    // Idle: hidden, not focusable, not announced.
+    assert.ok(hiddenAttrs(rate()), "idle");
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    // Shown while playing: neither attribute.
+    assert.ok(rate().classList.contains("shown"));
+    assert.ok(noAttrs(rate()), "playing");
+    // Paused (not focused): hidden again.
+    click(playBtn(document));
+    assert.ok(hiddenAttrs(rate()), "paused");
+    click(playBtn(document));
+    await settle();
+    assert.ok(noAttrs(rate()), "playing again");
+    // Focused when the note ends: it keeps focus (no attributes) until it loses it.
+    const b = rate();
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => b });
+    try {
+      audios[0].paused = true;
+      audios[0].fire("ended");
+      assert.ok(!b.classList.contains("shown"));
+      assert.ok(noAttrs(b), "focused: still a focusable, announced button");
+    } finally { delete document.activeElement; }
+    fire(document, b, "blur");
+    assert.ok(hiddenAttrs(b), "after blur");
+    // A blur while shown changes nothing.
+    click(playBtn(document));
+    await settle();
+    fire(document, rate(), "blur");
+    assert.ok(noAttrs(rate()));
   } finally { u.restore(); }
 });

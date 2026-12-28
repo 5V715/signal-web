@@ -1798,6 +1798,17 @@ function playIcon(playing: boolean, doc: Document): SVGElement {
   return svg;
 }
 
+/** The hidden rate button: out of the tab order and the accessibility tree (DIFFERS, facts 10.4). */
+function hideRate(rate: HTMLElement): void {
+  rate.setAttribute("tabindex", "-1");
+  rate.setAttribute("aria-hidden", "true");
+}
+
+function unhideRate(rate: HTMLElement): void {
+  rate.removeAttribute("tabindex");
+  rate.removeAttribute("aria-hidden");
+}
+
 /**
  * Repaint the moving parts of a player drawn by renderAudioPlayer, in place (focus and a
  * running drag stay): the play/pause button, the seek position, the played bars, the
@@ -1850,6 +1861,9 @@ export function updateAudioPlayer(node: HTMLElement, a: AttachmentView, v: Audio
     // Only while playing (MessageAudio L368-377); scaled to 0 in place as Desktop's, so it
     // stays focusable (focus never drops to <body>) and its slot stays.
     rate.classList.toggle("shown", v.playing);
+    // Hidden: no tab stop and not announced, unless it has focus now (then on its blur).
+    if (v.playing) unhideRate(rate);
+    else if (doc.activeElement !== rate) hideRate(rate);
   }
 }
 
@@ -1907,6 +1921,8 @@ export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandl
   const rate = el("button", "audio-rate", "", doc);
   rate.setAttribute("type", "button");
   rate.addEventListener("click", h.rate);
+  // Hidden while it had focus: it leaves the tab order once focus moves on.
+  rate.addEventListener("blur", () => { if (!rate.classList.contains("shown")) hideRate(rate); });
   meta.append(time, rate);
   // The size is in the time slot (Desktop): the meta line only says Loading… / Keeping….
   const info = tileInfo(a, v, h, doc, { name: !a.voice, meta: [] });
