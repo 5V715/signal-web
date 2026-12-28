@@ -90,6 +90,7 @@ async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         },
     )
     .await
@@ -385,6 +386,7 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
                     send_state: None,
                     hidden: None,
                     note_to_self: None,
+                    pinned: None,
                 },
             )
             .await

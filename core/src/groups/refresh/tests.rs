@@ -249,6 +249,7 @@ async fn fixture_on<B: KvBackend + Clone + 'static>(
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         },
     )
     .await

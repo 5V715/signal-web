@@ -271,6 +271,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         assert_eq!(conversation_title(&conv, None, None), "+4930123456");
         let mut c = ContactNames::default();
@@ -302,6 +303,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         let info = GroupInfo {
             title: Some("Team".into()),

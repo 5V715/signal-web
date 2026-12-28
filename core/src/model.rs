@@ -117,6 +117,13 @@ pub struct Conversation {
     /// never read from outside.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub note_to_self: Option<bool>,
+    /// The index (0 to 31) of this conversation in the pinned chats the
+    /// phone set (signal-facts §7.8, [`crate::storage_service::pinned`]);
+    /// `None`: not pinned, and in the stored record. Set where the UI gets
+    /// the conversation ([`crate::receive::titled`]). Display only: never
+    /// persisted (no record layout carries it), never read from outside.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<u8>,
 }
 
 /// Whether the composer of a group conversation may send (constraint C3,
@@ -714,6 +721,7 @@ impl fmt::Debug for Conversation {
             .field("send_state", &self.send_state)
             .field("hidden", &self.hidden)
             .field("note_to_self", &self.note_to_self)
+            .field("pinned", &self.pinned)
             .finish()
     }
 }
@@ -2069,6 +2077,7 @@ mod persist {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             }
         }
     }
@@ -2601,6 +2610,7 @@ mod v1 {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             }
         }
     }
@@ -3152,6 +3162,7 @@ impl ConversationRecord {
                     send_state: None,
                     hidden: None,
                     note_to_self: None,
+                    pinned: None,
                 })
             }),
         }
@@ -4451,6 +4462,7 @@ mod tests {
             send_state: Some(SendState::AdminsOnly),
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         assert_eq!(jv(&c)["sendState"], json!("admins-only"));
         // Never read back from JSON (display only).
@@ -4632,6 +4644,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -6945,6 +6958,7 @@ mod tests {
                     send_state: None,
                     hidden: None,
                     note_to_self: None,
+                    pinned: None,
                 }
             );
         }
@@ -7014,6 +7028,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -7084,6 +7099,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -7178,6 +7194,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -7291,6 +7308,7 @@ mod tests {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

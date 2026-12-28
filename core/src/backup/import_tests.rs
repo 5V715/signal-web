@@ -2525,6 +2525,7 @@ fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         },
     ))
     .unwrap();
@@ -2875,6 +2876,7 @@ fn after_batch_reports_renamed_existing_conversation() {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     };
     block_on(put_conversation(&vault.store, &conv)).unwrap();
     block_on(vault.store.flush()).unwrap();
@@ -5370,6 +5372,7 @@ fn listed_conversations_prefetch_their_acceptance_records() {
                     send_state: None,
                     hidden: None,
                     note_to_self: None,
+                    pinned: None,
                 },
             )
             .await

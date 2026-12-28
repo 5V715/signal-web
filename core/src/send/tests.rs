@@ -1234,6 +1234,7 @@ fn outgoing_timer_starts_at_send() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -1322,6 +1323,7 @@ fn outgoing_timer_waits_for_server_time() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await

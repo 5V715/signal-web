@@ -524,6 +524,7 @@ fn direct_conversation(id: &str) -> crate::model::Conversation {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     }
 }
 

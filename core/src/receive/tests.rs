@@ -32,10 +32,12 @@ const OUR_DEVICE: u32 = 2;
 /// Message timestamps used by the tests (ms).
 const T0: u64 = 1_800_000_000_000;
 
+/// A random ACI that Desktop's `isAciString` accepts (version 4), so it
+/// can be pinned ([`crate::storage_service::pinned::is_pin_id`]).
 fn random_aci() -> Aci {
     let mut b = [0u8; 16];
     SystemRng.fill_bytes(&mut b);
-    Aci::from_uuid_bytes(b)
+    Aci::from(uuid::Builder::from_random_bytes(b).into_uuid())
 }
 
 async fn new_store(backend: MemoryBackend) -> Rc<EncryptedStore<MemoryBackend>> {
@@ -370,6 +372,7 @@ fn text_message_creates_conversation_and_message() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         // Stored with the id as fallback title; shown as the shortened id.
         let mut shown = conv.clone();
@@ -1183,6 +1186,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             })
         );
     });
@@ -1208,6 +1212,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         put_conversation(&us.store, &conv).await.unwrap();
         let ts: Vec<u64> = (0..150).map(|i| T0 + i).collect();
@@ -2179,6 +2184,7 @@ fn conversation_title_computed_from_contact_record() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         put_conversation(&store, &conv).await.unwrap();
         let raw = |store: Rc<EncryptedStore<MemoryBackend>>, id: String| async move {
@@ -2235,6 +2241,7 @@ fn conversation_title_computed_from_contact_record() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         put_conversation(&store, &group).await.unwrap();
         let before = raw(store.clone(), gid.clone()).await;
@@ -2270,6 +2277,7 @@ fn own_conversation_is_note_to_self() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         // Stored with the id as its title (no name, no phone number), and
         // with our own profile name in a contact record: neither is shown.
@@ -2394,6 +2402,7 @@ fn bad_name_records_fall_back_and_never_block() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -2498,6 +2507,7 @@ fn name_lookup_io_errors_surface() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -2535,6 +2545,7 @@ fn name_lookup_io_errors_surface() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         assert!(matches!(
             titled(&store, "", g).await,
@@ -3691,6 +3702,7 @@ fn server_title_wins() {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -11787,6 +11799,7 @@ fn stored_conversation_record_never_carries_hidden() {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     };
     let plain = crate::model::encode_conversation(&c).unwrap();
     c.hidden = Some(true);
@@ -11816,6 +11829,7 @@ fn stored_conversation_record_never_carries_note_to_self() {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     };
     let plain = crate::model::encode_conversation(&c).unwrap();
     c.note_to_self = Some(true);
@@ -12495,5 +12509,200 @@ fn an_edit_of_received_audio_keeps_its_meta_on_the_message_only() {
         // What is stored is exactly the message in memory.
         let stored = us.messages(&a.aci()).await.remove(0);
         assert_eq!(stored, *m);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Pinned chats (signal-facts §7.8): the index the UI sees
+
+/// Store `ids` as the pins the phone set.
+async fn pin(store: &EncryptedStore<MemoryBackend>, ids: &[String]) {
+    crate::storage_service::pinned::store_pinned(store, ids)
+        .await
+        .unwrap();
+    store.flush().await.unwrap();
+}
+
+fn stored_conv(id: &str, kind: ConversationKind, last_ts: u64) -> Conversation {
+    Conversation {
+        id: id.into(),
+        kind,
+        title: id.into(),
+        last_ts,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+        hidden: None,
+        note_to_self: None,
+        pinned: None,
+    }
+}
+
+#[test]
+fn titled_sets_the_pin_index() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let a = random_aci().service_id_string();
+        let other = random_aci().service_id_string();
+        let g = group_conversation_id(&[0x31; 32]);
+        for c in [
+            stored_conv(&a, ConversationKind::Direct, T0),
+            stored_conv(&other, ConversationKind::Direct, T0 - 1),
+            stored_conv(&g, ConversationKind::Group, T0 - 2),
+        ] {
+            put_conversation(&store, &c).await.unwrap();
+        }
+        pin(&store, &[g.clone(), a.clone()]).await;
+        let mut listed = list_titled_conversations(&store, "").await.unwrap();
+        listed.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
+        let pins: Vec<(&str, Option<u8>)> =
+            listed.iter().map(|c| (c.id.as_str(), c.pinned)).collect();
+        assert_eq!(
+            pins,
+            vec![
+                (a.as_str(), Some(1)),
+                (other.as_str(), None),
+                (g.as_str(), Some(0))
+            ]
+        );
+        let j = serde_json::to_value(&listed).unwrap();
+        assert_eq!(j[0]["pinned"], 1);
+        assert_eq!(j[2]["pinned"], 0);
+        assert!(j[1].get("pinned").is_none(), "{j}");
+        // One conversation on its own too.
+        let c = get_conversation(&store, &g).await.unwrap().unwrap();
+        assert_eq!(titled(&store, "", c).await.unwrap().pinned, Some(0));
+        // Display only: the stored record has no index.
+        assert_eq!(
+            get_conversation(&store, &a).await.unwrap().unwrap().pinned,
+            None
+        );
+    });
+}
+
+#[test]
+fn note_to_self_is_titled_pinned() {
+    block_on(async {
+        let us = us().await;
+        let me = us.aci_str();
+        put_conversation(&us.store, &stored_conv(&me, ConversationKind::Direct, T0))
+            .await
+            .unwrap();
+        pin(&us.store, std::slice::from_ref(&me)).await;
+        let listed = list_titled_conversations(&us.store, &me).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].note_to_self, Some(true));
+        assert_eq!(listed[0].pinned, Some(0));
+    });
+}
+
+#[test]
+fn new_conversation_is_titled_pinned() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        pin(&us.store, &[a.aci()]).await;
+        let ev = rx
+            .handle(&send(&a, &us, &text("hi", T0), T0).await, T0)
+            .await
+            .unwrap();
+        let updates = conv_updates(&ev);
+        assert_eq!(updates.len(), 1, "{ev:?}");
+        assert_eq!(updates[0].id, a.aci());
+        assert_eq!(updates[0].pinned, Some(0));
+        let j = serde_json::to_value(&updates[0]).unwrap();
+        assert_eq!(j["pinned"], 0);
+        // Stored as any new chat, without the index.
+        let stored = us.conversation(&a.aci()).await.unwrap();
+        assert_eq!(stored.pinned, None);
+        assert_eq!(stored.last_ts, T0);
+    });
+}
+
+/// The pin index is display only: a conversation with one is stored byte
+/// for byte as without it, and never read back (as Note to Self).
+#[test]
+fn pinned_is_never_persisted() {
+    let mut c = stored_conv("c", ConversationKind::Direct, 1);
+    c.expire_timer_s = Some(60);
+    c.expire_timer_version = 3;
+    let plain = crate::model::encode_conversation(&c).unwrap();
+    c.pinned = Some(3);
+    let flagged = crate::model::encode_conversation(&c).unwrap();
+    assert_eq!(flagged, plain);
+    assert_eq!(
+        crate::model::decode_conversation(&flagged).unwrap().pinned,
+        None
+    );
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["pinned"], serde_json::json!(3));
+    let read: Conversation = serde_json::from_value(json).unwrap();
+    assert_eq!(read.pinned, None);
+    assert!(format!("{c:?}").contains("pinned: Some(3)"));
+}
+
+#[test]
+fn undecodable_pinned_record_pins_nothing() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let a = random_aci().service_id_string();
+        put_conversation(&store, &stored_conv(&a, ConversationKind::Direct, T0))
+            .await
+            .unwrap();
+        // An unknown version, then a V1 with trailing garbage.
+        for bad in [&[9u8, 1, 2][..], &[1u8, 0, 7][..]] {
+            store
+                .put_encoded(
+                    crate::client::NS,
+                    crate::storage_service::pinned::K_PINNED,
+                    bad,
+                )
+                .await
+                .unwrap();
+            let listed = list_titled_conversations(&store, "").await.unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].pinned, None);
+        }
+    });
+}
+
+/// Desktop lists a pinned chat whatever its `activeAt`
+/// (conversations.dom.ts L471-483): a chat deleted on our phone stays
+/// listed while pinned, and leaves the list again once unpinned.
+#[test]
+fn hidden_pinned_chat_is_listed() {
+    block_on(async {
+        let store = new_store(MemoryBackend::new()).await;
+        let a = random_aci().service_id_string();
+        put_conversation(&store, &stored_conv(&a, ConversationKind::Direct, T0))
+            .await
+            .unwrap();
+        let deleted = accept::Acceptance {
+            cleared: true,
+            ..Default::default()
+        };
+        accept::put_acceptance(&store, &a, &deleted).await.unwrap();
+        let shown = |store: Rc<EncryptedStore<MemoryBackend>>| async move {
+            list_titled_conversations(&store, "")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.hidden != Some(true))
+                .collect::<Vec<_>>()
+        };
+        assert!(shown(store.clone()).await.is_empty(), "hidden unpinned");
+        pin(&store, std::slice::from_ref(&a)).await;
+        let listed = shown(store.clone()).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].hidden, listed[0].pinned), (None, Some(0)));
+        pin(&store, &[]).await;
+        assert!(
+            shown(store.clone()).await.is_empty(),
+            "unpinned: gone again"
+        );
     });
 }

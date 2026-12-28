@@ -292,6 +292,18 @@ impl Chat {
             .collect()
     }
 
+    /// The conversation of the one `conversationUpdated` event for `id`
+    /// from the `from`th event on.
+    fn update_since(&self, from: usize, id: &str) -> Value {
+        let found: Vec<Value> = self.events.borrow()[from..]
+            .iter()
+            .filter(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == id)
+            .map(|e| e["conversation"].clone())
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    }
+
     fn keys_record(&self) -> Option<KeysRecord> {
         let store = self.client.store().unwrap();
         futures::executor::block_on(store.get_with(NS, K_ACCOUNT_KEYS, KeysRecord::decode)).unwrap()
@@ -1610,13 +1622,41 @@ fn account_record_pins_are_stored_and_reported_run() {
             unknown.service_id_string(),
         ])
     );
-    // Each existing chat once, though its flags did not change; the ones
-    // without a chat are not reported here.
+    // Each pinned chat once, though its flags did not change: the
+    // existing ones, and placeholders for our own (Note to Self) and the
+    // unknown contact, which have no conversation.
     let mut updated = c.updated_since(from);
     updated.sort();
-    let mut want = vec![a.service_id_string(), group_id(&g)];
+    let mut want = vec![
+        a.service_id_string(),
+        group_id(&g),
+        me.service_id_string(),
+        unknown.service_id_string(),
+    ];
     want.sort();
     assert_eq!(updated, want);
+    let upd = |id: &str| c.update_since(from, id);
+    assert_eq!(upd(&a.service_id_string())["pinned"], 2);
+    assert_eq!(upd(&group_id(&g))["pinned"], 0);
+    let mine = upd(&me.service_id_string());
+    assert_eq!(mine["pinned"], 1);
+    assert_eq!(mine["noteToSelf"], true);
+    assert_eq!(mine["title"], "Note to Self");
+    let theirs = upd(&unknown.service_id_string());
+    assert_eq!(theirs["pinned"], 3);
+    assert_eq!(theirs["kind"], "direct");
+    assert_eq!(theirs["lastTs"], 0);
+    assert!(theirs.get("hidden").is_none(), "{theirs}");
+    // Placeholders are never stored.
+    let store = c.client.store().unwrap();
+    for id in [me.service_id_string(), unknown.service_id_string()] {
+        assert!(
+            c.pool
+                .run_until(crate::receive::get_conversation(&store, &id))
+                .unwrap()
+                .is_none()
+        );
+    }
     c.pool.run_until(c.client.lock());
 }
 
@@ -1659,9 +1699,85 @@ fn pin_removed_on_phone_unpins_run() {
     // A is unpinned, B moved from index 1 to 0.
     let mut updated = c.updated_since(from);
     updated.sort();
-    let mut want = vec![a_id, b_id];
+    let mut want = vec![a_id.clone(), b_id.clone()];
     want.sort();
     assert_eq!(updated, want);
+    let a_upd = c.update_since(from, &a_id);
+    assert!(a_upd.get("pinned").is_none(), "{a_upd}");
+    assert!(
+        a_upd.get("hidden").is_none(),
+        "a stored chat stays: {a_upd}"
+    );
+    assert_eq!(c.update_since(from, &b_id)["pinned"], 0);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn unpinned_placeholder_is_removed() {
+    on_big_stack(unpinned_placeholder_is_removed_run);
+}
+
+fn unpinned_placeholder_is_removed_run() {
+    let mut c = storage_chat();
+    let (cc, a) = (v4_aci(), v4_aci());
+    let g = [0x4c; 32];
+    put_direct_chat(&mut c, a);
+    // A known group with no conversation.
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: g,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            pins: vec![Pin::Aci(cc), Pin::Group(g), Pin::Aci(a)],
+        }],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let from = c.events.borrow().len();
+    c.sync();
+    let cc_id = cc.service_id_string();
+    let pinned = c.update_since(from, &cc_id);
+    assert_eq!(pinned["pinned"], 0);
+    assert!(pinned.get("hidden").is_none(), "{pinned}");
+    assert_eq!(c.update_since(from, &group_id(&g))["pinned"], 1);
+    publish(&c.e.world, &MASTER, 4, &[Rec::Account { pins: vec![] }]);
+    let from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.pinned(), Some(vec![]));
+    // The placeholders leave the list; the stored chat stays, unpinned.
+    for id in [cc_id.clone(), group_id(&g)] {
+        let gone = c.update_since(from, &id);
+        assert_eq!(gone["hidden"], true, "{gone}");
+        assert!(gone.get("pinned").is_none(), "{gone}");
+    }
+    let a_upd = c.update_since(from, &a.service_id_string());
+    assert!(a_upd.get("hidden").is_none(), "{a_upd}");
+    assert!(a_upd.get("pinned").is_none(), "{a_upd}");
+    // Nothing of them was ever stored.
+    for id in [cc_id, group_id(&g)] {
+        assert!(
+            c.pool
+                .run_until(crate::receive::get_conversation(&store, &id))
+                .unwrap()
+                .is_none()
+        );
+        assert!(c.acceptance(&id).is_none());
+    }
     c.pool.run_until(c.client.lock());
 }
 

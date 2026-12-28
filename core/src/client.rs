@@ -3207,13 +3207,19 @@ where
     /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
     /// with titles computed from the name records ([`crate::names`]).
     /// Chats deleted on our phone (hidden until their next message;
-    /// signal-facts 7.3) are not listed.
+    /// signal-facts 7.3) are not listed, unless pinned. A pinned chat with
+    /// no stored conversation is listed as an empty placeholder (never
+    /// stored; signal-facts §7.8, [`crate::receive::pinned_placeholders`]).
+    /// The UI groups the pinned rows (`pinned`).
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
         // No session (no account linked): no conversation is ours ("" is
         // no ACI).
         let own = self.inner.own_aci().unwrap_or_default();
         let mut convs = list_titled_conversations(&store, &own).await?;
+        let listed: std::collections::BTreeSet<String> =
+            convs.iter().map(|c| c.id.clone()).collect();
+        convs.extend(crate::receive::pinned_placeholders(&store, &own, &listed).await?);
         convs.retain(|c| c.hidden != Some(true));
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)

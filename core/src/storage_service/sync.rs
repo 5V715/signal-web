@@ -39,7 +39,10 @@ use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
 use crate::net::tls::Roots;
-use crate::receive::{NS_CONTACT, NS_CONV, NS_GROUP, Receiver, get_conversation, titled};
+use crate::receive::{
+    NS_CONTACT, NS_CONV, NS_GROUP, Receiver, get_conversation, placeholder, titled,
+    titled_placeholder,
+};
 use crate::send::Requester;
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -202,8 +205,9 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 ///    record that decodes the stored pins stay. Nothing is applied when
 ///    the effective key changed meanwhile (a `Keys` sync; its own sync
 ///    follows) or the store was wiped.
-/// 5. After the commit: `ConversationUpdated` for each changed chat that
-///    has a conversation: changed flags, or a changed pin index.
+/// 5. After the commit: `ConversationUpdated` for each changed chat
+///    (changed flags, or a changed pin index) that has a conversation, or
+///    is or was a pinned placeholder ([`emit_changed`]).
 ///
 /// Only a manifest or record that does not decrypt is
 /// [`SyncOutcome::Undecryptable`]; a stale or malformed manifest and an
@@ -232,8 +236,8 @@ where
     drop(fetched);
     drop(master);
     match changed {
-        Some(ids) => {
-            emit_changed(s, &ids).await;
+        Some(changed) => {
+            emit_changed(s, &changed).await;
             SyncOutcome::Done
         }
         None => SyncOutcome::Failed,
@@ -337,13 +341,22 @@ async fn read<B: KvBackend + Clone, F: TransportFactory, C: Clock, R>(
     }
 }
 
+/// What a committed sync changed: the chats to report.
+struct Changed {
+    /// Chats with changed flags or a changed pin index.
+    ids: BTreeSet<String>,
+    /// The pins before the sync: a chat in it without a conversation was
+    /// listed as a placeholder.
+    old_pins: Vec<String>,
+}
+
 /// Step 4 of [`run_sync`]: the changed chats, or `None` when nothing was
 /// committed.
 async fn apply<B, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
     master: &[u8; 32],
     fetched: &Fetched,
-) -> Option<BTreeSet<String>>
+) -> Option<Changed>
 where
     B: KvBackend + Clone,
 {
@@ -402,7 +415,10 @@ where
                 }
             }
             store_version(s.store, *version).await?;
-            Ok::<_, CoreError>(changed)
+            Ok::<_, CoreError>(Changed {
+                ids: changed,
+                old_pins: old_pins.unwrap_or_default(),
+            })
         }
         .await;
         match written {
@@ -420,22 +436,38 @@ where
 
 /// Step 5 of [`run_sync`], after the commit: the chats read and emitted
 /// under the persist lock (a live update lands before or after, never in
-/// between). A chat without a conversation, or one that cannot be read,
-/// is skipped.
+/// between). A chat that cannot be read is skipped. A changed chat
+/// without a conversation is reported as its placeholder
+/// ([`crate::receive::titled_placeholder`]) while pinned, and, once
+/// unpinned, as that placeholder with `hidden`, so the UI drops its row
+/// (as for a chat deleted on the phone). Nothing of a placeholder is
+/// stored.
 async fn emit_changed<B: KvBackend + Clone, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
-    ids: &BTreeSet<String>,
+    changed: &Changed,
 ) {
+    let Changed { ids, old_pins } = changed;
     // What is read under the lock, asked for before it: each chat's
-    // conversation (one round), then for those that exist their name and
-    // acceptance records (`titled`; one more). Most changed chats of a
-    // first sync have none. A failure only means slower reads.
-    let convs: Vec<(&str, &str)> = ids.iter().map(|id| (NS_CONV, id.as_str())).collect();
+    // conversation and the pins (one round), then for those that exist or
+    // are or were pinned their name and acceptance records (`titled`; one
+    // more). Most changed chats of a first sync have neither. A failure
+    // only means slower reads.
+    let convs: Vec<(&str, &str)> = ids
+        .iter()
+        .map(|id| (NS_CONV, id.as_str()))
+        .chain([(crate::client::NS, K_PINNED)])
+        .collect();
     if s.store.prefetch(&convs).await.is_ok() {
-        let mut known = vec![];
+        let pins = load_pinned(s.store)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut shown = vec![];
         for id in ids {
-            if let Ok(Some(_)) = get_conversation(s.store, id).await {
-                known.push(id.as_str());
+            let pinned_or_was = pin_index(&pins, id).is_some() || old_pins.contains(id);
+            if pinned_or_was || matches!(get_conversation(s.store, id).await, Ok(Some(_))) {
+                shown.push(id.as_str());
             }
         }
         let names = |id: &str| {
@@ -445,19 +477,33 @@ async fn emit_changed<B: KvBackend + Clone, F, C, R>(
                 NS_CONTACT
             }
         };
-        let keys: Vec<(&str, &str)> = known
+        let keys: Vec<(&str, &str)> = shown
             .iter()
             .flat_map(|id| [(names(id), *id), (crate::accept::NS_ACCEPT, *id)])
             .collect();
         let _ = s.store.prefetch(&keys).await;
     }
     let _p = s.receiver.persist_lock().lock().await;
+    let own = s.receiver.our_aci_str();
+    // Unreadable pins: no placeholder is reported (a stored chat's
+    // `titled` fails the same way and is skipped).
+    let pins = load_pinned(s.store).await.map(Option::unwrap_or_default);
     for id in ids {
-        let c = match get_conversation(s.store, id).await {
-            Ok(Some(c)) => titled(s.store, &s.receiver.our_aci_str(), c).await,
-            Ok(None) | Err(_) => continue,
+        let c = match (get_conversation(s.store, id).await, &pins) {
+            (Ok(Some(c)), _) => titled(s.store, &own, c).await.map(Some),
+            (Ok(None), Ok(pins)) if pin_index(pins, id).is_some() => {
+                titled_placeholder(s.store, &own, pins, id).await
+            }
+            (Ok(None), Ok(_)) if old_pins.contains(id) => match placeholder(id) {
+                Some(c) => titled(s.store, &own, c).await.map(|mut c| {
+                    c.hidden = Some(true);
+                    Some(c)
+                }),
+                None => Ok(None),
+            },
+            _ => continue,
         };
-        if let Ok(conversation) = c {
+        if let Ok(Some(conversation)) = c {
             (s.emit)(&Event::ConversationUpdated { conversation });
         }
     }

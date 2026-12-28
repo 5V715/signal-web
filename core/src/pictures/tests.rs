@@ -1418,6 +1418,7 @@ impl Fixture {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         self.pool
             .run_until(crate::receive::put_conversation(&self.store, &c))
@@ -1823,6 +1824,7 @@ impl Fixture {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         self.pool
             .run_until(crate::receive::put_conversation(&self.store, &c))
