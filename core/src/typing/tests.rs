@@ -324,8 +324,9 @@ fn setting_off_keeps_one_stopped_at_the_pause() {
     let mut out = Outgoing::default();
     // C: its STARTED went out at 0.
     out.bump(C, 0);
+    let g = out.generation(C);
     assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
-    out.sent(C, true);
+    out.sent(C, true, g);
     // D: bumped, its STARTED still pending (not taken).
     out.bump(D, 1_000);
     out.setting_off();
@@ -392,8 +393,9 @@ fn started_out_only_after_a_successful_send() {
     assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
     // D's went.
     out.bump(D, 0);
+    let g = out.generation(D);
     assert_eq!(out.take_pending(), vec![(D.to_owned(), true)]);
-    out.sent(D, true);
+    out.sent(D, true, g);
     out.setting_off();
     // Only D owes a STOPPED: C never told anybody it typed.
     let mut sent = vec![];
@@ -419,4 +421,23 @@ fn clear_ends_the_generation() {
     out.bump(C, 1);
     assert_ne!(out.generation(C), Some(g));
     assert!(out.generation(C).is_some());
+}
+
+#[test]
+fn a_late_sent_does_not_mark_a_newer_tracking() {
+    let mut out = Outgoing::default();
+    // A STARTED is taken and its send is in flight.
+    out.bump(C, 0);
+    let old = out.generation(C);
+    out.take_pending();
+    // A message is sent (clear), and we type again before the old send
+    // returns: a new tracking, whose own STARTED is still pending.
+    out.clear(C);
+    out.bump(C, 100);
+    assert_ne!(out.generation(C), old);
+    // The old send's late success says nothing about the new tracking.
+    out.sent(C, true, old);
+    out.setting_off();
+    assert!(out.take_pending().is_empty());
+    assert_eq!(out.next_due(), None, "the new tracking owes no STOPPED");
 }

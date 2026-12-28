@@ -10,9 +10,11 @@
 //! - **Direct**: sealed when possible, else identified, as other 1:1 sends
 //!   ([`Sender::deliver`], the access-key and certificate rules included).
 //!   Not to ourselves (Note to Self), not to a chat the core does not have
-//!   (stored, or a pinned placeholder), not to a blocked contact.
+//!   (stored, or a pinned placeholder), not to a message request (a chat
+//!   we have not accepted), not to a blocked contact.
 //! - **Group**: the stored group state only (never a refresh, DIFFERS), with
-//!   our send rules ([`crate::model::send_state`] `Ok`), endorsements still
+//!   our send rules ([`crate::model::send_state`] `Ok`), accepted (not a
+//!   message request), endorsements still
 //!   valid by server time (else skipped, DIFFERS), at least one other
 //!   member, not a blocked group; then the group fan-out (distribution
 //!   messages `online: false`, the multi-recipient or per-member payload
@@ -115,14 +117,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if dest_str != conv_id || dest_str == self.our_name() {
             return Ok(false);
         }
-        match crate::receive::titled_or_placeholder(
-            self.receiver.store(),
-            &self.our_name(),
-            conv_id,
-        )
-        .await
-        {
-            Ok(Some(c)) if c.kind == ConversationKind::Direct => {}
+        // A chat we have and accepted (never a message request).
+        match crate::receive::typing_chat(self.receiver.store(), &self.our_name(), conv_id).await {
+            Ok(Some(ConversationKind::Direct)) => {}
             Ok(_) | Err(CoreError::Decode(_)) => return Ok(false),
             Err(e) => return Err(e),
         }

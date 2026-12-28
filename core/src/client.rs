@@ -4778,9 +4778,10 @@ where
     /// typing worker sends the STARTED, its refreshes and the STOPPED at
     /// the pause. An empty draft does nothing at once, as Desktop (its
     /// STOPPED comes at the pause). Nothing happens with no session, with
-    /// the typing setting off, or for a chat the core does not have (not
-    /// stored and no pinned placeholder, or an id longer than any chat id),
-    /// so junk ids never take one of the tracked chats. The core decides
+    /// the typing setting off, for a chat the core does not have (not
+    /// stored and not pinned, or an id longer than any chat id), so junk
+    /// ids never take one of the tracked chats, or for a message request
+    /// (a chat we have not accepted: Desktop shows no composer there). The core decides
     /// every send; this only reports a keystroke.
     pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError> {
         if !has_text || conv_id.len() > MAX_CONV_ID_LEN {
@@ -4792,12 +4793,19 @@ where
         if !session.receiver.typing_enabled().await? {
             return Ok(());
         }
-        let own = session.account.aci.service_id_string();
-        if crate::receive::titled_or_placeholder(&session.store, &own, conv_id)
-            .await?
-            .is_none()
-        {
+        // A chat the core has (stored, or pinned): a cheap read.
+        let Some(conv) = crate::receive::known_chat(&session.store, conv_id).await? else {
             return Ok(());
+        };
+        // Not a message request: asked when the chat starts being tracked
+        // (each send asks again right before it goes).
+        if !session.typing_out.borrow().tracks(conv_id) {
+            let own = session.account.aci.service_id_string();
+            if !crate::receive::conversation_accepted(&session.store, Some(&own), &conv, None)
+                .await?
+            {
+                return Ok(());
+            }
         }
         let now = self.inner.clock.now_ms();
         if session.typing_out.borrow_mut().bump(conv_id, now) {
@@ -7628,7 +7636,9 @@ where
                 ))
                 .await;
                 if matches!(sent, Ok(true)) {
-                    s.typing_out.borrow_mut().sent(&conv_id, started);
+                    s.typing_out
+                        .borrow_mut()
+                        .sent(&conv_id, started, generation);
                 }
             }
         }

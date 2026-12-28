@@ -421,6 +421,12 @@ impl Chat {
 
     /// [`Self::typing_bob`] before the connection.
     fn typing_bob_offline(on: bool) -> (Chat, TypingBob) {
+        Chat::typing_bob_with(on, 0)
+    }
+
+    /// [`Self::typing_bob_offline`] whose chat has its newest message at
+    /// `last_ts` (not 0: a message request until accepted).
+    fn typing_bob_with(on: bool, last_ts: u64) -> (Chat, TypingBob) {
         let mut c = offline();
         c.set_typing(on);
         let id = random_aci().service_id_string();
@@ -434,7 +440,7 @@ impl Chat {
             id: id.clone(),
             kind: crate::model::ConversationKind::Direct,
             title: "Bob".into(),
-            last_ts: 0,
+            last_ts,
             unread: 0,
             auto_keep: false,
             expire_timer_s: None,
@@ -863,5 +869,35 @@ fn incoming_expiry_runs_while_a_send_waits_run() {
     // Then it goes, followed by its STOPPED.
     assert_eq!(c.sent_to_bob(&mut bob).first(), Some(&STARTED));
     drop(s);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn composing_in_a_message_request_sends_nothing_until_accepted() {
+    on_big_stack(composing_in_a_message_request_sends_nothing_until_accepted_run);
+}
+
+fn composing_in_a_message_request_sends_nothing_until_accepted_run() {
+    let (mut c, mut bob) = Chat::typing_bob_with(true, T0 - 1_000);
+    let (_tx, _) = c.typing_connect();
+    c.take_events();
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    c.pass(PAUSE_MS);
+    assert!(c.sent_to_bob(&mut bob).is_empty(), "a message request");
+    // Accepted (as from the phone): typing goes.
+    let store = c.client.store().unwrap();
+    let a = crate::accept::Acceptance {
+        response: Some(crate::accept::MrrType::Accept),
+        ..Default::default()
+    };
+    c.pool.run_until(async {
+        crate::accept::put_acceptance(&store, &conv, &a)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
     c.pool.run_until(c.client.lock());
 }

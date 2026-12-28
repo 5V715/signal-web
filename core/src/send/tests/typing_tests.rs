@@ -303,9 +303,36 @@ fn typing_send_failure_stores_nothing() {
 
 /// Turn the setting on for `w`'s sender.
 async fn typing_world(n: usize) -> World {
+    let w = unaccepted_world(n).await;
+    accept_chat(&w.us.store, &w.conv).await;
+    w
+}
+
+/// [`typing_world`] whose group is still a message request (empty, no
+/// profile sharing, nobody trusted added us).
+async fn unaccepted_world(n: usize) -> World {
     let w = world(n, &[1]).await;
     w.rx.set_typing_enabled(true).await;
+    // The group's chat, with no message yet.
+    put_direct(&w.us.store, &w.conv).await;
+    let mut c = crate::receive::get_conversation(&w.us.store, &w.conv)
+        .await
+        .unwrap()
+        .unwrap();
+    c.kind = ConversationKind::Group;
+    crate::receive::put_conversation(&w.us.store, &c)
+        .await
+        .unwrap();
     w
+}
+
+/// Accept chat `id` (a message request response, as from the phone).
+async fn accept_chat(store: &EncryptedStore<MemoryBackend>, id: &str) {
+    let a = crate::accept::Acceptance {
+        response: Some(crate::accept::MrrType::Accept),
+        ..Default::default()
+    };
+    crate::accept::put_acceptance(store, id, &a).await.unwrap();
 }
 
 /// Member `i`'s device 1 opens every delivery to it, in order (the
@@ -547,5 +574,57 @@ fn typing_to_a_pinned_chat_without_a_record_is_sent() {
                 .is_none(),
             "still no record"
         );
+    });
+}
+
+#[test]
+fn typing_to_a_message_request_is_not_sent() {
+    block_on(async {
+        let (us, bob) = typing_us().await;
+        // Bob wrote first; we never answered: a message request.
+        let mut c = crate::receive::get_conversation(&us.store, &bob)
+            .await
+            .unwrap()
+            .unwrap();
+        c.last_ts = T0 - 1_000;
+        crate::receive::put_conversation(&us.store, &c)
+            .await
+            .unwrap();
+        let before = request_count(&us);
+        for started in [true, false] {
+            assert!(!us.sender.send_typing(&bob, started, T0).await.unwrap());
+        }
+        assert_eq!(request_count(&us), before);
+        // Accepted: typing goes.
+        accept_chat(&us.store, &bob).await;
+        assert!(us.sender.send_typing(&bob, true, T0 + 1).await.unwrap());
+        assert_eq!(us.server.unauth_puts.borrow().len(), 1);
+    });
+}
+
+#[test]
+fn typing_to_a_group_message_request_is_not_sent() {
+    block_on(async {
+        let w = unaccepted_world(2).await;
+        let before = group_requests(&w);
+        assert!(!w.sender.send_typing(&w.conv, true, T0).await.unwrap());
+        assert_eq!(group_requests(&w), before);
+        accept_chat(&w.us.store, &w.conv).await;
+        assert!(w.sender.send_typing(&w.conv, true, T0 + 1).await.unwrap());
+        assert_eq!(w.multi().len(), 1);
+    });
+}
+
+#[test]
+fn typing_to_a_group_invite_is_not_sent() {
+    block_on(async {
+        // Accepted or not, an invite (pending membership) gets no typing.
+        let w = typing_world(2).await;
+        let mut s = w.state(&w.others);
+        s.our_status = MembershipStatus::Pending;
+        w.store_state(s).await;
+        let before = group_requests(&w);
+        assert!(!w.sender.send_typing(&w.conv, true, T0).await.unwrap());
+        assert_eq!(group_requests(&w), before);
     });
 }

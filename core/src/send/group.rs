@@ -625,7 +625,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// The group half of [`Sender::send_typing`] (module `typing`): under
     /// the group's send lock, the stored state only (no refresh). Skipped
     /// (`Ok(false)`, no request) for a group not stored or without a
-    /// state, one we may not send to ([`crate::model::send_state`] not
+    /// state, a message request (not accepted), one we may not send to ([`crate::model::send_state`] not
     /// `Ok`), a blocked group, endorsements no longer valid by server time
     /// (or no fresh server time), no other member, or a STARTED with the
     /// setting off. `Ok(true)` once the fan-out ran (members it missed are
@@ -664,6 +664,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Ok(false);
         };
         if crate::model::send_state(Some(state)) != crate::model::SendState::Ok {
+            return Ok(false);
+        }
+        // Not a message request (a group we have not accepted).
+        if crate::receive::typing_chat(self.receiver.store(), &self.our_name(), conv_id).await?
+            != Some(crate::model::ConversationKind::Group)
+        {
             return Ok(false);
         }
         let group_id = crate::receive::group_identifier(&group.master_key);

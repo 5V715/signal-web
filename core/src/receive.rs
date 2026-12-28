@@ -1407,6 +1407,44 @@ pub(crate) async fn titled_or_placeholder<B: KvBackend + Clone>(
     .await
 }
 
+/// The chat `id` as the core has it, cheaply: its stored conversation, or
+/// its untitled [`placeholder`] while `id` is in the stored pins; `None`
+/// otherwise (an unreadable record counts as none). Reads only.
+pub(crate) async fn known_chat<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    match get_conversation(store, id).await {
+        Ok(Some(c)) => return Ok(Some(c)),
+        Ok(None) | Err(CoreError::Decode(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let pins = stored_pins(store).await?;
+    if pinned::pin_index(&pins, id).is_none() {
+        return Ok(None);
+    }
+    Ok(placeholder(id))
+}
+
+/// The kind of chat `id` when we may type there (signal-facts §11.2): a
+/// chat the core has ([`known_chat`]) that we accepted
+/// ([`conversation_accepted`]): never a message request (Desktop replaces
+/// its composer there, so it never types). `me`: our ACI service id
+/// string. Reads only.
+pub(crate) async fn typing_chat<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &str,
+    id: &str,
+) -> Result<Option<ConversationKind>, CoreError> {
+    let Some(c) = known_chat(store, id).await? else {
+        return Ok(None);
+    };
+    if !conversation_accepted(store, Some(me), &c, None).await? {
+        return Ok(None);
+    }
+    Ok(Some(c.kind))
+}
+
 /// The placeholders of the stored pins not in `listed` (the stored
 /// conversations), in pin order ([`titled_placeholder`]). Reads only:
 /// nothing of them is stored.

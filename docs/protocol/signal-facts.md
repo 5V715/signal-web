@@ -4945,7 +4945,7 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `typing_to_note_to_self_is_never_sent`, `typing_to_a_group_we_left_is_not_sent`).
 - **DIFFERS: signal-web's own skips** (signal-web rule). Desktop's `sendTypingMessage` checks none
   of these; its composer is simply absent there. signal-web also skips a chat the core does not
-  have (not stored and no pinned placeholder, §7.8), a blocked contact or group, an ended group,
+  have (not stored and not in the stored pins, §7.8), a blocked contact or group, an ended group,
   one we may not send to (`send_state` not `Ok`), and, in `composing`, any id that is no chat it
   has, so junk ids never take one of the 8 tracked chats (tests
   `typing_to_unknown_chat_is_not_sent`, `typing_to_a_pinned_chat_without_a_record_is_sent`,
@@ -4988,11 +4988,23 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `contentHint` to `sendSenderKeyDistributionMessage`). Every other send stays `Default`
   (tests `typing_direct_is_online_not_urgent_and_sealed`, `normal_sends_stay_offline_urgent`,
   `typing_group_uses_multi_recipient_online`, `typing_skdm_goes_online_false`).
-- **INFERRED: a typing message never lands after the message that cleared it** (Desktop orders
-  the conversation's sends; the exact path was not re-read for this row): a STARTED taken before a send cleared the
-  chat is checked under the ACI lock, which every message send holds for its whole send, and is
-  dropped once the chat's tracking ended (test
-  `a_started_in_flight_is_dropped_when_a_send_clears_the_chat`, `clear_ends_the_generation`).
+- **DIFFERS: a typing message never lands after the message that cleared it** (signal-web rule).
+  Desktop does not guarantee this order: typing goes through the conversation's `queueJob`
+  (`this.queueJob('sendTypingMessage', …)`, conv L1528), a message through
+  `conversationJobQueue.add(…)` (conv L4586, after `clearTypingTimers()` at L4448), two separate
+  queues. signal-web checks a STARTED taken before a send cleared the chat under the ACI lock,
+  which every message send holds for its whole send, and drops it once the chat's tracking ended
+  (tests `a_started_in_flight_is_dropped_when_a_send_clears_the_chat`,
+  `clear_ends_the_generation`); a late success of an ended tracking marks nothing (test
+  `a_late_sent_does_not_mark_a_newer_tracking`).
+- **signal-web rule: no typing in a message request** (owner ruling 2026-12-28: Desktop replaces
+  the composer of a chat we have not accepted with the message request actions, so it never types
+  there; its `sendTypingMessage` itself has no such check, conv L1497-1527). signal-web gates `composing`
+  and `send_typing` on the chat's acceptance (§7.1, `conversation_accepted`); an invited
+  (pending) group gets none either (`send_state` not `Ok`). Once accepted, typing goes (tests
+  `typing_to_a_message_request_is_not_sent`, `typing_to_a_group_message_request_is_not_sent`,
+  `typing_to_a_group_invite_is_not_sent`,
+  `composing_in_a_message_request_sends_nothing_until_accepted`).
 - **signal-web rule: incoming expiry never waits for a send.** The typing worker expires incoming
   typers in its own loop, apart from our sends (test `incoming_expiry_runs_while_a_send_waits`).
 - **signal-web rule: only a STARTED that went out owes a STOPPED** after the setting goes off; a

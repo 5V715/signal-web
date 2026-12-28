@@ -394,13 +394,22 @@ impl Outgoing {
         out
     }
 
-    /// A value taken from [`Self::take_pending`] for `conv_id` went out
+    /// A value taken from [`Self::take_pending`] for `conv_id`, while its
+    /// tracking was `generation` ([`Self::generation`]), went out
     /// (`started`: a STARTED). Only then does the chat owe a STOPPED after
-    /// [`Self::setting_off`]; a skipped or failed STARTED told nobody.
-    pub(crate) fn sent(&mut self, conv_id: &str, started: bool) {
-        if let Some(slot) = self.chats.get_mut(conv_id) {
+    /// [`Self::setting_off`]; a skipped or failed STARTED told nobody, and
+    /// a late answer for an ended tracking says nothing about a newer one.
+    pub(crate) fn sent(&mut self, conv_id: &str, started: bool, generation: Option<u64>) {
+        if let Some(slot) = self.chats.get_mut(conv_id)
+            && Some(slot.generation) == generation
+        {
             slot.started_out = started;
         }
+    }
+
+    /// Whether `conv_id` is tracked now.
+    pub(crate) fn tracks(&self, conv_id: &str) -> bool {
+        self.chats.contains_key(conv_id)
     }
 
     /// The generation of `conv_id`'s tracking, `None` when it is not
