@@ -6486,6 +6486,9 @@ where
     ///   asked for its keys. A `Keys` sync during the run or the wait, or
     ///   a sync that applied a manifest meanwhile, cancels the stop. The
     ///   stop is the session's: a reconnect keeps it;
+    /// - `Failed`: the typing setting's cache is dropped (a failed commit
+    ///   may have left its staged value in the vault), so the next
+    ///   `apply_typing_setting` does the full work;
     /// - anything else: nothing (the next trigger tries again), except a
     ///   sync cut off by the connection's end, which the next connection
     ///   runs again.
@@ -6564,10 +6567,14 @@ where
                 }
                 // Cut off by the connection's end: the next one tries again.
                 SyncOutcome::Failed if ended.is_set() => {
+                    s.typing_applied.set(None);
                     s.storage_pending.set(true);
                     return;
                 }
-                SyncOutcome::Same | SyncOutcome::NoManifest | SyncOutcome::Failed => {}
+                // A failed commit may still leave its staged setting in the
+                // vault: the next `apply_typing_setting` does the full work.
+                SyncOutcome::Failed => s.typing_applied.set(None),
+                SyncOutcome::Same | SyncOutcome::NoManifest => {}
             }
         }
     }

@@ -5065,7 +5065,7 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `false` (`getTypingIndicatorSetting`, `get('typingIndicators', false)`, `Settings.dom.ts`
   L9-11; bg L2510). signal-web stores `false` at the first applied manifest, as it stores an
   empty pin list; it behaves the same, and it ends the one-time account read (below) on an
-  account without an ACCOUNT record (tests `credentials_and_keys_never_reach_the_vault_or_events`,
+  account without an ACCOUNT record (tests `manifest_without_account_stores_typing_off`,
   `no_typing_before_the_setting_is_read`).
 - **CONFIRMED: the Configuration sync.** Desktop's `onConfiguration` stores
   `typingIndicators` only when it is a boolean (`=== true || === false`, bg L2470-2501,
@@ -5093,7 +5093,9 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   sync turns it off is shown, before or after the sync (tests
   `typing_in_the_batch_that_turns_it_off_is_not_shown`,
   `typing_after_the_configuration_off_in_one_batch_is_not_shown`). While it stays off, a
-  later sync does no typing work (test `storage_sync_while_off_does_no_typing_work`).
+  later sync does no typing work (test `storage_sync_while_off_does_no_typing_work`); after a
+  failed storage sync the next "off" does it in full, as the failed commit may have left its
+  staged value (test `off_after_a_failed_storage_commit_clears_the_typers`).
 - **INFERRED: the one-time account-only read on upgrade.** The account counts as read when
   both the pins and the setting are stored. An install that synced before the setting was read
   asks for the latest manifest once; when that is not newer than the stored version, only its

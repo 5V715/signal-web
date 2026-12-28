@@ -1241,3 +1241,58 @@ fn storage_sync_while_off_does_no_typing_work_run() {
     assert!(c.client.session().unwrap().typing_wake.count() > on);
     c.pool.run_until(c.client.lock());
 }
+
+/// A storage sync whose commit fails after staging "on" (the test backend
+/// writes through, so the vault keeps it, as a backend that makes a
+/// buffered write durable at the next commit would): the next "off" still
+/// does the full work and clears the typers shown meanwhile.
+#[test]
+fn off_after_a_failed_storage_commit_clears_the_typers() {
+    on_big_stack(off_after_a_failed_storage_commit_clears_the_typers_run);
+}
+
+fn off_after_a_failed_storage_commit_clears_the_typers_run() {
+    let (mut c, _bob) = Chat::typing_bob_offline(false);
+    c.e.world.storage.on.set(true);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: false,
+            pins: vec![],
+        }],
+    );
+    let (tx, _) = c.typing_connect();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(false));
+    // v4 turns it on, but its commit fails.
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[Rec::Account {
+            typing: true,
+            pins: vec![],
+        }],
+    );
+    c.phone_syncs(&own, &tx, 1, fetch_latest());
+    c.e.backend.fail_flush.set(true);
+    c.sync();
+    c.e.backend.fail_flush.set(false);
+    assert!(c.client.session().is_ok(), "the session goes on");
+    assert_eq!(c.typing(), Some(true), "the staged value was kept");
+    // A typer is shown (the gate reads the vault) …
+    c.take_events();
+    let (_a, a_id) = c.alice_typing(&tx, 2);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true)]
+    );
+    // … and the next "off" clears it at once.
+    c.phone_syncs(&own, &tx, 4, configuration(Some(false)));
+    assert_eq!(c.typing(), Some(false));
+    assert_eq!(c.take_events(), vec![typing_json(&a_id, false)]);
+    c.pool.run_until(c.client.lock());
+}

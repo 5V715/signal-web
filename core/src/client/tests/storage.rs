@@ -2544,3 +2544,34 @@ fn unchanged_account_record_keeps_the_configuration_setting_run() {
     assert_eq!(c.typing(), Some(true));
     c.pool.run_until(c.client.lock());
 }
+
+/// No ACCOUNT record and no Configuration sync: the first applied
+/// manifest stores off (Desktop's unset item reads as `false`), and the
+/// account counts as read, so the next sync asks for a newer manifest.
+#[test]
+fn manifest_without_account_stores_typing_off() {
+    on_big_stack(manifest_without_account_stores_typing_off_run);
+}
+
+fn manifest_without_account_stores_typing_off_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    assert_eq!(c.typing(), None);
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(c.typing(), Some(false));
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
+    c.pool.run_until(c.client.lock());
+}
