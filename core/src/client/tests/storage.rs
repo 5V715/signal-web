@@ -18,6 +18,7 @@ use crate::storage_service::proto::manifest_record::Identifier;
 use crate::storage_service::proto::manifest_record::identifier::Type;
 use crate::storage_service::proto::storage_record::Record;
 use crate::storage_service::sync::{K_STORAGE_STATE, store_version};
+use crate::storage_service::tests::len_field;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
@@ -87,28 +88,6 @@ enum Pin {
     Group([u8; 32]),
     /// An e164-only contact (hand-encoded: the trimmed proto has no e164).
     E164(&'static str),
-}
-
-/// A protobuf varint.
-fn varint(mut n: usize) -> Vec<u8> {
-    let mut out = vec![];
-    loop {
-        let b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            out.push(b);
-            return out;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-/// A length-delimited field `field` holding `payload`.
-fn len_field(field: usize, payload: &[u8]) -> Vec<u8> {
-    let mut out = varint(field << 3 | 2);
-    out.extend(varint(payload.len()));
-    out.extend_from_slice(payload);
-    out
 }
 
 /// The `StorageRecord` plaintext of an ACCOUNT record with `pins`.
@@ -1857,10 +1836,13 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
     assert_eq!(written.len(), 2, "{written:?}");
     assert!(written.iter().all(|k| allowed.contains(k)));
 
-    let mut secrets: Vec<Vec<u8>> = vec![g.to_vec(), E164.as_bytes().to_vec()];
-    for text in [STANDARD.encode(g), crate::receive::hex(&g)] {
-        secrets.push(text.into_bytes());
-    }
+    let (b64, hexed) = (STANDARD.encode(g), crate::receive::hex(&g));
+    let mut secrets: Vec<Vec<u8>> = vec![
+        g.to_vec(),
+        E164.as_bytes().to_vec(),
+        b64.clone().into_bytes(),
+        hexed.clone().into_bytes(),
+    ];
     secrets.extend(published.plaintexts.iter().cloned());
     let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     for key in [K_STORAGE_STATE, K_PINNED] {
@@ -1874,8 +1856,8 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
     // The events: the group's update, without its key or the number.
     let ev = serde_json::to_string(&*c.events.borrow()).unwrap();
     assert!(ev.contains("conversationUpdated"), "{ev}");
-    for s in &secrets[1..4] {
-        assert!(!ev.contains(std::str::from_utf8(s).unwrap()), "{ev}");
+    for s in [E164, b64.as_str(), hexed.as_str()] {
+        assert!(!ev.contains(s), "{ev}");
     }
     drop(store);
     c.pool.run_until(c.client.lock());

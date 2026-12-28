@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use libsignal_core::Aci;
 
-use super::records::is_valid_uuid;
+use super::records::{is_reserved, is_valid_uuid};
 use crate::CoreError;
 use crate::model::{Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version};
 use crate::store::{EncryptedStore, KvBackend};
@@ -91,13 +91,16 @@ impl PinnedRecord {
 
 /// A pinned conversation id: a canonical ACI string
 /// (`Aci::service_id_string`, lowercase, no prefix) of a UUID Desktop's
-/// `isValidUuid` accepts, or `g:` + 64 lowercase hex digits.
+/// `isValidUuid` accepts and not a reserved one (as
+/// [`super::records::pinned_ids`] produces), or `g:` + 64 lowercase hex
+/// digits.
 pub(crate) fn is_pin_id(id: &str) -> bool {
     if let Some(hex) = id.strip_prefix("g:") {
         return hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     }
-    Aci::parse_from_service_id_string(id)
-        .is_some_and(|aci| is_valid_uuid(aci.into()) && aci.service_id_string() == id)
+    Aci::parse_from_service_id_string(id).is_some_and(|aci| {
+        is_valid_uuid(aci.into()) && !is_reserved(aci) && aci.service_id_string() == id
+    })
 }
 
 /// The stored pins; `None` when there is no record or it does not decode

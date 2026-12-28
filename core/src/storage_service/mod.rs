@@ -37,5 +37,7 @@ pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalstorage.rs"));
 }
 
+/// Unit tests; `varint` / `len_field` are shared with the client's
+/// storage tests.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

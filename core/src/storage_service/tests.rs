@@ -1349,8 +1349,8 @@ use super::pinned::{
 use super::proto::account_record::PinnedConversation;
 use super::proto::account_record::pinned_conversation::{Contact as PinContact, Identifier as Pin};
 
-/// A protobuf varint.
-fn varint(mut n: u64) -> Vec<u8> {
+/// A protobuf varint (shared with the client's storage tests).
+pub(crate) fn varint(mut n: u64) -> Vec<u8> {
     let mut out = vec![];
     loop {
         let b = (n & 0x7f) as u8;
@@ -1363,8 +1363,9 @@ fn varint(mut n: u64) -> Vec<u8> {
     }
 }
 
-/// A length-delimited field `field` holding `payload`.
-fn len_field(field: u32, payload: &[u8]) -> Vec<u8> {
+/// A length-delimited protobuf field `field` holding `payload` (shared
+/// with the client's storage tests).
+pub(crate) fn len_field(field: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = varint(u64::from(field) << 3 | 2);
     out.extend(varint(payload.len() as u64));
     out.extend_from_slice(payload);
@@ -1547,7 +1548,12 @@ fn pins_keep_unknown_chats() {
 
 #[test]
 fn hostile_pin_list_is_linear_and_bounded() {
-    let mut parts = Vec::with_capacity(20_002);
+    // 20 000 garbage pins, 2 valid ones, then 40 more valid ones: the
+    // first 32 valid ones are kept and every key of all 20 042 is wiped.
+    // The work is one pass over the decoded list, and the dedupe set never
+    // holds more than MAX_PINNED ids (no timing assertion: the counts are
+    // what is bounded).
+    let mut parts = Vec::with_capacity(20_042);
     for n in 0..20_000u32 {
         parts.push(match n % 4 {
             0 => pin_bytes(pin_group(&[n as u8; 31])),
@@ -1559,10 +1565,16 @@ fn hostile_pin_list_is_linear_and_bounded() {
     let good = random_aci();
     parts.push(pin_bytes(pin_bin(good)));
     parts.push(pin_bytes(pin_group(&gkey(0x42))));
+    for n in 100..140u8 {
+        parts.push(pin_bytes(pin_group(&gkey(n))));
+    }
     let mut rec = account_record(parts);
-    let start = std::time::Instant::now();
-    assert_eq!(pinned_ids(&mut rec), [good.service_id_string(), gid(0x42)]);
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(rec.pinned_conversations.len(), 20_042);
+    let got = pinned_ids(&mut rec);
+    assert_eq!(got.len(), MAX_PINNED);
+    let mut want = vec![good.service_id_string(), gid(0x42)];
+    want.extend((100..130u8).map(gid));
+    assert_eq!(got, want);
     assert!(keys_wiped(&rec));
 }
 
@@ -1649,6 +1661,45 @@ fn account_record_decodes_to_pinned() {
     let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
     assert!(got.remotes.is_empty());
     assert_eq!(got.pinned, None);
+    // A second ACCOUNT record in one batch: the first counts.
+    let m2 = manifest(
+        vec![
+            (b"a".to_vec(), Type::Account),
+            (b"b".to_vec(), Type::Account),
+        ],
+        Some(&IKM),
+    );
+    let other = Record::Account(proto::AccountRecord {
+        pinned_conversations: vec![pin_group(&gkey(6))],
+    });
+    let items = vec![
+        item(&k, b"a", Some(&IKM), rec()),
+        item(&k, b"b", Some(&IKM), other),
+    ];
+    let got = decode_items(
+        &k,
+        &m2,
+        &[b"a".to_vec(), b"b".to_vec()],
+        items,
+        random_aci(),
+    )
+    .unwrap();
+    assert_eq!(got.pinned, Some(vec![a.service_id_string(), gid(5)]));
+}
+
+#[test]
+fn account_record_not_read_has_its_keys_wiped() {
+    // What decode_items does with a mismatched or second ACCOUNT record.
+    let mut a = account_record(vec![
+        pin_bytes(pin_group(&gkey(1))),
+        pin_bytes(pin_bin(random_aci())),
+        pin_bytes(pin_group(&[2; 31])),
+        pin_bytes(pin_group(&gkey(3))),
+    ]);
+    assert!(!keys_wiped(&a));
+    wipe_pinned_keys(&mut a);
+    assert!(keys_wiped(&a));
+    assert_eq!(a.pinned_conversations.len(), 4);
 }
 
 #[test]
@@ -1695,6 +1746,14 @@ fn pinned_record_round_trip_and_strict_decode() {
     assert!(!is_pin_id(&gid(9)[..65]));
     assert!(!is_pin_id(&format!("PNI:{}", uuid::Uuid::from(a))));
     assert!(!is_pin_id("8a3c5e4f-1b2d-1c6e-9f80-123456789abc"));
+    // The reserved ids, which pinned_ids never produces.
+    for r in [
+        "11111111-1111-4111-8111-111111111111",
+        "de1e7ed0-0000-4000-8000-000000000000",
+    ] {
+        assert!(!is_pin_id(r), "{r}");
+        assert!(bad(&forged(&[r.to_owned()])), "{r}");
+    }
     assert!(!is_pin_id(""));
     assert_eq!(pin_index(&ids, &gid(1)), Some(1));
     assert_eq!(pin_index(&ids, &gid(2)), None);

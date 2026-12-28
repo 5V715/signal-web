@@ -239,7 +239,8 @@ fn aci_from(binary: &[u8], string: &str) -> Option<Aci> {
     is_valid_uuid(aci.into()).then_some(aci)
 }
 
-fn is_reserved(aci: Aci) -> bool {
+/// One of [`RESERVED_ACIS`].
+pub(super) fn is_reserved(aci: Aci) -> bool {
     RESERVED_ACIS.contains(&uuid::Uuid::from(aci))
 }
 
@@ -290,7 +291,7 @@ pub(crate) fn pinned_ids(account: &mut proto::AccountRecord) -> Vec<String> {
 }
 
 /// Wipe every pinned group's master key of an ACCOUNT record not read.
-fn wipe_pinned_keys(account: &mut proto::AccountRecord) {
+pub(super) fn wipe_pinned_keys(account: &mut proto::AccountRecord) {
     for pin in &mut account.pinned_conversations {
         if let Some(Pin::GroupMasterKey(k)) = &mut pin.identifier {
             k.zeroize();

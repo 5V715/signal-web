@@ -3803,11 +3803,13 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   (`scripts/storage-vectors.mjs`).
 - **Opening, CONFIRMED** (`decryptProfile`, Crypto.node.ts L628-650): AES-256-GCM, value =
   iv(12) ‖ ct ‖ tag(16), at least 29 bytes.
-- **Records read, CONFIRMED** (research §1.5): CONTACT and GROUPV2 identifiers are read, and
-  the first ACCOUNT identifier (a manifest has one), for the pinned chats only (7.8): of
-  `AccountRecord` the trimmed proto declares only `pinnedConversations` (14), so the profile
-  key, payment entropy, e164 and every other account field are skipped by prost and never
-  become fields in memory. `PUT /v1/storage/read` takes at most
+- **Records read, signal-web choice (DIFFERS: Desktop reads and merges every record type,
+  the whole ACCOUNT record included):** CONTACT and GROUPV2 identifiers are read, and the first
+  ACCOUNT identifier (a manifest has one), for the pinned chats only (7.8): of `AccountRecord`
+  the trimmed proto declares only `pinnedConversations` (14), so the profile key, payment
+  entropy, e164 and every other account field are skipped by prost and never become fields in
+  memory.
+- **Reading, CONFIRMED** (research §1.5): `PUT /v1/storage/read` takes at most
   2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
   (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
   item without key or value, or that does not open, is `CannotDecryptError` (signal-web
@@ -4005,26 +4007,34 @@ Spec: `docs/superpowers/specs/2026-12-28-pinned-chats-design.md`; signal-web:
 sync (7.5). Desktop at `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Storage part; read-only:
 signal-web never pins and never writes to the storage service.
 
-- **The record, CONFIRMED** (`protos/SignalStorage.proto` L73-87 (L78), L198, L212-227, L286):
+- **The record, CONFIRMED** (`protos/SignalStorage.proto` L73-87 (L78), `AccountRecord`
+  L198-338, L212-227, L286):
   `StorageRecord.account = 4`; `AccountRecord.pinnedConversations = 14`, a repeated
   `PinnedConversation { oneof identifier { Contact contact = 1; bytes legacyGroupId = 3; bytes
   groupMasterKey = 4; ReleaseNotes releaseNotes = 5; } }` with `Contact { string serviceId = 1;
   string e164 = 2; bytes serviceIdBinary = 3 }`. signal-web declares only `contact` (with
   `serviceId` and `serviceIdBinary`) and `groupMasterKey`.
 - **The merge, CONFIRMED** (`ts/services/storageRecordOps.preload.ts` `mergeAccountRecord`
-  L1870, L2025-2136): the pins are resolved in order (L2068-2085). A contact needs a serviceId or
-  an e164 and is `lookupOrCreate`d, the binary form preferred (L2077-2095), so a pinned contact
-  without a chat gets an empty one; `releaseNotes` is the Signal chat, `legacyGroupId` a GV1
-  group, `groupMasterKey` → `deriveGroupFields(...).id`, a group resolving only when Desktop knows
-  it (`ConversationController.get`, L2086-2098). An unresolved pin is skipped (L2100-2103).
-  Chats no longer in the list are unpinned, the others pinned (and unarchived), and
-  `pinnedConversationIds` is replaced by the new list (L2113-2135). There is no count cap here.
+  L1870, L2025-2136): the pins are resolved in order (`map`, L2058-2107). A contact needs a
+  serviceId or an e164 (L2068-2076) and is `lookupOrCreate`d (L2077-2085), the binary form
+  preferred (`fromServiceIdBinaryOrString`, `ts/util/ServiceId.node.ts` L46-58), so a pinned
+  contact without a chat gets an empty one; `releaseNotes` is the Signal chat (L2086-2087),
+  `legacyGroupId` a GV1 group (L2088-2090), `groupMasterKey` → `deriveGroupFields(...).id`
+  (L2091-2095), a group resolving only when Desktop knows it (`ConversationController.get`).
+  An unresolved pin is skipped (L2100-2103). Chats no longer in the list are unpinned, the
+  others pinned (and unarchived) (L2113-2130), and `pinnedConversationIds` is replaced by the
+  new list (L2132-2135). There is no count cap and no dedupe here.
   signal-web: the pins become conversation ids in the record's order: a contact's ACI
   (`aciBinary` rule of 7.4: a non-empty binary must be 16 bytes, else the string; an
   `isValidUuid` UUID; not a reserved one), our own ACI for Note to Self (not dropped, unlike our
-  own contact record), or a group's `g:` id (SHA-256 of a 32-byte master key). Each id counts
-  once, the first occurrence (the binary and string spellings of one ACI, one master key twice,
-  are each one chat). No store is read: a chat nobody knows is kept.
+  own contact record), or a group's `g:` id (SHA-256 of a 32-byte master key). No store is
+  read: a chat nobody knows is kept.
+- **DIFFERS: stricter contact pins and a dedupe at merge.** Desktop applies no `isAciString` or
+  reserved-id check to a pin (it `lookupOrCreate`s any service id); signal-web keeps only an
+  `isValidUuid` ACI that is not reserved, as for contact records (7.4). Desktop keeps
+  duplicates in `pinnedConversationIds` (its left pane lists each conversation once); signal-web
+  counts each id once at merge, the first occurrence (the binary and string spellings of one
+  ACI, one master key twice, are each one chat), so a duplicate takes no slot of the bound.
 - **The limit, CONFIRMED** (`ts/state/ducks/conversations.preload.ts` L1831-1858;
   `ts/util/Conversation.preload.ts` L45-48): the pin limit applies only when pinning locally
   (`setPinned` → toast `PinnedConversationsFull`); it is the remote config
@@ -4043,8 +4053,8 @@ signal-web never pins and never writes to the storage service.
   prost `Bytes` residual of 7.4 applies.
 - **Stored:** `client/storage-pinned` (`PinnedRecord::V1`: postcard discriminant 1, the ids),
   next to `client/storage-state`, staged in the same commit as the records and the version.
-  Decoding is strict (at most 32 ids, each a canonical ACI string or `g:` + 64 lowercase hex,
-  none twice, no trailing bytes); one that does not decode counts as none. Each chat whose pin
+  Decoding is strict (at most 32 ids, each a canonical, valid, not reserved ACI string or `g:`
+  + 64 lowercase hex, none twice, no trailing bytes); one that does not decode counts as none. Each chat whose pin
   index changed (pinned, unpinned, moved) gets a `ConversationUpdated` when it has a
   conversation.
 - **INFERRED: an undecodable or missing ACCOUNT record keeps the stored pins.** Without a list

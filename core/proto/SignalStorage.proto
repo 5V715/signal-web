@@ -9,11 +9,11 @@
 //   StorageManifest L20-23, StorageItem L25-28, StorageItems L30-32,
 //   ReadOperation L41-43, ManifestRecord L45-71 (sourceDevice 3 left out),
 //   StorageRecord L73-87 (contact 1, groupV2 3 and account 4 (L78) only),
-//   ContactRecord L113-155 (aci 1, blocked 9, whitelisted 10, pni 15,
+//   ContactRecord L113-156 (aci 1, blocked 9, whitelisted 10, pni 15,
 //   hidden 20, aciBinary 25, pniBinary 26, blockedAtTimestamp 27 only),
 //   GroupV2Record L167-191 (masterKey 1, blocked 2, whitelisted 3,
 //   blockedAtTimestamp 13 only),
-//   AccountRecord L198-286: only pinnedConversations 14 (L286) and its
+//   AccountRecord L198-338: only pinnedConversations 14 (L286) and its
 //   PinnedConversation L212-227 with contact 1 (Contact: serviceId 1 and
 //   serviceIdBinary 3 only; e164 2 left out) and groupMasterKey 4
 //   (legacyGroupId 3 and releaseNotes 5 left out). Every other account
