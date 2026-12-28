@@ -3258,6 +3258,20 @@ test("hidden_conversation_update_posts_conversation_removed", async () => {
   assert.deepEqual(out.slice(m), [{ t: "conversations", items: [{ ...conv, lastTs: 7 }] }]);
 });
 
+test("note_to_self_flag_passes_from_the_core_to_the_renderer", async () => {
+  const core = fakeCore();
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const n = out.length;
+  const mine = { ...conv, id: "aci:9", title: "Note to Self", noteToSelf: true };
+  core.emit({ type: "conversationUpdated", conversation: mine });
+  // A flag other than exactly true is dropped with the update.
+  core.emit({ type: "conversationUpdated", conversation: { ...mine, noteToSelf: false } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [{ t: "conversations", items: [mine] }]);
+});
+
 test("conversation_removed_only_for_chats_posted_this_session", async () => {
   // Final review M4: a chat the list left out (hidden at load) is not the renderer's; a
   // later hidden update of it posts nothing (no id beyond those it was given).

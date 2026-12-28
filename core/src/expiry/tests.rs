@@ -88,6 +88,7 @@ async fn conversation(store: &EncryptedStore<MemoryBackend>, unread: u32) {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         },
     )
     .await
@@ -199,7 +200,7 @@ fn sweep_deletes_expired_with_index_and_kept_media() {
         put(&s, &unread).await;
         assert_eq!(expiry_keys(&s).await.len(), 2, "only started timers");
 
-        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert_eq!(out.removed, vec![gone.id.clone()]);
         assert_eq!(out.events.len(), 2);
         assert_eq!(
@@ -239,7 +240,7 @@ fn sweep_deletes_expired_with_index_and_kept_media() {
             assert!(has(&s, NS_MSGIDX, &m.id).await);
         }
         // Idempotent.
-        let again = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let again = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert!(again.is_empty() && again.events.is_empty());
         // Its time comes: the last one goes.
         let out = sweep(&s, NOW + 1).await.unwrap().events;
@@ -280,7 +281,7 @@ fn sweep_counts_unread_and_drops_stale_entries() {
             .await
             .unwrap();
 
-        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert_eq!(out.removed, vec![m.id.clone()]);
         let conv = get_conversation(&s, PEER).await.unwrap().unwrap();
         assert_eq!(conv.unread, 1);
@@ -303,7 +304,7 @@ fn sweep_starts_pending_timers_at_server_time() {
         put(&s, &sent).await;
         assert_eq!(expiry_keys(&s).await, vec![pending_key(&sent.id)]);
 
-        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert_eq!((out.started, out.removed.len()), (1, 0));
         let stored = get_message(&s, PEER, &sent.id).await.unwrap().unwrap();
         assert_eq!(stored.expires_at, Some(NOW + 60_000));
@@ -311,7 +312,7 @@ fn sweep_starts_pending_timers_at_server_time() {
             expiry_keys(&s).await,
             vec![timed_key(NOW + 60_000, &sent.id)]
         );
-        let out = sweep_with(&s, NOW + 60_000, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW + 60_000, CHUNK, None).await.unwrap();
         assert_eq!(out.removed, vec![sent.id.clone()]);
     });
 }
@@ -363,6 +364,7 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
                     expire_timer_version: 0,
                     send_state: None,
                     hidden: None,
+                    note_to_self: None,
                 },
             )
             .await
@@ -381,7 +383,7 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
         fk.capture_next_put();
         crate::receive::put_contact(&s, PEER, &names).await.unwrap();
 
-        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert!(
             matches!(out.title_error, Some(CoreError::Storage(_))),
             "{:?}",
@@ -431,7 +433,7 @@ fn sweep_deletes_media_index_entries_with_the_message() {
             put(&s, m).await;
         }
         let flushes = backend.flush_count();
-        let out = sweep_with(&s, NOW, CHUNK).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, None).await.unwrap();
         assert_eq!(out.removed, vec![gone.id.clone()]);
         assert_eq!(backend.flush_count(), flushes, "the caller commits");
         let entries = media::list_entries(&s).await.unwrap();

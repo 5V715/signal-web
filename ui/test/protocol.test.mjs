@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
-  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS,
+  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -193,6 +193,22 @@ test("attachments_validate", () => {
   for (const c of [noKeep, { ...conv, autoKeep: "no" }, { ...conv, autoKeep: 0 }, { ...conv, autoKeep: null }]) {
     assert.equal(parseWorkerEvent({ t: "conversations", items: [c] }), null, JSON.stringify(c));
   }
+});
+
+test("note_to_self_flag_is_exactly_true_on_a_direct_chat", () => {
+  // Our own conversation (facts 6.16): the core flags it `noteToSelf: true`.
+  const mine = { ...conv, title: "Note to Self", noteToSelf: true };
+  assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [mine] }), { t: "conversations", items: [mine] });
+  assert.deepEqual(parseConversation(mine), mine);
+  // Absent: no key added.
+  assert.equal(Object.hasOwn(parseConversation(conv), "noteToSelf"), false);
+  for (const v of [false, 1, "true", null, {}, undefined]) {
+    assert.equal(parseConversation({ ...conv, noteToSelf: v }), null, String(v));
+  }
+  // Never on a group.
+  const group = { ...conv, id: "g:" + "ab".repeat(32), kind: "group", sendState: "ok" };
+  assert.ok(parseConversation(group));
+  assert.equal(parseConversation({ ...group, noteToSelf: true }), null);
 });
 
 const CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];

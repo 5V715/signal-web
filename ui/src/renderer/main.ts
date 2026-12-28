@@ -17,12 +17,12 @@ import {
   isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
-  ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
+  ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, conversationKind, conversationTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
   mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
-  attachIcon, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
+  attachIcon, officialBadge, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
@@ -424,16 +424,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** The avatar of `convId` (row and, if open, header), with its picture if one is shown. */
   function avatarFor(convId: string, title: string): HTMLSpanElement {
-    return renderAvatar(convId, title, pictures.url(convId), (url) => brokenPicture(convId, url), doc);
+    const nts = st.convs.get(convId)?.noteToSelf === true;
+    return renderAvatar(convId, title, pictures.url(convId), (url) => brokenPicture(convId, url), doc, nts);
   }
 
   /** Repaint only the avatar of `convId` in its row and in the open chat's header. */
   function repaintPicture(convId: string): void {
     const c = st.convs.get(convId);
     const old = rowEls.get(convId)?.querySelector(".av");
-    if (c && old) old.replaceWith(avatarFor(convId, displayTitle(c.title)));
+    if (c && old) old.replaceWith(avatarFor(convId, conversationTitle(c)));
     if (convId === st.current && ui.headAv) {
-      const av = avatarFor(convId, c ? displayTitle(c.title) : "Unknown");
+      const av = avatarFor(convId, c ? conversationTitle(c) : "Unknown");
       ui.headAv.replaceWith(av);
       ui.headAv = av;
     }
@@ -1635,7 +1636,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function sortedConvs(): Conversation[] {
     const q = st.search.trim().toLocaleLowerCase();
-    return orderedConvs().filter((c) => !q || c.title.toLocaleLowerCase().includes(q));
+    // Note to Self is found by its shown title (Desktop's searchableTitle, facts 6.16).
+    return orderedConvs().filter((c) => !q || (c.noteToSelf === true ? conversationTitle(c) : c.title).toLocaleLowerCase().includes(q));
   }
 
   function openConversation(id: string): void {
@@ -1817,12 +1819,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     back.setAttribute("aria-label", LAYOUT_TEXT.back);
     back.addEventListener("click", () => closeConversation());
     ui.navBack = back;
-    const title = c ? displayTitle(c.title) : "Unknown";
+    const title = c ? conversationTitle(c) : "Unknown";
     const titleEl = safeText(title, doc);
     titleEl.className = "title";
     titleEl.setAttribute("dir", "auto");
     const col = el("div", "col", "", doc);
-    col.append(titleEl, el("span", "muted small", c?.kind === "group" ? "Group" : "Direct chat", doc));
+    // Note to Self: Desktop's official-chat badge after the title, "Official chat" under it.
+    let titleLine: HTMLElement = titleEl;
+    if (c?.noteToSelf === true) {
+      titleLine = el("div", "name-row", "", doc);
+      titleLine.append(titleEl, officialBadge(doc));
+    }
+    col.append(titleLine, el("span", "muted small", conversationKind(c), doc));
     const headAv = avatarFor(convId, title);
     ui.headAv = headAv;
     const autoKeep = el("button", "toggle", LAYOUT_TEXT.keepMedia, doc);
@@ -3418,7 +3426,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (m.outgoing) return ACTION_TEXT.you;
     if (m.senderName !== undefined) return m.senderName;
     const c = st.convs.get(m.convId);
-    return c?.kind === "direct" ? displayTitle(c.title) : ACTION_TEXT.unknownMember;
+    return c?.kind === "direct" ? conversationTitle(c) : ACTION_TEXT.unknownMember;
   }
 
   /** What the bar shows (the mode and the quote), to redraw it only when that changed. */
@@ -4441,7 +4449,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (c.id === st.removedOpen) st.removedOpen = null; // a new message brought it back
           const prev = st.convs.get(c.id);
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
-          if (prev && c.id === st.current && prev.title !== c.title) refreshPane();
+          if (prev && c.id === st.current && (prev.title !== c.title || prev.noteToSelf !== c.noteToSelf)) refreshPane();
           else if (c.id === st.current) refreshComposer(prev);
         }
         if (u.complete === true) st.listLoaded = true;

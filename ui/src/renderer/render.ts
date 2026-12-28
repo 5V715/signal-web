@@ -13,7 +13,7 @@ import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  EMOJI_TEXT, FORMAT_TEXT, REACTION_TEXT, SPOILER_LABEL,
+  EMOJI_TEXT, FORMAT_TEXT, NOTE_TO_SELF_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -342,6 +342,43 @@ export function updateSending(node: HTMLElement, v: SendingView): void {
   }
   const cancel = node.querySelector<HTMLButtonElement>(".send-cancel");
   if (cancel) cancel.disabled = v.total > 0 && v.sent >= v.total;
+}
+
+/**
+ * The Note to Self avatar's notepad (facts 6.16), our own drawing in the line-icon style: a
+ * page with a folded corner and three ruled lines, in currentColor (the avatar's white).
+ * Decorative: the row and the header carry the name.
+ */
+export function noteIcon(doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "22", height: "22", fill: "none", stroke: "currentColor",
+    "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": "note",
+  }, doc);
+  svg.appendChild(svgEl("path", { d: "M14.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" }, doc));
+  svg.appendChild(svgEl("path", { d: "M14.5 3.5V8H19M8.5 11.5h7M8.5 14.5h7M8.5 17.5h4" }, doc));
+  return svg;
+}
+
+/**
+ * Desktop's official-chat badge after Note to Self's name (`OfficialChatInlineBadge`, facts
+ * 6.16): our own drawing, a filled disc in the accent colour with a check in the on-accent
+ * colour (white, as Desktop). Decorative (Desktop's label is null).
+ */
+export function officialBadge(doc: Document = document): HTMLSpanElement {
+  const badge = el("span", "official", "", doc);
+  badge.setAttribute("aria-hidden", "true");
+  const svg = svgEl("svg", {
+    viewBox: "0 0 16 16", width: "14", height: "14", "aria-hidden": "true", focusable: "false",
+    "data-icon": "official",
+  }, doc);
+  svg.appendChild(svgEl("circle", { cx: "8", cy: "8", r: "7", class: "official-disc" }, doc));
+  svg.appendChild(svgEl("path", {
+    d: "M4.8 8.2l2.1 2.1 4.3-4.5", fill: "none", "stroke-width": "1.8", "stroke-linecap": "round",
+    "stroke-linejoin": "round", class: "official-check",
+  }, doc));
+  badge.appendChild(svg);
+  return badge;
 }
 
 /** A decorative 20 px paperclip in currentColor (the Attach button carries the name). */
@@ -1428,13 +1465,36 @@ export function historyText(p: HistoryProgress, elapsedMs = 0): string {
 }
 
 /**
+ * The title shown for `c`: Desktop's "Note to Self" for our own conversation (whatever title
+ * the core sent), else {@link displayTitle}.
+ */
+export function conversationTitle(c: Conversation): string {
+  return c.noteToSelf === true ? NOTE_TO_SELF_TEXT.title : displayTitle(c.title);
+}
+
+/** The kind line under a chat's name: "Group", "Direct chat", or "Official chat" (Note to Self). */
+export function conversationKind(c: Conversation | undefined): string {
+  if (c?.kind === "group") return "Group";
+  return c?.noteToSelf === true ? NOTE_TO_SELF_TEXT.official : "Direct chat";
+}
+
+/**
  * The avatar of conversation `id`: its coloured initial and, with a picture (`url`, a blob
  * URL the renderer made), a decorative `<img alt="">` over it (CSS covers the circle). The
  * initial stays in the DOM as the fallback. `onBroken(url)` runs if the image fails to decode.
+ * `noteToSelf`: Desktop's Note to Self avatar instead, the notepad icon on the coloured circle,
+ * never a picture or an initial (facts 6.16).
  */
 export function renderAvatar(
   id: string, title: string, url: string | null, onBroken: (url: string) => void, doc: Document = document,
+  noteToSelf = false,
 ): HTMLSpanElement {
+  if (noteToSelf) {
+    const av = el("span", avatarClass(id) + " nts", "", doc);
+    av.setAttribute("aria-hidden", "true");
+    av.appendChild(noteIcon(doc));
+    return av;
+  }
   const av = el("span", avatarClass(id), initialOf(title), doc);
   av.setAttribute("aria-hidden", "true");
   // Only our own blob URLs are ever drawn (the renderer CSP allows nothing else either).
@@ -1456,17 +1516,24 @@ export function renderConversationRow(
 ): HTMLButtonElement {
   const b = el("button", selected ? "conv sel" : "conv", "", doc);
   b.setAttribute("type", "button");
-  const title = displayTitle(c.title);
-  const av = renderAvatar(c.id, title, picture, onBroken, doc);
+  const nts = c.noteToSelf === true;
+  const title = conversationTitle(c);
+  const av = renderAvatar(c.id, title, picture, onBroken, doc, nts);
   const col = el("span", "col", "", doc);
   const top = el("span", "row", "", doc);
   const name = safeText(title, doc);
   name.className = "name";
   name.setAttribute("dir", "auto");
-  top.append(name, el("span", "time", formatTime(c.lastTs), doc));
+  if (nts) {
+    const nameRow = el("span", "name-row", "", doc);
+    nameRow.append(name, officialBadge(doc));
+    top.append(nameRow, el("span", "time", formatTime(c.lastTs), doc));
+  } else {
+    top.append(name, el("span", "time", formatTime(c.lastTs), doc));
+  }
   col.appendChild(top);
   const bottom = el("span", "row", "", doc);
-  bottom.appendChild(el("span", "kind", c.kind === "group" ? "Group" : "Direct chat", doc));
+  bottom.appendChild(el("span", "kind", conversationKind(c), doc));
   if (c.unread > 0 && !selected) bottom.appendChild(el("span", "badge", String(Math.min(c.unread, 999)), doc));
   col.appendChild(bottom);
   b.append(av, col);

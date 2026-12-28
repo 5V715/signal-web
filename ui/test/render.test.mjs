@@ -3670,6 +3670,71 @@ function pictureChat() {
   return { h, document, window, sent, click, pagehide: () => fns.pagehide(new window.Event("pagehide")) };
 }
 
+// Our own conversation (facts 6.16): the core may still send a raw id or our name as title.
+const NTS = { id: "ed83051d-0000-4000-8000-000000000001", kind: "direct", title: "ed83051d", lastTs: 3, unread: 0,
+  autoKeep: false, noteToSelf: true };
+
+test("note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id", () => {
+  installDom();
+  for (const title of ["ed83051d", "Our Name", ""]) {
+    const row = R.renderConversationRow({ ...NTS, title }, false, () => {}, document, "blob:null/self", () => {});
+    assert.equal(row.querySelector(".name").textContent, "Note to Self", title);
+    assert.ok(!row.textContent.includes("ed83051d"), "no id anywhere in the row");
+    assert.ok(!row.textContent.includes("Our Name"));
+    assert.ok(!row.textContent.includes("Direct chat"), "not a direct chat with someone");
+    assert.equal(row.querySelector(".kind").textContent, "Official chat");
+    // The notepad avatar: an icon, no initial, never our own picture (Desktop hasLocalImage).
+    const av = row.querySelector(".av");
+    assert.ok(av.classList.contains("nts"), av.className);
+    assert.equal(av.getAttribute("aria-hidden"), "true");
+    assert.equal(av.querySelector("img"), null);
+    assert.equal(av.textContent, "");
+    assert.equal(av.querySelector("svg").getAttribute("data-icon"), "note");
+    // Desktop's official-chat badge after the name, decorative.
+    const badge = row.querySelector(".name-row .official");
+    assert.ok(badge, "badge");
+    assert.equal(badge.getAttribute("aria-hidden"), "true");
+    assert.equal(badge.querySelector("svg").getAttribute("data-icon"), "official");
+  }
+  // Every other chat as before: no badge, its initial, "Direct chat".
+  const plain = R.renderConversationRow(CONV, false, () => {});
+  assert.equal(plain.querySelector(".official"), null);
+  assert.equal(plain.querySelector(".av").textContent, "L");
+  assert.equal(plain.querySelector(".kind").textContent, "Direct chat");
+  assert.equal(plain.querySelector(".av svg"), null);
+});
+
+test("note_to_self_header_and_list_order", () => {
+  const { document, window } = installDom();
+  const parent = {};
+  const fns = {};
+  const h = M.startRenderer({ parent, addEventListener: (t, fn) => { fns[t] = fn; } }, document);
+  fns.message({ source: parent, ports: [{ postMessage: () => {} }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV, NTS, CONV2] });
+  // Sorted by time as every chat (Max 2 < Note to Self 3).
+  const names = [...document.querySelectorAll(".conv .name")].map((e) => e.textContent);
+  assert.deepEqual(names, ["Note to Self", "Max", "Lena"]);
+  rowOf(document, "Note to Self").dispatchEvent(new window.Event("click"));
+  const head = document.querySelector(".pane-head");
+  assert.equal(head.querySelector(".title").textContent, "Note to Self");
+  assert.ok(head.querySelector(".official"), "badge in the header");
+  assert.ok(head.textContent.includes("Official chat"), head.textContent);
+  assert.ok(!head.textContent.includes("Direct chat"));
+  assert.ok(!head.textContent.includes("ed83051d"));
+  assert.ok(head.querySelector(".av.nts svg"), "the notepad avatar in the header");
+  // Search finds it by Desktop's searchable title.
+  const search = document.querySelector("input.search");
+  const shown = (q) => {
+    search.value = q;
+    search.dispatchEvent(new window.Event("input"));
+    return [...document.querySelectorAll(".conv")].filter((b) => !b.hidden && b.style.display !== "none")
+      .map((b) => b.querySelector(".name").textContent);
+  };
+  assert.deepEqual(shown("note"), ["Note to Self"]);
+  assert.deepEqual(shown("ed83"), []);
+});
+
 test("a_row_with_a_picture_shows_a_decorative_img_over_the_initial", () => {
   installDom();
   const row = R.renderConversationRow(CONV, false, () => {}, document, "blob:null/7", () => {});

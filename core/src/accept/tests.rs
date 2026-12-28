@@ -31,6 +31,7 @@ async fn chat(store: &EncryptedStore<MemoryBackend>, id: &str, kind: Conversatio
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     };
     put_conversation(store, &c).await.unwrap();
 }

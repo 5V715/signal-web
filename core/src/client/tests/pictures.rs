@@ -523,6 +523,7 @@ fn direct_conversation(id: &str) -> crate::model::Conversation {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     }
 }
 

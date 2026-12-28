@@ -1417,6 +1417,7 @@ impl Fixture {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         self.pool
             .run_until(crate::receive::put_conversation(&self.store, &c))
@@ -1821,6 +1822,7 @@ impl Fixture {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         self.pool
             .run_until(crate::receive::put_conversation(&self.store, &c))

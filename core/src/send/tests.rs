@@ -1233,6 +1233,7 @@ fn outgoing_timer_starts_at_send() {
                 expire_timer_version: 7,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             },
         )
         .await
@@ -1320,6 +1321,7 @@ fn outgoing_timer_waits_for_server_time() {
                 expire_timer_version: 0,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             },
         )
         .await

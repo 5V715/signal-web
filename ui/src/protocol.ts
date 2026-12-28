@@ -67,6 +67,11 @@ export interface Conversation {
   autoKeep: boolean;
   /** Groups only (always set for them): whether the composer may send. */
   sendState?: SendState;
+  /**
+   * Direct chats only, present only as `true`: our own conversation, shown as Desktop's
+   * "Note to Self" (facts 6.16) with the notepad avatar, never under its id or our name.
+   */
+  noteToSelf?: true;
 }
 
 /**
@@ -1608,7 +1613,7 @@ function shapeKeys(o: Rec, keys: readonly string[], optional: readonly string[] 
 
 const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"] as const;
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
-const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState"] as const;
+const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState", "noteToSelf"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
@@ -1864,7 +1869,8 @@ function parseReactions(x: unknown): ReactionsView | null {
 
 /**
  * Strict: exactly the known keys. A group carries a sendState, a direct chat none;
- * expireTimerS (null or a count) is accepted and dropped.
+ * expireTimerS (null or a count) is accepted and dropped. noteToSelf: absent or exactly
+ * true, on a direct chat only (facts 6.16).
  */
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -1879,7 +1885,12 @@ export function parseConversation(x: unknown): Conversation | null {
   const autoKeep = bool(o, "autoKeep");
   if (id === null || kind === null || title === null || lastTs === null || unread === null ||
     autoKeep === null) return null;
-  if (kind === "direct") return keys.includes("sendState") ? null : { id, kind, title, lastTs, unread, autoKeep };
+  if (kind === "direct") {
+    if (keys.includes("sendState")) return null;
+    if (!keys.includes("noteToSelf")) return { id, kind, title, lastTs, unread, autoKeep };
+    return own(o, "noteToSelf") === true ? { id, kind, title, lastTs, unread, autoKeep, noteToSelf: true } : null;
+  }
+  if (keys.includes("noteToSelf")) return null;
   const sendState = oneOf(o, "sendState", SEND_STATES);
   return sendState ? { id, kind, title, lastTs, unread, autoKeep, sendState } : null;
 }

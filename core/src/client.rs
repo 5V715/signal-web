@@ -3142,7 +3142,8 @@ where
     /// signal-facts 7.3) are not listed.
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
-        let mut convs = list_titled_conversations(&store).await?;
+        let own = self.inner.own_aci();
+        let mut convs = list_titled_conversations(&store, own.as_deref()).await?;
         convs.retain(|c| c.hidden != Some(true));
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
@@ -3252,7 +3253,9 @@ where
         // stands and is reported as done; only the event is skipped (never
         // a fallback title).
         let conv = match self.store() {
-            Ok(store) => titled(&store, conv).await.ok(),
+            Ok(store) => titled(&store, Some(&s.receiver.our_aci_str()), conv)
+                .await
+                .ok(),
             Err(_) => Some(conv),
         };
         if conv.is_none() {
@@ -4353,7 +4356,7 @@ where
         // The title is read after the commit: a failed name read must not
         // hide the committed removal's event.
         let titled = match conversation {
-            Some(c) => Some(titled(store, c).await),
+            Some(c) => Some(titled(store, inner.own_aci().as_deref(), c).await),
             None => None,
         };
         let sink = inner.sink.borrow().clone();
@@ -6107,7 +6110,8 @@ where
             let Some(now) = self.server_offset_ms.fresh_now_ms(self.clock.now_ms()) else {
                 return Ok(false);
             };
-            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get()).await;
+            let own = s.receiver.our_aci_str();
+            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get(), Some(&own)).await;
             // Kept media of deleted messages may have gone.
             if swept.as_ref().map_or(true, |w| !w.is_empty()) {
                 self.kept_total.set(None);
@@ -6566,7 +6570,7 @@ where
             // that cannot be read (the conversation or its name record):
             // not shown either (never a fallback title), but counted.
             let c = match get_conversation(store, id).await {
-                Ok(Some(c)) => titled(store, c).await,
+                Ok(Some(c)) => titled(store, Some(&s.receiver.our_aci_str()), c).await,
                 Ok(None) => continue,
                 Err(e) => Err(e),
             };

@@ -396,7 +396,7 @@ async fn emit_changed<B: KvBackend + Clone, F, C, R>(
     let _p = s.receiver.persist_lock().lock().await;
     for id in ids {
         let c = match get_conversation(s.store, id).await {
-            Ok(Some(c)) => titled(s.store, c).await,
+            Ok(Some(c)) => titled(s.store, Some(&s.receiver.our_aci_str()), c).await,
             Ok(None) | Err(_) => continue,
         };
         if let Ok(conversation) = c {

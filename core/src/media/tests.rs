@@ -86,6 +86,7 @@ async fn conversation<B: KvBackend + Clone>(store: &EncryptedStore<B>, id: &str)
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         },
     )
     .await

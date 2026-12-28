@@ -2524,6 +2524,7 @@ fn conv_with_timer(vault: &TestVault, timer: Option<u32>) {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         },
     ))
     .unwrap();
@@ -2873,6 +2874,7 @@ fn after_batch_reports_renamed_existing_conversation() {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     };
     block_on(put_conversation(&vault.store, &conv)).unwrap();
     block_on(vault.store.flush()).unwrap();
@@ -5367,6 +5369,7 @@ fn listed_conversations_prefetch_their_acceptance_records() {
                     expire_timer_version: 0,
                     send_state: None,
                     hidden: None,
+                    note_to_self: None,
                 },
             )
             .await
@@ -5377,7 +5380,11 @@ fn listed_conversations_prefetch_their_acceptance_records() {
     });
     // A new session over the committed data: an empty cache.
     let vault = TestVault::new(first.backend.reopen().with_cache());
-    let listed = block_on(crate::receive::list_titled_conversations(&vault.store)).unwrap();
+    let listed = block_on(crate::receive::list_titled_conversations(
+        &vault.store,
+        None,
+    ))
+    .unwrap();
     assert_eq!(listed.len(), 20);
     let hidden: Vec<&str> = listed
         .iter()

@@ -277,14 +277,17 @@ pub(crate) async fn sweep<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
 ) -> Result<Swept, CoreError> {
-    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES).await
+    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES, None).await
 }
 
-/// [`sweep`] with the kept chunk size (tests lower it).
+/// [`sweep`] with the kept chunk size (tests lower it) and our ACI `own`
+/// (the titles of the conversation updates: Note to Self,
+/// [`crate::receive::titled`]).
 pub(crate) async fn sweep_with<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
     chunk: usize,
+    own: Option<&str>,
 ) -> Result<Swept, CoreError> {
     let mut out = Swept::default();
     // Unread incoming messages removed, by conversation.
@@ -354,7 +357,7 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
         updated.push(c);
     }
     for c in updated {
-        match titled(store, c).await {
+        match titled(store, own, c).await {
             Ok(conversation) => out.events.push(Event::ConversationUpdated { conversation }),
             Err(e) => {
                 out.title_error.get_or_insert(e);
