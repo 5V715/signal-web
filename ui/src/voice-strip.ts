@@ -55,15 +55,19 @@ export const MIC_SIZE_PX = 44;
 /**
  * The strip's phase. `starting`: the microphone is being opened (the permission prompt may
  * show): only Cancel. `recording`: Cancel, Stop, Send. `preview`: the finished clip, played in
- * the shell. `limit`: the hour ran out. `denied` / `error`: why nothing records, with OK.
+ * the shell. `limit`: the hour ran out. `sending`: the voice note went to the worker and the core
+ * has not stored it yet (no control). `failed`: it was not sent; the clip is kept (Discard, Send
+ * again). `denied` / `error`: why nothing records, with OK.
  */
-export type StripPhase = "starting" | "recording" | "preview" | "limit" | "denied" | "error";
+export type StripPhase = "starting" | "recording" | "preview" | "limit" | "sending" | "failed" | "denied" | "error";
 export interface StripView {
   phase: StripPhase;
   /** The recording's length so far, or the clip's (preview, limit). */
   elapsedMs: number;
   /** Levels 0..255, oldest first (at most MAX_PEAKS). */
   peaks: readonly number[];
+  /** How many levels came so far (the bars redraw when it changes). */
+  levels: number;
   /** The preview plays. */
   playing: boolean;
   /** The preview's position, in seconds. */
@@ -136,9 +140,9 @@ export function placeMic(b: HTMLElement, mode: Layout): void {
 }
 
 /** The level bars, newest on the right: each a span whose height is `--h` (0..1). */
-function fillBars(bars: HTMLElement, peaks: readonly number[], doc: Document): void {
+function fillBars(bars: HTMLElement, peaks: readonly number[], levels: number, doc: Document): void {
   // Redrawn only when a level came (the timer redraws the time alone).
-  const key = `${peaks.length}:${peaks[0] ?? ""}:${peaks.at(-1) ?? ""}`;
+  const key = String(levels);
   if (bars.dataset.levels === key) return;
   bars.dataset.levels = key;
   const spans = peaks.map((p) => {
@@ -189,7 +193,7 @@ export function renderStrip(v: StripView, h: StripHandlers, doc: Document): HTML
       const bars = doc.createElement("div");
       bars.className = "voice-bars";
       bars.setAttribute("aria-hidden", "true");
-      fillBars(bars, v.peaks, doc);
+      fillBars(bars, v.peaks, v.levels, doc);
       const dot = doc.createElement("span");
       dot.className = "voice-dot";
       dot.setAttribute("aria-hidden", "true");
@@ -226,6 +230,28 @@ export function renderStrip(v: StripView, h: StripHandlers, doc: Document): HTML
         button(doc, "voice-send primary", VOICE_TEXT.sendAnyway, h.send));
       box.append(text(VOICE_TEXT.limit), row);
       break;
+    case "sending": {
+      // Until the core stored it: the time, and Send waiting (no control acts).
+      box.setAttribute("role", "dialog");
+      box.setAttribute("aria-labelledby", "voice-time");
+      box.setAttribute("aria-busy", "true");
+      box.tabIndex = -1;
+      const fill = doc.createElement("span");
+      fill.className = "voice-grow";
+      const send = button(doc, "voice-send primary", VOICE_TEXT.send, () => {});
+      send.disabled = true;
+      row.append(time, fill, send);
+      box.append(row);
+      break;
+    }
+    case "failed":
+      // Not sent (refused before the core stored it): Desktop's error, the clip kept.
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-labelledby", "voice-text");
+      row.append(button(doc, "voice-discard", VOICE_TEXT.discard, h.discard),
+        button(doc, "voice-send primary", VOICE_TEXT.send, h.send));
+      box.append(text(VOICE_TEXT.error), row);
+      break;
     case "denied":
     case "error":
       box.setAttribute("role", "alertdialog");
@@ -251,7 +277,7 @@ export function updateStrip(strip: HTMLElement, v: StripView, doc: Document): vo
   const time = strip.querySelector<HTMLElement>(".voice-time");
   if (time) time.textContent = timeText(v);
   const bars = strip.querySelector<HTMLElement>(".voice-bars");
-  if (bars) fillBars(bars, v.peaks, doc);
+  if (bars) fillBars(bars, v.peaks, v.levels, doc);
   const play = strip.querySelector<HTMLElement>(".voice-play");
   if (play) setPlaying(play, v.playing);
 }

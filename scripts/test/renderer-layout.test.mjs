@@ -671,7 +671,13 @@ test("the_shell_mic_slot_covers_the_renderers_send_button", { skip, timeout: 240
   const { srcdoc, css } = await readBuild();
   assert.match(css, /\.voice-mic\s*\{/, "shell.css styles the mic");
   const html = page(srcdoc, css);
-  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  // The page, and the shell's own placement module (ui/build/voice-strip.js and its import).
+  const srv = http.createServer((q, r) => {
+    const js = { "/voice-strip.js": "voice-strip.js", "/playback.js": "playback.js" }[q.url];
+    if (js) { r.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }); r.end(readFileSync(join(BUILD, js))); return; }
+    r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    r.end(html);
+  });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const VS = await import(new URL("file://" + join(BUILD, "voice-strip.js")).href);
   let b = null;
@@ -699,16 +705,14 @@ test("the_shell_mic_slot_covers_the_renderers_send_button", { skip, timeout: 240
         const s = document.querySelector(".composer .send"), r = s.getBoundingClientRect();
         return { rect: [r.left, r.top, r.width, r.height], slot: s.classList.contains("slot"), vis: getComputedStyle(s).visibility };
       })()`, true);
-      const px = VS.MIC_SLOT_PX[mode];
-      const top = await b.ev(`(() => {
-        const m = document.createElement("button");
-        m.className = "voice-mic";
-        m.style.setProperty("--mic-right", ${JSON.stringify(px.right + "px")});
-        m.style.setProperty("--mic-bottom", ${JSON.stringify(px.bottom + "px")});
+      // The shell's own code makes and places it (renderMicButton, placeMic).
+      const top = await b.ev(`import("/voice-strip.js").then((VS) => {
+        const m = VS.renderMicButton(true, document);
+        VS.placeMic(m, ${JSON.stringify(mode)});
         document.body.appendChild(m);
         const r = m.getBoundingClientRect(), f = document.querySelector("iframe.renderer").getBoundingClientRect();
         return { mic: [r.left, r.top, r.width, r.height], frame: [f.left, f.top] };
-      })()`);
+      })`);
       trace(label, JSON.stringify({ send, top }));
       if (width === 800) {
         // Desktop's narrow window wraps the chat under the list and the chats screen scrolls:
@@ -727,6 +731,20 @@ test("the_shell_mic_slot_covers_the_renderers_send_button", { skip, timeout: 240
         failures.push(`${label}: the mic ${JSON.stringify(top.mic)} is not over the renderer's Send ${JSON.stringify(want)}`);
       }
       if (top.mic[2] !== VS.MIC_SIZE_PX || top.mic[3] !== VS.MIC_SIZE_PX) failures.push(`${label}: the mic is ${top.mic[2]}x${top.mic[3]}`);
+      // Nothing of the renderer that busy() does not count sits under the mic's box: a toast
+      // shown (the pane's status line, in flow above the composer), the reply bar, a note.
+      const under = await b.ev(`(() => {
+        document.querySelector(".toast").textContent = "The original message can't be shown";
+        const s = document.querySelector(".composer .send").getBoundingClientRect();
+        const hit = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.left < s.right && r.right > s.left && r.top < s.bottom && r.bottom > s.top; };
+        const ok = (n) => n.closest(".send") || n.contains(document.querySelector(".composer .send"));
+        const pts = [[s.left + 1, s.top + 1], [s.right - 1, s.top + 1], [s.left + 1, s.bottom - 1], [s.right - 1, s.bottom - 1], [(s.left + s.right) / 2, (s.top + s.bottom) / 2]];
+        const at = [...new Set(pts.flatMap(([x, y]) => document.elementsFromPoint(x, y)))].filter((n) => !ok(n)).map((n) => n.className || n.tagName);
+        const toast = hit(document.querySelector(".toast"));
+        document.querySelector(".toast").textContent = "";
+        return { at, toast };
+      })()`, true);
+      if (under.toast || under.at.length > 0) failures.push(`${label}: under the mic's box: ${JSON.stringify(under)}`);
     }
   } finally {
     await b?.close();

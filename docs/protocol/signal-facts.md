@@ -4405,8 +4405,9 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
 
 ### 10.6 Recording UI
 
-The shell draws and runs every recording control (`ui/src/voice-strip.ts`, `ui/src/shell-app.ts`
-"voice notes"); the renderer only offers its Send slot. The plan calls this 10.4; 10.4 is the
+The shell draws and runs every recording control (`ui/src/voice-strip.ts`, the controller
+`ui/src/voice-controller.ts` with the shell's hooks injected by `ui/src/shell-app.ts`); the
+renderer only offers its Send slot. The plan calls this 10.4; 10.4 is the
 player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-note tests),
 `renderer_offers_the_slot_only_for_an_empty_composer`, e2e
 `the_shell_mic_slot_covers_the_renderers_send_button`.
@@ -4435,7 +4436,14 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   message arrives with the normal message events.
 - **Only a trusted click.** The mic and every strip button act on `event.isTrusted` clicks
   only (a click, or Enter / Space on the focused button); Escape too. No renderer message
-  starts, stops or sends a recording; `sendAttachment.voice` is refused from the renderer.
+  starts, stops or sends a recording; `sendAttachment.voice` is refused from the renderer, and
+  so is its `cancelAttachmentSend` of the shell's own voice upload. A `voiceSlot` off the chats
+  screen or for a chat the worker did not announce is dropped.
+  - **signal-web only: input protection.** A click on the mic in the first 500 ms after it
+    appeared, and on the strip's Send in the first 500 ms of a phase that shows it
+    (`VOICE_INPUT_GUARD_MS`), does nothing: the renderer decides when the slot shows, so it
+    could flip the mic in under a click meant for its own Send. The strip names no chat (as
+    Desktop's).
 - **R4: the strip is a shell dialog docked at the bottom, INFERRED** (from Desktop's
   `ts/components/CompositionRecording.dom.tsx`, not checked line by line): it replaces the composer while recording, with
   Cancel, the timer (`m:ss`, `h:mm:ss` from an hour, `durationToPlaybackText`), the live level
@@ -4452,7 +4460,9 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     spec's non-goal "recording while switching chats".
 - **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a
   tab hidden (`visibilitychange`), stop the recording into the preview (the encoder flushes;
-  the clip keeps its LAME tag). Not during the permission prompt.
+  the clip keeps its LAME tag). During the permission prompt a blur is not acted on; once the
+  microphone opens, a window without focus or a hidden tab ends the attempt (nothing was
+  recorded yet, so the strip closes and nothing is kept).
 - **The hour, CONFIRMED** (L73-104): "Voice message recording stopped because the maximum time
   limit was reached." with "Discard" and "Send anyway".
 - **Errors.** "There was an error with the voice recorder." (L1365) for a failed or busy
@@ -4465,13 +4475,27 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   play / pause (Desktop's audio labels, L7646, L7650), the time (the countdown while it plays, as
   the player), "Discard" and "Send". It plays from a `blob:` URL made on the first Play and
   revoked when the strip closes; the clip never reaches the renderer.
+- **Sending (signal-web only).** Send moves a copy of the clip to the worker and the strip shows
+  "sending" (the time, Send waiting) until the core stored the message (`attachmentSendStarted`);
+  then it closes as sent and the shell's clip is zero-filled. A refusal before that (a C3 code,
+  `bad voice note`, `too-large`, `cancelled`, a network failure, with or without `notSaved`)
+  and anything the shell refuses itself shows Desktop's error text with "Discard" and "Send"
+  (send again); the clip is kept until then and zero-filled on Discard. A failure after the
+  message was stored shows on the stored message; one whose failed state could not be saved
+  (`notSaved`) is told to the renderer as a fixed send error (`sendErrorText`).
+- **No Retry for a failed voice note.** The renderer never had the clip (R5), and the core's
+  resend needs the file again, so a stored failed voice note offers Remove only (the renderer's
+  "again" mode; test `a_failed_voice_note_offers_remove_and_no_retry`).
+- **The strip's history entry** (phone, tablet) never takes from the renderer's nav budget: the
+  user opened it on a shell control, so a back always cancels it.
 - **R6: a voice note may quote, CONFIRMED** (`ts/state/ducks/composer.preload.ts` L758,
   L770-778): the renderer's `voiceSlot` carries the reply; the shell checks it with `replyOk`.
   After the send the renderer is told (`voiceState idle, sent: true`) and drops its reply bar.
 - **Memory.** The clip is transferred to the worker (no copy stays). Cancel, Discard, OK after
   a failed send, a lock, unlink, reset, a remount and a stop zero-fill it, close the context and
   the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
-  (as for saves); it is released when its URL is revoked and nothing references it.
+  (as for saves); it is released when its URL is revoked and nothing references it. The preview's
+  `<audio>` is paused, its `src` removed and `load()` called, so it lets go of its media.
 - **R11: no Ctrl/⌘+Shift+Y.** Desktop's shortcut ("Begin recording voice note",
   `ts/components/conversation/AudioCapture.dom.tsx` L42-52) would need the renderer to start
   recordings. DIFFERS.

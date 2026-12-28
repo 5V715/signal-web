@@ -9881,3 +9881,17 @@ test("renderer_offers_the_slot_only_for_an_empty_composer", async () => {
   d.h.apply({ t: "screen", screen: "pair" });
   assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: false });
 });
+
+// Fix round 1, the Retry check: the shell's voice note never was in the renderer's queue, so the
+// renderer has no copy of it; the core's retry needs the file again (retryOf + bytes). A stored
+// failed voice note offers Remove only, never a Retry that could not work.
+test("a_failed_voice_note_offers_remove_and_no_retry", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg({ attachments: [voiceAtt()] })] });
+  assert.equal(r.btn("Retry"), undefined, "no Retry: there is no copy to send again");
+  assert.ok(r.btn("Remove"), "Remove is offered");
+  assert.ok(r.document.querySelector(".audio-player, .audio-track"), "the player still shows the stored note");
+  // The shell's voice send's events never reach the renderer, so no queue copy can appear.
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  assert.equal(r.btn("Retry"), undefined);
+});

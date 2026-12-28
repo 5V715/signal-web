@@ -102,7 +102,7 @@ iframe.renderer {
 .voice-play[data-playing="true"]::after { left: 14px; top: 14px; width: 4px; height: 16px; border: 0; border-left: 5px solid currentColor; border-right: 5px solid currentColor; }
 .dialog p.voice-hint { font-size: 12px; }
 .dialog p.voice-text { color: var(--text); }
-.voice-strip[data-phase="limit"] .voice-row, .voice-strip[data-phase="denied"] .voice-row,
+.voice-strip[data-phase="limit"] .voice-row, .voice-strip[data-phase="failed"] .voice-row, .voice-strip[data-phase="denied"] .voice-row,
 .voice-strip[data-phase="error"] .voice-row { justify-content: flex-end; }
 @media (prefers-reduced-motion: no-preference) {
   .voice-strip[data-phase="recording"] .voice-dot { animation: voice-pulse 1s ease-in-out infinite alternate; }
