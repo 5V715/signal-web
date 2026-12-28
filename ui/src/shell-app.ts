@@ -17,6 +17,7 @@ import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
 import { DESKTOP_LAYOUT_ENV, NavHistory, layoutOf, type HistoryEnv, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
+import type { VoiceEnv } from "./voice.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -62,6 +63,8 @@ export interface ShellEnv {
    * in the phone and tablet layouts on the chats screen only; its states never hold chat data.
    */
   history?: HistoryEnv;
+  /** The top window's microphone and MP3 encoder worklet, for voice notes (default: none). */
+  voice?: VoiceEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */

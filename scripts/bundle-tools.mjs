@@ -31,6 +31,9 @@ export function buildHeaders(csp) {
     `script-src 'self' 'wasm-unsafe-eval' ${scriptHash}`,
     `style-src 'self' ${styleHash}`,
     "img-src 'self' blob:",
+    // Audio plays from blob: URLs only: the shell's voice-note preview, and the renderer's
+    // player (a srcdoc document, so it is bound by this policy as well as its own).
+    "media-src blob:",
     // The installable app's manifest (a signed bundle file, /manifest.webmanifest).
     "manifest-src 'self'",
     // 'self' also matches ws:/wss: to the same host (CSP Level 3): the relay tunnel.
@@ -53,7 +56,9 @@ export function buildHeaders(csp) {
     "microphone", "midi", "otp-credentials", "payment", "picture-in-picture", "publickey-credentials-create",
     "publickey-credentials-get", "screen-wake-lock", "serial", "storage-access", "usb", "window-management",
     "xr-spatial-tracking",
-  ].map((f) => `${f}=()`).join(", ");
+  // Only the microphone, and only for the top document (the shell records voice notes; the
+  // renderer iframe also has allow="microphone 'none'"). Everything else stays off.
+  ].map((f) => (f === "microphone" ? `${f}=(self)` : `${f}=()`)).join(", ");
   return {
     "Content-Security-Policy": contentSecurityPolicy,
     "Cross-Origin-Embedder-Policy": "require-corp",

@@ -6,8 +6,9 @@
 //     document, to build/renderer-bundle.js (imported by the shell).
 //  2. Writes build/index-app.html (the page the service worker serves for
 //     "/"): one external module script, no inline script.
-//  3. Copies the shell's runtime helpers (web/verify.mjs, web/lock.mjs and the
-//     vendored noble-ed25519) and writes palette.css + shell.css as shell.css next to shell.js.
+//  3. Copies the shell's runtime helpers (web/verify.mjs, web/lock.mjs, the vendored
+//     noble-ed25519 and the vendored LAME encoder voice-worklet.js imports) and writes
+//     palette.css + shell.css as shell.css next to shell.js.
 // The renderer "bundler" accepts only what our sources use: named imports of
 // relative modules and `export` on declarations. Anything else fails the build.
 import { createHash } from "node:crypto";
@@ -166,6 +167,11 @@ function main() {
   mkdirSync(join(BUILD, "vendor"), { recursive: true });
   for (const f of ["noble-ed25519.js", "LICENSE-noble-ed25519"]) {
     copyFileSync(join(WEB, "vendor", f), join(BUILD, "vendor", f));
+  }
+  // Desktop's @signalapp/lame, unmodified (web/vendor/README.md): build/voice-worklet.js imports it.
+  mkdirSync(join(BUILD, "vendor", "lame"), { recursive: true });
+  for (const f of ["index.mjs", "wrapper.mjs", "LICENSE", "acknowledgments.md"]) {
+    copyFileSync(join(WEB, "vendor", "lame", f), join(BUILD, "vendor", "lame", f));
   }
   console.log(`renderer: script ${script.length} B ${scriptHash}, style ${style.length} B ${styleHash}`);
 }

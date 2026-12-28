@@ -4329,6 +4329,68 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
   `play()` refused after a slow download (the click's activation expired; `autoplay=()` stays)
   returns the button to Play with the bytes kept, and the next click plays at once.
 
+### 10.5 Encoding in the shell
+
+The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the AudioWorklet
+`ui/src/voice-worklet.ts`). Tests: `ui/test/voice.test.mjs`, `scripts/test/voice-record.test.mjs`.
+
+- **R1: Desktop's own encoder, CONFIRMED** (`ts/workers/mp3Encoder.std.ts`,
+  `ts/services/audioRecorder.dom.ts`, `packages/lame`): Desktop encodes in an AudioWorklet with
+  its `@signalapp/lame` build. signal-web vendors that package unmodified
+  (`web/vendor/lame/`, pinned by sha256 in `web/vendor/README.md`, test
+  `vendored_lame_matches_its_pinned_hashes`): emscripten `-sWASM=0 -sDYNAMIC_EXECUTION=0`, so
+  plain JS (264 KB, loaded only when a recording starts) that needs no `wasm-unsafe-eval` and
+  no `eval`. Browsers cannot make MP3 with MediaRecorder or WebCodecs; the spec's AAC/M4A
+  starting point is replaced by the format Desktop sends.
+- **The worklet, CONFIRMED** (`mp3Encoder.std.ts` L13-119): `new Encoder({ q: 7, sampleRate,
+  bitRate: 90 })`, the first input channel only, a copy of every encoded chunk posted, a level
+  (`toPeak` of the mean square) every `round(sampleRate · 0.1)` samples, and on "stop" the flush,
+  the LAME tag frame, Desktop's waveform and samples / sample rate. signal-web's
+  `signal-web-mp3` processor is the same; it imports only the encoder, so `toPeak` and
+  `WaveformBuilder` are repeated from `voice.ts` (the node test runs the built worklet with the
+  real encoder and checks both agree).
+  - **DIFFERS: out-of-order messages change nothing.** Desktop's processor throws on a second
+    "stop" or another message; signal-web's ignores them.
+- **The recorder, CONFIRMED** (`audioRecorder.dom.ts` L20-147): the context first, then the
+  worklet module and node (`numberOfInputs: 1, numberOfOutputs: 0`), then `getUserMedia` (the
+  permission prompt comes when record is pressed), the source connected to the node. Stop posts
+  "stop", stops the tracks at once and disconnects the source; the chunks and the final frame are
+  joined and the LAME tag frame is written over the start.
+  - **DIFFERS: one context per recording, closed afterwards.** Desktop keeps one global
+    `AudioContext` (`warmup`). signal-web makes it inside the click (the page has
+    `autoplay=()`) and closes it, with the node's port, when the recording ends, fails or is
+    cancelled; the chunks are zero-filled once joined, and a cancelled recording's bytes (or the
+    last result, on Discard) are zero-filled. Nothing is stored.
+  - **DIFFERS: refusals.** Desktop asks its own permission flow first
+    (`requestMicrophonePermissions`). signal-web maps a refused `getUserMedia`
+    (`NotAllowedError`, `SecurityError`) to "denied" (R7's text) and anything else, such as a
+    busy device (`NotReadableError`), to "error" (Desktop's `icu:voiceNoteError`), and leaves no
+    track, node or context running (test `denied_or_busy_microphone_leaves_nothing_running`).
+  - **The hour, CONFIRMED** (`CompositionRecording.dom.tsx` L73-104): at one hour the recorder
+    stops by itself and reports it (`onLimit`); the recording up to then is kept for "Send
+    anyway".
+- **Output sample rate, CONFIRMED by running Desktop's build:** `wrapper.c` sets no output rate,
+  so LAME picks it: at VBR quality 7 an input of 32 kHz or more (a 44.1 or 48 kHz context) gives
+  **32 kHz** mono MPEG-1 Layer III frames (observed up to 96 kbps on white noise: MPEG-1 has
+  no 90 kbps rate, 96 is the next one above the cap). A 16-24 kHz context gives MPEG-2 and 8 kHz MPEG-2.5 frames;
+  the core's sniff accepts all three (10.3). The context's own rate is the encoder's input rate
+  and the duration's divisor, as Desktop.
+- **R2: support check.** Recording is offered when `isSecureContext`,
+  `navigator.mediaDevices.getUserMedia`, `AudioContext` and `AudioWorkletNode` exist
+  (`browserVoiceEnv.supported`); otherwise the mic button says "Your browser can't record voice
+  messages" (Task 5).
+- **The worklet URL.** The shell's one script-URL policy (`signal-web-script-url`,
+  `ui/src/script-url.ts` `scriptUrl`) allows exactly `./worker.js` and `./voice-worklet.js`.
+  INFERRED from Chrome 158: `audioWorklet.addModule` is not a Trusted Types sink (a plain string
+  loads), so the allowlist is the shell's own rule; the CSP's `script-src 'self'` still refuses
+  a `data:` or `blob:` worklet (e2e `chrome_records_a_desktop_format_mp3_in_the_shell`).
+- **Headers.** `Permissions-Policy: microphone=(self)` (every other feature stays `=()`,
+  `autoplay=()` included) and the renderer iframe has `allow="microphone 'none'"` on top of its
+  opaque-origin sandbox: in Chrome the iframe's `allowsFeature("microphone")` is false and its
+  `getUserMedia` fails (`SecurityError`), while the top document records (e2e
+  `the_renderer_iframe_has_no_microphone`). The shell CSP gains `media-src blob:` (the preview
+  plays in the shell; the renderer's srcdoc is bound by the shell's CSP as well as its own).
+
 ---
 
 ## Design deltas

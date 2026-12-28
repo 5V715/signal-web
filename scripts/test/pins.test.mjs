@@ -2,6 +2,7 @@
 // Build tools in the path of an owner-signed bundle are pinned: exact versions, not "latest".
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -61,4 +62,23 @@ test("manual_release_image_runs_only_on_the_release_dist_branch", () => {
   const t = read(".github/workflows/release.yml");
   assert.match(t, /\[ "\$\{GITHUB_REF\}" = "refs\/heads\/release-dist\/\$tag" \]/);
   assert.match(t, /scripts\/check-image-tag-free\.sh/);
+});
+
+// Desktop's @signalapp/lame (packages/lame @ 2ad75a9d), vendored byte for byte (web/vendor/README.md).
+test("vendored_lame_matches_its_pinned_hashes", () => {
+  const PINS = {
+    "web/vendor/lame/index.mjs": "95f893d25765e68dc88fe4209efe4796b7373d5b3f6ed178f5df9362b247dad8",
+    "web/vendor/lame/wrapper.mjs": "90a0aad263fecc5ff3a53177bfe8c036696dbafdcf00d80288d04e4c6e03768d",
+  };
+  const readme = read("web/vendor/README.md");
+  for (const [p, sha] of Object.entries(PINS)) {
+    assert.equal(createHash("sha256").update(readFileSync(join(ROOT, p))).digest("hex"), sha, p);
+    assert.ok(readme.includes(sha), `web/vendor/README.md records ${p}'s sha256`);
+  }
+  for (const f of ["LICENSE", "acknowledgments.md"]) {
+    assert.ok(readFileSync(join(ROOT, "web/vendor/lame", f)).length > 0, `web/vendor/lame/${f}`);
+  }
+  // Plain JS, no eval: the shell CSP gives the worklet nothing else.
+  const w = read("web/vendor/lame/wrapper.mjs");
+  assert.doesNotMatch(w, /\beval\s*\(|new Function|\bimportScripts\b|\bfetch\s*\(/);
 });

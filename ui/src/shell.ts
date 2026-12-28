@@ -9,12 +9,12 @@ import type { BuildRefusal, Channel, ShellCommand, ViewUpdate } from "./protocol
 import { startShell, type RendererPort, type ShellEnv, type WorkerPort } from "./shell-app.js";
 import { browserNotifyEnv } from "./notifier.js";
 import { browserHistoryEnv, browserLayoutEnv } from "./nav.js";
+import { scriptUrl } from "./script-url.js";
+import { browserVoiceEnv } from "./voice.js";
 
 interface TrustedHtmlPolicy { createHTML(s: string): unknown }
-interface TrustedScriptUrlPolicy { createScriptURL(s: string): unknown }
 interface TrustedTypesFactory {
   createPolicy(name: string, rules: { createHTML(s: string): string }): TrustedHtmlPolicy;
-  createPolicy(name: string, rules: { createScriptURL(s: string): string }): TrustedScriptUrlPolicy;
 }
 
 /** Trusted Types policy name the shell's CSP must allow (`trusted-types signal-web-srcdoc`). */
@@ -35,33 +35,14 @@ function rendererSrcdoc(): string {
   return srcdocPolicy.createHTML(RENDERER_SRCDOC) as string;
 }
 
-/**
- * Trusted Types policy for the module Worker URL (`new Worker()` is a
- * TrustedScriptURL sink under `require-trusted-types-for 'script'`). The shell
- * CSP allows it as `trusted-types ... signal-web-script-url`.
- */
-export const SCRIPT_URL_POLICY = "signal-web-script-url";
-let scriptUrlPolicy: TrustedScriptUrlPolicy | null = null;
-
-/** The worker script URL, as TrustedScriptURL where Trusted Types are enforced. */
-function workerScriptUrl(): string {
-  const url = new URL("./worker.js", import.meta.url).href;
-  const tt = (globalThis as { trustedTypes?: TrustedTypesFactory }).trustedTypes;
-  if (!tt) return url;
-  scriptUrlPolicy ??= tt.createPolicy(SCRIPT_URL_POLICY, {
-    // Only our own worker script may ever be turned into a script URL.
-    createScriptURL: (s: string) => {
-      if (s !== url) throw new TypeError("refusing unexpected worker script URL");
-      return s;
-    },
-  });
-  return scriptUrlPolicy.createScriptURL(url) as string;
-}
+// The Worker and AudioWorklet URLs: scriptUrl (./script-url.ts), policy `signal-web-script-url`.
 
 function mountRenderer(onAction: (data: unknown) => void): RendererPort {
   const iframe = document.createElement("iframe");
   // allow-scripts only: opaque origin (no storage, no cookies, no access to the shell).
   iframe.setAttribute("sandbox", "allow-scripts");
+  // No microphone, whatever the top document's Permissions-Policy allows (only the shell records).
+  iframe.setAttribute("allow", "microphone 'none'");
   iframe.setAttribute("referrerpolicy", "no-referrer");
   iframe.setAttribute("title", "signal-web");
   iframe.className = "renderer";
@@ -88,7 +69,7 @@ function mountRenderer(onAction: (data: unknown) => void): RendererPort {
 }
 
 function spawnWorker(onEvent: (data: unknown) => void, onFail: () => void): WorkerPort {
-  const w = new Worker(workerScriptUrl(), { type: "module", name: "signal-web-core" });
+  const w = new Worker(scriptUrl("./worker.js"), { type: "module", name: "signal-web-core" });
   w.onmessage = (e: MessageEvent) => onEvent(e.data);
   // The script (or a module it imports) failed to load or run, or a message could not be
   // read: no state will come, so the renderer would say "Loading..." forever.
@@ -151,6 +132,8 @@ const env: ShellEnv = {
   notify: browserNotifyEnv({
     Notification: (globalThis as { Notification?: unknown }).Notification, doc: document, win: window,
   }),
+  // The microphone and the MP3 encoder worklet of this (top) page: voice notes, shell only.
+  voice: browserVoiceEnv(window),
 };
 
 void startShell(env);

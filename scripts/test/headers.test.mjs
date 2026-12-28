@@ -45,7 +45,7 @@ test("generated_headers_pass_manifest_rules_and_are_served", async () => {
   assert.equal(res.headers.get("cross-origin-resource-policy"), "same-origin");
   assert.equal(res.headers.get("referrer-policy"), "no-referrer");
   assert.equal(res.headers.get("x-content-type-options"), "nosniff");
-  for (const f of ["camera", "microphone", "geolocation", "payment", "usb", "serial", "bluetooth", "interest-cohort", "browsing-topics"]) {
+  for (const f of ["camera", "geolocation", "payment", "usb", "serial", "bluetooth", "interest-cohort", "browsing-topics"]) {
     assert.match(res.headers.get("permissions-policy"), new RegExp(`(^|, )${f}=\\(\\)(,|$)`), f);
   }
 
@@ -55,6 +55,7 @@ test("generated_headers_pass_manifest_rules_and_are_served", async () => {
   assert.deepEqual(d.get("style-src"), ["'self'", FAKE_CSP.styleHash]);
   assert.deepEqual(d.get("connect-src"), ["'self'"]);
   assert.deepEqual(d.get("img-src"), ["'self'", "blob:"]);
+  assert.deepEqual(d.get("media-src"), ["blob:"]);
   assert.deepEqual(d.get("worker-src"), ["'self'"]);
   for (const k of ["frame-src", "child-src", "form-action", "base-uri", "object-src", "frame-ancestors"]) {
     assert.deepEqual(d.get(k), ["'none'"], k);
@@ -65,15 +66,27 @@ test("generated_headers_pass_manifest_rules_and_are_served", async () => {
   assert.ok(!res.headers.get("content-security-policy").includes("unsafe-inline"));
 });
 
-test("csp_gains_only_manifest_src_self", () => {
+test("csp_gains_only_media_src_blob_and_manifest_src_self", () => {
   const d = directives(buildHeaders(FAKE_CSP)["Content-Security-Policy"]);
+  assert.deepEqual(d.get("media-src"), ["blob:"]);
   assert.deepEqual(d.get("manifest-src"), ["'self'"]);
-  // The directives before this change, in order, with manifest-src right after img-src.
+  // The directives before these changes, in order, with media-src and manifest-src right after img-src.
   const before = ["default-src", "script-src", "style-src", "img-src", "connect-src", "worker-src", "frame-src",
     "child-src", "form-action", "base-uri", "object-src", "frame-ancestors", "require-trusted-types-for",
     "trusted-types", "webrtc"];
-  assert.equal(d.size, before.length + 1);
-  assert.deepEqual([...d.keys()], [...before.slice(0, 4), "manifest-src", ...before.slice(4)]);
+  assert.equal(d.size, before.length + 2);
+  assert.deepEqual([...d.keys()], [...before.slice(0, 4), "media-src", "manifest-src", ...before.slice(4)]);
+});
+
+test("microphone_is_self_only_and_media_src_is_blob", () => {
+  const h = buildHeaders(FAKE_CSP);
+  const features = h["Permissions-Policy"].split(", ").map((f) => f.split("="));
+  assert.ok(features.length >= 30);
+  for (const [name, allow] of features) assert.equal(allow, name === "microphone" ? "(self)" : "()", name);
+  assert.deepEqual(features.filter(([n]) => n === "microphone"), [["microphone", "(self)"]]);
+  assert.ok(features.some(([n, a]) => n === "autoplay" && a === "()"), "autoplay stays off");
+  assert.ok(features.some(([n, a]) => n === "camera" && a === "()"));
+  assert.deepEqual(directives(h["Content-Security-Policy"]).get("media-src"), ["blob:"]);
 });
 
 test("headers_reject_bad_renderer_hashes", () => {
@@ -84,7 +97,8 @@ test("headers_reject_bad_renderer_hashes", () => {
 });
 
 test("trusted_types_policies_match_the_code_that_creates_them", () => {
-  const shell = readFileSync(join(ROOT, "ui", "src", "shell.ts"), "utf8");
+  const shell = readFileSync(join(ROOT, "ui", "src", "shell.ts"), "utf8") +
+    readFileSync(join(ROOT, "ui", "src", "script-url.ts"), "utf8");
   const boot = readFileSync(join(ROOT, "web", "bootstrap.js"), "utf8");
   const created = new Set();
   for (const src of [shell, boot]) {
@@ -93,6 +107,9 @@ test("trusted_types_policies_match_the_code_that_creates_them", () => {
   assert.deepEqual([...created].sort(), [TT_SCRIPT_URL_POLICY, TT_SRCDOC_POLICY].sort());
   // The Worker / register() URLs go through the policy, not a raw URL.
   assert.ok(!/new Worker\(new URL/.test(shell), "shell must pass a TrustedScriptURL to new Worker()");
+  assert.match(shell, /new Worker\(scriptUrl\("\.\/worker\.js"\)/);
+  // The renderer iframe never gets the microphone the top document may use.
+  assert.match(shell, /iframe\.setAttribute\("allow", "microphone 'none'"\)/);
   assert.ok(!/register\("\/sw\.js"/.test(boot), "bootstrap must pass a TrustedScriptURL to register()");
 });
 
