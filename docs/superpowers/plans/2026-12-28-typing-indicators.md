@@ -13,7 +13,7 @@
   - `Receiver` validates each `TypingMessage` (drop rules) and queues a `TypingSeen`. It does not write the plaintext to `unprocessed`, and it keeps no state of its own.
   - After the batch commit, `serve` applies the queued `TypingSeen`s to `Incoming`. It also clears a typer whose message just arrived. Changes come out as `Event::Typing`.
   - A new `typing_worker` per connection sleeps until the next deadline. It expires typers, and it sends `Outgoing`'s pending STARTED/STOPPED through `Sender::send_typing`. The send is online-only and `urgent: false`, sealed when possible. Groups use stored state only, through the existing sender-key fan-out.
-- **Setting:** the trimmed storage proto gains `typingIndicators = 8`. The storage sync stores it as `client/storage-typing`, next to the pins and in the same commit. The default is off. Turning it off clears both state machines and sends nothing.
+- **Setting:** the trimmed storage proto gains `typingIndicators = 8`. The storage sync stores it as `client/storage-typing`, next to the pins and in the same commit. The existing Configuration sync handler also stores its `typingIndicators` (field 3) there when present. The last one received wins, as Desktop's single `typingIndicators` item. The default is off. Turning it off clears every incoming typer, and no STARTED goes any more. A STARTED already out still gets its one STOPPED at the pause, as Desktop.
 - **UI:**
   - The worker forwards `typing` updates, strictly parsed. They never notify.
   - The shell passes them on for known chats only. Going the other way, it passes the renderer's `composing` report only for the open chat, and at most one every 300 ms.
@@ -45,6 +45,13 @@
   - 1:1 `PUT /v1/messages/{sid}` with `"online": true, "urgent": false`;
   - group `PUT /v1/messages/multi_recipient?ts=…&online=true&urgent=false`;
   - a sender key distribution message sent for a typing send goes `online: false`, `urgent: false`.
+- **Owner rulings (2026-12-28, "Desktop wins"):**
+  - no STOPPED on send;
+  - clearing the composer or leaving the chat sends no STOPPED at once; it comes at the 3 s pause;
+  - the chat-list row shows the animated dots, no text;
+  - the setting is read from the AccountRecord and from the Configuration sync (field 3);
+  - setting turned off while our STARTED is out: that one STOPPED still goes at the pause, and nothing else is sent while it is off;
+  - a `groupId` that is not 32 bytes is dropped, never shown in the 1:1 chat (security; DIFFERS).
 - **Copy (Desktop `_locales/en/messages.json`, exact):**
   - `"Typing animation for this chat"` (`icu:typingAlt` L1305-1308), the title and `aria-label` of every animation;
   - `"{count} other is typing."` / `"{count} others are typing."` (`icu:TypingBubble__avatar--overflow-count` L12114-12117), the overflow avatar's `aria-label`;
@@ -75,6 +82,7 @@ Desktop files are at `2ad75a9`, fetched from raw.githubusercontent.com on 2026-1
 | `AccountRecord.typingIndicators = 8` (`bool`) | Desktop `protos/SignalStorage.proto` L198, L280 |
 | Storage merge: `if (typeof typingIndicators === 'boolean') put('typingIndicators')`, which is always the case for a decoded record. Default `false` | `ts/services/storageRecordOps.preload.ts` L1946-1948; `ts/util/Settings.dom.ts` L9-11 |
 | Also from the Configuration sync (field 3) when it is a boolean | bg L2470-2501 (L2494-2496); `SignalService.proto` L652 |
+| signal-web already parses the Configuration sync (our own other devices only), storing `readReceipts` | `core/src/receive.rs` L3245-3261 |
 | Receive: drop when the setting is off. Group: not found → drop; we are not a member → drop; sender not a member → drop. Terminated → drop; blocked conversation → drop; blocked sender → drop | bg `onTyping` L2503-2593 (L2509-2512, L2536-2559, L2562-2585) |
 | Receive: typing timestamp ≠ envelope timestamp → drop. Sender must be an ACI with a device. A `groupId` that is not 32 bytes logs and falls back to the direct chat | MR L2699-2702, L2919-2973 (L2927-2938, L2950-2957) |
 | `notifyTyping`: our own (`fromMe`) ignored. Unknown sender → ignored. Announcement-only group and sender not an admin → ignored; terminated → ignored. Token `senderId.senderDevice`; STARTED (re)arms a **15 s** timer; a change notifies only on state change | conv L6191-6267 (L6199-6202, L6214-6222, L6224, L6233-6249) |
@@ -114,10 +122,11 @@ Android paths are under `app/src/main/` at `c05596c`.
   - (Task 1 `typing_from_blocked_sender_is_ignored`, `typing_in_blocked_group_is_ignored`, `typing_for_unknown_direct_chat_is_ignored`, `typing_from_our_own_account_is_ignored`.)
 - **A group typing message for a group we left:** dropped. So are those for an unknown group, from a non-member, in an ended group, from a non-admin in an announcement-only group, and with a `groupId` that is not 32 bytes. We never send typing to a group we left, either. (Task 1 `typing_for_a_group_we_left_is_ignored` and neighbours; Task 2 `typing_to_a_group_we_left_is_not_sent`.)
 - **The setting turned off while someone is typing:**
-  - At the commit that stores "off", every typer gets `typing off`.
-  - Our pending STARTED/STOPPED are dropped, and nothing more is sent.
-  - New typing is ignored until the setting is on again.
-  - (Task 3 `setting_off_clears_typers_and_sends_nothing`.)
+  - At the commit that stores "off" (from a storage sync or a Configuration sync), every typer gets `typing off`.
+  - Our refresh timers and any pending STARTED are dropped. A chat whose STARTED already went out gets exactly one STOPPED at its pause, as Desktop; a chat with no STARTED out gets nothing. After that, nothing is sent while the setting is off.
+  - New incoming typing is ignored until the setting is on again.
+  - (Task 2 `setting_off_keeps_one_stopped_at_the_pause`; Task 3 `setting_off_clears_typers_and_sends_one_stopped`, `configuration_sync_off_clears_typers`.)
+- **A `groupId` that is not 32 bytes:** dropped, never shown in the sender's 1:1 chat (security; DIFFERS from Desktop's fallback). (Task 1 `typing_with_bad_group_id_length_is_ignored`, which also checks that the 1:1 chat with the sender gets no `typing` event.)
 - **Leaving the chat while typing:**
   - The shell stops passing `composing` for a chat that is not open.
   - The core's pause timer sends one STOPPED 3 s after the last keystroke, as Desktop does.
@@ -188,7 +197,7 @@ Android paths are under `app/src/main/` at `c05596c`.
     - `typing_from_our_own_account_is_ignored` (our own ACI on device 2)
     - `typing_with_mismatched_timestamp_is_ignored` (`timestamp = T0 + 1`)
     - `typing_without_action_is_ignored` and `typing_with_unknown_action_is_ignored` (`Some(7)`)
-    - `typing_with_bad_group_id_length_is_ignored` (31 and 33 bytes; DIFFERS from Desktop's fallback to the direct chat)
+    - `typing_with_bad_group_id_length_is_ignored` (1, 31 and 33 bytes, from a sender who has a stored 1:1 chat: nothing is queued for that 1:1 chat either; DIFFERS from Desktop's fallback, a security ruling)
     - `typing_for_unknown_group_is_ignored`
     - `typing_for_a_group_we_left_is_ignored` (`our_status` not full member, or `state: None`)
     - `typing_from_a_non_member_is_ignored`
@@ -223,7 +232,7 @@ Android paths are under `app/src/main/` at `c05596c`.
 - [ ] **Step 12: Run all core tests and checks** (Global Constraints) → PASS.
 - [ ] **Step 13: Write facts §11.1 "Receive".** List each receive row of the Researched values as CONFIRMED.
   - DIFFERS:
-    - a bad `groupId` is dropped, not shown in the 1:1 chat;
+    - a bad `groupId` is dropped, not shown in the 1:1 chat (owner ruling, security: a malformed group message must not show typing in a different chat);
     - a message clears every device of its sender;
     - our own typing from any of our devices is dropped (Desktop: `fromMe`);
     - a direct chat must already be stored (Desktop's `maybeMergeContacts` creates one).
@@ -256,13 +265,14 @@ git commit -m "core: receive typing indicators (bounded, expiring, never stored)
     - `bump(&mut self, conv_id: &str, now_ms: u64) -> bool`: `true` when something new is pending;
     - `tick(&mut self, now_ms: u64)`;
     - `clear(&mut self, conv_id: &str)`: no STOPPED (Desktop's `clearTypingTimers`);
-    - `clear_all(&mut self)`;
+    - `clear_all(&mut self)`: connection end; no STOPPED (nothing can be sent);
+    - `setting_off(&mut self)`: drops every refresh timer and pending STARTED. A chat whose STARTED went out keeps only its pause, so exactly one STOPPED follows at the pause (Desktop: `onTypingPauseTimeout` and `sendTypingMessage` do not check the setting, conv L1344-1349, L1497-1528). Other chats are removed;
     - `take_pending(&mut self) -> Vec<(String, bool)>`: `true` means STARTED; one coalesced value per chat, the last wins (Desktop's `#lastIsTyping`);
     - `next_due(&self) -> Option<u64>`.
 - Produces (`send/typing.rs`): `pub(crate) async fn send_typing(&self, conv_id: &str, started: bool, now_ms: u64) -> Result<bool, CoreError>`, a `Sender` method. `Ok(false)` means it was skipped and nothing went out.
 - Produces (`send.rs`): `online: Cell<bool>` and `pub(crate) fn online_only(&self) -> OnlineOnly<'_>`. The guard sets `online = true` and `not_urgent = true`, and resets both on drop. `put_on` writes `"online": self.online.get()`; `put_multi` writes `online={}&urgent={}` from the same cells; `send_skdm` always goes `online: false`.
 - Produces (`client.rs`):
-  - `pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError>`: with `has_text == false` it does nothing, as Desktop (an owner question);
+  - `pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError>`: with `has_text == false` it does nothing at once, as Desktop (owner ruling: clearing the composer sends its STOPPED at the 3 s pause); with the setting off it does nothing;
   - `send_text`, `send_edit` and `send_attachment` (voice notes included) call `typing_out.clear(conv_id)` when they start.
 - Produces (`wasm/mod.rs`): `pub fn composing(&self, conv_id: String, has_text: bool) -> Promise` (resolves `undefined`).
 
@@ -272,6 +282,8 @@ git commit -m "core: receive typing indicators (bounded, expiring, never stored)
   - `refresh_every_10s_while_typing`: bumps every 1 000 ms to 25 000 → STARTED at 0, 10 000 and 20 000 only.
   - `pause_3s_sends_stopped`: `bump(c, 0)`, `tick(2_999)` → nothing; `tick(3_000)` → `(c, false)`, and `next_due()` is `None`.
   - `clear_drops_pending_without_stopped`.
+  - `setting_off_keeps_one_stopped_at_the_pause`: STARTED sent at 0, `setting_off()` at 1 000 → no refresh at 10 000, `(c, false)` at 3 000, then `next_due()` is `None`. A chat bumped but whose STARTED is still pending (not taken) → removed, nothing sent.
+  - `no_stopped_on_send`: `bump(c, 0)`, `take_pending()`, `clear(c)` → nothing pending, ever (owner ruling 1).
   - `coalesces_to_the_last_value`: STARTED pending, then pause → `take_pending() == [(c, false)]` (Desktop conv L1511-1517, L1543-1561).
   - `outgoing_tracks_at_most_eight_chats`: the 9th chat's `bump` → `false`.
 - [ ] **Step 2: Run and see them fail.** `cargo test -p signal-web-core --locked typing::tests` → FAIL.
@@ -298,12 +310,12 @@ git commit -m "core: receive typing indicators (bounded, expiring, never stored)
     - `typing_to_ended_group_is_not_sent`
     - `typing_with_expired_endorsements_is_not_sent`
     - `typing_to_unknown_chat_is_not_sent`
-    - `typing_when_setting_off_is_not_sent`
+    - `typing_started_when_setting_off_is_not_sent` (a STOPPED with the setting off still goes: `typing_stopped_goes_with_the_setting_off`, one PUT, `action: STOPPED`)
   - `typing_send_failure_stores_nothing`: 500, 401 and 428 each → `Err`. The store's write log has no message, queue or `Failed` record.
   - `normal_sends_stay_offline_urgent`: a text after a typing send still has `online: false` and `urgent: true` (the guard reset).
 - [ ] **Step 6: Run and see them fail.** `cargo test -p signal-web-core --locked send::tests::typing_tests` → FAIL.
 - [ ] **Step 7: Implement `send_typing`.**
-  - Direct: the same checks as `send_read_receipt` (`sealed_inputs` before the ACI lock; wiped; blocked), plus: the chat is stored, it is not Note to Self, and the setting is on. Then build `sp::Content { typingMessage }` and `deliver` under `online_only()`.
+  - Direct: the same checks as `send_read_receipt` (`sealed_inputs` before the ACI lock; wiped; blocked), plus: the chat is stored, it is not Note to Self, and, for a STARTED only, the setting is on (a STOPPED is never gated by the setting). Then build `sp::Content { typingMessage }` and `deliver` under `online_only()`.
   - Group: under the group's send lock, `load_group` without a refresh. Skip unless `send_state(state) == SendState::Ok` and the endorsements are valid at `now`. Then `deliver_group` with the typing content under `online_only()`.
   - Make the multi-recipient query and the per-member sealed path read the cells, and have `send_skdm` force `online: false`.
 - [ ] **Step 8: Run them.** → PASS.
@@ -315,7 +327,7 @@ git commit -m "core: receive typing indicators (bounded, expiring, never stored)
   - `leaving_the_chat_sends_stopped_at_the_pause`: composing at 0, then nothing → STOPPED at 3 000.
   - `typing_send_failure_is_dropped_and_retried_at_refresh`: the first PUT gets 500 → no event and the session is still up; the refresh at 10 000 sends STARTED again.
   - `lock_while_typing_sends_nothing_more`: composing, `lock()`, `advance(20_000)` → no PUT after the lock.
-  - `setting_off_sends_nothing`: `composing` with the setting off → no PUT.
+  - `setting_off_sends_nothing`: `composing` with the setting off → no PUT, at once or at any pause.
 - [ ] **Step 10: Run and see them fail.** `cargo test -p signal-web-core --locked client::tests::typing` → FAIL on the new tests.
 - [ ] **Step 11: Implement `composing` and the worker's send half.**
   - `composing` drops calls with no session and with the setting off. Otherwise it calls `bump`, and when that returns `true` it calls `typing_wake.bump()`.
@@ -326,8 +338,8 @@ git commit -m "core: receive typing indicators (bounded, expiring, never stored)
 - [ ] **Step 13: Write facts §11.2 "Send".** List the send rows as CONFIRMED.
   - DIFFERS:
     - a group typing send never refreshes the group state;
-    - expired endorsements skip the send;
-    - turning the setting off drops a pending STOPPED (Desktop still sends it, conv L1344-1349, L1497-1604; the spec says nothing is sent when off).
+    - expired endorsements skip the send.
+  - CONFIRMED (owner rulings, as Desktop): no STOPPED on send (conv L4448; composer.preload L627); none at once on clear or leave (composer.preload L1720-1722); after the setting goes off, the one STOPPED of a STARTED already out still goes at the pause (conv L1344-1349, L1497-1528).
   - INFERRED:
     - a leading-edge 300 ms throttle stands in for lodash `throttle`'s leading and trailing calls;
     - no STOPPED at lock.
@@ -340,26 +352,28 @@ git add core/src/typing.rs core/src/typing/tests.rs core/src/send.rs core/src/se
 git commit -m "core: send online-only typing indicators with Desktop's throttle"
 ```
 
-### Task 3: Setting — AccountRecord `typingIndicators`, stored in the vault, gating send and show
+### Task 3: Setting — AccountRecord and Configuration sync `typingIndicators`, stored in the vault, gating send and show
 
 **Files:**
-- Modify: `core/proto/SignalStorage.proto` (field and header comment: add L280), `core/src/storage_service/{records.rs,sync.rs,mod.rs}`, `core/src/client.rs`
-- Test: `core/src/storage_service/tests.rs`, `core/src/client/tests/storage.rs`, `core/src/client/tests/typing.rs`
+- Modify: `core/proto/SignalStorage.proto` (field and header comment: add L280), `core/src/storage_service/{records.rs,sync.rs,mod.rs}`, `core/src/receive.rs` (the existing Configuration arm, L3253-3261), `core/src/client.rs`
+- Test: `core/src/storage_service/tests.rs`, `core/src/receive/tests.rs`, `core/src/client/tests/storage.rs`, `core/src/client/tests/typing.rs`
 - Docs: `docs/protocol/signal-facts.md` (§7.4 amended; §11.3 "Setting")
 
 **Interfaces:**
-- Consumes: `storage_service::typing::{K_TYPING, load_typing, store_typing}`, and `Session::{typing_in, typing_out}` from Tasks 1 and 2.
+- Consumes: `storage_service::typing::{K_TYPING, load_typing, store_typing}`, `Incoming::clear_all` and `Session::typing_in` (Task 1), and `Outgoing::setting_off` and `Session::typing_out` (Task 2).
 - Produces:
   - `records::Decoded` gains `pub typing: Option<bool>`. It is `Some` exactly when `pinned` is `Some`: the batch held the ACCOUNT record and it decoded.
   - `sync::Fetched` gains `typing: Option<bool>`.
   - The account is "read" when `load_pinned(..).is_some() && load_typing(..).is_some()`. Otherwise the account-only fetch of the pinned plan runs, so an existing install reads the setting once.
-  - `async fn apply_typing_setting(&self, s: &Session<B>, sink: &EventSink)` (`client.rs`): reads `typing_enabled()`; when it is off, calls `typing_in.clear_all()` (emitting the events) and `typing_out.clear_all()`. It is called after every storage sync that committed.
+  - The Configuration sync arm also calls `store_typing(on)` when `c.typing_indicators` is `Some(on)`. Absent leaves the stored value as it is (Desktop's `=== true || === false`, bg L2494-2496). It sets `typing_changed: Cell<bool>`; the client takes it after the envelope batch's commit with `pub(crate) fn take_typing_changed(&self) -> bool`. It is the same record as the storage sync's, so the last one received wins.
+  - `async fn apply_typing_setting(&self, s: &Session<B>, sink: &EventSink)` (`client.rs`): reads `typing_enabled()`. When it is off, it calls `typing_in.clear_all()` (emitting the events) and `typing_out.setting_off()` (Task 2: the one STOPPED of a STARTED already out still goes at its pause). It is called after every storage sync that committed, and after a receive batch commit when `take_typing_changed()` is true.
 
 - [ ] **Step 1: Write the failing unit tests** in `storage_service/tests.rs`:
   - `account_typing_indicators_decoded`: field 8 true → `Some(true)`, false → `Some(false)`, absent → `Some(false)` (proto3 default), no ACCOUNT → `None`, undecodable ACCOUNT → `None`.
   - `typing_record_round_trip_and_strict_decode`: V1 round-trips. An unknown tag, a non-bool byte and trailing bytes each make `load_typing` return `None`.
-- [ ] **Step 2: Run and see them fail.** `cargo test -p signal-web-core --locked storage_service::tests` → FAIL.
-- [ ] **Step 3: Add `bool typingIndicators = 8;`** to `AccountRecord`. Field number exactly 8. Set `Decoded.typing` in the `(Record::Account(mut a), Some(Type::Account))` arm, and update the module docs: ACCOUNT is now read for the pins and this one flag.
+  - In `receive/tests.rs`, `configuration_sync_sets_typing`: a Configuration sync from our own device 2 with `typingIndicators: Some(true)` → `load_typing == Some(true)` after the commit and `take_typing_changed()` is true. `Some(false)` → `Some(false)`. `None` → unchanged, and `readReceipts` is still applied as before. The same message from another account, or from this very device, → unchanged (the existing gate).
+- [ ] **Step 2: Run and see them fail.** `cargo test -p signal-web-core --locked storage_service::tests receive::tests::configuration_sync_sets_typing` → FAIL.
+- [ ] **Step 3: Add `bool typingIndicators = 8;`** to `AccountRecord`. Field number exactly 8. Set `Decoded.typing` in the `(Record::Account(mut a), Some(Type::Account))` arm, and update the module docs: ACCOUNT is now read for the pins and this one flag. Extend the existing Configuration arm as in the Interfaces (no new handler), and update its comment.
 - [ ] **Step 4: Run them.** → PASS.
 - [ ] **Step 5: Write the failing sync tests** in `client/tests/storage.rs`. `Rec::Account` gains `typing: bool`; add a `Chat::typing() -> Option<bool>` helper.
   - `account_record_typing_setting_is_stored`: v3 Account typing true → `typing() == Some(true)`, in the same commit as the pins and the version.
@@ -369,33 +383,37 @@ git commit -m "core: send online-only typing indicators with Desktop's throttle"
     - the storage lines are `GET /v1/storage/manifest` (not `/version/3`) and one read of a single key;
     - afterwards the setting is stored, the version is still 3, and the next sync asks `/version/3`.
   - `no_typing_before_the_setting_is_read`: no record → a STARTED is ignored and `composing` sends nothing.
+  - `configuration_sync_then_storage_last_wins`: a Configuration sync stores on; a later storage sync with v4 typing false → off. The reverse order → on.
   - Update `credentials_and_keys_never_reach_the_vault_or_events`: one more record is written (`K_TYPING`).
-- [ ] **Step 6: Write the failing client test** `setting_off_clears_typers_and_sends_nothing` in `client/tests/typing.rs`:
-  - setting on, Alice typing, and our STARTED sent to Bob;
-  - a sync to v4 turns the setting off → `typing alice off` right after the sync's `conversationUpdated` events;
-  - no STOPPED PUT, then or at the pause;
-  - a new STARTED from Alice is ignored;
-  - v5 turns it on again → a later STARTED shows.
+- [ ] **Step 6: Write the failing client tests** in `client/tests/typing.rs`:
+  - `setting_off_clears_typers_and_sends_one_stopped`:
+    - setting on, Alice typing, and our STARTED sent to Bob at 0;
+    - a sync to v4 at 1 000 turns the setting off → `typing alice off` right after the sync's `conversationUpdated` events;
+    - exactly one STOPPED PUT to Bob, at 3 000 (the pause), and no STARTED refresh at 10 000;
+    - `composing(bob, true)` while off → no PUT, ever; a new STARTED from Alice is ignored;
+    - v5 turns it on again → a later STARTED shows, and `composing` sends STARTED again.
+  - `configuration_sync_off_clears_typers`: the same through a Configuration sync from our own device 2: `typing alice off` after that batch's commit, and the one STOPPED at the pause.
 - [ ] **Step 7: Run and see them fail.** `cargo test -p signal-web-core --locked client::tests` → FAIL on the new tests.
 - [ ] **Step 8: Implement `sync.rs` and `apply_typing_setting`.**
   - `fetch`: `account_read` replaces `pins_read`. Merge `Decoded.typing` with the first `Some`, as for the pins.
   - `apply`: prefetch `(NS, K_TYPING)` in the existing round. Under the persist lock, `store_typing(new)` when `Some(new) != old`.
-  - After `run_sync` reports a commit, call `apply_typing_setting`.
+  - After `run_sync` reports a commit, call `apply_typing_setting`. In `serve`, after the batch commit, call it when `take_typing_changed()` is true, before the batch's typing is applied (so typing that came in the same batch as an "off" is dropped by the gate already).
 - [ ] **Step 9: Run all core tests and checks** → PASS.
 - [ ] **Step 10: Facts.**
   - Amend §7.4: ACCOUNT now declares `typingIndicators` (8) too.
   - §11.3 "Setting":
     - CONFIRMED: the field, the merge and the `false` default;
-    - DIFFERS: the Configuration sync's `typingIndicators` (bg L2494-2496) is not read (the spec names the AccountRecord only);
-    - INFERRED: the phone writes storage on every change, so storage alone follows it;
+    - CONFIRMED: the Configuration sync's `typingIndicators` is stored when it is a boolean (bg L2494-2496), through signal-web's existing Configuration arm (`receive.rs` L3253-3261); one item, the last write wins;
+    - CONFIRMED (owner ruling, as Desktop): after "off", the one STOPPED of a STARTED already out still goes at the pause; nothing else is sent while off;
+    - DIFFERS: incoming typers are cleared at once when it goes off (Desktop keeps them until their timers end; the spec says nothing is shown when off);
     - INFERRED: the one-time account-only read on upgrade.
 - [ ] **Step 11: Commit.**
 
 ```bash
 git add core/proto/SignalStorage.proto core/src/storage_service/records.rs core/src/storage_service/sync.rs \
-  core/src/storage_service/mod.rs core/src/storage_service/tests.rs core/src/client.rs \
-  core/src/client/tests/storage.rs core/src/client/tests/typing.rs docs/protocol/signal-facts.md
-git commit -m "core: read the account's typing indicators setting from storage"
+  core/src/storage_service/mod.rs core/src/storage_service/tests.rs core/src/receive.rs core/src/receive/tests.rs \
+  core/src/client.rs core/src/client/tests/storage.rs core/src/client/tests/typing.rs docs/protocol/signal-facts.md
+git commit -m "core: read the typing indicators setting from storage and the configuration sync"
 ```
 
 ### Task 4: Worker, boundary, shell and renderer — bubble, row animation, composer report, e2e
@@ -464,8 +482,8 @@ git commit -m "core: read the account's typing indicators setting from storage"
   - CONFIRMED: the bubble, the animation, the row and the copy rows, and Android's phone values.
   - DIFFERS:
     - no react-spring entrance animation;
-    - group avatars show a picture only when the renderer already holds one, otherwise the coloured initial;
-    - the row shows the animation where Desktop and Android do, which is not the spec's "typing…" text.
+    - group avatars show a picture only when the renderer already holds one, otherwise the coloured initial.
+  - CONFIRMED (owner ruling): the row shows the animated dots, no text (Desktop `ConversationListItem.dom.tsx` L148-149, Android `ConversationListItem.java` L443-452).
   - INFERRED: reduced motion; no typing while editing.
 - [ ] **Step 11: Run every check** of the Global Constraints → PASS.
 - [ ] **Step 12: Commit.**
@@ -485,14 +503,17 @@ git commit -m "ui: typing bubble, chat-list animation and composer report"
   - Receive: Task 1. Expiry and clearing on STOPPED or on a message: Task 1. Never stored: Task 1 `typing_plaintext_never_reaches_unprocessed`, and no record exists.
   - Send: Task 2, with the Desktop timings, online-only, groups.
   - Show: Task 4 (bubble, avatars, row, phone layout).
-  - Setting, read-only, gating both directions: Task 3, with gates in Tasks 1 and 2.
+  - Setting (AccountRecord and Configuration sync), read-only, gating both directions: Task 3, with gates in Tasks 1 and 2.
   - Anti-goals:
     - "renderer gets only chat id, who, on/off": Task 4 parsers;
     - "renderer never decides what is sent": core timers, shell gate;
     - "bounded, never notifies": the bounds in Tasks 1, 2 and 4, plus `typing_never_notifies` and `worker_forwards_typing_and_never_notifies`.
   - Facts with CONFIRMED / INFERRED / DIFFERS: every task.
-- **Spec points that differ from Desktop.** The plan follows Desktop, as the owner rule says, and marks each DIFFERS in the facts. Each one is listed in the hand-off as a question for the owner:
-  - STOPPED on send;
-  - STOPPED at once when the composer is cleared or the chat is left;
-  - the row's "typing…" text.
-- **Types:** these names are the same in every task: `TypingSeen`, `Incoming`, `Outgoing`, `typing_enabled`, `send_typing`, `composing`, `K_TYPING`, `Event::Typing` / `"typing"`, `parseCoreTyping`, `COMPOSING_MS`.
+- **Owner rulings (2026-12-28):** the spec now matches Desktop on all six points (no STOPPED on send; STOPPED at the pause after clear or leave; dots in the row; the Configuration sync read too; one STOPPED at the pause after "off"; a bad `groupId` dropped). Each is reflected in the Global Constraints, Review Focus, tests and Interfaces:
+  - no STOPPED on send: Task 2 `no_stopped_on_send`, `sending_a_message_clears_typing_without_stopped`;
+  - clear or leave: Task 2 `composing_empty_sends_nothing_at_once`, `leaving_the_chat_sends_stopped_at_the_pause`;
+  - row dots: Task 4 `row_shows_the_animation_instead_of_the_kind` and the e2e;
+  - Configuration sync: Task 3 `configuration_sync_sets_typing`, `configuration_sync_off_clears_typers`, `configuration_sync_then_storage_last_wins`;
+  - STOPPED after "off": Task 2 `setting_off_keeps_one_stopped_at_the_pause`, `typing_stopped_goes_with_the_setting_off`; Task 3 `setting_off_clears_typers_and_sends_one_stopped`;
+  - bad `groupId`: Task 1 `typing_with_bad_group_id_length_is_ignored` (DIFFERS in §11.1).
+- **Types:** these names are the same in every task: `TypingSeen`, `Incoming`, `Outgoing` (`clear`, `clear_all`, `setting_off`), `typing_enabled`, `take_typing_changed`, `apply_typing_setting`, `send_typing`, `composing`, `K_TYPING`, `Event::Typing` / `"typing"`, `parseCoreTyping`, `COMPOSING_MS`.

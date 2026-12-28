@@ -10,16 +10,21 @@ Signal Desktop does. The owner asked for it after voice notes and pinned chats.
   It expires after Desktop's timeout with no refresh, and clears when that sender's message arrives
   or on STOPPED.
 - **Send:** as Desktop: STARTED on the first keystroke in a non-empty composer, repeated while typing
-  at Desktop's interval, STOPPED after Desktop's idle pause, on send, and when the composer is
-  cleared or the chat is left. Sent as an "online only" message (the server drops it when the
-  recipient is offline, so it is never queued). Groups use the existing group send path, also
-  online only.
+  at Desktop's interval, STOPPED after Desktop's idle pause (3 s after the last keystroke). As
+  Desktop: no STOPPED on send (the message itself clears the other side's bubble), and clearing
+  the composer or leaving the chat sends nothing at once; the STOPPED comes at the pause. Sent as
+  an "online only" message (the server drops it when the recipient is offline, so it is never
+  queued). Groups use the existing group send path, also online only.
 - **Show:** Desktop's animated typing bubble at the bottom of the conversation (with the typer's
-  avatar in groups) and "typing…" in the chat-list row; matched to Android on the phone layout.
-- **Setting:** follow the account's "Typing indicators" setting (AccountRecord
-  `typingIndicators`, read from the storage service like the pinned list). When it is off, nothing
-  is sent and nothing is shown, as on the phone. signal-web cannot change the setting (read-only,
-  like pins).
+  avatar in groups) and Desktop's animated dots in the chat-list row (no text, as Desktop and
+  Android); matched to Android on the phone layout.
+- **Setting:** follow the account's "Typing indicators" setting, as Desktop: the AccountRecord
+  `typingIndicators` (read from the storage service like the pinned list) and the Configuration
+  sync's `typingIndicators` (field 3, which signal-web already parses for read receipts), the
+  last one received wins. When it is off, nothing is shown and no STARTED is sent; a STARTED
+  already out still gets its one STOPPED at the pause, as Desktop (it clears a stale bubble on
+  the other side and reveals nothing new). signal-web cannot change the setting (read-only, like
+  pins).
 
 ## Non-goals
 - Changing the typing-indicator setting from signal-web (a storage-service write, later with pins).
@@ -39,6 +44,9 @@ Signal Desktop does. The owner asked for it after voice notes and pinned chats.
   cited in docs/protocol/signal-facts.md (CONFIRMED / INFERRED / DIFFERS).
 - A typing message from a blocked contact, from a group we are not in, or for a chat that does not
   exist is ignored, as Desktop does.
+- A typing message whose groupId is not 32 bytes is dropped. Desktop falls back to the sender's
+  1:1 chat; signal-web does not (security: a malformed group message must not show typing in a
+  different chat). Recorded as DIFFERS.
 
 ## Approaches
 1. **Core-driven, as Desktop's model (chosen).** The core owns the receive timers and the send
