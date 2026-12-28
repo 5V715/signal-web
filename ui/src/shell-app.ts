@@ -658,10 +658,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * Ask before a reset: a shell-owned dialog (a compromised renderer can neither
    * fill nor click it). The user types RESET; the input is never prefilled and
-   * never autocompleted, and the button works only for exactly that text.
+   * never autocompleted, and the button works only for exactly that text. With no live worker
+   * (it failed, or was terminated) nothing could reset: no dialog; the locked view says the
+   * reset failed (forceLock: the next unlock's fresh worker can reset).
    */
   function confirmReset(): void {
     if (dialog) return;
+    if (!worker || coreBroken) {
+      forceLock();
+      tellNotice("resetFailed");
+      return;
+    }
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
     const box = doc.createElement("div");
@@ -1863,7 +1870,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * The worker's error or messageerror event, or it could not be created. Before a screen the
    * core did not load; after one, the renderer shows a fixed failure ("coreFailed") on any
-   * screen. Nothing is locked, wiped or terminated here: the session's own events decide.
+   * screen. Nothing is wiped here, and the worker is terminated only when a lock waits for it
+   * (forceLock), on the pair screen (pairBroken), or when a voice note the core has not stored
+   * waits for it; then what the shell still waited for is answered as failed
+   * (answerTerminated). Otherwise the session's own events decide.
    */
   function onWorkerFail(): void {
     if (stopped) return;
@@ -1882,8 +1892,39 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       pairBroken();
       return;
     }
-    if (voiceWaiting) terminateWorker();
+    if (voiceWaiting) {
+      terminateWorker();
+      answerTerminated();
+    }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
+  /**
+   * The worker was terminated with the session still shown: nothing it was asked will be
+   * answered, so the shell answers it as the worker does with no session, through its own event
+   * path (the in-flight budget is freed, no tile stays Loading): views and saves fail with
+   * "network", keeps with "network" and their keepDone, the send in flight with "locked".
+   */
+  function answerTerminated(): void {
+    const ref = (key: string): { msgId: string; index: number } => {
+      const [msgId, index] = JSON.parse(key) as [string, number];
+      return { msgId, index };
+    };
+    for (const [key, seq] of [...pendingViews]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network", purpose: "view", seq });
+    }
+    for (const [key, p] of [...pendingSaves]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network", purpose: "save", seq: p.seq });
+    }
+    droppedSaves.clear(); // their answers would only free their slots
+    for (const [key, n] of [...pendingKeeps]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network" });
+      for (let i = 0; i < n; i++) onWorker({ t: "keepDone", ...ref(key) });
+    }
+    if (sendingConv !== null) {
+      onWorker({ t: "attachmentSendFailed", convId: sendingConv, error: "locked", notSaved: false });
+    }
+    refreshMic();
   }
 
   /**

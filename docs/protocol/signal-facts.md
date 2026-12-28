@@ -4516,7 +4516,14 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     waiting, the shell terminates it: it can never store the note behind the error (no
     duplicate when the user records again). A lock then shows the locked view at once, and the
     next unlock starts a fresh worker (test
-    `a_worker_failure_while_a_voice_note_waits_terminates_the_worker`).
+    `a_worker_failure_while_a_voice_note_waits_terminates_the_worker`). What the shell still
+    waited for of that worker (views, saves, keeps, the send) is answered as failed, as the
+    worker does with no session, and Reset then opens no dialog: the locked view says the reset
+    failed. INFERRED: a worker's `message` and its `error` event are separate tasks, in an
+    order neither the spec nor the code fixes, so `attachmentSendStarted` may be posted but not
+    yet handled when the error arrives. The shell then terminates a worker whose core already
+    stored the note: the upload never runs (no duplicate is delivered), and the note is left as
+    a lock-grace `forceLock` mid-upload leaves one.
     The worker answers every voice send it drops: none without a session ("locked"), and a
     lock or unlink answers the one running ("locked", before the new state, so no late answer
     reaches a new session). There is no time limit on "sending" (a large upload on a slow link

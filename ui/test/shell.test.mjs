@@ -5442,6 +5442,63 @@ test("a_worker_failure_while_a_voice_note_waits_terminates_the_worker", async ()
   e.w.emit({ t: "attachmentSendStarted", convId: "a", messageId: "me.9" });
   e.w.fail();
   assert.equal(e.w.terminated, false, "stored already: its upload is left to run");
+  // Its later answer is still the shell's own (R12): nothing reaches the renderer, and the mic is
+  // free again.
+  const before = e.r.got.length;
+  assert.equal(micOf(e.env).getAttribute("aria-disabled"), "true", "the mic waits for the upload");
+  e.w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
+  assert.equal(e.r.got.length, before, "nothing posted to the renderer");
+  assert.equal(micOf(e.env).getAttribute("aria-disabled"), null, "the mic is free");
+});
+
+test("a_terminated_workers_pending_views_saves_and_keeps_are_answered_as_failed", async () => {
+  // Final Ruling: when onWorkerFail terminates the worker, the shell answers what it waited for
+  // as the worker does with no session, so the in-flight budget is freed and no tile stays
+  // Loading.
+  const c = await voiceChat();
+  const { env, w, r } = c;
+  w.emit({ t: "messages", convId: "a", items: [msgWith("m1", "a", att(0, "a.png"), att(1, "b.png"), att(2, "c.png"))], append: true });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  r.act({ t: "saveAttachment", msgId: "m1", index: 1 });
+  r.act({ t: "keepAttachment", msgId: "m1", index: 2 });
+  assert.equal(w.sent.filter((x) => x.t === "openAttachment" || x.t === "keepAttachment").length, 3);
+  await sentAndWaiting(c);
+  const before = r.got.length;
+  w.fail();
+  assert.equal(w.terminated, true);
+  const errs = r.got.slice(before).filter((u) => u.t === "attachmentError");
+  assert.deepEqual(errs.map((u) => [u.index, u.code]).sort(), [[0, "network"], [1, "network"], [2, "network"]],
+    "the view, the save and the keep are answered");
+  // The budget is free: a new request is not refused for the cap. (No worker gets it now: the
+  // shell has none until the next unlock.)
+  trusted(env, inStrip(env, ".voice-ok"));
+  const refusedBefore = r.got.filter((u) => u.t === "attachmentError").length;
+  for (const index of [0, 1, 2]) r.act({ t: "openAttachment", msgId: "m1", index });
+  r.act({ t: "openAttachment", msgId: "m1", index: 0 });
+  assert.equal(r.got.filter((u) => u.t === "attachmentError").length, refusedBefore, "no cap refusal");
+  // The voice send is answered too: the mic is free (a new send finds no worker: "failed").
+  assert.equal(micOf(env).getAttribute("aria-disabled"), null);
+});
+
+test("reset_with_no_live_worker_opens_no_dialog_and_says_reset_failed", async () => {
+  // Final Ruling: after a worker failure (or its termination) the confirm dialog does not open;
+  // the shell goes to the locked view (a fresh worker can reset) and says the reset failed.
+  for (const terminated of [false, true]) {
+    const c = await voiceChat();
+    const { env, w, h } = c;
+    if (terminated) await sentAndWaiting(c);
+    w.fail();
+    assert.equal(w.terminated, terminated);
+    if (terminated) trusted(env, inStrip(env, ".voice-ok"));
+    env.renderers.at(-1).act({ t: "resetData" });
+    assert.ok(resetDialog(env) === null, `${terminated}: no dialog`);
+    assert.ok(!w.sent.some((x) => x.t === "resetData"), "nothing sent");
+    assert.equal(h.screen, "pair", "the locked view");
+    assert.equal(w.terminated, true, "a broken worker is terminated");
+    const fresh = env.renderers.at(-1);
+    assert.ok(lockedShown(fresh));
+    assert.ok(fresh.got.some((u) => u.t === "notice" && u.notice === "resetFailed"), `${terminated}: resetFailed`);
+  }
 });
 
 test("a_worker_failure_while_sending_shows_the_error_on_a_phone_back_too", async () => {
