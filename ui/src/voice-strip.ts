@@ -57,9 +57,10 @@ export const MIC_SIZE_PX = 44;
  * show): only Cancel. `recording`: Cancel, Stop, Send. `preview`: the finished clip, played in
  * the shell. `limit`: the hour ran out. `sending`: the voice note went to the worker and the core
  * has not stored it yet (no control). `failed`: it was not sent; the clip is kept (Discard, Send
- * again). `denied` / `error`: why nothing records, with OK.
+ * again). `refused`: the shell refused it for good (a reply the chat never showed): Discard
+ * only. `denied` / `error`: why nothing records, with OK.
  */
-export type StripPhase = "starting" | "recording" | "preview" | "limit" | "sending" | "failed" | "denied" | "error";
+export type StripPhase = "starting" | "recording" | "preview" | "limit" | "sending" | "failed" | "refused" | "denied" | "error";
 export interface StripView {
   phase: StripPhase;
   /** The recording's length so far, or the clip's (preview, limit). */
@@ -250,6 +251,13 @@ export function renderStrip(v: StripView, h: StripHandlers, doc: Document): HTML
       box.setAttribute("aria-labelledby", "voice-text");
       row.append(button(doc, "voice-discard", VOICE_TEXT.discard, h.discard),
         button(doc, "voice-send primary", VOICE_TEXT.send, h.send));
+      box.append(text(VOICE_TEXT.error), row);
+      break;
+    case "refused":
+      // Refused for good: Desktop's error, Discard only (Send would be refused again).
+      box.setAttribute("role", "alertdialog");
+      box.setAttribute("aria-labelledby", "voice-text");
+      row.append(button(doc, "voice-discard", VOICE_TEXT.discard, h.discard));
       box.append(text(VOICE_TEXT.error), row);
       break;
     case "denied":

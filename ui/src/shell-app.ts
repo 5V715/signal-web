@@ -519,7 +519,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * Show `overlay` as the one shell dialog; the renderer is inert until it closes. `cancel`:
    * what a back does to it (default: closeDialog, its Cancel). Phone and tablet: its own entry.
    */
-  function openDialog(overlay: HTMLElement, cancel: (() => void) | null = null, userOpened = false): void {
+  function openDialog(overlay: HTMLElement, cancel: (() => void | false) | null = null, userOpened = false): void {
     doc.body.appendChild(overlay);
     dialog = overlay;
     dialogCancel = cancel;
@@ -530,7 +530,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (layout.mode !== "desktop" && nav && (userOpened || takeNavToken(2))) nav.pushDialog();
     refreshMic();
   }
-  let dialogCancel: (() => void) | null = null;
+  /** What a back does to the dialog; `false`: it stays (its history entry is pushed again). */
+  let dialogCancel: (() => void | false) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */
   let closingFromHistory = false;
 
@@ -539,7 +540,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (!dialog) return;
     closingFromHistory = true;
     try {
-      (dialogCancel ?? closeDialog)();
+      const stays: unknown = (dialogCancel ?? closeDialog)();
+      if (stays === false && dialog) {
+        nav?.pushDialog(); // it stays: the back took its entry, so it gets one again
+        return;
+      }
       if (dialog) closeDialog();
     } finally {
       closingFromHistory = false;
@@ -942,7 +947,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     known: (convId) => known.has(convId),
     dialogOpen: () => dialog !== null,
     // The user opened it: its history entry takes nothing of the renderer's nav budget.
-    openDialog: (el) => openDialog(el, null, true),
+    openDialog: (el, onBack) => openDialog(el, () => (onBack() ? false : closeDialog()), true),
     closeDialog: () => closeDialog(),
     isDialog: (el) => dialog === el,
     sendBusy: () => sendingConv !== null,
@@ -1176,6 +1181,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
+        if (openConv !== a.id) voice.chatChanged(); // its voice slot goes with it
         openConv = a.id;
         refreshAllowed = groups.has(a.id);
         membersAsked = false;
@@ -1198,6 +1204,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // notifier shows it again, the worker stops reloading it).
         if (screen !== "chats" || openConv === null) return;
         openConv = null;
+        voice.chatChanged();
         refreshAllowed = false;
         membersAsked = false;
         membersWaiting = null;

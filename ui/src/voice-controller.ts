@@ -25,8 +25,11 @@ export interface VoiceHost {
   known(convId: string): boolean;
   /** Another shell dialog is open. */
   dialogOpen(): boolean;
-  /** Open `el` as the one shell dialog: the renderer inert, its own history entry (no nav budget). */
-  openDialog(el: HTMLElement): void;
+  /**
+   * Open `el` as the one shell dialog: the renderer inert, its own history entry (no nav
+   * budget). `onBack`: a user back (phone, tablet); true keeps the dialog (its entry comes back).
+   */
+  openDialog(el: HTMLElement, onBack: () => boolean): void;
   /** Close the open dialog (the shell calls `closed(el)` back). */
   closeDialog(): void;
   /** `el` is the open dialog. */
@@ -107,11 +110,22 @@ export class VoiceController {
     this.#doc.defaultView?.addEventListener("blur", () => this.#away());
   }
 
-  /** The renderer's voiceSlot (chats screen only; never starts anything). */
+  /**
+   * The renderer's voiceSlot (never starts anything). An offer counts only on the chats screen
+   * for a known chat; a take-back always counts.
+   */
   slot(a: { convId: string; show: boolean; replyTo?: string }): void {
+    if (!a.show) {
+      if (this.#slot?.convId === a.convId) this.#slot = null;
+      return;
+    }
     if (this.#h.openChat() === null || !this.#h.known(a.convId)) return;
-    if (a.show) this.#slot = a.replyTo === undefined ? { convId: a.convId } : { convId: a.convId, replyTo: a.replyTo };
-    else if (this.#slot?.convId === a.convId) this.#slot = null;
+    this.#slot = a.replyTo === undefined ? { convId: a.convId } : { convId: a.convId, replyTo: a.replyTo };
+  }
+
+  /** The open chat changed or closed: its slot goes (the renderer offers the new one's). */
+  chatChanged(): void {
+    this.#slot = null;
   }
 
   /** The renderer is gone (a remount, a lock): its slot and the strip go with it. */
@@ -229,15 +243,17 @@ export class VoiceController {
     // Synchronously, in this click: its AudioContext may run (autoplay=()).
     const started = session.rec.start();
     session.el = this.#strip(session);
-    h.openDialog(session.el);
+    // A back is Cancel / Discard / OK, except while sending (the voice note already left).
+    h.openDialog(session.el, () => session.view.phase === "sending");
     h.toRenderer({ t: "voiceState", state: "open", sent: false });
     this.#focus(session);
     void started.then((r) => {
       if (this.#s !== session) return; // cancelled meanwhile (the recorder released it all)
-      // The user went to another window or tab during the permission prompt: nothing was
-      // recorded yet, so nothing is kept (Desktop's blur rule).
-      if (r === "recording" && (this.#doc.visibilityState === "hidden" || this.#doc.hasFocus?.() === false)) {
-        h.closeDialog();
+      // The tab was hidden during the permission prompt: nothing was recorded yet, so nothing
+      // is kept, and the error says so (never a silent close).
+      if (r === "recording" && this.#doc.visibilityState === "hidden") {
+        session.rec.cancel();
+        this.#phase(session, "error");
         return;
       }
       this.#phase(session, r);
@@ -252,7 +268,8 @@ export class VoiceController {
     el.addEventListener("keydown", (e) => {
       if ((e as KeyboardEvent).key !== "Escape" || e.isTrusted !== true || this.#s !== s) return;
       e.preventDefault();
-      this.#h.closeDialog();
+      // While sending, nothing: the voice note already left (as Desktop, no cancel once sent).
+      if (s.view.phase !== "sending") this.#h.closeDialog();
     });
     return el;
   }
@@ -260,7 +277,7 @@ export class VoiceController {
   #focus(s: VoiceSession): void {
     const pick = {
       starting: ".voice-cancel", recording: ".voice-stop", preview: ".voice-play", limit: ".voice-send",
-      sending: ".voice-box", failed: ".voice-send", denied: ".voice-ok", error: ".voice-ok",
+      sending: ".voice-box", failed: ".voice-send", refused: ".voice-discard", denied: ".voice-ok", error: ".voice-ok",
     }[s.view.phase];
     s.el.querySelector<HTMLElement>(pick)?.focus?.();
   }
@@ -367,7 +384,13 @@ export class VoiceController {
     if (this.#s !== s || res === null || s.busy) return;
     this.#stopPreview(s);
     const meta = { waveform: [...res.waveform], durationS: res.durationS };
-    if (h.openChat() === null || !h.known(s.convId) || h.sendBusy() || !h.replyOk(s.convId, s.replyTo) || !isVoiceMeta(meta)) {
+    // A refusal that would come again (an unknown chat, a reply it never showed, bad metadata):
+    // Discard only. One that may pass later (a send in flight): Send again too.
+    if (!h.known(s.convId) || !h.replyOk(s.convId, s.replyTo) || !isVoiceMeta(meta)) {
+      this.#phase(s, "refused");
+      return;
+    }
+    if (h.openChat() === null || h.sendBusy()) {
       this.#phase(s, "failed");
       return;
     }

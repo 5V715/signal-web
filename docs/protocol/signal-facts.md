@@ -4456,19 +4456,22 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     if you switch to another app."
   - **Escape is Cancel / Discard / OK, CONFIRMED** (`useEscapeHandling(onCancel)`); on phone
     and tablet a back is too (the strip has its own history entry, as every shell dialog).
+    While "sending" both do nothing (the voice note already left; as Desktop, no cancel once
+    sent): a back gives the strip its entry again.
   - While it is open the renderer is inert (as for every shell dialog). That also covers the
     spec's non-goal "recording while switching chats".
 - **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a
   tab hidden (`visibilitychange`), stop the recording into the preview (the encoder flushes;
-  the clip keeps its LAME tag). During the permission prompt a blur is not acted on; once the
-  microphone opens, a window without focus or a hidden tab ends the attempt (nothing was
-  recorded yet, so the strip closes and nothing is kept).
+  the clip keeps its LAME tag). During the permission prompt a blur is not acted on, and
+  focus is not checked when the microphone opens (the recording was started by the user's
+  trusted click). A tab hidden by then ends the attempt: nothing was recorded, nothing is
+  kept, and the strip shows the error (never a silent close).
 - **The hour, CONFIRMED** (L73-104): "Voice message recording stopped because the maximum time
   limit was reached." with "Discard" and "Send anyway".
 - **Errors.** "There was an error with the voice recorder." (L1365) for a failed or busy
   device, a worklet failure while recording (`onError`), a stop that gives nothing (the worklet
-  did not answer within 3 s, or its result was unusable) and a send the shell refuses (a reply
-  this chat never showed, a send in flight): never a silent end. A refused permission shows R7's
+  did not answer within 3 s, or its result was unusable) and a tab hidden when the microphone
+  opens: never a silent end. These come with "OK"; refused sends are under "Sending". A refused permission shows R7's
   text: "To send voice messages, allow Signal Web to access your microphone." (DIFFERS: Desktop's
   says "Signal Desktop"). Both with "OK".
 - **R5: the preview plays in the shell, INFERRED** (from Desktop's `CompositionRecordingDraft`):
@@ -4478,21 +4481,27 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
 - **Sending (signal-web only).** Send moves a copy of the clip to the worker and the strip shows
   "sending" (the time, Send waiting) until the core stored the message (`attachmentSendStarted`);
   then it closes as sent and the shell's clip is zero-filled. A refusal before that (a C3 code,
-  `bad voice note`, `too-large`, `cancelled`, a network failure, with or without `notSaved`)
-  and anything the shell refuses itself shows Desktop's error text with "Discard" and "Send"
-  (send again); the clip is kept until then and zero-filled on Discard. A failure after the
+  `bad voice note`, `too-large`, `cancelled`, a network failure, with or without `notSaved`),
+  and a shell refusal that may pass later (a send in flight), shows Desktop's error text with
+  "Discard" and "Send" (send again); the clip is kept until then and zero-filled on Discard. A
+  shell refusal that would come again (a reply this chat never showed, an unknown chat, bad
+  metadata) shows the same text with "Discard" only. A failure after the
   message was stored shows on the stored message; one whose failed state could not be saved
   (`notSaved`) is told to the renderer as a fixed send error (`sendErrorText`).
 - **No Retry for a failed voice note.** The renderer never had the clip (R5), and the core's
   resend needs the file again, so a stored failed voice note offers Remove only (the renderer's
   "again" mode; test `a_failed_voice_note_offers_remove_and_no_retry`).
 - **The strip's history entry** (phone, tablet) never takes from the renderer's nav budget: the
-  user opened it on a shell control, so a back always cancels it.
+  user opened it on a shell control, so a back always reaches it.
+- **The slot follows the chat.** A take-back (`voiceSlot show: false`) always counts, also with no
+  chat open; the shell drops its slot when the open chat changes or closes, so a reopened chat
+  shows the mic only once the renderer offers it again.
 - **R6: a voice note may quote, CONFIRMED** (`ts/state/ducks/composer.preload.ts` L758,
   L770-778): the renderer's `voiceSlot` carries the reply; the shell checks it with `replyOk`.
   After the send the renderer is told (`voiceState idle, sent: true`) and drops its reply bar.
-- **Memory.** The clip is transferred to the worker (no copy stays). Cancel, Discard, OK after
-  a failed send, a lock, unlink, reset, a remount and a stop zero-fill it, close the context and
+- **Memory.** Send transfers a copy of the clip to the worker; the shell keeps its own until the
+  core stored the message (then it is zero-filled), so a refusal before that can be sent again.
+  Cancel, Discard, OK after a failed send, a lock, unlink, reset, a remount and a stop zero-fill it, close the context and
   the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
   (as for saves); it is released when its URL is revoked and nothing references it. The preview's
   `<audio>` is paused, its `src` removed and `load()` called, so it lets go of its media.
