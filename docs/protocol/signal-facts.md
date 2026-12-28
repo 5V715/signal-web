@@ -4309,7 +4309,8 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
 `first_play_fetches_and_plays_from_a_blob_url`, `a_rejected_play_after_download_returns_to_play`.
 
 - **Bars, CONFIRMED** (`ts/components/conversation/MessageAudio.dom.tsx` L83-86,
-  `ts/hooks/useComputePeaks.dom.ts` `waveformToPeaks`, `ts/components/conversation/Waveform.dom.tsx`):
+  `ts/hooks/useComputePeaks.dom.ts` `waveformToPeaks`,
+  `ts/components/conversation/Waveform.dom.tsx`):
   47 bars (`BAR_COUNT`), each the mean of its stride of the waveform / 255. Heights are
   `max(4, 20 · value)` px (2 px before the download); bars before the position are played, and
   the bar at the position is drawn full height. signal-web: `AUDIO_BARS`, `waveformBars`.
@@ -4324,16 +4325,16 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
     scaled-away button is an invisible tab stop that screen readers announce. signal-web gives
     the hidden button `tabindex="-1"` and `aria-hidden="true"`, and removes both when it shows. A
     button that has focus when it hides keeps it, and gets both once focus has moved on (a
-    window blur keeps it the active element, so it stays as it is); a focused button never has them. Test
-    `a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus`.
+    window blur keeps it the active element, so it stays as it is); a focused button never has
+    them. Test `a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus`.
 - **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
   L9-27): the file size until the bytes are downloaded, or when the duration is under 1 s or not
   valid; otherwise the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:
   `playbackText` (`ui/src/playback.ts`) and `formatSize`.
 - **Seek keys, CONFIRMED** (`ts/components/conversation/WaveformScrubber.dom.tsx` L35-36,
   L86-93): ArrowUp and the arrow towards the end +1 s, ArrowDown and the arrow towards the start
-  −1 s, PageUp +5 s, PageDown −5 s. The player is left-to-right, so ArrowRight is forward. Moving
-  the position plays a paused player (`MessageAudio.dom.tsx` `updatePosition`). Test
+  −1 s, PageUp +5 s, PageDown −5 s. The player is left-to-right, so ArrowRight is forward.
+  Moving the position plays a paused player (`MessageAudio.dom.tsx` `updatePosition`). Test
   `seek_keys_move_by_desktops_steps`.
 - **Labels, CONFIRMED** (`_locales/en/messages.json` L7646, L7650, L7662): "Play audio
   attachment", "Pause audio attachment", "Playback time of audio attachment".
@@ -4346,9 +4347,18 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
   `blob:` URL (renderer CSP `media-src blob:`) on an `<audio>` element that is never in the DOM
   (`ui/src/renderer/audio.ts`). A chat switch, lock, screen change or the shell's `wipe` (lock,
   stop, unlink) pauses it and revokes the URL (`revokeAll`). Bytes no player waits for are
-  zero-filled. A
-  `play()` refused after a slow download (the click's activation expired; `autoplay=()` stays)
-  returns the button to Play with the bytes kept, and the next click plays at once.
+  zero-filled, and so are an image tile's that nothing waits for. Taken bytes (a player's or an
+  image tile's) are zero-filled right after `new Blob()` copied them (it copies at once).
+  INFERRED: the `Blob`'s own copy is the browser's and cannot be zero-filled (as for the shell's
+  preview and saves, 10.6); it is released when its URL is revoked and nothing references it.
+  Tests `unclaimed_image_bytes_and_blob_copied_bytes_are_zero_filled`,
+  `audio_bytes_a_player_takes_are_zero_filled_after_the_blob_copy`. A `play()` refused after a
+  slow download (the click's activation expired; `autoplay=()` stays) returns the button to
+  Play with the bytes kept, and the next click plays at once.
+  - **Play while loading asks again**, as an image tile's Show does: the shell de-duplicates a
+    request in flight, so a request it dropped (Play right after Cancel, before the worker's
+    "cancelled" answer) never leaves the tile loading for good (test
+    `play_cancel_play_recovers_when_the_cancelled_answer_comes`).
 
 ### 10.5 Encoding in the shell
 
@@ -4404,9 +4414,13 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
 - **Output sample rate, CONFIRMED by running Desktop's build:** `wrapper.c` sets no output rate,
   so LAME picks it: at VBR quality 7 an input of 32 kHz or more (a 44.1 or 48 kHz context) gives
   **32 kHz** mono MPEG-1 Layer III frames (observed up to 96 kbps on white noise: MPEG-1 has
-  no 90 kbps rate, 96 is the next one above the cap). A 16-24 kHz context gives MPEG-2 and 8 kHz MPEG-2.5 frames;
-  the core's sniff accepts all three (10.3). The context's own rate is the encoder's input rate
-  and the duration's divisor, as Desktop.
+  no 90 kbps rate, 96 is the next one above the cap). A 16-24 kHz context gives MPEG-2 and
+  8 kHz MPEG-2.5 frames; the core's sniff accepts all three (10.3). The context's own rate is
+  the encoder's input rate and the duration's divisor, as Desktop. The core's tests sniff and
+  send the vendored encoder's real output (`core/src/testdata/voice-lame.mp3`, 0.3 s of a tone
+  at 48 kHz, made by `scripts/make-voice-fixture.mjs`; tests
+  `sniffs_the_vendored_lame_encoders_output`,
+  `a_voice_note_from_the_vendored_lame_encoder_is_sent_as_a_voice_note`).
 - **R2: support check.** Recording is offered when `isSecureContext`,
   `navigator.mediaDevices.getUserMedia`, `AudioContext` and `AudioWorkletNode` exist
   (`browserVoiceEnv.supported`); otherwise the mic button says "Your browser can't record voice
@@ -4421,8 +4435,9 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
   opaque-origin sandbox: in Chrome the iframe's `allowsFeature("microphone")` is false and its
   `getUserMedia` fails (`SecurityError`), while the top document records (e2e
   `the_renderer_iframe_has_no_microphone`, and on the shell's real frame,
-  `the_real_renderer_frame_has_no_microphone_while_the_shell_records`). The shell CSP gains `media-src blob:` (the preview
-  plays in the shell; the renderer's srcdoc is bound by the shell's CSP as well as its own).
+  `the_real_renderer_frame_has_no_microphone_while_the_shell_records`). The shell CSP gains
+  `media-src blob:` (the preview plays in the shell; the renderer's srcdoc is bound by the
+  shell's CSP as well as its own).
 
 ### 10.6 Recording UI
 
@@ -4466,9 +4481,10 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     could flip the mic in under a click meant for its own Send. The strip names no chat (as
     Desktop's).
 - **R4: the strip is a shell dialog docked at the bottom, INFERRED** (from Desktop's
-  `ts/components/CompositionRecording.dom.tsx`, not checked line by line): it replaces the composer while recording, with
-  Cancel, the timer (`m:ss`, `h:mm:ss` from an hour, `durationToPlaybackText`), the live level
-  (the last 400 levels, newest on the right) and Send.
+  `ts/components/CompositionRecording.dom.tsx`, not checked line by line): it replaces the
+  composer while recording, with Cancel, the timer (`m:ss`, `h:mm:ss` from an hour,
+  `durationToPlaybackText`), the live level (the last 400 levels, newest on the right) and
+  Send.
   - **signal-web only: Stop** ("Stop", name "Stop recording"; the spec's button, Desktop has
     none): stops into the preview.
   - **signal-web only: no Stop or Send before the microphone records.** While the permission
@@ -4478,7 +4494,25 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   - **Escape is Cancel / Discard / OK, CONFIRMED** (`useEscapeHandling(onCancel)`); on phone
     and tablet a back is too (the strip has its own history entry, as every shell dialog).
     While "sending" both do nothing (the voice note already left; as Desktop, no cancel once
-    sent): a back gives the strip its entry again.
+    sent): after a back the browser steps forward to the strip's own entry again
+    (`NavHistory.keepDialog`, `history.go(1)`).
+  - **signal-web only: no push from popstate.** Chrome's history-manipulation intervention
+    marks the entry a page pushes from without user activation as one its back button skips,
+    and a back gives the page no activation. Pushing the strip's entry again inside `popstate`
+    would so have a later back skip the chat's entry (closing two levels at once, or leaving
+    the app). Stepping forward to the existing entry adds none. e2e
+    `a_back_while_sending_keeps_the_strip_and_its_own_history_entry_in_chrome` (phone layout,
+    the real shell and `browserHistoryEnv`; the back is the mouse's back button): the strip
+    stays on its own entry (same state, no new entry) over two backs. INFERRED: CDP gives no
+    back that applies the intervention (neither the mouse's back button nor
+    `Page.navigateToHistoryEntry` skipped even entries pushed at load without activation), so
+    the e2e checks that nothing is pushed, not Chrome's skipping itself.
+  - **signal-web only: a worker failure while sending** (its error event) shows the error with
+    "OK": no answer will come (test `a_worker_failure_while_sending_shows_the_error_and_ok_closes`).
+    The worker answers every voice send it drops: none without a session ("locked"), and a
+    lock or unlink answers the one running ("locked", before the new state, so no late answer
+    reaches a new session). There is no time limit on "sending" (a large upload on a slow link
+    can take long; Desktop has none).
   - While it is open the renderer is inert (as for every shell dialog). That also covers the
     spec's non-goal "recording while switching chats".
 - **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a
@@ -4491,22 +4525,29 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   limit was reached." with "Discard" and "Send anyway".
 - **Errors.** "There was an error with the voice recorder." (L1365) for a failed or busy
   device, a worklet failure while recording (`onError`), a stop that gives nothing (the worklet
-  did not answer within 3 s, or its result was unusable) and a tab hidden when the microphone
-  opens: never a silent end. These come with "OK"; refused sends are under "Sending". A refused permission shows R7's
-  text: "To send voice messages, allow Signal Web to access your microphone." (DIFFERS: Desktop's
-  says "Signal Desktop"). Both with "OK".
+  did not answer within 3 s, or its result was unusable), a tab hidden when the microphone
+  opens and a worker failure while sending: never a silent end. These come with "OK"; refused
+  sends are under "Sending". A refused permission shows R7's text: "To send voice messages,
+  allow Signal Web to access your microphone." (DIFFERS: Desktop's says "Signal Desktop").
+  Both with "OK".
 - **R5: the preview plays in the shell, INFERRED** (from Desktop's `CompositionRecordingDraft`):
   play / pause (Desktop's audio labels, L7646, L7650), the time (the countdown while it plays, as
   the player), "Discard" and "Send". It plays from a `blob:` URL made on the first Play and
   revoked when the strip closes; the clip never reaches the renderer.
 - **Sending (signal-web only).** Send moves a copy of the clip to the worker and the strip shows
   "sending" (the time, Send waiting) until the core stored the message (`attachmentSendStarted`);
-  then it closes as sent and the shell's clip is zero-filled. A refusal before that (a C3 code,
-  `bad voice note`, `too-large`, `cancelled`, a network failure, with or without `notSaved`),
-  and a shell refusal that may pass later (a send in flight), shows Desktop's error text with
-  "Discard" and "Send" (send again); the clip is kept until then and zero-filled on Discard. A
-  shell refusal that would come again (a reply this chat never showed, an unknown chat, bad
-  metadata) shows the same text with "Discard" only. A failure after the
+  then it closes as sent and the shell's clip is zero-filled. A refusal before that which may
+  pass later (`cancelled`, `upload in progress`, `retry in progress`, `network`, `locked`,
+  `identity changed`, `send failed`; with or without `notSaved`), and a shell refusal that may
+  pass later (a send in flight), shows Desktop's error text with "Discard" and "Send" (send
+  again); the clip is kept until then and zero-filled on Discard. A refusal that would come
+  again with the same clip, chat and reply shows the same text with "Discard" only: the core's
+  C3 codes (`not-member`, `admins-only`, `pending`, `ended`), `too-large`, `bad voice note` and
+  the other malformed-send codes (`VOICE_REFUSAL`, every code classified; test
+  `core_refusals_that_would_come_again_offer_discard_only`), and the shell's own (a reply this
+  chat never showed, an unknown chat, bad metadata; tests
+  `a_chat_no_longer_known_is_refused_with_discard_only`,
+  `bad_metadata_is_refused_with_discard_only`). A failure after the
   message was stored shows on the stored message; one whose failed state could not be saved
   (`notSaved`) is told to the renderer as a fixed send error (`sendErrorText`).
 - **No Retry for a failed voice note.** The renderer never had the clip (R5), and the core's
@@ -4522,8 +4563,8 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   After the send the renderer is told (`voiceState idle, sent: true`) and drops its reply bar.
 - **Memory.** Send transfers a copy of the clip to the worker; the shell keeps its own until the
   core stored the message (then it is zero-filled), so a refusal before that can be sent again.
-  Cancel, Discard, OK after a failed send, a lock, unlink, reset, a remount and a stop zero-fill it, close the context and
-  the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
+  Cancel, Discard, OK after a failed send, a lock, unlink, reset, a remount and a stop zero-fill
+  it, close the context and the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
   (as for saves); it is released when its URL is revoked and nothing references it. The preview's
   `<audio>` is paused, its `src` removed and `load()` called, so it lets go of its media.
 - **R11: no Ctrl/⌘+Shift+Y.** Desktop's shortcut ("Begin recording voice note",

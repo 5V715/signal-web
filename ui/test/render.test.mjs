@@ -9641,18 +9641,21 @@ test("a_drag_on_the_seek_range_is_not_overwritten_by_time_updates", async () => 
   } finally { u.restore(); }
 });
 
-test("play_while_loading_asks_only_once", () => {
+test("play_while_loading_asks_again_as_show_does", () => {
+  // Every Play while loading asks again (the shell de-duplicates a request in flight), so a
+  // request the shell dropped never leaves the tile loading for good (final review M2).
   const u = trackUrls();
   try {
     const { document, sent, click } = chatWith([voiceAtt()]);
     click(playBtn(document));
     click(playBtn(document));
     click(playBtn(document));
-    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 1);
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 3);
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/);
     // After Cancel, Play asks again.
     click(button(document, "Cancel"));
     click(playBtn(document));
-    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 2);
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 4);
   } finally { u.restore(); }
 });
 
@@ -9894,4 +9897,65 @@ test("a_failed_voice_note_offers_remove_and_no_retry", () => {
   // The shell's voice send's events never reach the renderer, so no queue copy can appear.
   r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
   assert.equal(r.btn("Retry"), undefined);
+});
+
+// ---- voice notes, final review fixes ------------------------------------------------------------
+
+test("unclaimed_image_bytes_and_blob_copied_bytes_are_zero_filled", async () => {
+  // Final review M1: every attachment buffer the renderer gets is zero-filled once it is not
+  // needed: unclaimed (nothing waits, a wrong type), and right after new Blob() copied it.
+  const u = trackUrls();
+  try {
+    const r = chatWith([att({ contentType: "image/png" })]);
+    const send = (ct = "image/png", msgId = "m1") => {
+      const buf = new Uint8Array([1, 2, 3]).buffer;
+      r.h.apply({ t: "attachment", msgId, index: 0, contentType: ct, bytes: buf });
+      return [...new Uint8Array(buf)];
+    };
+    assert.deepEqual(send(), [0, 0, 0], "nobody waits");
+    r.click(button(r.document, "Show"));
+    assert.deepEqual(send("text/html"), [0, 0, 0], "a type this renderer does not decode");
+    assert.deepEqual(send("image/png", "zz"), [0, 0, 0], "a message not shown");
+    assert.equal(u.made.length, 0);
+    // Taken: the Blob holds its own copy, and the transferred buffer is zero-filled.
+    assert.deepEqual(send(), [0, 0, 0], "taken, then zero-filled");
+    assert.equal(u.made.length, 1);
+    assert.deepEqual([...new Uint8Array(await u.made[0].blob.arrayBuffer())], [1, 2, 3], "the Blob's copy");
+  } finally { u.restore(); }
+});
+
+test("audio_bytes_a_player_takes_are_zero_filled_after_the_blob_copy", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    fakeAudio(document);
+    click(playBtn(document));
+    const buf = new Uint8Array([1, 2, 3]).buffer;
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "audio/mpeg", bytes: buf });
+    assert.equal(u.made.length, 1, "taken");
+    assert.deepEqual([...new Uint8Array(buf)], [0, 0, 0]);
+    assert.deepEqual([...new Uint8Array(await u.made[0].blob.arrayBuffer())], [1, 2, 3], "the Blob's copy");
+  } finally { u.restore(); }
+});
+
+test("play_cancel_play_recovers_when_the_cancelled_answer_comes", async () => {
+  // Final review M2: Play, Cancel, Play again before the shell freed its request (it drops the
+  // second ask), then the worker's "cancelled" answer: a further Play asks again, as Show does.
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const asks = () => sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    click(button(document, "Cancel"));
+    click(playBtn(document));
+    assert.equal(asks(), 2);
+    h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/, "still loading");
+    click(playBtn(document));
+    assert.equal(asks(), 3, "Play asks again while loading");
+    h.apply(audioBytes());
+    assert.equal(audios.length, 1);
+    assert.equal(audios[0].plays, 1, "and plays when the bytes come");
+  } finally { u.restore(); }
 });

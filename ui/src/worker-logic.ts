@@ -508,6 +508,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * conversation runs); cleared when its send is done or failed.
    */
   const progressAt = new Map<string, number>();
+  /**
+   * The shell's voice sends running in this generation (one entry per send, by chat). The
+   * shell's strip waits for each one's answer, so a lock or unlink answers them ("locked")
+   * before it posts the new state; their late results then post nothing (final review I1).
+   */
+  const voiceSends = new Set<{ convId: string }>();
 
   /**
    * Per conversation, the getPictures call whose answer may still post (the latest asked):
@@ -524,6 +530,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
   /** A new generation: everything of the old session's sends is forgotten. Returns it. */
   const bumpGeneration = (): number => {
+    for (const v of voiceSends) post({ t: "attachmentSendFailed", convId: v.convId, error: "locked", notSaved: false });
+    voiceSends.clear();
     progressAt.clear();
     pictureLatest.clear();
     textHolds.clear(); // held core events of the old session's text sends go with them
@@ -1600,9 +1608,20 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           if (bytes) new Uint8Array(bytes).fill(0);
           bytes = null;
         };
-        if (!c || !bytes) { wipe(); return; }
+        if (!c || !bytes) {
+          wipe();
+          // The shell's voice note is answered (its strip waits for an answer); the renderer's
+          // queue handles a lock itself.
+          if (cmd.voice) {
+            post({ t: "attachmentSendFailed", convId: cmd.convId, error: c ? "empty attachment" : "locked", notSaved: false });
+          }
+          return;
+        }
         const gen = generation;
         const convId = cmd.convId;
+        // Answered by the lock if the generation ends first (bumpGeneration), else below.
+        const voiceSend = cmd.voice ? { convId } : null;
+        if (voiceSend) voiceSends.add(voiceSend);
         const onProgress = (sent: number, total: number): void => {
           if (gen !== generation) return;
           const now = Date.now();
@@ -1632,6 +1651,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
         } catch (e) {
           if (gen !== generation) return;
+          if (voiceSend) voiceSends.delete(voiceSend);
           const f = attachmentSendError(e);
           // A refused second send must not reset the running upload's throttle.
           if (f.error !== "upload in progress") progressAt.delete(convId);
@@ -1639,6 +1659,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           return;
         }
         if (gen !== generation) return;
+        if (voiceSend) voiceSends.delete(voiceSend);
         progressAt.delete(convId);
         const m = out ? toMessage(out.message) : null;
         if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });

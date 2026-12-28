@@ -4715,8 +4715,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           return;
         }
         const type = imageType(u.contentType);
-        if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) return;
+        if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) {
+          new Uint8Array(u.bytes).fill(0); // unclaimed: zero-filled, as the audio path does
+          return;
+        }
+        // new Blob() copies the bytes at once: the transferred buffer is zero-filled after it
+        // (the Blob's own copy is the browser's: it goes with the revoked URL, facts 10.4).
         const url = URL.createObjectURL(new Blob([u.bytes], { type }));
+        new Uint8Array(u.bytes).fill(0);
         st.tiles.set(key, { url, loading: false, error: null });
         refreshTile(u.msgId, u.index);
         return;

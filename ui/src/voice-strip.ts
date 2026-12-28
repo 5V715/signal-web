@@ -57,8 +57,9 @@ export const MIC_SIZE_PX = 44;
  * show): only Cancel. `recording`: Cancel, Stop, Send. `preview`: the finished clip, played in
  * the shell. `limit`: the hour ran out. `sending`: the voice note went to the worker and the core
  * has not stored it yet (no control). `failed`: it was not sent; the clip is kept (Discard, Send
- * again). `refused`: the shell refused it for good (a reply the chat never showed): Discard
- * only. `denied` / `error`: why nothing records, with OK.
+ * again). `refused`: the shell or the core refused it for good (a reply the chat never showed,
+ * a chat it may not send to): Discard only. `denied` / `error`: why nothing records (or the
+ * worker failed while sending), with OK.
  */
 export type StripPhase = "starting" | "recording" | "preview" | "limit" | "sending" | "failed" | "refused" | "denied" | "error";
 export interface StripView {

@@ -530,7 +530,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     if (layout.mode !== "desktop" && nav && (userOpened || takeNavToken(2))) nav.pushDialog();
     refreshMic();
   }
-  /** What a back does to the dialog; `false`: it stays (its history entry is pushed again). */
+  /** What a back does to the dialog; `false`: it stays (the browser steps forward to its entry again). */
   let dialogCancel: (() => void | false) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */
   let closingFromHistory = false;
@@ -542,7 +542,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     try {
       const stays: unknown = (dialogCancel ?? closeDialog)();
       if (stays === false && dialog) {
-        nav?.pushDialog(); // it stays: the back took its entry, so it gets one again
+        // It stays: the back took its entry, so the browser steps forward to it again (never a
+        // push from popstate: Chrome's back button would then skip the entry below, facts 10.6).
+        nav?.keepDialog();
         return;
       }
       if (dialog) closeDialog();
@@ -1866,6 +1868,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function onWorkerFail(): void {
     if (stopped) return;
     coreBroken = true;
+    voice.workerFailed(); // a voice note waiting for this worker's answer gets none now
     // A lock is waiting for this worker: it will not come now.
     if (lockTimer !== null) {
       forceLock();

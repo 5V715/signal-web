@@ -168,7 +168,7 @@ pub fn is_visual_media(content_type: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ftyp_box(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
@@ -263,6 +263,37 @@ mod tests {
             v.extend_from_slice(&f);
         }
         v
+    }
+
+    /// A voice note as the shell records it: the vendored LAME build
+    /// (`web/vendor/lame`) at the recorder's settings, its LAME tag frame
+    /// over the first frame (`testdata/README.md` says how it is made).
+    pub(crate) const LAME_VOICE_NOTE: &[u8] = include_bytes!("testdata/voice-lame.mp3");
+
+    #[test]
+    fn sniffs_the_vendored_lame_encoders_output() {
+        let mp3 = LAME_VOICE_NOTE;
+        assert!(mp3.len() < 8 * 1024, "small: {}", mp3.len());
+        assert_eq!(sniff(mp3), Some("audio/mpeg"));
+        // No ID3 tag: it is the frame-header rule that accepts it. The LAME
+        // tag frame (Xing "Info" or "Xing", then "LAME") is the first frame.
+        assert!(!mp3.starts_with(b"ID3"));
+        let first = mpeg_frame_len(mp3).expect("a Layer III frame at 0");
+        let tag = &mp3[..first];
+        assert!(
+            tag.windows(4).any(|w| w == b"Info" || w == b"Xing"),
+            "the Xing/Info tag"
+        );
+        assert!(tag.windows(4).any(|w| w == b"LAME"), "the LAME tag");
+        // Every frame header follows the one before at its length, to the end.
+        let mut at = 0;
+        let mut frames = 0;
+        while at < mp3.len() {
+            at += mpeg_frame_len(&mp3[at..]).expect("a frame header");
+            frames += 1;
+        }
+        assert_eq!(at, mp3.len(), "whole frames only");
+        assert!(frames > 3, "{frames} frames");
     }
 
     #[test]

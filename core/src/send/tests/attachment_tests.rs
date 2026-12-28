@@ -1427,6 +1427,31 @@ fn a_failed_voice_note_shows_its_player_and_a_retry_resends_its_meta() {
 }
 
 #[test]
+fn a_voice_note_from_the_vendored_lame_encoder_is_sent_as_a_voice_note() {
+    // The shell's real encoder output (not synthetic frames) passes the core's
+    // sniff and voice checks (final review M7).
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        with_phone(&us).await;
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        let bytes = crate::sniff::tests::LAME_VOICE_NOTE.to_vec();
+        let a = voice(bytes, voice_meta(&[0, 128, 255], 300));
+        let out = send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap();
+        assert!(out.uploaded);
+        let p = &bob_got(&us, &bob, 0).await.attachments[0];
+        assert_eq!(p.content_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(p.flags, Some(1), "VOICE_MESSAGE");
+        assert_eq!(p.audio_duration_seconds, Some(0.3));
+        assert_eq!(out.outcome.message.attachments[0].flags, 1);
+    });
+}
+
+#[test]
 fn a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused() {
     let mut pool = LocalPool::new();
     let us = pool.run_until(us_ahead());

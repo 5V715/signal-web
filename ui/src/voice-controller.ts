@@ -6,7 +6,9 @@
 // The renderer only offers its Send slot (voiceSlot) and learns voiceState. Only a trusted click
 // on these controls starts, stops or sends a recording (R3, R4, R5, R12).
 
-import { isVoiceMeta, type Layout, type ShellCommand, type ViewUpdate, type WorkerEvent } from "./protocol.js";
+import {
+  isVoiceMeta, type AttachmentSendError, type Layout, type ShellCommand, type ViewUpdate, type WorkerEvent,
+} from "./protocol.js";
 import { MAX_PEAKS, VoiceRecorder, type VoiceEnv, type VoiceResult } from "./voice.js";
 import { placeMic, renderMicButton, renderStrip, updateStrip, type StripHandlers, type StripPhase, type StripView } from "./voice-strip.js";
 
@@ -53,6 +55,35 @@ export interface VoiceHost {
  * `sendErrorText`'s default; the renderer's modules are not shipped beside the shell's).
  */
 export const VOICE_SEND_FAILED_TEXT = "Couldn't send. Try again.";
+/**
+ * How the strip shows a refusal before the core stored the voice note, per core code: "refused"
+ * (Discard only) for one that would come again with the same clip, chat and reply; "failed"
+ * (Discard, Send again) for one that may pass later. Every code is listed, so a new one must be
+ * classified here (the compiler checks it).
+ */
+export const VOICE_REFUSAL: Readonly<Record<AttachmentSendError, "refused" | "failed">> = Object.freeze({
+  "not-member": "refused",
+  "admins-only": "refused",
+  pending: "refused",
+  ended: "refused",
+  "too-large": "refused",
+  "nothing to retry": "refused",
+  "bad conversation id": "refused",
+  "message body too long": "refused",
+  "empty attachment": "refused",
+  "bad reply target": "refused",
+  "bad mention": "refused",
+  "bad range": "refused",
+  "bad voice note": "refused",
+  "bad dimensions": "refused",
+  cancelled: "failed",
+  "upload in progress": "failed",
+  "retry in progress": "failed",
+  network: "failed",
+  locked: "failed",
+  "identity changed": "failed",
+  "send failed": "failed",
+});
 /** Mic and strip Send clicks this soon after the button appeared are ignored (input protection). */
 export const VOICE_INPUT_GUARD_MS = 500;
 /** How often the strip's timer is redrawn while recording (levels redraw it too). */
@@ -151,8 +182,9 @@ export class VoiceController {
   /**
    * A worker attachment-send event: true if it is the shell's own voice send's (then it is not
    * posted to the renderer, R12). Before the core stored it (no attachmentSendStarted), a failure
-   * shows the error in the strip, with the clip kept for Send again or Discard; a failure the
-   * core could not save after that is told to the renderer as a send error (fixed text).
+   * shows the error in the strip, with the clip kept for Discard, and for Send again unless the
+   * refusal would come again (VOICE_REFUSAL); a failure the core could not save after that is
+   * told to the renderer as a send error (fixed text).
    */
   workerEvent(e: Extract<WorkerEvent, { t: "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" }>): boolean {
     if (e.convId !== this.#sending) return false;
@@ -170,13 +202,23 @@ export class VoiceController {
       this.#sending = null;
       this.#sendStarted = false;
       if (e.t === "attachmentSendFailed") {
-        if (waiting && !started) this.#phase(s, "failed");
+        if (waiting && !started) this.#phase(s, VOICE_REFUSAL[e.error]);
         else if (e.notSaved) {
           this.#h.toRenderer({ t: "error", where: "send", code: "failed", message: VOICE_SEND_FAILED_TEXT });
         }
       }
     }
     return true;
+  }
+
+  /**
+   * The worker failed (its error event): a voice note waiting in "sending" gets no answer now, so
+   * the strip shows its error (OK closes it, the clip zero-filled). The send stays the shell's
+   * (a late answer of it is still not posted to the renderer, R12).
+   */
+  workerFailed(): void {
+    const s = this.#s;
+    if (s !== null && s.view.phase === "sending") this.#phase(s, "error");
   }
 
   /**

@@ -642,3 +642,57 @@ test("fuzz_dropped_then_resumed_calls_never_leave_the_app_or_wedge", () => {
   }
   assert.equal(stuck, 0, `${stuck} runs stayed wedged after calls resumed`);
 });
+
+test("keep_dialog_steps_forward_to_the_dialogs_own_entry_without_a_push", () => {
+  // Final review M3: a dialog that stays on a back (the voice strip while sending) gets its own
+  // entry back by a step forward (go(1)), never by a push from popstate: Chrome marks the entry
+  // a page pushes from without user activation as one its back button skips.
+  const h = fakeHistory();
+  const levels = [];
+  let nav = null;
+  let keep = true;
+  let backs = 0;
+  nav = new N.NavHistory(h, (l) => levels.push(l), () => { backs++; if (keep) nav.keepDialog(); });
+  nav.start();
+  nav.push("chat");
+  nav.pushDialog();
+  const dialog = h.states[2];
+  const pushes = h.pushes.length;
+  h.userBack();
+  h.flush();
+  assert.equal(backs, 1);
+  assert.equal(h.pushes.length, pushes, "nothing pushed");
+  assert.deepEqual(h.gos, [1], "one step forward");
+  assert.ok(h.state() === h.states[2] && h.state().n === dialog.n, "on the dialog's own entry");
+  assert.deepEqual(nav.levels(), ["base", "chat", "dialog"]);
+  assert.deepEqual(levels, [], "the renderer is told nothing");
+  // Again: the same.
+  h.userBack();
+  h.flush();
+  assert.equal(backs, 2);
+  assert.equal(h.pushes.length, pushes);
+  assert.deepEqual(h.gos, [1, 1]);
+  assert.equal(h.state().n, dialog.n);
+  // It may close now: a back cancels it as any dialog's.
+  keep = false;
+  h.userBack();
+  h.flush();
+  assert.equal(backs, 3);
+  assert.deepEqual(nav.levels(), ["base", "chat"]);
+  assert.equal(h.state().nav, "chat");
+  assert.deepEqual(h.gos, [1, 1]);
+  // keepDialog with nothing to keep (no back took a dialog's entry): nothing.
+  nav.keepDialog();
+  assert.deepEqual(h.gos, [1, 1]);
+  assert.deepEqual(nav.levels(), ["base", "chat"]);
+  // A back two entries at once over the dialog: not kept (the entry below it is not where the
+  // browser is); the renderer is told its level.
+  keep = true;
+  nav.pushDialog();
+  h.queued.push(-2);
+  h.flush();
+  assert.equal(backs, 4);
+  assert.deepEqual(nav.levels(), ["base"]);
+  assert.deepEqual(levels, ["list"]);
+  assert.deepEqual(h.gos, [1, 1], "no step forward");
+});

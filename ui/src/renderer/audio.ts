@@ -108,14 +108,18 @@ export class AudioPlayers {
   /**
    * Bytes of tile `key`: taken only for a player waiting for them (Play pressed, the tile
    * loading without a URL) of an audio type on both sides. Then a blob URL and an element are
-   * made and it plays. False: not taken (the caller zero-fills them).
+   * made and it plays. True: taken (its bytes zero-filled after the Blob copy); false: not
+   * taken (the caller zero-fills them).
    */
   receive(key: string, msgId: string, index: number, contentType: string, bytes: ArrayBuffer): boolean {
     const t = this.host.tiles.get(key);
     const p = this.players.get(key);
     if (!this.host.shown(msgId, index) || !t || !t.loading || t.url !== null || !p?.wantPlay ||
       !isAudioType(contentType)) return false;
+    // new Blob() copies the bytes at once: the caller's buffer is zero-filled after it (the
+    // Blob's own copy is the browser's: it goes with the revoked URL, facts 10.4).
     const url = URL.createObjectURL(new Blob([bytes], { type: audioBlobType(contentType) }));
+    new Uint8Array(bytes).fill(0);
     this.host.tiles.set(key, { url, loading: false, error: null, keeping: t.keeping === true });
     this.load(p, key, url);
     this.host.refresh(msgId, index);
@@ -158,8 +162,12 @@ export class AudioPlayers {
       return;
     }
     p.wantPlay = true;
-    // Already asked: the bytes are on their way (Cancel ends the wait).
-    if (t?.loading) return;
+    // Already loading: asked again, as image Show does (the shell de-duplicates a request in
+    // flight), so a request it dropped (Play right after Cancel) never leaves it loading.
+    if (t?.loading) {
+      this.host.open(msgId, index);
+      return;
+    }
     this.host.tiles.set(key, { url: null, loading: true, error: null, keeping: t?.keeping === true });
     this.host.refresh(msgId, index);
     this.host.open(msgId, index);

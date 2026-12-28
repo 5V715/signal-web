@@ -4,7 +4,9 @@
 // local http server with the bundle's own headers (buildHeaders: CSP, Trusted Types,
 // Permissions-Policy microphone=(self), COOP/COEP). A test page imports ./voice.js and records
 // through the real AudioWorklet and Desktop's LAME build; a sandboxed iframe made as the shell
-// makes the renderer's shows that the renderer gets no microphone.
+// makes the renderer's shows that the renderer gets no microphone. The real shell (shell-app.js,
+// with the real renderer frame, layout and history and a stand-in worker) shows a back while
+// the strip waits in "sending" (phone layout) keeps the strip on its own history entry.
 // Needs ui/build (`npm run --prefix ui build`) and Chrome, so it only runs with BUNDLE_E2E=1.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
@@ -116,6 +118,34 @@ window.shellRecords = async () => {
 window.ready = 1;
 `;
 
+/**
+ * The real shell (ui/build/shell-app.js startShell, as shell.ts starts it) with the real renderer
+ * frame, layout, history (browserHistoryEnv) and microphone; only the core worker is a stand-in
+ * that records what it gets and answers only when told (window.emit).
+ */
+const REAL_SHELL_JS = `import { startShell } from "./shell-app.js";
+import { mountRenderer } from "./renderer-frame.js";
+import { browserHistoryEnv, browserLayoutEnv } from "./nav.js";
+import { browserVoiceEnv } from "./voice.js";
+window.sent = [];
+void startShell({
+  doc: document,
+  acquireLock: async () => true,
+  checkIntegrity: async () => ({ version: 1, channel: "release", signer: "ab".repeat(32) }),
+  spawnWorker: (onEvent, onFail) => {
+    window.emit = onEvent;
+    window.fail = onFail;
+    return { post: (c) => { window.sent.push(c.t === "sendAttachment" ? { ...c, bytes: c.bytes.byteLength } : c); }, terminate() {} };
+  },
+  mountRenderer,
+  openWindow: () => {},
+  deviceName: "signal-web (e2e)",
+  layout: browserLayoutEnv(window),
+  history: browserHistoryEnv(window),
+  voice: browserVoiceEnv(window),
+}).then(() => { window.ready = 1; });
+`;
+
 /** In the renderer frame (over CDP): what it may do with the microphone. */
 const IN_RENDERER = `(async () => {
   const fp = document.permissionsPolicy ?? document.featurePolicy;
@@ -137,6 +167,8 @@ const PAGES = {
   "/frame-e2e.js": FRAME_PAGE_JS,
   "/real-frame-e2e.html": '<!doctype html><meta charset="utf-8"><body><script type="module" src="./real-frame-e2e.js"></script></body>',
   "/real-frame-e2e.js": REAL_FRAME_JS,
+  "/real-shell-e2e.html": '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="./shell.css"><body><script type="module" src="./real-shell-e2e.js"></script></body>',
+  "/real-shell-e2e.js": REAL_SHELL_JS,
 };
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8" };
 
@@ -159,7 +191,7 @@ before(async () => {
       if (file.startsWith(BUILD + "/") && existsSync(file) && statSync(file).isFile()) body = readFileSync(file);
     }
     if (body === undefined) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("not found"); return; }
-    res.writeHead(200, { ...(path.startsWith("/real-frame-e2e") ? realHeaders : HEADERS), "Content-Type": TYPES[extname(path)] ?? "application/octet-stream", "Cache-Control": "no-store" });
+    res.writeHead(200, { ...(path.startsWith("/real-frame-e2e") || path.startsWith("/real-shell-e2e") ? realHeaders : HEADERS), "Content-Type": TYPES[extname(path)] ?? "application/octet-stream", "Cache-Control": "no-store" });
     res.end(body);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -309,4 +341,90 @@ test("the_real_renderer_frame_has_no_microphone_while_the_shell_records", { skip
   const shell = await gesture("window.shellRecords()");
   assert.equal(shell.started, "recording", JSON.stringify(shell));
   assert.ok(shell.bytes > 0, "the shell's recording has bytes");
+});
+
+/** A trusted click (CDP input) at the middle of the top page's element `sel`. */
+async function tap(sel) {
+  const r = await b.ev(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null;
+    const b = e.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+  assert.ok(r, `${sel} is shown`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await b.send("Input.dispatchMouseEvent", { type, x: r[0], y: r[1], button: "left", clickCount: 1 }, b.sessionId);
+  }
+}
+/** The mouse's back button: a back the user gives (Chrome routes it to the page's history). */
+async function userBack() {
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await b.send("Input.dispatchMouseEvent", { type, x: 5, y: 5, button: "back", clickCount: 1 }, b.sessionId);
+  }
+  await sleep(400);
+}
+const waitFor = async (expr, what, inRenderer = false) => {
+  for (let i = 0; i < 100; i++) {
+    if (await b.ev(expr, inRenderer).catch(() => false)) return;
+    await sleep(100);
+  }
+  assert.fail(`timed out: ${what}`);
+};
+const phase = () => b.ev(`document.querySelector(".voice-strip")?.dataset.phase ?? null`);
+/** The browser's session history: its length, where it is, and the state there. */
+async function sessionHistory() {
+  const h = await b.send("Page.getNavigationHistory", {}, b.sessionId);
+  return { length: h.entries.length, index: h.currentIndex, state: await b.ev("history.state") };
+}
+
+// Final review M3: a back while the strip waits in "sending" (phone layout, the real history).
+// The strip stays, and it keeps its own history entry: the shell steps forward to it again
+// (history.go(1)) and never pushes an entry without user activation from popstate, which
+// Chrome's history-manipulation intervention would mark the chat's entry for skipping by the
+// browser's back button.
+test("a_back_while_sending_keeps_the_strip_and_its_own_history_entry_in_chrome", { skip, timeout: 120_000 }, async () => {
+  await micPermission("granted");
+  await b.send("Emulation.setDeviceMetricsOverride", { width: 380, height: 775, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+  try {
+    b.resetChild();
+    await open("/real-shell-e2e.html");
+    for (let i = 0; i < 100 && !b.hasChild(); i++) await sleep(100);
+    assert.ok(b.hasChild(), "the renderer frame runs");
+    await b.ev(`emit({ t: "state", state: "chats" })`);
+    await b.ev(`emit({ t: "conversations", items: [{ id: "a", kind: "direct", title: "A", lastTs: 1, unread: 0, autoKeep: false }] })`);
+    await waitFor(`!!document.querySelector(".conv")`, "the chat list", true);
+    await b.ev(`document.querySelector(".conv").click()`, true);
+    await waitFor(`window.sent.some((c) => c.t === "openConversation" && c.convId === "a")`, "the chat opens");
+    await b.ev(`emit({ t: "messages", convId: "a", items: [{ id: "a.1", convId: "a", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] }], append: true, first: true })`);
+    await waitFor(`!!document.querySelector("button.voice-mic")`, "the shell's mic at the empty composer's Send slot");
+    await sleep(600); // past the mic's input guard
+    const chat = await sessionHistory();
+    assert.equal(chat.state?.nav, "chat", `the chat's own entry: ${JSON.stringify(chat)}`);
+    await tap("button.voice-mic");
+    await waitFor(`document.querySelector(".voice-strip")?.dataset.phase === "recording"`, "recording");
+    const strip = await sessionHistory();
+    assert.equal(strip.state?.nav, "dialog", "the strip's own entry");
+    assert.equal(strip.index, chat.index + 1);
+    await sleep(1200);
+    await tap(".voice-stop");
+    await waitFor(`document.querySelector(".voice-strip")?.dataset.phase === "preview"`, "the preview");
+    await sleep(600);
+    await tap(".voice-send");
+    await waitFor(`window.sent.some((c) => c.t === "sendAttachment")`, "the voice note goes to the worker");
+    assert.equal(await phase(), "sending");
+    // A back while sending: the strip stays, back on its own entry (not a new one).
+    await userBack();
+    assert.equal(await phase(), "sending", "the strip stays");
+    assert.deepEqual(await sessionHistory(), strip, "the strip's own entry again, nothing pushed");
+    await userBack();
+    assert.equal(await phase(), "sending", "a second back: still there");
+    assert.deepEqual(await sessionHistory(), strip, "still its own entry");
+    assert.ok(await b.ev(`document.querySelector(".chats")?.hasAttribute("data-open")`, true), "the chat stays open under it");
+    // Refused before it was stored (a code that may pass later): failed; a back now is Discard.
+    await b.ev(`emit({ t: "attachmentSendFailed", convId: "a", error: "network", notSaved: false })`);
+    assert.equal(await phase(), "failed");
+    await userBack();
+    assert.equal(await phase(), null, "the strip closed");
+    const after = await sessionHistory();
+    assert.deepEqual({ index: after.index, state: after.state }, { index: chat.index, state: chat.state }, "back on the chat's entry");
+    assert.ok(await b.ev(`document.querySelector(".chats")?.hasAttribute("data-open")`, true), "the chat is still open");
+  } finally {
+    await b.send("Emulation.clearDeviceMetricsOverride", {}, b.sessionId);
+  }
 });

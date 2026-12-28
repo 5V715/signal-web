@@ -67,8 +67,10 @@ async function connect(proc, prof) {
   sock.onmessage = (m) => {
     const d = JSON.parse(m.data);
     if (d.method === "Target.attachedToTarget") {
-      child = d.params.sessionId;
-      void send("Runtime.runIfWaitingForDebugger", {}, child).catch(() => {});
+      // The out-of-process frame is the child; a worker or worklet the page starts (the voice
+      // recorder's AudioWorklet) is not.
+      if (d.params.targetInfo?.type === "iframe") child = d.params.sessionId;
+      void send("Runtime.runIfWaitingForDebugger", {}, d.params.sessionId).catch(() => {});
     }
     if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); }
   };

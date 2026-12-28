@@ -3330,3 +3330,64 @@ test("voice_reaches_the_core_as_json", async () => {
   await h(sendCmd());
   assert.deepEqual(got[1], [null, null, null, null]);
 });
+
+// ---- voice notes, final review fixes ----
+
+const voiceCmd = (over = {}) => sendCmd({ fileName: null, caption: null, width: 0, height: 0,
+  voice: { waveform: [0, 128, 255], durationS: 1.5 }, ...over });
+const lockedFor = (convId) => ({ t: "attachmentSendFailed", convId, error: "locked", notSaved: false });
+
+test("a_voice_send_with_no_session_is_answered_as_locked", async () => {
+  // Final review I1: the shell's strip waits for an answer; a dropped voice send is refused.
+  const { core, out, h } = await boot();
+  await h({ t: "lock" });
+  const n = out.length;
+  const cmd = voiceCmd();
+  await h(cmd);
+  assert.deepEqual(out.slice(n), [lockedFor("aci:1")]);
+  assert.deepEqual([...new Uint8Array(cmd.bytes)], [0, 0, 0], "zero-filled");
+  // Any other file with no session: as before (the renderer's queue has its own lock handling).
+  await h(sendCmd());
+  assert.equal(out.length, n + 1);
+  assert.ok(!core.calls.some((c) => c[0] === "sendAttachment"));
+});
+
+test("a_voice_send_of_a_locked_session_is_answered_before_the_lock", async () => {
+  // The lock forgets the session's sends; the shell's voice send in flight is answered then,
+  // before the locked state (so no late answer of an old session can reach a new one).
+  for (const settleLate of ["res", "rej"]) {
+    const { core, out, h } = await boot();
+    const sends = sendFake(core);
+    const done = h(voiceCmd());
+    await tick();
+    const other = h(sendCmd({ convId: "g:01" }));
+    await tick();
+    const n = out.length;
+    await h({ t: "lock" });
+    const after = out.slice(n);
+    const i = after.findIndex((e) => e.t === "attachmentSendFailed");
+    const s = after.findIndex((e) => e.t === "state");
+    assert.deepEqual(after[i], lockedFor("aci:1"), settleLate);
+    assert.ok(s > i, `${settleLate}: before the locked state`);
+    assert.equal(after.filter((e) => e.t === "attachmentSendFailed").length, 1, "the renderer's send: as before");
+    const m = out.length;
+    if (settleLate === "res") sends[0].settle.res("{}");
+    else sends[0].settle.rej(new Error("network"));
+    sends[1].settle.rej(new Error("network"));
+    await done;
+    await other;
+    assert.equal(out.length, m, `${settleLate}: the late result posts nothing more`);
+  }
+});
+
+test("a_finished_voice_send_is_not_answered_again_by_a_lock", async () => {
+  const { core, out, h } = await boot();
+  const sends = sendFake(core);
+  const done = h(voiceCmd());
+  await tick();
+  sends[0].settle.rej(new Error("network"));
+  await done;
+  const n = out.length;
+  await h({ t: "lock" });
+  assert.ok(!out.slice(n).some((e) => e.t === "attachmentSendFailed"));
+});
