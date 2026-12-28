@@ -170,6 +170,8 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .conv .row { display: flex; justify-content: space-between; gap: 8px; }
 .conv .name { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conv .time, .conv .kind { font-size: 12px; color: var(--muted); flex: none; }
+/* The unread badge keeps to the right edge, also alone on its line (Note to Self has no kind). */
+.conv .row > .badge { margin-left: auto; }
 .badge {
   flex: none; min-width: 20px; height: 20px; border-radius: 10px; background: var(--primary); color: var(--on-primary);
   font-size: 12px; display: flex; align-items: center; justify-content: center; padding: 0 6px; box-sizing: border-box;

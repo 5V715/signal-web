@@ -3622,7 +3622,13 @@ not in the local sparse checkout).
 - Our own picture is never asked for: the renderer leaves Note to Self out of its pictures
   request (open chat and rows), and the core drops our own ACI from any request
   (`Client::get_pictures`; tests `note_to_self_is_never_in_a_pictures_request`,
-  `own_aci_is_never_a_picture`).
+  `own_aci_is_never_a_picture`). Builds before 6.16 did ask for it (the chat was listed under
+  our ACI, and our own contact record can carry a profile key), so a record of our own picture
+  may be in the vault, counted against `TOTAL_BYTES` and never served: each connection deletes
+  it before the picture worker starts (`forget_own_picture`; test
+  `own_picture_from_an_earlier_build_is_dropped`).
+- An unread badge alone on Note to Self's second line keeps to the right edge, lined up with
+  the other rows' badges (e2e `note_to_self_unread_badge_lines_up_with_the_others`).
 - Notifications are unchanged (`core/src/notify.rs` and the notifier do not use the
   conversation's title or flag); a quote of our own message is "You" as before (`names::YOU`).
 

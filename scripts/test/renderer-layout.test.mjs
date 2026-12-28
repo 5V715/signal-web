@@ -745,3 +745,47 @@ test("hidden_spoilers_sparkle_reveal_without_dots_and_stand_still_with_reduced_m
     srv.close();
   }
 });
+
+// Note to Self (facts 6.16) has no kind line: an unread badge alone on its second line still
+// sits at the right edge, lined up with the other rows' badges.
+test("note_to_self_unread_badge_lines_up_with_the_others", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, mode, touch } of [{ width: 1600, mode: "desktop", touch: false }, { width: 380, mode: "phone", touch: true }]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [
+        { id: "11111111-2222-4333-8444-555555555555", kind: "direct", title: "x", lastTs: 3, unread: 4, autoKeep: false, noteToSelf: true },
+        { id: "c1", kind: "direct", title: "Chat 1", lastTs: 2, unread: 2, autoKeep: false },
+        { id: "g:" + "ab".repeat(32), kind: "group", title: "Group", lastTs: 1, unread: 120, autoKeep: false, sendState: "ok" },
+      ] });
+      for (let i = 0; i < 100 && await b.ev(`document.querySelectorAll(".conv .badge").length`, true) < 3; i++) await sleep(50);
+      const g = await b.ev(`[...document.querySelectorAll(".conv")].map((r) => {
+        const badge = r.querySelector(".badge").getBoundingClientRect(), time = r.querySelector(".time").getBoundingClientRect();
+        return { name: r.querySelector(".name").textContent, badge: badge.right, time: time.right };
+      })`, true);
+      assert.equal(g[0].name, "Note to Self", mode);
+      for (const r of g) {
+        assert.ok(Math.abs(r.badge - g[1].badge) <= 0.5, `${mode}: ${JSON.stringify(g)}`);
+        assert.ok(Math.abs(r.badge - r.time) <= 0.5, `${mode}: badge under the time ${JSON.stringify(r)}`);
+      }
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

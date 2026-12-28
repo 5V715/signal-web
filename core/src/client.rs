@@ -6217,6 +6217,7 @@ where
     /// dropped with it; a result that outlives its session is never
     /// written (the session check runs under the persist lock).
     async fn picture_worker(&self, s: &Rc<Session<B>>, sink: &EventSink, ended: &Signal) {
+        self.forget_own_picture(s).await;
         let net = ClientPictureNet {
             inner: self,
             unauth: &s.unauth,
@@ -6248,6 +6249,28 @@ where
         let run = worker.run();
         pin_mut!(revisit, run);
         unless_stopped(select(revisit, run), ended).await;
+    }
+
+    /// Note to Self's avatar is never a picture (signal-facts 6.16), but
+    /// builds before it asked for ours (the chat was listed under our ACI):
+    /// a record of our own ACI left by one is deleted when the connection
+    /// starts, so it no longer counts against
+    /// [`crate::pictures::TOTAL_BYTES`]. Under the ACI and persist locks,
+    /// committed as the picture worker does. Best effort: a failure leaves
+    /// it for the next connection (it is never served either way).
+    async fn forget_own_picture(&self, s: &Rc<Session<B>>) {
+        let me = s.receiver.our_aci_str();
+        let _aci = s.receiver.aci_lock().lock().await;
+        let forgotten = {
+            let _p = s.receiver.persist_lock().lock().await;
+            if s.receiver.is_wiped() {
+                return;
+            }
+            crate::pictures::forget(&s.store, &me).await
+        };
+        if matches!(forgotten, Ok(true)) {
+            let _ = s.receiver.commit().await;
+        }
     }
 
     /// Look at the view set again ([`crate::pictures`], "Serving"): its
