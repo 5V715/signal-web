@@ -4066,7 +4066,7 @@ signal-web never pins and never writes to the storage service.
   (`receive::titled_or_placeholder`): a fetched group state (an opened pinned group leaves
   "Loading group…"), a history import batch that merges its contact or group record, and a saved
   profile name. Nothing of a placeholder is stored.
-- **A pinned group known only from storage, CONFIRMED as Desktop with two INFERRED limits.**
+- **A pinned group known only from storage, CONFIRMED as Desktop, with three DIFFERS.**
   When a sync's GroupV2Record matches a pinned `g:` id with no group record, signal-web stores
   the group record with the key only (no title, no state), as a first group message stores an
   unknown group (`receive::learn_group`, used by `Receiver::note_group`), in the same commit; the
@@ -4076,7 +4076,8 @@ signal-web never pins and never writes to the storage service.
   is shown, so no other is stored); (b) the state is fetched when the chat is opened (the
   existing `Opened` refresh), not in the background as `waitThenMaybeUpdateGroup`; (c) an
   install that read its group records before pins were read gets no record from the one-time
-  ACCOUNT-only read (below): such a pinned group shows once its GroupV2Record changes, the
+  ACCOUNT-only read (below): such a pinned group shows at the next newer manifest (every
+  sync but that read re-reads all GroupV2Records, `records::decode_manifest`), or once the
   history import or a first group message stores it.
 - **INFERRED: an undecodable or missing ACCOUNT record keeps the stored pins.** Without a list
   read there is no information, as for a skipped contact record (7.5); the first applied

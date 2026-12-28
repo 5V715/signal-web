@@ -375,8 +375,10 @@ where
     // One round for the reads under the locks, before the gate: a read
     // there would hold off receiving for a round trip each. Nothing is
     // staged yet. With them, what `learn_group` reads of the pinned groups
-    // this batch has a record of (the pins as they will be, as far as known
-    // here: a miss only means a slower read).
+    // this batch has a record of: the pins as they will be, as far as known
+    // here (pins changed meanwhile only mean a slower read under the lock;
+    // a storage error reading them ends the apply, nothing staged, as the
+    // same read under the lock would).
     let pins_now = match pinned {
         Some(p) => p.clone(),
         None => load_pinned(s.store).await.ok()?.unwrap_or_default(),

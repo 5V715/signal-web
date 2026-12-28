@@ -2153,3 +2153,83 @@ fn blocked_pinned_chats_are_listed_run() {
     }
     c.pool.run_until(c.client.lock());
 }
+
+#[test]
+fn learned_group_writes_only_its_record_and_no_key_reaches_events() {
+    on_big_stack(learned_group_writes_only_its_record_and_no_key_reaches_events_run);
+}
+
+/// The one storage sync path that writes a master key (a pinned group
+/// learned from its GroupV2Record, signal-facts §7.8) writes exactly the
+/// version, the pins, `group/<id>` and `groupidx/<hex>`, and deletes
+/// nothing; no event carries the key (raw, hex or base64).
+fn learned_group_writes_only_its_record_and_no_key_reaches_events_run() {
+    let mut c = storage_chat();
+    let g = [0x65; 32];
+    let rec = || Rec::Group {
+        master_key: g,
+        blocked: false,
+        whitelisted: false,
+    };
+    // v2: the group's flags only (its acceptance record, live), not pinned:
+    // no group record. Not whitelisted: an unchanged record is not written
+    // again (an ACCEPT is re-applied each sync).
+    publish(&c.e.world, &MASTER, 2, &[rec()]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.version(), Some(2));
+    let store = c.client.store().unwrap();
+    assert!(
+        c.pool
+            .run_until(crate::receive::get_group(&store, &group_id(&g)))
+            .unwrap()
+            .is_none()
+    );
+    // v3: the same flags, now pinned: the group is learned.
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            rec(),
+            Rec::Account {
+                pins: vec![Pin::Group(g)],
+            },
+        ],
+    );
+    let ev_from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    // From here on: what the sync writes (the envelope above is handled).
+    let ops_from = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(c.pinned(), Some(vec![group_id(&g)]));
+    let gidx = crate::receive::hex(&crate::receive::group_identifier(&g));
+    let mut allowed = vec![
+        store.physical_key_for_test(NS, K_STORAGE_STATE),
+        store.physical_key_for_test(NS, K_PINNED),
+        store.physical_key_for_test(crate::receive::NS_GROUP, &group_id(&g)),
+        store.physical_key_for_test(crate::receive::NS_GROUPIDX, &gidx),
+    ];
+    let ops = c.e.backend.ops.borrow()[ops_from..].to_vec();
+    assert!(ops.iter().all(|(op, _)| *op != "delete"), "{ops:?}");
+    let mut written: Vec<Vec<u8>> = ops
+        .iter()
+        .filter(|(op, _)| *op == "put")
+        .map(|(_, k)| k.clone())
+        .collect();
+    written.sort();
+    allowed.sort();
+    assert_eq!(written, allowed);
+    // The events of that sync: the group's row, without its key.
+    let ev = serde_json::to_string(&c.events.borrow()[ev_from..]).unwrap();
+    assert!(ev.contains(&group_id(&g)), "{ev}");
+    let (b64, hexed) = (STANDARD.encode(g), crate::receive::hex(&g));
+    for s in [b64.as_str(), hexed.as_str()] {
+        assert!(!ev.contains(s), "{ev}");
+    }
+    assert!(!ev.as_bytes().windows(g.len()).any(|w| w == g));
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
