@@ -16,6 +16,7 @@
 //!   and its safety bound.
 //! - [`sync`]: one sync (network outside every lock, then the records
 //!   applied in one commit) and Desktop's backoff for decrypt failures.
+//! - [`typing`]: the typing indicators setting's vault record.
 //!
 //! Nothing here writes to the storage service: there is no
 //! `PUT /v1/storage/`, and a missing manifest (404) is not created.
@@ -29,6 +30,7 @@ pub(crate) mod keys;
 pub(crate) mod pinned;
 pub(crate) mod records;
 pub(crate) mod sync;
+pub(crate) mod typing;
 
 /// The trimmed `SignalStorage.proto` (package `signalstorage`), with the
 /// redacted `Debug` of `build.rs`.

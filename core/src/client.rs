@@ -1616,6 +1616,11 @@ struct Session<B: KvBackend + Clone> {
     /// After a decrypt failure: when the stop is due (clock ms) and the
     /// `storage_keys_seen` it was set at (a newer `Keys` sync cancels it).
     storage_stop: Cell<Option<(u64, u64)>>,
+    /// Who is typing where ([`crate::typing::Incoming`]): memory only,
+    /// dropped with the session; never borrowed across an `.await`.
+    typing_in: RefCell<crate::typing::Incoming>,
+    /// Bumped when `typing_in` changed (wakes the typing worker).
+    typing_wake: Pulse,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1698,6 +1703,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_wake: Pulse::default(),
             storage_keys_seen: Cell::new(0),
             storage_stop: Cell::new(None),
+            typing_in: RefCell::default(),
+            typing_wake: Pulse::default(),
         })
     }
 }
@@ -7253,9 +7260,10 @@ where
                     self.sweeper(s, &served),
                     self.read_sync_worker(s, &served),
                 ),
-                futures::future::join4(
+                futures::future::join5(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
+                    self.typing_worker(s, sink, &served),
                     // Boxed: it holds the send paths, a large future.
                     Box::pin(self.action_worker(s, &served)),
                     // Boxed: kept off the connection future's stack.
@@ -7426,8 +7434,12 @@ where
                 // A reaction notification a later envelope of this batch
                 // took back (removal, delete for everyone) is not shown.
                 crate::receive::drop_taken_back(&mut events);
-                for e in &events {
+                let typing = self.apply_typing(s, &events);
+                for e in events.iter().chain(&typing) {
                     emit(sink, e);
+                }
+                if !typing.is_empty() {
+                    s.typing_wake.bump();
                 }
                 // A new profile key: the view is looked at again now, so
                 // the new profile's picture is fetched (rate-limited).
@@ -7442,6 +7454,64 @@ where
                 }
             }
             if ended {
+                return;
+            }
+        }
+    }
+
+    /// After a batch's commit: apply its validated typing messages to the
+    /// session's typing state, then clear the typers whose message the
+    /// batch brought (`events`, Desktop `onNewMessage`). The `typing`
+    /// changes, in order; nothing is stored.
+    fn apply_typing(&self, s: &Session<B>, events: &[Event]) -> Vec<Event> {
+        let now = self.clock.now_ms();
+        let mut typing_in = s.typing_in.borrow_mut();
+        let mut out: Vec<Event> = s
+            .receiver
+            .take_typing_seen()
+            .into_iter()
+            .filter_map(|seen| typing_in.apply(seen, now))
+            .collect();
+        for e in events {
+            if let Event::MessageAdded { message } = e
+                && !message.outgoing
+                && let Some(off) = typing_in.message_from(&message.conv_id, &message.sender)
+            {
+                out.push(off);
+            }
+        }
+        out
+    }
+
+    /// Expire typers while the connection is up (`ended` not fired),
+    /// sleeping until the next deadline or a change; at the end of the
+    /// connection every typer goes off at once.
+    async fn typing_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
+        loop {
+            let seen = s.typing_wake.count();
+            let due = s.typing_in.borrow().next_due();
+            let sleep = async {
+                match due {
+                    Some(t) => {
+                        self.clock
+                            .sleep_ms(t.saturating_sub(self.clock.now_ms()))
+                            .await;
+                    }
+                    None => futures::future::pending::<()>().await,
+                }
+            };
+            let wake = s.typing_wake.after(seen);
+            pin_mut!(sleep, wake);
+            let stopped = unless_stopped(select(sleep, wake), ended).await.is_none();
+            let off = if stopped {
+                s.typing_in.borrow_mut().clear_all()
+            } else {
+                s.typing_in.borrow_mut().expire(self.clock.now_ms())
+            };
+            for e in &off {
+                emit(sink, e);
+            }
+            if stopped {
                 return;
             }
         }

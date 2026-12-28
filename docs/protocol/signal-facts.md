@@ -4816,6 +4816,85 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   `ts/components/conversation/AudioCapture.dom.tsx` L42-52) would need the renderer to start
   recordings. DIFFERS.
 
+## 11. Typing indicators
+
+Spec: `docs/superpowers/specs/2026-12-28-typing-indicators-design.md` (approach 1,
+core-driven). Desktop `signalapp/Signal-Desktop` @ `2ad75a9dd52da7ff64b042232400183c406ed4a3`;
+Android `signalapp/Signal-Android` @ `c05596c69b6af86bd7383ff32c30090f6d80d0d2` (paths under
+`app/src/main/`). "conv" is `ts/models/conversations.preload.ts`, "bg"
+`ts/background.preload.ts`, "MR" `ts/textsecure/MessageReceiver.preload.ts`. Nothing about
+typing is stored: the state is in memory (`core/src/typing.rs`), the only vault record is the
+setting (`client/storage-typing`, a `V1`-tagged `bool`).
+
+### 11.1 Receive
+
+- **Before, signal-web dropped typing**: `process_content` ended in `_ => Ok(vec![])`
+  (`core/src/receive.rs` at `a22c59c`, L2924-2926; test `typing_is_ignored`, now replaced).
+- **Wire format, CONFIRMED** (`core/proto/SignalService.proto` L114, L476-485):
+  `Content.typingMessage = 6`; `TypingMessage { optional uint64 timestamp = 1; optional Action
+  action = 2 (STARTED 0, STOPPED 1); optional bytes groupId = 3 }`.
+- **Setting, CONFIRMED** (bg `onTyping` L2509-2512; `ts/util/Settings.dom.ts` L9-11): typing
+  is dropped while the account's `typingIndicators` is off; the default is off. signal-web
+  reads `client/storage-typing` (absent or undecodable: off; test
+  `typing_setting_defaults_to_off_and_reads_strictly`).
+- **Drop rules, CONFIRMED** (bg L2536-2559, L2562-2585): for a group, an unknown group, a group
+  we are not a member of and a sender who is not a member are dropped; an ended (terminated)
+  group, a blocked conversation (direct or group) and a blocked sender are dropped. signal-web:
+  "member" is a full member (`our_status` `Member`; `Pending` and `NotMember` drop), and a
+  group without a fetched state is dropped too (membership unknown). Tests
+  `typing_for_unknown_group_is_ignored`, `typing_for_a_group_we_left_is_ignored`,
+  `typing_from_a_non_member_is_ignored`, `typing_in_an_ended_group_is_ignored`,
+  `typing_in_blocked_group_is_ignored`, `typing_from_blocked_sender_is_ignored`.
+- **Envelope checks, CONFIRMED** (MR L2699-2702, L2919-2973, L2927-2938): a typing timestamp
+  that is not the envelope's is dropped; the sender is an ACI with a device. Test
+  `typing_with_mismatched_timestamp_is_ignored`. INFERRED: signal-web compares only when both
+  timestamps are set (an absent one is not checked).
+- **`notifyTyping`, CONFIRMED** (conv L6191-6267: L6199-6202, L6214-6222, L6224, L6233-6249):
+  an announcement-only group drops a non-admin's typing; one token per `senderId.senderDevice`;
+  a STARTED (re)arms a **15 s** timer (`TYPING_TIMEOUT_MS = 15_000`), a STOPPED clears it; a
+  change is reported only when the state changes (signal-web: a (chat, sender) pair turns on
+  with its first device, off with its last). Android agrees: 15 s per (author, device), self
+  ignored (`components/TypingStatusRepository.java` L31, L45-91). Tests
+  `typing_in_announcement_group_from_non_admin_is_ignored`,
+  `storm_of_started_emits_once_and_stays_bounded`, `started_without_stopped_expires_after_15s`,
+  `refresh_keeps_the_typer_on`, `devices_count_separately`.
+- **A message clears its typer, CONFIRMED** (conv `onNewMessage` L1606-1624): applied after the
+  batch commit, the `typing off` after the batch's `messageAdded` (test
+  `message_from_the_typer_clears_it`).
+- **UI keys typers by sender, CONFIRMED** (`ts/util/getConversation.preload.ts` L88-94): the
+  event is `{"type":"typing","convId","sender","on"}`, `sender` a canonical ACI (in a direct
+  chat equal to `convId`).
+- **Never stored, signal-web rule:** a decrypted typing message skips the `unprocessed` record
+  (a typing message lost to a crash is not redelivered); it creates no conversation, message
+  or other record, and its events never notify (tests
+  `typing_plaintext_never_reaches_unprocessed`, `typing_never_notifies`). The state is applied
+  after the batch commit (test `client_typing_event_follows_the_commit`).
+- **DIFFERS: a `groupId` that is not 32 bytes is dropped** (owner ruling 2026-12-28, security).
+  Desktop logs and falls back to the direct chat (MR L2950-2957); signal-web never shows a
+  malformed group message's typing in a different chat (test
+  `typing_with_bad_group_id_length_is_ignored`, which also checks the 1:1 chat; an empty
+  `groupId` too).
+- **DIFFERS: a message clears every device of its sender** in that chat; Desktop clears that
+  device's token only. A stored message (`MessageView`) has no device.
+- **DIFFERS: our own typing from any of our devices is dropped.** Desktop ignores `fromMe`
+  (conv L6199-6202) and never sends typing to itself; a typing message from our own other
+  device (which a hostile device could send) is dropped (test
+  `typing_from_our_own_account_is_ignored`).
+- **DIFFERS: a direct chat must already be stored.** Desktop's `maybeMergeContacts` creates one;
+  signal-web never creates a conversation for typing (test
+  `typing_for_unknown_direct_chat_is_ignored`).
+- **INFERRED: an absent or unknown action is dropped** (tests `typing_without_action_is_ignored`,
+  `typing_with_unknown_action_is_ignored`).
+- **INFERRED: the bound of 64** (`MAX_TYPING`): at most 64 (chat, sender, device) entries; a
+  new typer past that is ignored, an existing one still refreshes; at most 64 typing messages
+  are queued per receive batch. Desktop shows 3 avatars and "+N"
+  (`ts/components/conversation/TypingBubble.dom.tsx` L19), so 64 covers any real chat (tests
+  `incoming_ignores_new_typers_when_full`, `batch_queues_at_most_max_typing`).
+- **INFERRED: clearing at connection end.** When the chat connection ends, every typer goes off
+  at once: no STOPPED can arrive until the next connection (test
+  `connection_end_clears_all_typers`).
+- **Redaction:** `TypingSeen` and `Incoming` print no id in `Debug` (test `debug_is_redacted`).
+
 ---
 
 ## Design deltas

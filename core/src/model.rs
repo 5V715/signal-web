@@ -4173,6 +4173,14 @@ pub enum Event {
     PictureUpdated {
         conv_id: String,
     },
+    /// `sender` (a canonical ACI; equal to `conv_id` in a direct chat)
+    /// started (`on`) or stopped typing in conversation `conv_id`
+    /// ([`crate::typing`]). Memory only: never stored, never notifies.
+    Typing {
+        conv_id: String,
+        sender: String,
+        on: bool,
+    },
     /// Someone else added a reaction to our outgoing message in `conv_id`
     /// (facts 5.11: live, or held and replayed in this session; never a
     /// removal, our own, a sync transcript or the history import), after
