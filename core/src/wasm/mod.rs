@@ -10,7 +10,9 @@
 //! fixed codes, and `sendAttachment`, `removeFailedMessage`,
 //! `sendReaction`, `sendEdit`, `sendDelete` and `retryAction`, whose every
 //! rejection is a fixed string ([`attachment_send_error_text`],
-//! [`remove_failed_error_text`], [`action_error_text`]).
+//! [`remove_failed_error_text`], [`action_error_text`]). `composing`
+//! (the renderer's typing report for the open chat) resolves `undefined`
+//! and sends nothing itself: the core's typing worker decides every send.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
 
 mod transport;
@@ -1019,6 +1021,18 @@ impl JsClient {
             core.mark_conversation_read(&conv_id)
                 .await
                 .map_err(js_err)?;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The user is composing in chat `convId`; `hasText`: the draft is not
+    /// empty ([`Client::composing`]). Resolves `undefined`, also when locked,
+    /// not linked or with the typing setting off (nothing happens then);
+    /// rejects only when the setting could not be read.
+    pub fn composing(&self, conv_id: String, has_text: bool) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.composing(&conv_id, has_text).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
         })
     }

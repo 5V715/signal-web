@@ -4908,6 +4908,83 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
 - **Redaction:** `TypingSeen`, `Incoming`, `Batch` and the event's `TypingChange` print no id
   in `Debug` (tests `debug_is_redacted`, `event_debug_is_redacted`).
 
+### 11.2 Send
+
+- **Before, signal-web sent `"online": false`** on every 1:1 PUT, `urgent` from `not_urgent`, and
+  the group multi-recipient PUT with `online=false&urgent=true` (`core/src/send.rs` L1486-1488;
+  `core/src/send/group.rs` L35, L1885, at `cff6761`).
+- **Throttle, CONFIRMED** (conv L555, L1305-1355): `throttledBumpTyping = throttle(bumpTyping,
+  300)`; `bumpTyping` does nothing while the setting is off; with no refresh timer it sends a
+  STARTED and arms the refresh timer (**10 s**, `REFRESH_MS`); it always re-arms the pause timer
+  (**3 s**, `PAUSE_MS`); each refresh sends STARTED again and re-arms itself; the pause sends
+  STOPPED and clears both timers. Android agrees: refresh 10 s, pause 3 s
+  (`components/TypingStatusSender.java` L20-21, L29-77). signal-web: `typing::Outgoing`, ticked by
+  the connection's typing worker on the fake clock (tests `first_bump_sends_started_once`,
+  `bumps_within_300ms_are_ignored`, `refresh_every_10s_while_typing`, `pause_3s_sends_stopped`,
+  `composing_drives_started_refresh_stopped`, `composing_flood_sends_one_started_per_refresh`).
+- **Bumped only for a non-empty draft, CONFIRMED** (`ts/state/ducks/composer.preload.ts`
+  L1720-1722): `composing(convId, false)` does nothing at once; the STOPPED comes at the pause
+  (owner ruling 2026-12-28; tests `composing_empty_sends_nothing_at_once`,
+  `leaving_the_chat_sends_stopped_at_the_pause`).
+- **No STOPPED on send, CONFIRMED** (conv L4448; composer.preload L627; owner ruling): a text,
+  edit or attachment (a voice note too) clears the chat's timers and sends nothing (tests
+  `no_stopped_on_send`, `clear_drops_pending_without_stopped`,
+  `sending_a_message_clears_typing_without_stopped`,
+  `sending_an_attachment_or_edit_clears_typing_without_stopped`).
+- **Coalesced, CONFIRMED** (conv L1497-1604: L1511-1517, L1543-1561, `#lastIsTyping`): one value
+  per chat is queued, the last wins (test `coalesces_to_the_last_value`).
+- **Setting off, CONFIRMED** (conv L1344-1349, L1497-1528; owner ruling): neither the pause
+  timeout nor `sendTypingMessage` checks the setting, so a chat whose STARTED went out still gets
+  its one STOPPED at the pause; refreshes and pending STARTEDs are dropped and nothing else is
+  sent while it is off. `send_typing` refuses a STARTED with the setting off and never holds back
+  a STOPPED (tests `setting_off_keeps_one_stopped_at_the_pause`,
+  `typing_started_when_setting_off_is_not_sent`, `typing_stopped_goes_with_the_setting_off`,
+  `setting_off_sends_nothing`).
+- **Recipients, CONFIRMED** (conv L1497-1604): never to ourselves (Note to Self); a group with no
+  other member or that we are not a member of gets nothing. signal-web also skips a chat that is
+  not stored, a blocked contact or group, an ended group and one we may not send to
+  (`send_state` not `Ok`) (tests `typing_to_note_to_self_is_never_sent`,
+  `typing_to_unknown_chat_is_not_sent`, `typing_to_blocked_contact_is_not_sent`,
+  `typing_to_blocked_group_is_not_sent`, `typing_to_a_group_we_left_is_not_sent`,
+  `typing_to_ended_group_is_not_sent`).
+- **Content, CONFIRMED** (`ts/textsecure/SendMessage.preload.ts` L1150-1192): `Content {
+  typingMessage { timestamp, action, groupId } }`, `groupId` the GV2 identifier (32 bytes) or
+  absent; the envelope timestamp is the typing timestamp. No sync transcript and nothing stored
+  (tests `typing_direct_is_online_not_urgent_and_sealed`,
+  `typing_group_uses_multi_recipient_online`, `typing_send_failure_stores_nothing`).
+- **Flags, CONFIRMED** (conv L1569-1572; `ts/textsecure/OutgoingMessage.preload.ts` L407-441):
+  `online: true`, `urgent: false`, sealed when possible (else identified), in the sealed and the
+  unsealed PUT alike; the group PUT is `multi_recipient?ts=…&online=true&urgent=false`. Other
+  sends keep `online: false` (the `online_only` guard resets) (tests
+  `typing_direct_falls_back_to_identified`, `normal_sends_stay_offline_urgent`).
+- **Distribution messages, CONFIRMED** (`ts/util/sendToGroup.preload.ts` L449-461, L547-551): a
+  sender key distribution message inside a typing send goes `online: false` (and `urgent: false`,
+  the send's), the multi-recipient payload the send's `online` (test
+  `typing_skdm_goes_online_false`).
+- **A failed send is dropped, signal-web rule:** a typing PUT that fails (5xx, 401, 428,
+  network) returns its error to the worker, which drops it: no event, record or retry queue;
+  the next refresh tries again. 409/410 take the usual device fix-up once (tests
+  `typing_send_failure_stores_nothing`, `typing_send_failure_is_dropped_and_retried_at_refresh`).
+- **DIFFERS: a group typing send never refreshes the group state.** It uses the stored state
+  only, under the group's send lock; signal-web's other group sends run the `BeforeSend`
+  refresh first (test `typing_group_uses_multi_recipient_online` checks no refresh ran).
+- **DIFFERS: expired endorsements skip the send.** With no endorsements valid at server time (or
+  no fresh server time), the typing message is not sent (test
+  `typing_with_expired_endorsements_is_not_sent`).
+- **DIFFERS: content hint.** Desktop sends typing with `ContentHint.Implicit` (conv
+  L1497-1604); signal-web's sealed paths (`sealed_sender_encrypt`, the group fan-out's
+  `UnidentifiedSenderMessageContent`) use `ContentHint::Default` for every send, typing included.
+- **INFERRED: the 300 ms throttle is leading-edge only.** lodash `throttle` also runs a trailing
+  call; signal-web ignores a bump within 300 ms of the last one that counted (its pause starts
+  from that one, at most 300 ms earlier).
+- **INFERRED: no STOPPED at lock.** The lock drops the session with its timers; no PUT goes after
+  it, and the recipients time the STARTED out after 15 s, as after an app quit on Desktop (test
+  `lock_while_typing_sends_nothing_more`).
+- **INFERRED: at most 8 chats** (`MAX_TYPING_OUT`) are tracked; a new chat past that is ignored
+  until one's pause ends (test `outgoing_tracks_at_most_eight_chats`). `composing` ignores an id
+  longer than 66 bytes.
+- **Redaction:** `Outgoing` prints its count only (test `outgoing_debug_is_redacted`).
+
 ---
 
 ## Design deltas

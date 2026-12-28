@@ -22,7 +22,7 @@ const NOW_S: u64 = T0 / 1000;
 
 /// One accepted delivery, in order.
 #[derive(Clone)]
-enum Delivery {
+pub(super) enum Delivery {
     /// A sealed 1:1 PUT (a distribution message).
     Skdm(Put),
     /// An accepted multi-recipient body and its `ts`.
@@ -30,25 +30,25 @@ enum Delivery {
 }
 
 #[derive(Clone)]
-struct Multi {
-    path: String,
-    headers: Vec<String>,
-    status: u16,
+pub(super) struct Multi {
+    pub(super) path: String,
+    pub(super) headers: Vec<String>,
+    pub(super) status: u16,
     /// Recipients of the body (libsignal's parse), in order.
-    recipients: Vec<Aci>,
+    pub(super) recipients: Vec<Aci>,
     /// The token verified for exactly `recipients`.
-    token_ok: bool,
+    pub(super) token_ok: bool,
 }
 
 /// The unauthenticated side of the fake server for group sends.
-struct GroupServer {
+pub(super) struct GroupServer {
     base: Rc<Server>,
     key: GroupSendDerivedKeyPair,
     /// Every request: (verb, path, headers).
-    reqs: RefCell<Vec<(String, String, Vec<String>)>>,
-    skdm_puts: RefCell<Vec<Put>>,
-    multi: RefCell<Vec<Multi>>,
-    log: RefCell<Vec<Delivery>>,
+    pub(super) reqs: RefCell<Vec<(String, String, Vec<String>)>>,
+    pub(super) skdm_puts: RefCell<Vec<Put>>,
+    pub(super) multi: RefCell<Vec<Multi>>,
+    pub(super) log: RefCell<Vec<Delivery>>,
     /// Canned answers for the next multi-recipient PUTs.
     multi_script: RefCell<VecDeque<(u16, String)>>,
     /// Members whose pre-key fetch is refused (401).
@@ -248,10 +248,10 @@ impl Requester for GroupUnauth {
 
 /// The refresh a send runs: counts calls, and each call stores the next
 /// queued state (if any), as a fetch would.
-struct FakeRefresh {
+pub(super) struct FakeRefresh {
     store: Rc<EncryptedStore<MemoryBackend>>,
     master_key: [u8; 32],
-    calls: Cell<usize>,
+    pub(super) calls: Cell<usize>,
     next: RefCell<VecDeque<StoredGroupState>>,
     /// A message of the group to delete for everyone during the next
     /// refresh (a delete handled while the send waits for the network).
@@ -304,23 +304,23 @@ async fn put_state(
     .unwrap();
 }
 
-struct World {
-    us: Us,
-    sender: Sender<MemoryBackend, FakeChat>,
-    rx: Rc<Receiver<MemoryBackend>>,
-    gs: Rc<GroupServer>,
-    refresh: Rc<FakeRefresh>,
+pub(super) struct World {
+    pub(super) us: Us,
+    pub(super) sender: Sender<MemoryBackend, FakeChat>,
+    pub(super) rx: Rc<Receiver<MemoryBackend>>,
+    pub(super) gs: Rc<GroupServer>,
+    pub(super) refresh: Rc<FakeRefresh>,
     zk: ServerSecretParams,
-    master_key: [u8; 32],
-    conv: String,
+    pub(super) master_key: [u8; 32],
+    pub(super) conv: String,
     /// Members but us, in order.
-    others: Vec<Aci>,
+    pub(super) others: Vec<Aci>,
 }
 
 impl World {
     /// A stored state with `others` and us as full members, endorsed for
     /// them at `NOW_S`.
-    fn state(&self, others: &[Aci]) -> StoredGroupState {
+    pub(super) fn state(&self, others: &[Aci]) -> StoredGroupState {
         let mut members = vec![self.us.aci];
         members.extend_from_slice(others);
         StoredGroupState {
@@ -338,11 +338,11 @@ impl World {
         }
     }
 
-    fn sid(&self, i: usize) -> String {
+    pub(super) fn sid(&self, i: usize) -> String {
         self.others[i].service_id_string()
     }
 
-    async fn store_state(&self, s: StoredGroupState) {
+    pub(super) async fn store_state(&self, s: StoredGroupState) {
         put_state(&self.us.store, self.master_key, s).await;
     }
 
@@ -350,11 +350,11 @@ impl World {
         self.sender.send_group_text(&self.conv, text, at).await
     }
 
-    fn skdm_puts(&self) -> Vec<Put> {
+    pub(super) fn skdm_puts(&self) -> Vec<Put> {
         self.gs.skdm_puts.borrow().clone()
     }
 
-    fn multi(&self) -> Vec<Multi> {
+    pub(super) fn multi(&self) -> Vec<Multi> {
         self.gs.multi.borrow().clone()
     }
 
@@ -469,7 +469,7 @@ fn endorse(
 /// Us in a group with `n` others (each with `devices`, registered), a
 /// stored state, and a sender with the fake unauthenticated server and
 /// refresh.
-async fn world(n: usize, devices: &[u32]) -> World {
+pub(super) async fn world(n: usize, devices: &[u32]) -> World {
     let us = sealed_us().await;
     let zk = ServerSecretParams::generate(rand::random());
     let master_key: [u8; 32] = rand::random();
@@ -575,7 +575,7 @@ impl World {
     }
 
     /// Accepted sync transcripts to our own account.
-    fn syncs(&self) -> Vec<Put> {
+    pub(super) fn syncs(&self) -> Vec<Put> {
         auth_puts_to(&self.us, &self.us.aci_str())
             .into_iter()
             .filter(|p| p.status == 200)

@@ -2497,3 +2497,4 @@ fn the_sealed_sender_certificate_is_fetched_before_the_aci_lock() {
 mod action_tests;
 mod attachment_tests;
 mod group_tests;
+mod typing_tests;

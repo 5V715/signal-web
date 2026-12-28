@@ -1619,7 +1619,12 @@ struct Session<B: KvBackend + Clone> {
     /// Who is typing where ([`crate::typing::Incoming`]): memory only,
     /// dropped with the session; never borrowed across an `.await`.
     typing_in: RefCell<crate::typing::Incoming>,
-    /// Bumped when `typing_in` changed (wakes the typing worker).
+    /// Our own typing, per chat ([`crate::typing::Outgoing`], Desktop's
+    /// send throttle): memory only, dropped with the session; never
+    /// borrowed across an `.await`.
+    typing_out: RefCell<crate::typing::Outgoing>,
+    /// Bumped when `typing_in` changed or `typing_out` queued a value
+    /// (wakes the typing worker).
     typing_wake: Pulse,
 }
 
@@ -1704,6 +1709,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_keys_seen: Cell::new(0),
             storage_stop: Cell::new(None),
             typing_in: RefCell::default(),
+            typing_out: RefCell::default(),
             typing_wake: Pulse::default(),
         })
     }
@@ -3852,6 +3858,9 @@ where
         styles: &[StyleIn],
     ) -> Result<String, TextSendError> {
         let session = self.session()?;
+        // A send ends our typing in the chat, with no STOPPED (Desktop
+        // `clearTypingTimers`, conv L4448).
+        session.typing_out.borrow_mut().clear(conv_id);
         // The reply's quote, the mentions and the styles are resolved and
         // checked first: a bad target, handle or range sends and stores
         // nothing.
@@ -4191,6 +4200,11 @@ where
         slot: Option<UploadSlot<'_>>,
     ) -> Result<(crate::send::SendOutcome, bool), CoreError> {
         let session = self.session()?;
+        // A new send (a voice note too) ends our typing in the chat, with
+        // no STOPPED (Desktop `clearTypingTimers`); a retry is no new send.
+        if retry_of.is_none() {
+            session.typing_out.borrow_mut().clear(conv_id);
+        }
         let clock = self.inner.clock.clone();
         let now_ms = move || clock.now_ms();
         let uploader = ClientUploader(&self.inner);
@@ -4755,6 +4769,32 @@ where
     pub async fn refresh_group(&self, conv_id: &str) -> Result<RefreshOutcome, CoreError> {
         let s = self.session()?;
         s.groups.refresh(conv_id, RefreshReason::Opened).await
+    }
+
+    /// The user is composing in chat `conv_id` (the renderer's report for
+    /// the open chat, through the shell): `has_text` is whether the draft is
+    /// non-empty. A non-empty draft bumps our typing
+    /// ([`crate::typing::Outgoing::bump`], Desktop's `bumpTyping`); the
+    /// typing worker sends the STARTED, its refreshes and the STOPPED at
+    /// the pause. An empty draft does nothing at once, as Desktop (its
+    /// STOPPED comes at the pause). Nothing happens with no session, with
+    /// the typing setting off, or for an id longer than any chat id. The
+    /// core decides every send; this only reports a keystroke.
+    pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError> {
+        if !has_text || conv_id.len() > MAX_CONV_ID_LEN {
+            return Ok(());
+        }
+        let Ok(session) = self.session() else {
+            return Ok(());
+        };
+        if !session.receiver.typing_enabled().await? {
+            return Ok(());
+        }
+        let now = self.inner.clock.now_ms();
+        if session.typing_out.borrow_mut().bump(conv_id, now) {
+            session.typing_wake.bump();
+        }
+        Ok(())
     }
 
     /// The user saw conversation `conv_id` (opened, or new messages while
@@ -7466,13 +7506,25 @@ where
         }
     }
 
-    /// Expire typers while the connection is up (`ended` not fired),
-    /// sleeping until the next deadline or a change; at the end of the
-    /// connection every typer goes off at once.
+    /// While the connection is up (`ended` not fired), sleep until the next
+    /// typing deadline or a change, then expire incoming typers, run our
+    /// own send timers ([`crate::typing::Outgoing::tick`]) and send what
+    /// they queued, one at a time ([`Sender::send_typing`]; a failure is
+    /// dropped, the next refresh tries again). At the end of the
+    /// connection every typer goes off at once and our timers are dropped
+    /// (nothing can be sent). The first round runs at once: a STARTED
+    /// queued while there was no connection goes now.
     async fn typing_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
+        let mut seen = s.typing_wake.count();
+        let mut first = true;
         loop {
-            let seen = s.typing_wake.count();
-            let due = s.typing_in.borrow().next_due();
+            let due = if std::mem::take(&mut first) {
+                Some(self.clock.now_ms())
+            } else {
+                let incoming = s.typing_in.borrow().next_due();
+                let outgoing = s.typing_out.borrow().next_due();
+                incoming.into_iter().chain(outgoing).min()
+            };
             let sleep = async {
                 match due {
                     Some(t) => {
@@ -7486,16 +7538,35 @@ where
             let wake = s.typing_wake.after(seen);
             pin_mut!(sleep, wake);
             let stopped = unless_stopped(select(sleep, wake), ended).await.is_none();
-            let off = if stopped {
-                s.typing_in.borrow_mut().clear_all()
-            } else {
-                s.typing_in.borrow_mut().expire(self.clock.now_ms())
-            };
+            // Read before the work below: a change during the sends wakes
+            // the next round at once.
+            seen = s.typing_wake.count();
+            if stopped {
+                s.typing_out.borrow_mut().clear_all();
+                let off = s.typing_in.borrow_mut().clear_all();
+                for e in &off {
+                    emit(sink, e);
+                }
+                return;
+            }
+            let now = self.clock.now_ms();
+            let off = s.typing_in.borrow_mut().expire(now);
             for e in &off {
                 emit(sink, e);
             }
-            if stopped {
-                return;
+            let pending = {
+                let mut out = s.typing_out.borrow_mut();
+                out.tick(now);
+                out.take_pending()
+            };
+            for (conv_id, started) in pending {
+                if ended.is_set() {
+                    break;
+                }
+                // Boxed: the send paths are a large future. A failure is
+                // dropped (no event, no record, no retry queue).
+                let _ =
+                    Box::pin(s.sender.send_typing(&conv_id, started, self.clock.now_ms())).await;
             }
         }
     }
@@ -7554,6 +7625,10 @@ const STORAGE_DEBOUNCE_MS: u64 = 500;
 const BATCH_MAX: usize = 64;
 /// Handling more queued envelopes into one batch stops after this long.
 const BATCH_WINDOW_MS: u64 = 200;
+
+/// The longest chat id [`Client::composing`] takes: a group's `g:` and 64
+/// hex digits (a direct chat's service id is shorter).
+const MAX_CONV_ID_LEN: usize = 66;
 
 /// The app id signal-web pairs with (`vaultctl init --app signal-web`); a
 /// vault created for another app refuses the session (`wrong app`).

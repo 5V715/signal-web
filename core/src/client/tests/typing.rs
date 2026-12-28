@@ -392,3 +392,374 @@ fn group_message_clears_its_typer_run() {
     assert_eq!(typing_events(&evs).len(), 1);
     c.pool.run_until(c.client.lock());
 }
+
+// ---- Our own typing (signal-facts §11.2): `composing` and the worker ----
+
+use crate::typing::{PAUSE_MS, REFRESH_MS};
+use sp::typing_message::Action;
+
+/// Bob on the fake server (his devices decrypt what we send him) with a
+/// stored direct chat.
+struct TypingBob {
+    id: String,
+    remote: crate::send::tests::Remote,
+    /// PUTs to Bob already opened (in order: his ratchet).
+    opened: usize,
+    /// What each opened PUT carried: `Some(true)` STARTED, `Some(false)`
+    /// STOPPED, `None` anything else (a message).
+    seen: Vec<Option<bool>>,
+}
+
+impl Chat {
+    /// The setting `on`, connected, and Bob with a stored chat.
+    fn typing_bob(on: bool) -> (Chat, Push, TypingBob) {
+        let (mut c, bob) = Chat::typing_bob_offline(on);
+        let (tx, _) = c.typing_connect();
+        c.take_events();
+        (c, tx, bob)
+    }
+
+    /// [`Self::typing_bob`] before the connection.
+    fn typing_bob_offline(on: bool) -> (Chat, TypingBob) {
+        let mut c = offline();
+        c.set_typing(on);
+        let id = random_aci().service_id_string();
+        let remote = c.pool.run_until(crate::send::tests::Remote::new(&[1]));
+        c.e.world
+            .recipients
+            .borrow_mut()
+            .insert(id.clone(), remote.keys_json(None));
+        let store = c.client.store().unwrap();
+        let conv = crate::model::Conversation {
+            id: id.clone(),
+            kind: crate::model::ConversationKind::Direct,
+            title: "Bob".into(),
+            last_ts: 0,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        c.pool.run_until(async {
+            crate::receive::put_conversation(&store, &conv)
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+        let bob = TypingBob {
+            id,
+            remote,
+            opened: 0,
+            seen: vec![],
+        };
+        (c, bob)
+    }
+
+    /// Let `ms` pass on the clock, then run until stalled.
+    fn pass(&mut self, ms: u64) {
+        self.e.clock.advance(ms);
+        self.pool.run_until_stalled();
+    }
+
+    /// `composing(conv, has_text)`, then run until stalled.
+    fn compose(&mut self, conv: &str, has_text: bool) {
+        self.pool
+            .run_until(self.client.composing(conv, has_text))
+            .unwrap();
+        self.pool.run_until_stalled();
+    }
+
+    /// Open the PUTs to Bob not opened yet (as Bob's device 1 does); what
+    /// all of them carried, in order.
+    fn sent_to_bob(&mut self, bob: &mut TypingBob) -> Vec<Option<bool>> {
+        let puts = self
+            .e
+            .world
+            .requests_to("PUT", &format!("/v1/messages/{}", bob.id));
+        let s = self.client.session().unwrap();
+        let from = libsignal_protocol::ProtocolAddress::new(
+            s.account.aci.service_id_string(),
+            libsignal_protocol::DeviceId::try_from(s.account.device_id).unwrap(),
+        );
+        for (_, body) in &puts[bob.opened..] {
+            let json: Value = serde_json::from_slice(body).unwrap();
+            let c = self
+                .pool
+                .run_until(bob.remote.open_put(&from, &bob.id, 1, &json));
+            let what = match c.content {
+                Some(sp::content::Content::TypingMessage(tm)) => {
+                    // Online-only, not urgent, the envelope's timestamp.
+                    assert_eq!(json["online"], json!(true));
+                    assert_eq!(json["urgent"], json!(false));
+                    assert_eq!(tm.timestamp, json["timestamp"].as_u64());
+                    Some(tm.action == Some(Action::Started as i32))
+                }
+                _ => {
+                    assert_eq!(json["online"], json!(false));
+                    None
+                }
+            };
+            bob.seen.push(what);
+        }
+        bob.opened = puts.len();
+        bob.seen.clone()
+    }
+}
+
+const STARTED: Option<bool> = Some(true);
+const STOPPED: Option<bool> = Some(false);
+
+#[test]
+fn composing_drives_started_refresh_stopped() {
+    on_big_stack(composing_drives_started_refresh_stopped_run);
+}
+
+fn composing_drives_started_refresh_stopped_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    // Keystrokes at 0, 2 000, …, 12 000.
+    for i in 0..=6 {
+        if i > 0 {
+            c.pass(2_000);
+        }
+        c.compose(&conv, true);
+        let want = if i * 2_000 < REFRESH_MS { 1 } else { 2 };
+        assert_eq!(c.sent_to_bob(&mut bob).len(), want, "at {}", i * 2_000);
+    }
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STARTED]);
+    // The pause ends 3 s after the last keystroke (12 000): 15 000.
+    c.pass(PAUSE_MS - 1);
+    assert_eq!(c.sent_to_bob(&mut bob).len(), 2);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STARTED, STOPPED]);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(
+        c.sent_to_bob(&mut bob).len(),
+        3,
+        "nothing after the STOPPED"
+    );
+    assert!(typing_events(&c.take_events()).is_empty(), "no events");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn composing_flood_sends_one_started_per_refresh() {
+    on_big_stack(composing_flood_sends_one_started_per_refresh_run);
+}
+
+fn composing_flood_sends_one_started_per_refresh_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    // 1 000 reports in one second (a hostile renderer).
+    for _ in 0..1_000 {
+        c.pool.run_until(c.client.composing(&conv, true)).unwrap();
+        c.e.clock.advance(1);
+    }
+    c.pool.run_until_stalled();
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn composing_empty_sends_nothing_at_once() {
+    on_big_stack(composing_empty_sends_nothing_at_once_run);
+}
+
+fn composing_empty_sends_nothing_at_once_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    // An empty draft alone sends nothing, ever.
+    c.compose(&conv, false);
+    c.pass(PAUSE_MS);
+    assert!(c.sent_to_bob(&mut bob).is_empty());
+    // Typed, then cleared: nothing at once, the STOPPED at the pause.
+    c.compose(&conv, true);
+    c.pass(1_000);
+    c.compose(&conv, false);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(PAUSE_MS - 1_000 - 1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn sending_a_message_clears_typing_without_stopped() {
+    on_big_stack(sending_a_message_clears_typing_without_stopped_run);
+}
+
+fn sending_a_message_clears_typing_without_stopped_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    c.pool
+        .run_until(c.client.send_text(&conv, "hi", None, &[], &[]))
+        .unwrap();
+    c.pool.run_until_stalled();
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, None]);
+    c.pass(PAUSE_MS);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(
+        c.sent_to_bob(&mut bob),
+        vec![STARTED, None],
+        "no STOPPED, ever"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn sending_an_attachment_or_edit_clears_typing_without_stopped() {
+    on_big_stack(sending_an_attachment_or_edit_clears_typing_without_stopped_run);
+}
+
+fn sending_an_attachment_or_edit_clears_typing_without_stopped_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    let out = c
+        .pool
+        .run_until(c.client.send_attachment(
+            &conv,
+            outgoing(png_file(300, 3)),
+            Some("a caption"),
+            None,
+            |_| {},
+            || false,
+            &mut |_| {},
+        ))
+        .unwrap();
+    c.pool.run_until_stalled();
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, None]);
+    c.pass(PAUSE_MS);
+    assert_eq!(
+        c.sent_to_bob(&mut bob).len(),
+        2,
+        "no STOPPED after the attachment"
+    );
+    // Typed again (past the throttle), then an edit of what we sent.
+    c.pass(REFRESH_MS);
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob).len(), 3);
+    let m = out.message;
+    c.pool
+        .run_until(c.client.send_edit(&m.id, "now with words", &[]))
+        .unwrap();
+    c.pool.run_until_stalled();
+    c.pass(PAUSE_MS);
+    c.pass(2 * REFRESH_MS);
+    let seen = c.sent_to_bob(&mut bob);
+    assert!(!seen.contains(&STOPPED), "{seen:?}");
+    assert_eq!(seen.iter().filter(|s| **s == STARTED).count(), 2);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn leaving_the_chat_sends_stopped_at_the_pause() {
+    on_big_stack(leaving_the_chat_sends_stopped_at_the_pause_run);
+}
+
+fn leaving_the_chat_sends_stopped_at_the_pause_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    // No more reports (the chat was left).
+    c.pass(PAUSE_MS - 1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn typing_send_failure_is_dropped_and_retried_at_refresh() {
+    on_big_stack(typing_send_failure_is_dropped_and_retried_at_refresh_run);
+}
+
+fn typing_send_failure_is_dropped_and_retried_at_refresh_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    // Every not-urgent PUT fails (typing messages are not urgent).
+    c.e.world.fail_not_urgent.set(Some(500));
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED], "tried once");
+    c.e.world.fail_not_urgent.set(None);
+    assert!(c.take_events().is_empty(), "no event");
+    assert!(c.client.session().is_ok(), "the session goes on");
+    // Still typing: the refresh at 10 s sends STARTED again.
+    for _ in 0..4 {
+        c.pass(2_000);
+        c.compose(&conv, true);
+    }
+    assert_eq!(
+        c.sent_to_bob(&mut bob).len(),
+        1,
+        "no retry before the refresh"
+    );
+    c.pass(2_000);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STARTED]);
+    assert!(c.take_events().is_empty(), "no event");
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn lock_while_typing_sends_nothing_more() {
+    on_big_stack(lock_while_typing_sends_nothing_more_run);
+}
+
+fn lock_while_typing_sends_nothing_more_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    let before = c.e.world.requests.borrow().len();
+    c.pool.run_until(c.client.lock());
+    c.pass(20_000);
+    let puts_to_bob =
+        c.e.world
+            .requests
+            .borrow()
+            .iter()
+            .skip(before)
+            .filter(|r| r.0 == "PUT" && r.1 == format!("/v1/messages/{}", bob.id))
+            .count();
+    assert_eq!(puts_to_bob, 0, "no PUT after the lock");
+    // A report while locked is dropped.
+    c.pool.run_until(c.client.composing(&conv, true)).unwrap();
+}
+
+#[test]
+fn setting_off_sends_nothing() {
+    on_big_stack(setting_off_sends_nothing_run);
+}
+
+fn setting_off_sends_nothing_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(false);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    c.pass(PAUSE_MS);
+    c.compose(&conv, true);
+    c.pass(2 * REFRESH_MS);
+    assert!(c.sent_to_bob(&mut bob).is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn composing_before_the_connection_sends_started_at_connect() {
+    on_big_stack(composing_before_the_connection_sends_started_at_connect_run);
+}
+
+fn composing_before_the_connection_sends_started_at_connect_run() {
+    let (mut c, mut bob) = Chat::typing_bob_offline(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    let (_tx, _) = c.typing_connect();
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(PAUSE_MS);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
+    c.pool.run_until(c.client.lock());
+}

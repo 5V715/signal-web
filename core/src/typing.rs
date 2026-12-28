@@ -14,6 +14,14 @@
 //!
 //! Bounded: at most [`MAX_TYPING`] entries; a new typer past that is
 //! ignored, an existing one still refreshes. `Debug` prints counts only.
+//!
+//! [`Outgoing`] is Desktop's send throttle for our own typing (conv L555,
+//! L1305-1355): the first bump of a chat queues a STARTED and arms a
+//! [`REFRESH_MS`] refresh (another STARTED each time it runs out); every
+//! bump re-arms a [`PAUSE_MS`] pause, whose end queues a STOPPED and
+//! forgets the chat. Bumps closer than [`BUMP_THROTTLE_MS`] are ignored.
+//! The client's typing worker ticks it at its deadlines and sends what is
+//! queued; at most [`MAX_TYPING_OUT`] chats are tracked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,6 +37,24 @@ pub(crate) const TYPING_TIMEOUT_MS: u64 = 15_000;
 /// receiver's queue takes typing messages from (INFERRED: Desktop shows 3
 /// avatars and "+N").
 pub(crate) const MAX_TYPING: usize = 64;
+
+/// While we type, a STARTED goes again this often (Desktop
+/// `setTypingRefreshTimer`, conv L1305-1355; Android `TypingStatusSender`
+/// L20-21).
+pub(crate) const REFRESH_MS: u64 = 10_000;
+
+/// This long after our last keystroke a STOPPED goes (Desktop
+/// `setTypingPauseTimer`, conv L1305-1355; Android `TypingStatusSender`
+/// L20-21).
+pub(crate) const PAUSE_MS: u64 = 3_000;
+
+/// Bumps closer together than this are ignored (Desktop
+/// `throttle(bumpTyping, 300)`, conv L555; leading edge only, INFERRED).
+pub(crate) const BUMP_THROTTLE_MS: u64 = 300;
+
+/// Most chats [`Outgoing`] tracks at once (a hostile renderer's flood of
+/// chats is bounded; INFERRED).
+pub(crate) const MAX_TYPING_OUT: usize = 8;
 
 /// One validated `TypingMessage`: `sender` (a canonical ACI string) on
 /// `device` started (`true`) or stopped typing in `conv_id`. `Debug`
@@ -220,6 +246,154 @@ impl Batch {
                 Op::MessageFrom(c, s) => incoming.message_from(&c, &s),
             })
             .collect()
+    }
+}
+
+/// One chat's send timers (clock ms) and its queued value.
+struct Slot {
+    /// When the next refresh STARTED is due; `None`: no refresh timer
+    /// (Desktop's `typingRefreshTimer` unset).
+    refresh_due: Option<u64>,
+    /// When the STOPPED is due; `None`: the pause ran out (or the chat
+    /// was cleared).
+    pause_due: Option<u64>,
+    /// The last bump that counted (the throttle's leading edge).
+    last_bump: u64,
+    /// The value to send, coalesced (`true` STARTED; Desktop's
+    /// `#lastIsTyping`, the last wins).
+    pending: Option<bool>,
+    /// A STARTED of this chat was taken to be sent and no STOPPED since.
+    started_out: bool,
+}
+
+impl Slot {
+    fn idle(&self) -> bool {
+        self.refresh_due.is_none() && self.pause_due.is_none() && self.pending.is_none()
+    }
+}
+
+/// Our own typing, per chat ([`Self::bump`] on each keystroke): what to
+/// send and when. Memory only; `Debug` prints the count only.
+#[derive(Default)]
+pub(crate) struct Outgoing {
+    chats: BTreeMap<String, Slot>,
+}
+
+impl fmt::Debug for Outgoing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outgoing")
+            .field("count", &self.chats.len())
+            .finish()
+    }
+}
+
+impl Outgoing {
+    /// We typed in `conv_id` at `now_ms` (Desktop `bumpTyping`, conv
+    /// L1305-1355): no refresh timer yet queues a STARTED and arms one;
+    /// the pause is always re-armed. Ignored within [`BUMP_THROTTLE_MS`]
+    /// of the last bump that counted, and for a new chat when
+    /// [`MAX_TYPING_OUT`] are tracked. `true` when a value was queued (the
+    /// worker has something to send).
+    pub(crate) fn bump(&mut self, conv_id: &str, now_ms: u64) -> bool {
+        let slot = match self.chats.get_mut(conv_id) {
+            Some(slot) => {
+                if now_ms.saturating_sub(slot.last_bump) < BUMP_THROTTLE_MS {
+                    return false;
+                }
+                slot
+            }
+            None => {
+                if self.chats.len() >= MAX_TYPING_OUT {
+                    return false;
+                }
+                self.chats.entry(conv_id.to_owned()).or_insert(Slot {
+                    refresh_due: None,
+                    pause_due: None,
+                    last_bump: now_ms,
+                    pending: None,
+                    started_out: false,
+                })
+            }
+        };
+        slot.last_bump = now_ms;
+        slot.pause_due = Some(now_ms.saturating_add(PAUSE_MS));
+        if slot.refresh_due.is_some() {
+            return false;
+        }
+        slot.refresh_due = Some(now_ms.saturating_add(REFRESH_MS));
+        slot.pending = Some(true);
+        true
+    }
+
+    /// Run the timers due at `now_ms`: a pause that ran out queues the
+    /// STOPPED and stops the refresh (Desktop `onTypingPauseTimeout`,
+    /// conv L1344-1349), else a refresh queues a STARTED and re-arms itself
+    /// (`onTypingRefreshTimeout`, conv L1305-1355).
+    pub(crate) fn tick(&mut self, now_ms: u64) {
+        for slot in self.chats.values_mut() {
+            if slot.pause_due.is_some_and(|d| d <= now_ms) {
+                slot.pause_due = None;
+                slot.refresh_due = None;
+                slot.pending = Some(false);
+            } else if slot.refresh_due.is_some_and(|d| d <= now_ms) {
+                slot.refresh_due = Some(now_ms.saturating_add(REFRESH_MS));
+                slot.pending = Some(true);
+            }
+        }
+        self.chats.retain(|_, s| !s.idle());
+    }
+
+    /// A message was sent in `conv_id`: forget it, with no STOPPED
+    /// (Desktop `clearTypingTimers`, conv L4448).
+    pub(crate) fn clear(&mut self, conv_id: &str) {
+        self.chats.remove(conv_id);
+    }
+
+    /// The connection ended: forget every chat (nothing can be sent).
+    pub(crate) fn clear_all(&mut self) {
+        self.chats.clear();
+    }
+
+    /// The setting went off: no refresh and no pending STARTED any more. A
+    /// chat whose STARTED went out keeps its pause, so exactly one STOPPED
+    /// follows at the pause (Desktop's pause timeout and
+    /// `sendTypingMessage` do not check the setting, conv L1344-1349,
+    /// L1497-1528); every other chat is forgotten.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn setting_off(&mut self) {
+        self.chats.retain(|_, s| {
+            if !s.started_out {
+                return false;
+            }
+            s.refresh_due = None;
+            if s.pending == Some(true) {
+                s.pending = None;
+            }
+            !s.idle()
+        });
+    }
+
+    /// The queued values, one per chat (`true` STARTED), and clears them;
+    /// a chat with nothing left is forgotten.
+    pub(crate) fn take_pending(&mut self) -> Vec<(String, bool)> {
+        let mut out = vec![];
+        for (conv_id, slot) in &mut self.chats {
+            if let Some(v) = slot.pending.take() {
+                slot.started_out = v;
+                out.push((conv_id.clone(), v));
+            }
+        }
+        self.chats.retain(|_, s| !s.idle());
+        out
+    }
+
+    /// The earliest timer, if any chat has one.
+    pub(crate) fn next_due(&self) -> Option<u64> {
+        self.chats
+            .values()
+            .flat_map(|s| [s.refresh_due, s.pause_due])
+            .flatten()
+            .min()
     }
 }
 

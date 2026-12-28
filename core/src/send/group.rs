@@ -620,6 +620,98 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         result
     }
 
+    /// The group half of [`Sender::send_typing`] (module `typing`): under
+    /// the group's send lock, the stored state only (no refresh). Skipped
+    /// (`Ok(false)`, no request) for a group not stored or without a
+    /// state, one we may not send to ([`crate::model::send_state`] not
+    /// `Ok`), a blocked group, endorsements no longer valid by server time
+    /// (or no fresh server time), no other member, or a STARTED with the
+    /// setting off. `Ok(true)` once the fan-out ran (members it missed are
+    /// not retried).
+    pub(super) async fn send_group_typing(
+        &self,
+        conv_id: &str,
+        started: bool,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let lock = self.group_lock(conv_id);
+        let result = {
+            let _one = lock.lock().await;
+            self.group_typing_serialized(conv_id, started, now_ms).await
+        };
+        self.release_group_lock(conv_id, lock);
+        result
+    }
+
+    /// [`Self::send_group_typing`] under the group's send lock.
+    async fn group_typing_serialized(
+        &self,
+        conv_id: &str,
+        started: bool,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let group = match get_group(self.receiver.store(), conv_id).await {
+            Ok(Some(g)) => g,
+            Ok(None) | Err(CoreError::Decode(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let Some(state) = group.state.as_ref() else {
+            return Ok(false);
+        };
+        if crate::model::send_state(Some(state)) != crate::model::SendState::Ok {
+            return Ok(false);
+        }
+        let group_id = crate::receive::group_identifier(&group.master_key);
+        if crate::accept::load_blocked(self.receiver.store())
+            .await?
+            .group_blocked(&group_id)
+        {
+            return Ok(false);
+        }
+        let Some(server_now) = self.server_time.fresh_now_ms(now_ms) else {
+            return Ok(false);
+        };
+        let now_secs = server_now / 1000;
+        let Some(endorsements) = state
+            .endorsements
+            .as_ref()
+            .filter(|e| e.expiration_secs > now_secs)
+        else {
+            return Ok(false);
+        };
+        let recipients = self.others(state);
+        if recipients.is_empty() || !self.typing_allowed(started).await? {
+            return Ok(false);
+        }
+        // The sender certificate before the ACI lock (a network call).
+        let cert = self.group_cert(&recipients, now_ms).await?;
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(crate::receive::wiped_err());
+        }
+        if !self.typing_allowed(started).await? {
+            return Ok(false);
+        }
+        let ts = self.next_ts(now_ms);
+        // Distribution messages get their own timestamp.
+        let skdm_ts = self.next_ts(ts + 1);
+        let data = WipedContent(super::typing::typing_content(started, ts, Some(group_id)));
+        let target = GroupTarget {
+            conv_id,
+            group: &group,
+            endorsements,
+            now_secs,
+            members: &recipients,
+            targets: &recipients,
+        };
+        let _online = self.online_only();
+        let (outcome, _holders_error) = self
+            .deliver_group(&target, cert.as_ref(), &data, ts, skdm_ts, now_ms)
+            .await;
+        outcome.map_err(|f| f.error)?;
+        Ok(true)
+    }
+
     /// The send lock of group `conv_id` (taken with no other lock held).
     fn group_lock(&self, conv_id: &str) -> Rc<futures::lock::Mutex<()>> {
         self.group_send_locks
@@ -1766,7 +1858,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
 
     /// The distribution message (padded, `skdm_plain`) to every device of
     /// `m`, sealed with `m`'s token; the devices are then recorded as
-    /// having got it.
+    /// having got it. Always `online: false` (it must reach every device
+    /// for the sender key to work; Desktop `sendToGroup` L449-461), and
+    /// `urgent` as the send's.
     async fn send_skdm(
         &self,
         ctx: &mut Ctx<'_>,
@@ -1777,10 +1871,14 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     ) -> Result<(), CoreError> {
         let access = ctx.member_access(m)?;
         let sid = ServiceId::from(m);
-        self.send_sealed_to(
-            ctx.unauth, &sid, skdm_plain, &access, ctx.cert, skdm_ts, skdm_ts,
-        )
-        .await?;
+        let online = self.online.replace(false);
+        let sent = self
+            .send_sealed_to(
+                ctx.unauth, &sid, skdm_plain, &access, ctx.cert, skdm_ts, skdm_ts,
+            )
+            .await;
+        self.online.set(online);
+        sent?;
         let got = self
             .known_devices(&m.service_id_string(), None, now)
             .await?
@@ -1879,10 +1977,12 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         // Wiped here; the copy handed to the chat layer is not (see
         // `sealed::unauth`).
         let header = Zeroizing::new(format!("{name}:{}", value.as_str()));
+        // The send's own flags ([`Sender::online_only`] for typing).
+        let (online, urgent) = (self.online.get(), !self.not_urgent.get());
         ctx.unauth
             .request(
                 "PUT",
-                &format!("/v1/messages/multi_recipient?ts={ts}&online=false&urgent=true"),
+                &format!("/v1/messages/multi_recipient?ts={ts}&online={online}&urgent={urgent}"),
                 vec![
                     format!("content-type:{MRM_CONTENT_TYPE}"),
                     (*header).clone(),

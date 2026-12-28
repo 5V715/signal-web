@@ -577,6 +577,11 @@ where
             if crate::send::compose::expired(&target, server_now) {
                 return Err(perr(ERR_BAD_TARGET));
             }
+            // An edit is a send from the composer: it ends our typing in
+            // the chat, with no STOPPED (Desktop `clearTypingTimers`).
+            if matches!(req, Request::Edit { .. }) {
+                session.typing_out.borrow_mut().clear(&target.conv_id);
+            }
             let me = session.account.aci.service_id_string();
             let state = group_check(&session, &target.conv_id).await?;
             let (kind, ranges) = self

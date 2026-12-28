@@ -229,3 +229,156 @@ fn batch_cap_counts_distinct_pairs() {
     );
     assert_eq!(inc.len(), MAX_TYPING - 1);
 }
+
+// ---- Outgoing: Desktop's send throttle (conv L555, L1305-1355) ----
+
+const D: &str = "conv-d";
+
+/// Run `out` on the clock from `from` to `to` (inclusive) in steps of
+/// `step` ms, bumping `chat` at each step (when `bump`) after the tick;
+/// the values taken, with the time each was taken.
+fn drive(
+    out: &mut Outgoing,
+    chat: &str,
+    from: u64,
+    to: u64,
+    step: u64,
+    bump: bool,
+) -> Vec<(u64, String, bool)> {
+    let mut sent = vec![];
+    let mut t = from;
+    while t <= to {
+        out.tick(t);
+        if bump {
+            out.bump(chat, t);
+        }
+        sent.extend(out.take_pending().into_iter().map(|(c, v)| (t, c, v)));
+        t += step;
+    }
+    sent
+}
+
+#[test]
+fn first_bump_sends_started_once() {
+    let mut out = Outgoing::default();
+    assert!(out.bump(C, 0));
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    assert!(out.take_pending().is_empty(), "taken once");
+    // Another bump while the refresh timer runs queues nothing new.
+    assert!(!out.bump(C, 1_000));
+    assert!(out.take_pending().is_empty());
+}
+
+#[test]
+fn bumps_within_300ms_are_ignored() {
+    let mut out = Outgoing::default();
+    assert!(out.bump(C, 0));
+    out.take_pending();
+    assert!(!out.bump(C, BUMP_THROTTLE_MS - 1));
+    // The ignored bump did not re-arm the pause: it ends 3 s after 0.
+    out.tick(PAUSE_MS);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), false)]);
+}
+
+#[test]
+fn refresh_every_10s_while_typing() {
+    let mut out = Outgoing::default();
+    let sent = drive(&mut out, C, 0, 25_000, 1_000, true);
+    let started: Vec<u64> = sent.iter().filter(|s| s.2).map(|s| s.0).collect();
+    assert_eq!(started, vec![0, REFRESH_MS, 2 * REFRESH_MS]);
+    assert!(sent.iter().all(|s| s.2), "no STOPPED while typing");
+}
+
+#[test]
+fn pause_3s_sends_stopped() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    out.take_pending();
+    out.tick(PAUSE_MS - 1);
+    assert!(out.take_pending().is_empty());
+    assert_eq!(out.next_due(), Some(PAUSE_MS));
+    out.tick(PAUSE_MS);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+    // Nothing more, ever.
+    out.tick(REFRESH_MS * 3);
+    assert!(out.take_pending().is_empty());
+}
+
+#[test]
+fn clear_drops_pending_without_stopped() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    out.clear(C);
+    assert!(out.take_pending().is_empty());
+    assert_eq!(out.next_due(), None);
+    out.tick(REFRESH_MS * 3);
+    assert!(out.take_pending().is_empty());
+    // Bumped again later, it starts anew.
+    assert!(out.bump(C, 100));
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+}
+
+#[test]
+fn setting_off_keeps_one_stopped_at_the_pause() {
+    let mut out = Outgoing::default();
+    // C: its STARTED went out at 0.
+    out.bump(C, 0);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    // D: bumped, its STARTED still pending (not taken).
+    out.bump(D, 1_000);
+    out.setting_off();
+    assert!(out.take_pending().is_empty(), "D's STARTED is dropped");
+    assert_eq!(out.next_due(), Some(PAUSE_MS), "only C's pause is left");
+    let sent = drive(&mut out, C, 1_000, 4 * REFRESH_MS, 500, false);
+    assert_eq!(sent, vec![(PAUSE_MS, C.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+}
+
+#[test]
+fn no_stopped_on_send() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    out.take_pending();
+    out.clear(C);
+    let sent = drive(&mut out, C, 0, 4 * REFRESH_MS, 500, false);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(out.next_due(), None);
+}
+
+#[test]
+fn coalesces_to_the_last_value() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    // The STARTED is not taken before the pause: only the last value goes.
+    out.tick(PAUSE_MS);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+}
+
+#[test]
+fn outgoing_tracks_at_most_eight_chats() {
+    let mut out = Outgoing::default();
+    for i in 0..MAX_TYPING_OUT {
+        assert!(out.bump(&format!("chat-{i}"), 0), "{i}");
+    }
+    assert!(!out.bump("chat-9th", 0));
+    let pending = out.take_pending();
+    assert_eq!(pending.len(), MAX_TYPING_OUT);
+    assert!(pending.iter().all(|(c, _)| c != "chat-9th"));
+    // A tracked chat still bumps.
+    assert!(!out.bump("chat-0", BUMP_THROTTLE_MS), "refresh timer runs");
+    // Once their pauses ended, there is room again.
+    out.tick(PAUSE_MS + BUMP_THROTTLE_MS);
+    out.take_pending();
+    assert!(out.bump("chat-9th", PAUSE_MS + BUMP_THROTTLE_MS));
+}
+
+#[test]
+fn outgoing_debug_is_redacted() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let s = format!("{out:?}");
+    assert!(!s.contains(C), "{s}");
+    assert!(s.contains("count"), "{s}");
+}
