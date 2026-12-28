@@ -661,6 +661,98 @@ test("touch_selection_shows_the_toolbar_inside_the_window", { skip, timeout: 120
   }
 });
 
+// Voice notes (R3): the shell's mic button (shell.css .voice-mic, placed by MIC_SLOT_PX as
+// voice-strip.ts placeMic does) covers the renderer's Send button exactly, in every layout: the
+// renderer's .send (hidden with .slot while the composer is empty) offset by the frame's rect.
+// Desktop's stacked 800 px layout offers no slot (the chat scrolls under the list).
+test("the_shell_mic_slot_covers_the_renderers_send_button", { skip, timeout: 240000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  assert.match(css, /\.voice-mic\s*\{/, "shell.css styles the mic");
+  const html = page(srcdoc, css);
+  // The page, and the shell's own placement module (ui/build/voice-strip.js and its import).
+  const srv = http.createServer((q, r) => {
+    const js = { "/voice-strip.js": "voice-strip.js", "/playback.js": "playback.js" }[q.url];
+    if (js) { r.writeHead(200, { "content-type": "text/javascript; charset=utf-8" }); r.end(readFileSync(join(BUILD, js))); return; }
+    r.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    r.end(html);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const VS = await import(new URL("file://" + join(BUILD, "voice-strip.js")).href);
+  let b = null;
+  const failures = [];
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, height, touch, mode } of CASES) {
+      const label = `${width}x${height}${touch ? " touch" : ""}`;
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: touch && width === 380 }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), `${label}: renderer frame not attached`);
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: CONVS, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      await b.ev(`document.querySelector(".conv").click()`, true);
+      await post({ t: "messages", convId: "c29", items: MSGS.slice(0, 10), append: true, first: true });
+      await sleep(500); // the phone's 200 ms slide
+      const send = await b.ev(`(() => {
+        const s = document.querySelector(".composer .send"), r = s.getBoundingClientRect();
+        return { rect: [r.left, r.top, r.width, r.height], slot: s.classList.contains("slot"), vis: getComputedStyle(s).visibility };
+      })()`, true);
+      // The shell's own code makes and places it (renderMicButton, placeMic).
+      const top = await b.ev(`import("/voice-strip.js").then((VS) => {
+        const m = VS.renderMicButton(true, document);
+        VS.placeMic(m, ${JSON.stringify(mode)});
+        document.body.appendChild(m);
+        const r = m.getBoundingClientRect(), f = document.querySelector("iframe.renderer").getBoundingClientRect();
+        return { mic: [r.left, r.top, r.width, r.height], frame: [f.left, f.top] };
+      })`);
+      trace(label, JSON.stringify({ send, top }));
+      if (width === 800) {
+        // Desktop's narrow window wraps the chat under the list and the chats screen scrolls:
+        // the Send button is not at a fixed place, so no slot is offered and Send stays as it was.
+        if (send.slot || send.vis !== "visible") failures.push(`${label}: a slot is offered in the stacked layout (${JSON.stringify(send)})`);
+        // Widened (no reload): side by side again, the slot is offered.
+        await b.send("Emulation.setDeviceMetricsOverride", { width: 1600, height, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+        await sleep(300);
+        const wide = await b.ev(`document.querySelector(".composer .send").classList.contains("slot")`, true);
+        if (!wide) failures.push(`${label}: widened to 1600, the slot is not offered again`);
+        continue;
+      }
+      if (!send.slot || send.vis !== "hidden") failures.push(`${label}: the empty composer's Send is not hidden in its slot (${JSON.stringify(send)})`);
+      const want = [send.rect[0] + top.frame[0], send.rect[1] + top.frame[1], send.rect[2], send.rect[3]];
+      if (want.some((v, i) => Math.abs(v - top.mic[i]) > 1)) {
+        failures.push(`${label}: the mic ${JSON.stringify(top.mic)} is not over the renderer's Send ${JSON.stringify(want)}`);
+      }
+      if (top.mic[2] !== VS.MIC_SIZE_PX || top.mic[3] !== VS.MIC_SIZE_PX) failures.push(`${label}: the mic is ${top.mic[2]}x${top.mic[3]}`);
+      // Nothing of the renderer that busy() does not count sits under the mic's box: a toast
+      // shown (the pane's status line, in flow above the composer), the reply bar, a note.
+      const under = await b.ev(`(() => {
+        document.querySelector(".toast").textContent = "The original message can't be shown";
+        const s = document.querySelector(".composer .send").getBoundingClientRect();
+        const hit = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.left < s.right && r.right > s.left && r.top < s.bottom && r.bottom > s.top; };
+        const ok = (n) => n.closest(".send") || n.contains(document.querySelector(".composer .send"));
+        const pts = [[s.left + 1, s.top + 1], [s.right - 1, s.top + 1], [s.left + 1, s.bottom - 1], [s.right - 1, s.bottom - 1], [(s.left + s.right) / 2, (s.top + s.bottom) / 2]];
+        const at = [...new Set(pts.flatMap(([x, y]) => document.elementsFromPoint(x, y)))].filter((n) => !ok(n)).map((n) => n.className || n.tagName);
+        const toast = hit(document.querySelector(".toast"));
+        document.querySelector(".toast").textContent = "";
+        return { at, toast };
+      })()`, true);
+      if (under.toast || under.at.length > 0) failures.push(`${label}: under the mic's box: ${JSON.stringify(under)}`);
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+  assert.deepEqual(failures, []);
+});
+
 // Hidden spoilers sparkle (renderer.css): in real Chrome the dot layers (::before drifting,
 // ::after drifting and blinking) animate, a revealed spoiler has no dot layer and no cover, and
 // with reduced motion (a second Chrome launched with --force-prefers-reduced-motion, which

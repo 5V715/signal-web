@@ -21,16 +21,17 @@ export function findChrome() {
 /**
  * Headless Chrome over CDP on a fresh profile, one page target (`sessionId`); a frame that runs
  * out of process (the sandboxed renderer iframe) is auto-attached (`hasChild`, `ev(…, true)`).
+ * `extraArgs`: more Chrome switches (voice-record: the fake microphone; sparkle:
+ * --force-prefers-reduced-motion, which reaches every frame).
  */
-/** `extra`: more launch flags (e.g. --force-prefers-reduced-motion, which reaches every frame). */
-export async function browser(chrome, prefix = "chrome-e2e-", extra = []) {
+export async function browser(chrome, prefix = "chrome-e2e-", extraArgs = []) {
   const prof = mkdtempSync(join(tmpdir(), prefix));
   // --no-sandbox: CI runners (and root) may not allow Chrome's user-namespace sandbox; the
   // browser only ever loads this repo's own build from 127.0.0.1. No network beyond that: no
   // component updater, sync, first-run or reporting traffic from the fresh profile.
   const args = ["--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-component-update",
     "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-domain-reliability",
-    "--metrics-recording-only", "--remote-debugging-port=0", "--user-data-dir=" + prof, ...extra, "about:blank"];
+    "--metrics-recording-only", "--remote-debugging-port=0", "--user-data-dir=" + prof, ...extraArgs, "about:blank"];
   const proc = spawn(chrome, args, { stdio: ["ignore", "ignore", "pipe"] });
   const kill = () => {
     proc.kill("SIGKILL");
@@ -66,8 +67,10 @@ async function connect(proc, prof) {
   sock.onmessage = (m) => {
     const d = JSON.parse(m.data);
     if (d.method === "Target.attachedToTarget") {
-      child = d.params.sessionId;
-      void send("Runtime.runIfWaitingForDebugger", {}, child).catch(() => {});
+      // The out-of-process frame is the child; a worker or worklet the page starts (the voice
+      // recorder's AudioWorklet) is not.
+      if (d.params.targetInfo?.type === "iframe") child = d.params.sessionId;
+      void send("Runtime.runIfWaitingForDebugger", {}, d.params.sessionId).catch(() => {});
     }
     if (d.id && pend.has(d.id)) { pend.get(d.id)(d); pend.delete(d.id); }
   };

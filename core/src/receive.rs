@@ -138,10 +138,10 @@ use crate::expiry;
 use crate::kept::{NS_KEEPQ, attachment_id, message_view};
 use crate::media;
 use crate::model::{
-    AttachmentRef, ContactNames, Conversation, ConversationKind, Event, GroupInfo, Integrity,
-    MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, MessageView, decode_contact,
-    decode_conversation, decode_group, decode_message, encode_contact, encode_conversation,
-    encode_group, encode_message,
+    AttachmentRef, AudioMeta, ContactNames, Conversation, ConversationKind, Event, GroupInfo,
+    Integrity, MAX_ATTACHMENTS_PER_MESSAGE, MAX_AUDIO_DURATION_MS, MAX_WAVEFORM, Message,
+    MessageStatus, MessageView, decode_contact, decode_conversation, decode_group, decode_message,
+    encode_contact, encode_conversation, encode_group, encode_message, is_audio,
 };
 #[cfg(doc)]
 use crate::model::{ConversationRecord, MessageRecord};
@@ -4074,6 +4074,7 @@ pub(crate) fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef>
         caption: None,
         upload_ts: p.upload_timestamp.unwrap_or(0),
         flags: p.flags.unwrap_or(0),
+        audio: None,
     };
     match &p.attachment_identifier {
         Some(Id::CdnId(id)) => r.cdn_id = Some(*id),
@@ -4100,7 +4101,31 @@ pub(crate) fn attachment_ref(p: &sp::AttachmentPointer) -> Option<AttachmentRef>
         .as_ref()
         .filter(|s| !s.is_empty() && s.chars().count() <= MAX_BLUR_HASH_CHARS)
         .cloned();
+    r.audio = audio_meta(p, &r.content_type);
     Some(r)
+}
+
+/// The audio metadata of a pointer, only for audio (`is_audio`; Desktop
+/// keeps a waveform on any type, signal-facts 10.2): the waveform cut to
+/// [`MAX_WAVEFORM`] bytes, the duration only when finite and within
+/// `0 ..= 86_400` s. `None` when neither is left.
+fn audio_meta(p: &sp::AttachmentPointer, content_type: &str) -> Option<AudioMeta> {
+    if !is_audio(content_type) {
+        return None;
+    }
+    let mut waveform = p.audio_waveform.clone().unwrap_or_default();
+    waveform.truncate(MAX_WAVEFORM);
+    let max_s = f64::from(MAX_AUDIO_DURATION_MS) / 1000.0;
+    let duration_ms = p
+        .audio_duration_seconds
+        .map(f64::from)
+        .filter(|s| s.is_finite() && (0.0..=max_s).contains(s))
+        // Within 0 ..= 86_400_000 after the filter: the cast is exact.
+        .map(|s| (s * 1000.0).round() as u32);
+    (!waveform.is_empty() || duration_ms.is_some()).then_some(AudioMeta {
+        waveform,
+        duration_ms,
+    })
 }
 
 async fn decrypt_whisper<B: KvBackend + Clone>(

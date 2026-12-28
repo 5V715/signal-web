@@ -90,6 +90,25 @@ export interface AttachmentView {
   caption: string | null;
   /** The decrypted bytes are kept in the vault. */
   kept: boolean;
+  /**
+   * A voice message (flag VOICE_MESSAGE, or legacy audio without a file name); only ever
+   * `true`. The flag can sit on any type: the player is chosen by `isAudioType`, never by this.
+   */
+  voice?: true;
+  /** The sender's audio waveform: 1..LIMITS.waveform integers 0 (silence) .. 255 (loudest). */
+  waveform?: number[];
+  /** The sender's audio duration in milliseconds, an integer 0..LIMITS.durationMs. */
+  durationMs?: number;
+}
+
+/**
+ * Desktop's audio test (`MIME.isAudio`, ts/types/MIME.std.ts L51-52; `isAudio`,
+ * ts/util/Attachment.std.ts L190-197): an `audio/` type that does not end with `aiff`.
+ * Parameters and case are ignored, as `imageType` does; an empty subtype is no audio type.
+ */
+export function isAudioType(ct: string): boolean {
+  const base = (ct.split(";")[0] ?? "").trim().toLowerCase();
+  return base.startsWith("audio/") && base.length > "audio/".length && !base.endsWith("aiff");
 }
 
 /** Mirrors core/src/model.rs `MessageView` (JSON, camelCase). */
@@ -454,6 +473,14 @@ export type RendererAction =
   | { t: "cancelAttachmentSend"; convId: string }
   /** Remove failed message `messageId` of the open conversation `convId` (a shown message). */
   | { t: "removeFailedMessage"; convId: string; messageId: string }
+  /**
+   * Voice notes (shell-owned, R3): whether the open chat `convId`'s Send slot is free for the
+   * shell's mic button. `show: true`: the composer is empty, with no drafts and no edit, no
+   * overlay is open and the chat may send; `replyTo` is the reply a voice note would quote (the
+   * shell checks it as any send's). `show: false` also when the chat closes. Never starts,
+   * stops or sends anything: only a trusted click on the shell's own controls does.
+   */
+  | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -510,6 +537,24 @@ export interface SendAttachment {
   styles?: StyleOut[];
 }
 
+/**
+ * A voice note's metadata (Desktop's `audioWaveform` and `audioDurationSeconds`): at most
+ * MAX_VOICE_WAVEFORM levels, each an integer 0..255, and a duration in seconds, finite and
+ * `0 < durationS <= MAX_VOICE_SECONDS` (core `parse_voice`).
+ */
+export interface VoiceMeta { waveform: number[]; durationS: number }
+/** Longest voice-note waveform (core `MAX_WAVEFORM`). */
+export const MAX_VOICE_WAVEFORM = 100;
+/** Longest voice note a send takes, in seconds: Desktop's hour plus the flush (core `MAX_VOICE_SECONDS`). */
+export const MAX_VOICE_SECONDS = 3601;
+
+/**
+ * The shell's sendAttachment command: a renderer's (SendAttachment), or the shell's own voice
+ * note with `voice` (then `fileName`, `caption` and `retryOf` are null, and there are no
+ * mentions or styles). `voice` never comes from the renderer (parseRendererAction refuses it).
+ */
+export interface ShellSendAttachment extends SendAttachment { voice?: VoiceMeta }
+
 /** Why an attachment could not be opened, kept or unkept (the core's error codes). */
 export type AttachmentCode =
   | "gone" | "network" | "damaged" | "tooLarge" | "notFound" | "capReached"
@@ -538,8 +583,8 @@ export const MAX_FILE_NAME_BYTES = 255;
 export const ATTACHMENT_SEND_ERRORS = [
   "not-member", "admins-only", "pending", "ended", "too-large", "cancelled", "upload in progress",
   "retry in progress", "nothing to retry", "bad conversation id", "message body too long", "empty attachment",
-  "bad reply target", "bad mention", "bad range", "network", "locked", "identity changed", "bad dimensions",
-  "send failed",
+  "bad reply target", "bad mention", "bad range", "bad voice note", "network", "locked", "identity changed",
+  "bad dimensions", "send failed",
 ] as const;
 export type AttachmentSendError = typeof ATTACHMENT_SEND_ERRORS[number];
 /** Largest pixel width or height of a file to send. */
@@ -701,6 +746,12 @@ export type ViewUpdate =
   | { t: "layout"; mode: Layout; touch: boolean }
   /** Shell-issued (phone and tablet): a user back landed here; every level above it closes. */
   | { t: "navLevel"; level: "list" | NavLevel }
+  /**
+   * Shell-issued: the shell's voice-note strip opened (`open`, the renderer is inert) or closed
+   * (`idle`); `sent` (only with idle): a voice note went to the worker, so the reply it quoted is
+   * done. Nothing of the recording itself ever reaches the renderer.
+   */
+  | { t: "voiceState"; state: "idle" | "open"; sent: boolean }
   /** Shell-issued: the stored notifications setting of this session (chats screen). */
   | { t: "notifySetting"; on: boolean }
   /** Shell-issued: what notifications show, as stored in this session (chats screen). */
@@ -910,9 +961,9 @@ export type ShellCommand =
   | { t: "stopMediaLoad" }
   /**
    * Send a file (SendAttachment: `bytes` transferred, never copied; zero-filled and no longer
-   * referenced by the worker once the core has its copy).
+   * referenced by the worker once the core has its copy). With `voice`: the shell's voice note.
    */
-  | SendAttachment
+  | ShellSendAttachment
   /**
    * Cancel the running upload of conversation `convId`'s attachment send. Acts only during
    * the upload: once it finished the send completes and the cancel is ignored.
@@ -952,6 +1003,10 @@ export const LIMITS = Object.freeze({
   blurHash: 64,
   /** Attachments per message (the core keeps at most 32). */
   attachments: 32,
+  /** An audio waveform's bytes (core `MAX_WAVEFORM`, Desktop's 100). */
+  waveform: 100,
+  /** An audio duration in milliseconds (core: at most 86 400 s). */
+  durationMs: 86_400_000,
   qrMin: 21,
   qrMax: 177,
   /** Days of the media picker (core `MEDIA_WINDOW_DAYS`: Signal's CDN window). */
@@ -1080,6 +1135,7 @@ const ATTACHMENT_CODES = [
 const HISTORY_PHASES = ["waiting", "downloading", "verifying", "importing", "done", "failed"] as const;
 const HISTORY_DETAILS = ["no_history", "relink", "expired", "unverified", "too_large", "partial"] as const;
 const HISTORY_ACTIONS = ["skip", "stop"] as const;
+const VOICE_STATES = ["idle", "open"] as const;
 const MEDIA_LOAD_STATES = [
   "started", "alreadyRunning", "nothingToLoad", "waiting", "failed", "unreadable", "stopped", "stopFailed",
 ] as const;
@@ -1529,9 +1585,32 @@ export function parseCoreActionAnswer(x: unknown): "sent" | "queued" | null {
 
 const ACTION_KINDS = ["react", "edit", "delete", "retry"] as const;
 
-/** The sendAttachment action or command, strictly (see SendAttachment). */
-function parseSendAttachment(o: Rec): SendAttachment | null {
-  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"], ["replyTo", "mentions", "styles"])) return null;
+/**
+ * A voice note's metadata (see VoiceMeta), strictly: exactly `waveform` (a real array of at most
+ * MAX_VOICE_WAVEFORM integers 0..255, own data properties) and `durationS`.
+ */
+export function isVoiceMeta(v: unknown): v is VoiceMeta {
+  const o = rec(v);
+  if (!o || !shapeKeys(o, ["waveform", "durationS"])) return false;
+  const w = own(o, "waveform");
+  const d = own(o, "durationS");
+  if (!Array.isArray(w) || w.length > MAX_VOICE_WAVEFORM || typeof d !== "number" || !Number.isFinite(d) ||
+    d <= 0 || d > MAX_VOICE_SECONDS) return false;
+  for (let i = 0; i < w.length; i++) {
+    const e = Object.getOwnPropertyDescriptor(w, i);
+    const x: unknown = e && "value" in e ? e.value : undefined;
+    if (typeof x !== "number" || !Number.isInteger(x) || x < 0 || x > 255) return false;
+  }
+  return true;
+}
+
+/**
+ * The sendAttachment action (`voice` false: the renderer's, which never has `voice`) or the
+ * shell's command (`voice` true: it may carry the shell's voice note), strictly.
+ */
+function parseSendAttachment(o: Rec, voiceOk = false): ShellSendAttachment | null {
+  if (!exactKeys(o, ["convId", "bytes", "fileName", "width", "height", "caption", "retryOf"],
+    voiceOk ? ["replyTo", "mentions", "styles", "voice"] : ["replyTo", "mentions", "styles"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const bytes = own(o, "bytes");
   const width = own(o, "width");
@@ -1548,10 +1627,17 @@ function parseSendAttachment(o: Rec): SendAttachment | null {
   // A retry resends the stored quote and ranges: none may come with it.
   if (replyTo === null || mentions === null || styles === null ||
     (retryOf !== null && (replyTo !== undefined || mentions !== undefined || styles !== undefined))) return null;
-  const out: SendAttachment = { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
+  const out: ShellSendAttachment = { t: "sendAttachment", convId, bytes, fileName, width, height, caption, retryOf };
   if (replyTo !== undefined) out.replyTo = replyTo;
   if (mentions !== undefined) out.mentions = mentions;
   if (styles !== undefined) out.styles = styles;
+  if (Reflect.ownKeys(o).includes("voice")) {
+    // The shell's recording only: no file name, caption, retry, mentions or styles (core `parse_voice`).
+    const v = own(o, "voice");
+    if (!isVoiceMeta(v) || fileName !== null || caption !== null || retryOf !== null || mentions !== undefined ||
+      styles !== undefined) return null;
+    out.voice = { waveform: [...v.waveform], durationS: v.durationS };
+  }
   return out;
 }
 
@@ -1927,7 +2013,25 @@ export function parseAttachmentView(x: unknown): AttachmentView | null {
   const kept = bool(o, "kept");
   if (index === null || contentType === null || fileName === undefined || size === null || width === null ||
     height === null || blurHash === undefined || caption === undefined || kept === null) return null;
-  return { index, contentType, fileName, size, width, height, blurHash, caption, kept };
+  const v: AttachmentView = { index, contentType, fileName, size, width, height, blurHash, caption, kept };
+  // The audio fields (core Task 1): each absent, or exactly as the core bounds it.
+  const keys = Reflect.ownKeys(o);
+  if (keys.includes("voice")) {
+    if (own(o, "voice") !== true) return null;
+    v.voice = true;
+  }
+  if (keys.includes("waveform")) {
+    const w = list(o, "waveform", LIMITS.waveform, (x) =>
+      typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 255 ? x : null);
+    if (w === null || w.length === 0) return null;
+    v.waveform = w;
+  }
+  if (keys.includes("durationMs")) {
+    const d = own(o, "durationMs");
+    if (typeof d !== "number" || !Number.isInteger(d) || d < 0 || d > LIMITS.durationMs) return null;
+    v.durationMs = d;
+  }
+  return v;
 }
 
 /** Strict: exactly the known keys (the not-delivered pair only as notDeliveredOf allows). */
@@ -2381,6 +2485,14 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       const a = loadArgs(o);
       return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
     }
+    case "voiceSlot": {
+      if (!exactKeys(o, ["convId", "show"], ["replyTo"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const show = bool(o, "show");
+      const replyTo = replyOf(o);
+      if (convId === null || show === null || replyTo === null) return null;
+      return replyTo === undefined ? { t, convId, show } : { t, convId, show, replyTo };
+    }
     case "sendAttachment":
       return parseSendAttachment(o);
     case "cancelAttachmentSend": {
@@ -2643,6 +2755,13 @@ export function parseViewUpdate(x: unknown): ViewUpdate | null {
     const convId = str(o, "convId", LIMITS.id);
     return convId ? { t, convId } : null;
   }
+  if (t === "voiceState") {
+    if (!exactKeys(o, ["state", "sent"])) return null;
+    const state = oneOf(o, "state", VOICE_STATES);
+    const sent = bool(o, "sent");
+    // Sent only as the strip closes.
+    return state && sent !== null && !(sent && state !== "idle") ? { t, state, sent } : null;
+  }
   if (t === "attachment") return parseAttachmentBytes(o);
   return parseForwarded(o, t);
 }
@@ -2760,7 +2879,7 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       return a ? { t, days: a.days, maxBytes: a.maxBytes } : null;
     }
     case "sendAttachment":
-      return parseSendAttachment(o);
+      return parseSendAttachment(o, true);
     case "cancelAttachmentSend": {
       if (!exactKeys(o, ["convId"])) return null;
       const convId = str(o, "convId", LIMITS.id);

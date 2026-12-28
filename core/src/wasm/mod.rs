@@ -21,8 +21,8 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
-    attachment_send_error_text, parse_keeps, parse_mentions, parse_styles, refresh_error_text,
-    remove_failed_error_text, send_error_code,
+    attachment_send_error_text, parse_keeps, parse_mentions, parse_styles, parse_voice,
+    refresh_error_text, remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::{NotifyContent, SkinTone, ThemeMode};
@@ -488,6 +488,14 @@ impl JsClient {
     /// styles over the caption (ignored with `retryOf`: a retry resends the
     /// stored quote and ranges; a bad one rejects with `bad reply target` /
     /// `bad mention` / `bad range` before anything is stored or uploaded).
+    /// `voice`: `null`/absent, or a voice note from the shell as JSON
+    /// `{"waveform":[u8…],"durationS":number}` (`client::parse_voice`,
+    /// parsed before the bytes are used): the bytes must be MP3 and come
+    /// with no file name, caption, mentions or styles; it goes with
+    /// Desktop's flag, waveform and duration. Anything else rejects with
+    /// `bad voice note` before anything is stored or uploaded (with
+    /// `retryOf` a well-formed one is not used: a retry resends the stored
+    /// waveform and duration).
     /// `retryOf`: the id of a `Failed` direct message to send again (a
     /// group message whose upload succeeded goes through
     /// `retryGroupSend`). `onProgress(sent, total)`: encrypted bytes of the
@@ -525,6 +533,7 @@ impl JsClient {
         reply_to: Option<String>,
         mentions: Option<String>,
         styles: Option<String>,
+        voice: Option<String>,
     ) -> Promise {
         // Copied and wiped now, before the promise exists.
         let len = bytes.length();
@@ -538,6 +547,11 @@ impl JsClient {
         let core = self.core.clone();
         future_to_promise(async move {
             let fail = |t: &str| JsValue::from(js_sys::Error::new(t));
+            // Before the bytes are used.
+            let voice = match voice.as_deref() {
+                None => None,
+                Some(j) => Some(parse_voice(j).map_err(|e| fail(&attachment_send_error_text(&e)))?),
+            };
             let plain = plain.ok_or_else(|| {
                 fail(if len == 0 {
                     "empty attachment"
@@ -555,6 +569,7 @@ impl JsClient {
                 file_name,
                 width: dim(width)?,
                 height: dim(height)?,
+                voice: None,
             };
             let progress = |sent: u64, total: u64| {
                 // A throwing UI callback must not break the send.
@@ -584,6 +599,7 @@ impl JsClient {
                     reply_to.as_deref(),
                     &mentions,
                     &styles,
+                    voice.as_ref(),
                     retry_of.as_deref(),
                     progress,
                     &mut started,

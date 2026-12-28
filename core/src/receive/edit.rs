@@ -53,7 +53,7 @@ use super::quote::drop_quote_index;
 use super::*;
 use crate::kept::message_view;
 use crate::model::BodyRange;
-use crate::model::{MAX_REVISIONS, Revision};
+use crate::model::{MAX_REVISIONS, Revision, VOICE_MESSAGE_FLAG};
 
 /// `editidx`: `<author>.<edit ts>` -> id of the edited message.
 pub(crate) const NS_EDITIDX: &str = "editidx";
@@ -65,8 +65,6 @@ const EDIT_WINDOW_MS: u64 = 2 * DAY_MS;
 pub(crate) const MAX_HELD_EDITS: usize = 128;
 /// Held edits applied in a row to one message (Desktop `RECURSION_LIMIT`).
 const REPLAY_LIMIT: usize = 15;
-/// `AttachmentPointer.Flags.VOICE_MESSAGE`.
-const VOICE_MESSAGE_FLAG: u32 = 1;
 
 /// A validated edit, waiting for its target or about to be applied. No
 /// `Debug`: it carries message content.
@@ -95,7 +93,7 @@ impl HeldEdit {
     }
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     /// No stored message carries the target timestamp.
     Missing,
     /// The edit does not apply; nothing was written.
@@ -303,34 +301,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         edit: &sp::EditMessage,
         received_ms: u64,
     ) -> Result<Vec<Event>, CoreError> {
-        let (Some(target_ts), Some(dm)) = (
-            edit.target_sent_timestamp.filter(|t| *t > 0),
-            edit.data_message.as_ref(),
-        ) else {
+        let Some(e) = Self::held_edit(&target_conv.id, author, edit, received_ms) else {
             return Ok(vec![]);
-        };
-        let Some(edit_ts) = dm.timestamp.filter(|t| *t > 0) else {
-            return Ok(vec![]);
-        };
-        if dm.is_view_once == Some(true) {
-            return Ok(vec![]);
-        }
-        // Same validation as a new message; its attachments are not used.
-        let Some((body, _)) = Self::payload_inner(dm, edit_ts) else {
-            return Ok(vec![]);
-        };
-        if body.is_empty() {
-            return Ok(vec![]);
-        }
-        let e = HeldEdit {
-            author: author.to_owned(),
-            conv_id: target_conv.id.clone(),
-            target_ts,
-            edit_ts,
-            body: Zeroizing::new(body),
-            ranges: super::quote::body_ranges(dm),
-            has_quote: dm.quote.is_some(),
-            received_ms,
         };
         match self.try_apply(&e).await? {
             Outcome::Missing => {
@@ -356,7 +328,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 );
                 // Replies that named this edit's timestamp before it was
                 // known.
-                events.extend(self.settle_replies(&m.sender, edit_ts).await?);
+                events.extend(self.settle_replies(&m.sender, e.edit_ts).await?);
                 events.extend(
                     self.settle_held_reactions_of(&m, self.server_now.get())
                         .await?,
@@ -365,6 +337,38 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Ok(events)
             }
         }
+    }
+
+    /// `edit` by `author` into the conversation `conv_id` as a validated
+    /// [`HeldEdit`], or `None` when it is malformed (no target or sent
+    /// timestamp, view-once, or a body that a new message could not have).
+    pub(super) fn held_edit(
+        conv_id: &str,
+        author: &str,
+        edit: &sp::EditMessage,
+        received_ms: u64,
+    ) -> Option<HeldEdit> {
+        let target_ts = edit.target_sent_timestamp.filter(|t| *t > 0)?;
+        let dm = edit.data_message.as_ref()?;
+        let edit_ts = dm.timestamp.filter(|t| *t > 0)?;
+        if dm.is_view_once == Some(true) {
+            return None;
+        }
+        // Same validation as a new message; its attachments are not used.
+        let (body, _) = Self::payload_inner(dm, edit_ts)?;
+        if body.is_empty() {
+            return None;
+        }
+        Some(HeldEdit {
+            author: author.to_owned(),
+            conv_id: conv_id.to_owned(),
+            target_ts,
+            edit_ts,
+            body: Zeroizing::new(body),
+            ranges: super::quote::body_ranges(dm),
+            has_quote: dm.quote.is_some(),
+            received_ms,
+        })
     }
 
     pub(super) async fn updated_event(&self, m: &Message) -> Result<Event, CoreError> {
@@ -376,7 +380,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// Find the target of `e` and apply it, writing once (the `editidx`
     /// entry first, the record last, so a retry after a failed write
     /// starts clean).
-    async fn try_apply(&self, e: &HeldEdit) -> Result<Outcome, CoreError> {
+    pub(super) async fn try_apply(&self, e: &HeldEdit) -> Result<Outcome, CoreError> {
         let id = format!("{}.{}", e.author, e.target_ts);
         let mut msg = match self.store.get::<String>(NS_MSGIDX, &id).await? {
             Some(conv) => {
@@ -453,7 +457,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let previous = Revision {
             ts: newest_ts(&msg),
             body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
-            attachments: msg.attachments.clone(),
+            // Revisions keep no audio metadata (the `V9` record has it
+            // only for the current attachments, which edits keep).
+            attachments: msg
+                .attachments
+                .iter()
+                .cloned()
+                .map(|mut a| {
+                    a.audio = None;
+                    a
+                })
+                .collect(),
             // Its own ranges go with it (Desktop's `editHistory`).
             ranges: std::mem::take(&mut msg.ranges),
         };

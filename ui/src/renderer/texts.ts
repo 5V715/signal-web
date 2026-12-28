@@ -147,6 +147,20 @@ export const QUOTE_ATTACHMENT_TEXT = Object.freeze({
   voice: "Voice Message", // icu:voiceMessage
 });
 
+/**
+ * The audio player: Desktop's English strings (`_locales/en/messages.json`, Desktop
+ * 8.42.0-alpha.1). The rate texts get their "×" from CSS (PlaybackRateButton.scss L52-53).
+ */
+export const AUDIO_TEXT = Object.freeze({
+  play: "Play audio attachment", // icu:MessageAudio--play (L7646)
+  pause: "Pause audio attachment", // icu:MessageAudio--pause (L7650)
+  slider: "Playback time of audio attachment", // icu:MessageAudio--slider (L7662)
+  rate1: "1", // icu:MessageAudio--playbackRate1 (L7666)
+  rate1p5: "1.5", // icu:MessageAudio--playbackRate1p5 (L7670)
+  rate2: "2", // icu:MessageAudio--playbackRate2 (L7674)
+  ratep5: ".5", // icu:MessageAudio--playbackRatep5 (L7678)
+});
+
 /** icu:MessageTextRenderer--spoiler--label: the accessible name of a hidden spoiler. */
 export const SPOILER_LABEL = "Spoiler";
 

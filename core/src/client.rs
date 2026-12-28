@@ -226,10 +226,10 @@ use crate::kept::{
 };
 use crate::media::{self, BackfillProgress, BulkCursor, BulkJob, BulkProgress, MediaBacklog};
 use crate::model::{
-    AttachmentRef, BodyRange, EmojiRecord, Event, HistoryDetail, HistoryPhase, HistoryProgress,
-    HistoryStatus, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_RECENTS, MAX_RANGES, Message,
-    MessageStatus, MessageView, NotKept, NotifyContent, NotifyContentRecord, NotifyRecord, Quote,
-    ReadSyncEntry, ReadSyncQueue, SkinTone, Style, ThemeMode, ThemeRecord,
+    AttachmentRef, AudioMeta, BodyRange, EmojiRecord, Event, HistoryDetail, HistoryPhase,
+    HistoryProgress, HistoryStatus, MAX_ATTACHMENTS_PER_MESSAGE, MAX_EMOJI_RECENTS, MAX_RANGES,
+    MAX_WAVEFORM, Message, MessageStatus, MessageView, NotKept, NotifyContent, NotifyContentRecord,
+    NotifyRecord, Quote, ReadSyncEntry, ReadSyncQueue, SkinTone, Style, ThemeMode, ThemeRecord,
 };
 use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
@@ -888,6 +888,71 @@ pub fn parse_mentions(json: &str) -> Result<Vec<MentionIn>, CoreError> {
         .collect())
 }
 
+/// A voice note to send, from the shell: its waveform (at most
+/// [`MAX_WAVEFORM`] bytes, 0 silence … 255 loudest) and its duration in
+/// seconds (finite, `0 < d <= `[`MAX_VOICE_SECONDS`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceIn {
+    pub waveform: Vec<u8>,
+    pub duration_s: f32,
+}
+
+impl VoiceIn {
+    /// As stored and sent: the duration in whole milliseconds.
+    fn to_meta(&self) -> AudioMeta {
+        AudioMeta {
+            waveform: self.waveform.clone(),
+            // `parse_voice` bounds it to 1 ms ..= 3601 s: exact in u32.
+            duration_ms: Some((f64::from(self.duration_s) * 1000.0).round() as u32),
+        }
+    }
+}
+
+/// Longest voice note [`parse_voice`] accepts (seconds): Desktop's one hour
+/// plus a second for the encoder's flush.
+pub const MAX_VOICE_SECONDS: f64 = 3601.0;
+
+/// [`MAX_VOICE_SECONDS`] in ms: the longest voice note a send takes.
+pub const MAX_VOICE_MS: u32 = 3_601_000;
+
+/// Longest voice JSON [`parse_voice`] reads (bytes).
+const MAX_VOICE_JSON: usize = 1024;
+
+/// The voice note of a send from the shell: JSON
+/// `{"waveform":[u8…],"durationS":number}`, exactly these keys, at most
+/// [`MAX_VOICE_JSON`] bytes, a waveform of at most [`MAX_WAVEFORM`]
+/// entries, a duration finite and `0 < d <= `[`MAX_VOICE_SECONDS`] that is
+/// at least 1 ms once rounded to whole ms (as it is stored and sent).
+/// Anything else is [`ERR_BAD_VOICE`] (nothing of the input is echoed).
+pub fn parse_voice(json: &str) -> Result<VoiceIn, CoreError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct In {
+        waveform: Vec<u8>,
+        duration_s: f64,
+    }
+    let bad = || perr(ERR_BAD_VOICE);
+    if json.len() > MAX_VOICE_JSON {
+        return Err(bad());
+    }
+    let v: In = serde_json::from_str(json).map_err(|_| bad())?;
+    let d = v.duration_s;
+    if v.waveform.len() > MAX_WAVEFORM || !d.is_finite() || d <= 0.0 || d > MAX_VOICE_SECONDS {
+        return Err(bad());
+    }
+    let voice = VoiceIn {
+        waveform: v.waveform,
+        duration_s: d as f32,
+    };
+    if voice.to_meta().duration_ms < Some(1) {
+        return Err(bad());
+    }
+    Ok(voice)
+}
+
+/// A voice note that is no MP3, comes with a file name, a caption, mentions
+/// or styles, or has metadata out of bounds (a fixed text).
+pub const ERR_BAD_VOICE: &str = "bad voice note";
 /// The reply target of a send is not a message that can be replied to.
 pub const ERR_BAD_REPLY: &str = "bad reply target";
 /// A mention of a send is malformed, or names no member of the group.
@@ -1101,7 +1166,7 @@ pub(crate) fn failed_record_id(f: &crate::send::SendFailure) -> Option<String> {
 
 /// Protocol refusals of an attachment send that cross to the UI as is
 /// (fixed texts that carry no data).
-const ATTACHMENT_SEND_TEXTS: [&str; 9] = [
+const ATTACHMENT_SEND_TEXTS: [&str; 10] = [
     ERR_UPLOAD_IN_PROGRESS,
     "retry in progress",
     "nothing to retry",
@@ -1111,12 +1176,14 @@ const ATTACHMENT_SEND_TEXTS: [&str; 9] = [
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
     ERR_BAD_RANGE,
+    ERR_BAD_VOICE,
 ];
 
 /// Every text [`attachment_send_error_text`] can give (before the note);
 /// `bad dimensions` is the wasm layer's own. The UI's parser accepts
-/// exactly these.
-pub const ATTACHMENT_SEND_ERRORS: [&str; 19] = [
+/// exactly these (its parity test reads this list: texts spelled out or
+/// `ERR_` constants of this file).
+pub const ATTACHMENT_SEND_ERRORS: [&str; 20] = [
     "not-member",
     "admins-only",
     "pending",
@@ -1132,6 +1199,7 @@ pub const ATTACHMENT_SEND_ERRORS: [&str; 19] = [
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
     ERR_BAD_RANGE,
+    ERR_BAD_VOICE,
     "network",
     "locked",
     "identity changed",
@@ -4161,7 +4229,11 @@ where
     /// for a direct conversation; `message` is `null` when the message was
     /// delivered but its record had meanwhile been removed by its
     /// disappearing timer); errors as [`Self::send_attachment`]
-    /// (for the UI: [`attachment_send_error_text`]).
+    /// (for the UI: [`attachment_send_error_text`]). `voice`: send it as a
+    /// voice note with that waveform and duration (see
+    /// [`crate::send::attachment`]); with mentions or styles it is
+    /// [`ERR_BAD_VOICE`] before anything is checked, stored or uploaded. A
+    /// retry ignores it (the stored record decides).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_attachment_json(
         &self,
@@ -4171,13 +4243,23 @@ where
         reply_to: Option<&str>,
         mentions: &[MentionIn],
         styles: &[StyleIn],
+        voice: Option<&VoiceIn>,
         retry_of: Option<&str>,
         progress: impl Fn(u64, u64),
         started: &mut dyn FnMut(&str),
     ) -> Result<String, CoreError> {
+        let mut att = att;
         let key = crate::send::attachment::normalized_conv(conv_id)?;
         let slot = UploadSlot::take(&self.inner.upload_slots, key)
             .ok_or_else(|| perr(ERR_UPLOAD_IN_PROGRESS))?;
+        // A voice note has no mentions or styles (nor a caption or file
+        // name: the send checks those). A retry's stored record decides.
+        if retry_of.is_none() {
+            if voice.is_some() && (!mentions.is_empty() || !styles.is_empty()) {
+                return Err(perr(ERR_BAD_VOICE));
+            }
+            att.voice = voice.map(VoiceIn::to_meta);
+        }
         // A retry resends what is stored (its own ranges); a new message
         // resolves its reply, mentions and styles first (a bad one uploads,
         // stores and sends nothing).

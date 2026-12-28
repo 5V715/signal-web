@@ -4292,6 +4292,387 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   spoiler. Asserted as such in `test/contrast.test.mjs` (`SELECTED_SPOILER_MIN`); owner sign-off
   in the PR.
 
+## 10. Voice notes
+
+Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 2). Desktop
+`signalapp/Signal-Desktop` `main` @ `2ad75a9d` (8.42.0-alpha.1).
+
+### 10.1 Desktop's voice-note format
+
+- **Content type, CONFIRMED** (`ts/state/ducks/audioRecorder.preload.ts` L191,
+  `ts/types/MIME.std.ts` L24): `audio/mpeg` (`AUDIO_MPEG`).
+- **Container and codec, CONFIRMED** (`ts/services/audioRecorder.dom.ts` L22, L79,
+  `packages/lame/wrapper.c` `lame_set_mode(gf, MONO)`): MP3 (LAME, MPEG audio Layer III), mono.
+- **Encoder settings, CONFIRMED** (`ts/workers/mp3Encoder.std.ts` L13-14, L21-25,
+  `packages/lame/wrapper.c` `wrapper_init`): VBR `vbr_mtrh`, VBR quality `q = 7`, max bitrate
+  90 kbps.
+- **Sample rate, CONFIRMED** (`audioRecorder.dom.ts` L21, `mp3Encoder.std.ts` L23): the
+  `AudioContext`'s (`globalThis.sampleRate`); the context is made without options, so it is the
+  device's rate (typically 48 000 Hz).
+- **Input, CONFIRMED** (`audioRecorder.dom.ts` L114-118, `mp3Encoder.std.ts` L73):
+  `getUserMedia({ audio: { channelCount: { ideal: 1 } } })`, first channel only.
+- **VBR header, CONFIRMED** (`audioRecorder.dom.ts` L97-99): the LAME tag frame is written over
+  the first frame after the flush.
+- **Attachment flag, CONFIRMED** (`audioRecorder.preload.ts` L194, `protos/SignalService.proto`
+  L926-931): `AttachmentPointer.Flags.VOICE_MESSAGE` = 1.
+- **Waveform, CONFIRMED** (`ts/util/waveformBuilder.std.ts` L5-86, proto L957-959):
+  `audioWaveform` (field 21), at most 100 bytes, 0 silence … 255 loudest: the RMS per bucket,
+  `toPeak` = `round(max(0, 10·log10(ms) + 60) / 60 · 255)`.
+- **Duration, CONFIRMED** (`mp3Encoder.std.ts` L54-56, `ts/util/uploadAttachment.preload.ts`
+  L226-229): `audioDurationSeconds` (field 22, float) = samples / sample rate.
+- **Live level, CONFIRMED** (`mp3Encoder.std.ts` L17-18, L100-116, `audioRecorder.preload.ts`
+  L25): a peak every 100 ms (`PEAK_EVERY_S = 0.1`), mean square → `toPeak`; the strip keeps the
+  last 400 (`MAX_PEAKS`).
+- **Maximum length, CONFIRMED** (`ts/components/CompositionRecording.dom.tsx` L73-104): one hour
+  (`DurationInSeconds.HOUR`), then "Voice message recording stopped because the maximum time
+  limit was reached." with Discard / Send anyway.
+- **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): the recording stops into
+  a draft on window `blur`.
+- **Voice or plain audio, CONFIRMED** (`ts/util/Attachment.std.ts` `isVoiceMessage`, facts 4.6):
+  the `VOICE_MESSAGE` flag, or audio with no file name (the legacy Android rule). signal-web:
+  `AttachmentView.voice` (core `MessageView::from`), with an empty file name counted as none,
+  as for quotes.
+- **Audio test, CONFIRMED** (`ts/util/Attachment.std.ts` L190-197, `ts/types/MIME.std.ts`
+  L51-52): the type starts with `audio/` and does not end with `aiff`. signal-web: core
+  `model::is_audio`, shared with the quote kind (facts 4.6).
+
+### 10.2 Receive bounds
+
+- **Desktop, CONFIRMED** (`ts/textsecure/processDataMessage.preload.ts` L78, L153-158,
+  `ts/util/isValidDuration.std.ts` L4-6): the waveform is cut to 100 bytes; the duration is
+  kept only if it is a finite number `>= 0`.
+- **signal-web (core `receive::attachment_ref`, kept in `MessageRecord::V9`):** the waveform is
+  cut to 100 bytes (`MAX_WAVEFORM`); the duration is kept only when finite and within
+  `0 ..= 86_400` s (`MAX_AUDIO_DURATION_MS`), stored in whole ms (rounded). A pointer left with
+  an empty waveform and no duration keeps no audio metadata. Test
+  `hostile_audio_metadata_is_bounded_or_dropped`.
+  - **DIFFERS: an upper bound of 24 h** on the duration (Desktop has none). Desktop's own
+    recordings stop at one hour, so no Desktop voice note is affected.
+  - **DIFFERS (R10): audio metadata only on audio types.** Desktop keeps a waveform on any
+    attachment; signal-web keeps waveform and duration only where `is_audio` holds (a smaller
+    surface; nothing but audio shows them).
+  - Revisions of an edited message keep no audio metadata (edits keep the original's
+    attachments, facts 3.6; the current list carries it).
+
+### 10.3 Sending
+
+Desktop's sent fields are the ones in 10.1: `audio/mpeg`, `VOICE_MESSAGE`, `audioWaveform`
+and `audioDurationSeconds`. The core sends them the same way (`send::attachment`,
+`client::parse_voice`; tests `a_voice_note_goes_out_as_desktop_sends_it`,
+`a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused`,
+`a_voice_note_out_of_bounds_from_rust_is_refused`). signal-web adds its own checks on the send
+side:
+
+- **DIFFERS: duration bounds.** The duration must be finite, at most 3601 s
+  (`MAX_VOICE_SECONDS`: Desktop's one-hour stop plus a second for the encoder flush), and at
+  least 1 ms once rounded to whole ms, as it is stored and sent. The waveform is at most 100
+  bytes. Desktop checks nothing on send; its recorder never produces anything outside these
+  bounds. Anything else is `bad voice note`, both from the shell's JSON and on the Rust path.
+- **INFERRED: no caption, file name, mentions or styles.** Desktop's recorder sends a voice
+  note with none of these (`audioRecorder.preload.ts` L191-194 builds the attachment from the
+  recording only). signal-web refuses a voice note that has any of them, with `bad voice note`,
+  before anything is stored or uploaded. A reply is allowed (R6).
+- **The MP3 sniff rule (core `sniff`).** Bytes count as `audio/mpeg` when they start with an
+  ID3v2 tag (`ID3`, major version 2..=4, syncsafe size). They also count when they start with an
+  MPEG audio Layer III frame header and, if the file is longer than that frame, a second valid
+  header follows at the frame's length. A voice note must sniff as `audio/mpeg`.
+  - **Side effect:** ordinary `.mp3` files are now sent as `audio/mpeg` instead of
+    `application/octet-stream`. They keep their file name and carry no flag. Desktop sends the
+    file's real MIME type too, so this moves signal-web closer to Desktop.
+
+### 10.4 The player
+
+The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows Desktop's
+`MessageAudio`. Tests: `player_has_desktops_controls_and_labels`,
+`first_play_fetches_and_plays_from_a_blob_url`, `a_rejected_play_after_download_returns_to_play`.
+
+- **Bars, CONFIRMED** (`ts/components/conversation/MessageAudio.dom.tsx` L83-86,
+  `ts/hooks/useComputePeaks.dom.ts` `waveformToPeaks`,
+  `ts/components/conversation/Waveform.dom.tsx`):
+  47 bars (`BAR_COUNT`), each the mean of its stride of the waveform / 255. Heights are
+  `max(4, 20 · value)` px (2 px before the download); bars before the position are played, and
+  the bar at the position is drawn full height. signal-web: `AUDIO_BARS`, `waveformBars`.
+- **Rates, CONFIRMED** (`ts/components/PlaybackRateButton.dom.tsx` L85-123,
+  `stylesheets/components/PlaybackRateButton.scss` L52-53): `1, 1.5, 2, 0.5`, cycled; the texts are
+  "1", "1.5", "2", ".5" with a CSS "×". signal-web: `PLAYBACK_RATES`, `nextRate`.
+- **Rate button only while playing, CONFIRMED** (`MessageAudio.dom.tsx` L368-377): it is
+  shown while the player plays and acts only on a loaded player (`if (active)`); Desktop scales
+  it to 0 in place. signal-web does the same (`transform: scale(0)`): it stays focusable, so
+  focus on it is kept when a note ends, and its slot stays.
+  - **DIFFERS (a11y): no hidden tab stop.** Desktop's button is always `tabIndex 0`, so the
+    scaled-away button is an invisible tab stop that screen readers announce. signal-web gives
+    the hidden button `tabindex="-1"` and `aria-hidden="true"`, and removes both when it shows. A
+    button that has focus when it hides keeps it, and gets both once focus has moved on (a
+    window blur keeps it the active element, so it stays as it is); a focused button never has
+    them. Test `a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus`.
+- **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
+  L9-27): the file size until the bytes are downloaded, or when the duration is under 1 s or not
+  valid; otherwise the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:
+  `playbackText` (`ui/src/playback.ts`) and `formatSize`.
+- **Seek keys, CONFIRMED** (`ts/components/conversation/WaveformScrubber.dom.tsx` L35-36,
+  L86-93): ArrowUp and the arrow towards the end +1 s, ArrowDown and the arrow towards the start
+  −1 s, PageUp +5 s, PageDown −5 s. The player is left-to-right, so ArrowRight is forward.
+  Moving the position plays a paused player (`MessageAudio.dom.tsx` `updatePosition`). Test
+  `seek_keys_move_by_desktops_steps`.
+- **Labels, CONFIRMED** (`_locales/en/messages.json` L7646, L7650, L7662): "Play audio
+  attachment", "Pause audio attachment", "Playback time of audio attachment".
+- **One at a time, CONFIRMED** (`ts/services/globalMessageAudio.std.ts`, one global `Audio`):
+  starting a player pauses the one that plays.
+- **DIFFERS (R9): no computed waveform.** Desktop decodes audio without a waveform
+  (`computeWaveform`) to draw its bars; signal-web draws a plain seek bar instead, so untrusted
+  bytes are never decoded by WebAudio in the renderer.
+- **signal-web only: memory.** The bytes come from `openAttachment` ("view") and play from a
+  `blob:` URL (renderer CSP `media-src blob:`) on an `<audio>` element that is never in the DOM
+  (`ui/src/renderer/audio.ts`). A chat switch, lock, screen change or the shell's `wipe` (lock,
+  stop, unlink) pauses it and revokes the URL (`revokeAll`). Bytes no player waits for are
+  zero-filled, and so are an image tile's that nothing waits for. Taken bytes (a player's or an
+  image tile's) are zero-filled right after `new Blob()` copied them (it copies at once).
+  INFERRED: the `Blob`'s own copy is the browser's and cannot be zero-filled (as for the shell's
+  preview and saves, 10.6); it is released when its URL is revoked and nothing references it.
+  Tests `unclaimed_image_bytes_and_blob_copied_bytes_are_zero_filled`,
+  `audio_bytes_a_player_takes_are_zero_filled_after_the_blob_copy`. A `play()` refused after a
+  slow download (the click's activation expired; `autoplay=()` stays) returns the button to
+  Play with the bytes kept, and the next click plays at once.
+  - **Play while loading asks again**, as an image tile's Show does: the shell de-duplicates a
+    request in flight, so a request it dropped (Play right after Cancel, before the worker's
+    "cancelled" answer) never leaves the tile loading for good (test
+    `play_cancel_play_recovers_when_the_cancelled_answer_comes`).
+
+### 10.5 Encoding in the shell
+
+The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the AudioWorklet
+`ui/src/voice-worklet.ts`). Tests: `ui/test/voice.test.mjs`, `scripts/test/voice-record.test.mjs`.
+
+- **R1: Desktop's own encoder, CONFIRMED** (`ts/workers/mp3Encoder.std.ts`,
+  `ts/services/audioRecorder.dom.ts`, `packages/lame`): Desktop encodes in an AudioWorklet with
+  its `@signalapp/lame` build. signal-web vendors that package unmodified
+  (`web/vendor/lame/`, pinned by sha256 in `web/vendor/README.md`, test
+  `vendored_lame_matches_its_pinned_hashes`): emscripten `-sWASM=0 -sDYNAMIC_EXECUTION=0`, so
+  plain JS (264 KB, loaded only when a recording starts) that needs no `wasm-unsafe-eval` and
+  no `eval`. Browsers cannot make MP3 with MediaRecorder or WebCodecs; the spec's AAC/M4A
+  starting point is replaced by the format Desktop sends.
+- **The worklet, CONFIRMED** (`mp3Encoder.std.ts` L13-119): `new Encoder({ q: 7, sampleRate,
+  bitRate: 90 })`, the first input channel only, a copy of every encoded chunk posted, a level
+  (`toPeak` of the mean square) every `round(sampleRate · 0.1)` samples, and on "stop" the flush,
+  the LAME tag frame, Desktop's waveform and samples / sample rate. signal-web's
+  `signal-web-mp3` processor is the same; it imports only the encoder, so `toPeak` and
+  `WaveformBuilder` are repeated from `voice.ts` (the node test runs the built worklet with the
+  real encoder and checks both agree).
+  - **DIFFERS: out-of-order messages change nothing.** Desktop's processor throws on a second
+    "stop" or another message; signal-web's ignores them.
+- **The recorder, CONFIRMED** (`audioRecorder.dom.ts` L20-147): the context first, then the
+  worklet module and node (`numberOfInputs: 1, numberOfOutputs: 0`), then `getUserMedia` (the
+  permission prompt comes when record is pressed), the source connected to the node. Stop posts
+  "stop", stops the tracks at once and disconnects the source; the chunks and the final frame are
+  joined and the LAME tag frame is written over the start.
+  - **DIFFERS: one context per recording, closed afterwards.** Desktop keeps one global
+    `AudioContext` (`warmup`). signal-web makes it inside the click (the page has
+    `autoplay=()`) and closes it, with the node's port, when the recording ends, fails or is
+    cancelled; the chunks are zero-filled once joined, and a cancelled recording's bytes (or the
+    last result, on Discard) are zero-filled. Nothing is stored.
+  - **DIFFERS: refusals.** Desktop asks its own permission flow first
+    (`requestMicrophonePermissions`). signal-web maps a refused `getUserMedia`
+    (`NotAllowedError`, `SecurityError`) to "denied" (R7's text) and anything else, such as a
+    busy device (`NotReadableError`), to "error" (Desktop's `icu:voiceNoteError`), and leaves no
+    track, node or context running (test `denied_or_busy_microphone_leaves_nothing_running`).
+  - **The hour, CONFIRMED** (`CompositionRecording.dom.tsx` L73-104): at one hour the recorder
+    stops by itself and reports it (`onLimit`); the recording up to then is kept for "Send
+    anyway". signal-web checks it on every worklet message and on a clock timer, so a
+    suspended context (no messages) still stops at the hour.
+  - **signal-web only: failures.** A worklet `processorerror`, or a message outside Desktop's
+    shapes and ranges (levels and waveform bytes are integers 0..255, at most 100 waveform
+    bytes, a finite duration >= 0), ends the attempt: everything is released and zero-filled. During
+    `start` it resolves "error" (also when it happens while the permission prompt is open);
+    once recording it calls `onError`, and `stop()` gives null. While stopping, the node's
+    port drains for a moment so a "complete" in flight is zero-filled.
+  - **signal-web only: bounded stop.** `stop()` waits at most 3 s (`STOP_WAIT_MS`) for the
+    worklet's "complete" (a hung worklet, or a suspended context after the hour timer), then
+    ends as a failure: null, everything zero-filled and closed. `stop()` during `start` (the
+    permission prompt) is `cancel()`: no recording starts and the late stream is stopped.
+- **Output sample rate, CONFIRMED by running Desktop's build:** `wrapper.c` sets no output rate,
+  so LAME picks it: at VBR quality 7 an input of 32 kHz or more (a 44.1 or 48 kHz context) gives
+  **32 kHz** mono MPEG-1 Layer III frames (observed up to 96 kbps on white noise: MPEG-1 has
+  no 90 kbps rate, 96 is the next one above the cap). A 16-24 kHz context gives MPEG-2 and
+  8 kHz MPEG-2.5 frames; the core's sniff accepts all three (10.3). The context's own rate is
+  the encoder's input rate and the duration's divisor, as Desktop. The core's tests sniff and
+  send the vendored encoder's real output (`core/src/testdata/voice-lame.mp3`, 0.3 s of a tone
+  at 48 kHz, made by `scripts/make-voice-fixture.mjs`; tests
+  `sniffs_the_vendored_lame_encoders_output`,
+  `a_voice_note_from_the_vendored_lame_encoder_is_sent_as_a_voice_note`).
+- **R2: support check.** Recording is offered when `isSecureContext`,
+  `navigator.mediaDevices.getUserMedia`, `AudioContext` and `AudioWorkletNode` exist
+  (`browserVoiceEnv.supported`); otherwise the mic button says "Your browser can't record voice
+  messages" (Task 5).
+- **The worklet URL.** The shell's one script-URL policy (`signal-web-script-url`,
+  `ui/src/script-url.ts` `scriptUrl`) allows exactly `./worker.js` and `./voice-worklet.js`.
+  INFERRED from Chrome 158: `audioWorklet.addModule` is not a Trusted Types sink (a plain string
+  loads), so the allowlist is the shell's own rule; the CSP's `script-src 'self'` still refuses
+  a `data:` or `blob:` worklet (e2e `chrome_records_a_desktop_format_mp3_in_the_shell`).
+- **Headers.** `Permissions-Policy: microphone=(self)` (every other feature stays `=()`,
+  `autoplay=()` included) and the renderer iframe has `allow="microphone 'none'"` on top of its
+  opaque-origin sandbox: in Chrome the iframe's `allowsFeature("microphone")` is false and its
+  `getUserMedia` fails (`SecurityError`), while the top document records (e2e
+  `the_renderer_iframe_has_no_microphone`, and on the shell's real frame,
+  `the_real_renderer_frame_has_no_microphone_while_the_shell_records`). The shell CSP gains
+  `media-src blob:` (the preview plays in the shell; the renderer's srcdoc is bound by the
+  shell's CSP as well as its own).
+
+### 10.6 Recording UI
+
+The shell draws and runs every recording control (`ui/src/voice-strip.ts`, the controller
+`ui/src/voice-controller.ts` with the shell's hooks injected by `ui/src/shell-app.ts`); the
+renderer only offers its Send slot. The plan calls this 10.4; 10.4 is the
+player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-note tests),
+`renderer_offers_the_slot_only_for_an_empty_composer`, e2e
+`the_shell_mic_slot_covers_the_renderers_send_button`.
+
+- **The mic replaces Send in an empty composer, INFERRED** (Desktop's composer shows its mic
+  in place of Send while there is no draft; spec "Desktop behaviour unchanged except where
+  named"): signal-web offers the slot when the
+  composer is empty, with no drafts and no edit, no renderer overlay open, and a chat that may
+  send. The renderer's Send button keeps its box (`.send.slot`, `visibility: hidden`), so the
+  composer does not move.
+- **R3: shell UI at a fixed place.** `button.voice-mic` is in the top document at
+  `MIC_SLOT_PX[layout]` (desktop and tablet 24 / 20 px from the frame's right and bottom, phone
+  12 / 20; 44 px) plus the safe-area insets the frame is inset by. A renderer can only show or
+  hide it (`voiceSlot`), never move it. It shows on the chats screen for the open chat only, while
+  no shell dialog is open.
+  - **DIFFERS: no mic in desktop's narrow window.** Below about 840 px the desktop layout wraps
+    the chat under the list and the chats screen scrolls, so the Send button has no fixed place.
+    The renderer offers no slot there (its Send button stays as it was) and offers it again when
+    the window widens (`sendSlotFixed`, e2e at 800 px).
+- **Label, CONFIRMED** (`_locales/en/messages.json` L1349): "Start recording voice message".
+- **R2: unsupported browsers.** The mic is `aria-disabled` with `title` and name "Your browser
+  can't record voice messages" (signal-web's own text, spec).
+- **R12: one send at a time.** The voice send takes the shell's `sendingConv` gate; while any
+  attachment send is in flight the mic is `aria-disabled`. The worker's `attachmentSend*` events
+  for the shell's own voice send are not posted to the renderer (its queue never asked); the
+  message arrives with the normal message events.
+- **Only a trusted click.** The mic and every strip button act on `event.isTrusted` clicks
+  only (a click, or Enter / Space on the focused button); Escape too. No renderer message
+  starts, stops or sends a recording; `sendAttachment.voice` is refused from the renderer, and
+  so is its `cancelAttachmentSend` of the shell's own voice upload. A `voiceSlot` off the chats
+  screen or for a chat the worker did not announce is dropped.
+  - **signal-web only: input protection.** A click on the mic in the first 500 ms after it
+    appeared, and on the strip's Send in the first 500 ms of a phase that shows it
+    (`VOICE_INPUT_GUARD_MS`), does nothing: the renderer decides when the slot shows, so it
+    could flip the mic in under a click meant for its own Send. The strip names no chat (as
+    Desktop's).
+- **R4: the strip is a shell dialog docked at the bottom, INFERRED** (from Desktop's
+  `ts/components/CompositionRecording.dom.tsx`, not checked line by line): it replaces the
+  composer while recording, with Cancel, the timer (`m:ss`, `h:mm:ss` from an hour,
+  `durationToPlaybackText`), the live level (the last 400 levels, newest on the right) and
+  Send.
+  - **signal-web only: Stop** ("Stop", name "Stop recording"; the spec's button, Desktop has
+    none): stops into the preview.
+  - **signal-web only: no Stop or Send before the microphone records.** While the permission
+    prompt may show, the strip offers Cancel only.
+  - **The hint, CONFIRMED** (L1357): "Voice messages are limited to one hour. Recording will stop
+    if you switch to another app."
+  - **Escape is Cancel / Discard / OK, CONFIRMED** (`useEscapeHandling(onCancel)`); on phone
+    and tablet a back is too (the strip has its own history entry, as every shell dialog).
+    While "sending" both do nothing (the voice note already left; as Desktop, no cancel once
+    sent): after a back the browser steps forward to the strip's own entry again
+    (`NavHistory.keepDialog`, `history.go(1)`).
+  - **signal-web only: no push from popstate.** Chrome's history-manipulation intervention
+    marks the entry a page pushes from without user activation as one its back button skips,
+    and a back gives the page no activation. Pushing the strip's entry again inside `popstate`
+    would so have a later back skip the chat's entry (closing two levels at once, or leaving
+    the app). Stepping forward to the existing entry adds none. e2e
+    `a_back_while_sending_keeps_the_strip_and_its_own_history_entry_in_chrome` (phone layout,
+    the real shell and `browserHistoryEnv`; the back is the mouse's back button): the strip
+    stays on its own entry (same state, no new entry) over two backs. INFERRED: CDP gives no
+    back that applies the intervention (neither the mouse's back button nor
+    `Page.navigateToHistoryEntry` skipped even entries pushed at load without activation), so
+    the e2e checks that nothing is pushed, not Chrome's skipping itself. Known limit: the
+    browser may drop the `go(1)` (its flooding guard), or another back may race it; the strip is
+    then left without an entry, so the next back closes the chat under it (nothing leaves the
+    app, nothing reopens; `ui/src/nav.ts`'s known limits).
+  - **signal-web only: a worker failure while sending** (its error event) shows the error with
+    "OK": no answer will come (test `a_worker_failure_while_sending_shows_the_error_and_ok_closes`).
+    The worker may still run after an error event, so with a voice note the core has not stored
+    waiting, the shell terminates it: it can never store the note behind the error (no
+    duplicate when the user records again). The strip stays modal with the error, so the
+    renderer cannot queue new requests to the dead core; closing it (OK, Escape or a back)
+    shows the locked view (`forceLock`), which clears every pending set (text sends, group
+    retries, views, saves, keeps), and the next unlock starts a fresh worker (test
+    `a_worker_failure_while_a_voice_note_waits_terminates_the_worker`). What the shell still
+    waited for at the termination is answered as failed first, as the worker does with no
+    session. INFERRED: a worker's `message` and its `error` event are separate tasks, in an
+    order neither the spec nor the code fixes, so `attachmentSendStarted` may be posted but not
+    yet handled when the error arrives. The shell then terminates a worker whose core already
+    stored the note: the upload never runs (no duplicate is delivered), and the note is left as
+    a lock-grace `forceLock` mid-upload leaves one.
+    The worker answers every voice send it drops: none without a session ("locked"), and a
+    lock or unlink answers the one running ("locked", before the new state, so no late answer
+    reaches a new session). There is no time limit on "sending" (a large upload on a slow link
+    can take long; Desktop has none).
+  - **Reset** still asks a worker that was slow to start or reported an error (test
+    `a_slow_or_erroring_worker_still_gets_the_reset`). With no worker (`worker === null`) the
+    dialog would not open and its click would send nothing, the locked view saying the reset
+    failed; that is a defensive check no path reaches (with chats shown and no dialog open the
+    worker is never null), so no test covers it.
+  - While it is open the renderer is inert (as for every shell dialog). That also covers the
+    spec's non-goal "recording while switching chats".
+- **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a
+  tab hidden (`visibilitychange`), stop the recording into the preview (the encoder flushes;
+  the clip keeps its LAME tag). During the permission prompt a blur is not acted on, and
+  focus is not checked when the microphone opens (the recording was started by the user's
+  trusted click). A tab hidden by then ends the attempt: nothing was recorded, nothing is
+  kept, and the strip shows the error (never a silent close).
+- **The hour, CONFIRMED** (L73-104): "Voice message recording stopped because the maximum time
+  limit was reached." with "Discard" and "Send anyway".
+- **Errors.** "There was an error with the voice recorder." (L1365) for a failed or busy
+  device, a worklet failure while recording (`onError`), a stop that gives nothing (the worklet
+  did not answer within 3 s, or its result was unusable), a tab hidden when the microphone
+  opens and a worker failure while sending: never a silent end. These come with "OK"; refused
+  sends are under "Sending". A refused permission shows R7's text: "To send voice messages,
+  allow Signal Web to access your microphone." (DIFFERS: Desktop's says "Signal Desktop").
+  Both with "OK".
+- **R5: the preview plays in the shell, INFERRED** (from Desktop's `CompositionRecordingDraft`):
+  play / pause (Desktop's audio labels, L7646, L7650), the time (the countdown while it plays, as
+  the player), "Discard" and "Send". It plays from a `blob:` URL made on the first Play and
+  revoked when the strip closes; the clip never reaches the renderer.
+- **Sending (signal-web only).** Send moves a copy of the clip to the worker and the strip shows
+  "sending" (the time, Send waiting) until the core stored the message (`attachmentSendStarted`);
+  then it closes as sent and the shell's clip is zero-filled. A refusal before that which may
+  pass later (`cancelled`, `upload in progress`, `retry in progress`, `network`, `locked`,
+  `send failed`; with or without `notSaved`), and a shell refusal that may
+  pass later (a send in flight), shows Desktop's error text with "Discard" and "Send" (send
+  again); the clip is kept until then and zero-filled on Discard. A refusal that would come
+  again with the same clip, chat and reply shows the same text with "Discard" only: the core's
+  C3 codes (`not-member`, `admins-only`, `pending`, `ended`), `too-large`, `bad voice note`,
+  `identity changed` (signal-web has no accept-safety-number action: a retry fails the same
+  until a new message from the contact brings its new key) and the other malformed-send codes
+  (`VOICE_REFUSAL`, every code classified; test
+  `core_refusals_that_would_come_again_offer_discard_only`), and the shell's own (a reply this
+  chat never showed, an unknown chat, bad metadata; tests
+  `a_chat_no_longer_known_is_refused_with_discard_only`,
+  `bad_metadata_is_refused_with_discard_only`). A failure after the
+  message was stored shows on the stored message; one whose failed state could not be saved
+  (`notSaved`) is told to the renderer as a fixed send error (`sendErrorText`).
+- **No Retry for a failed voice note.** The renderer never had the clip (R5), and the core's
+  resend needs the file again, so a stored failed voice note offers Remove only (the renderer's
+  "again" mode; test `a_failed_voice_note_offers_remove_and_no_retry`).
+- **The strip's history entry** (phone, tablet) never takes from the renderer's nav budget: the
+  user opened it on a shell control, so a back always reaches it.
+- **The slot follows the chat.** A take-back (`voiceSlot show: false`) always counts, also with no
+  chat open; the shell drops its slot when the open chat changes or closes, so a reopened chat
+  shows the mic only once the renderer offers it again.
+- **R6: a voice note may quote, CONFIRMED** (`ts/state/ducks/composer.preload.ts` L758,
+  L770-778): the renderer's `voiceSlot` carries the reply; the shell checks it with `replyOk`.
+  After the send the renderer is told (`voiceState idle, sent: true`) and drops its reply bar.
+- **Memory.** Send transfers a copy of the clip to the worker; the shell keeps its own until the
+  core stored the message (then it is zero-filled), so a refusal before that can be sent again.
+  Cancel, Discard, OK after a failed send, a lock, unlink, reset, a remount and a stop zero-fill
+  it, close the context and the worklet's port and stop the tracks. INFERRED: the preview's
+  `Blob` is the browser's own copy (as for saves); it is released when its URL is revoked and
+  nothing references it. The preview's `<audio>` is paused, its `src` removed and `load()`
+  called, so it lets go of its media.
+- **R11: no Ctrl/⌘+Shift+Y.** Desktop's shortcut ("Begin recording voice note",
+  `ts/components/conversation/AudioCapture.dom.tsx` L42-52) would need the renderer to start
+  recordings. DIFFERS.
+
 ---
 
 ## Design deltas

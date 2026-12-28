@@ -2285,6 +2285,7 @@ pub(super) fn original(conv: &str, sender: &str, ts: u64) -> crate::model::Messa
             caption: None,
             upload_ts: 1,
             flags: 0,
+            audio: None,
         }],
         expires_in_ms: None,
         expires_at: None,

@@ -17,6 +17,8 @@ import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
 import { DESKTOP_LAYOUT_ENV, NavHistory, layoutOf, type HistoryEnv, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
+import type { VoiceEnv } from "./voice.js";
+import { VoiceController } from "./voice-controller.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -62,6 +64,8 @@ export interface ShellEnv {
    * in the phone and tablet layouts on the chats screen only; its states never hold chat data.
    */
   history?: HistoryEnv;
+  /** The top window's microphone and MP3 encoder worklet, for voice notes (default: none). */
+  voice?: VoiceEnv;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */
@@ -369,6 +373,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     loadPending = false;
     stopPending = false;
     sendingConv = null;
+    voice.forget();
     pictureIds = new Set();
     picturesPending = null;
     if (picturesTimer !== null) clearTimeout(picturesTimer);
@@ -438,6 +443,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // tablet keeps them.
     if (layout.mode === "desktop") nav?.collapse();
     renderer?.post({ t: "layout", ...layout });
+    refreshMic(); // its place is the layout's (R3)
   });
 
   // ---- history: the back chain (phone and tablet) ---------------------------------------
@@ -513,25 +519,36 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * Show `overlay` as the one shell dialog; the renderer is inert until it closes. `cancel`:
    * what a back does to it (default: closeDialog, its Cancel). Phone and tablet: its own entry.
    */
-  function openDialog(overlay: HTMLElement, cancel: (() => void) | null = null): void {
+  function openDialog(overlay: HTMLElement, cancel: (() => void | false) | null = null, userOpened = false): void {
     doc.body.appendChild(overlay);
     dialog = overlay;
     dialogCancel = cancel;
     renderer?.setInert(true);
-    // Every dialog is asked for by the renderer: its entry takes from the nav budget too (over
-    // it, the dialog opens without one, and a back leaves its level instead of cancelling it).
-    if (layout.mode !== "desktop" && nav && takeNavToken(2)) nav.pushDialog();
+    // A dialog the renderer asked for takes its entry from the nav budget too (over it, the
+    // dialog opens without one, and a back leaves its level instead of cancelling it). One the
+    // user opened on the shell's own control (the voice strip) always has its entry.
+    if (layout.mode !== "desktop" && nav && (userOpened || takeNavToken(2))) nav.pushDialog();
+    refreshMic();
   }
-  let dialogCancel: (() => void) | null = null;
+  /** What a back does to the dialog; `false`: it stays (the browser steps forward to its entry again). */
+  let dialogCancel: (() => void | false) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */
   let closingFromHistory = false;
+  /** The worker was terminated under the open voice strip: its close forces the locked view. */
+  let lockOnDialogClose = false;
 
   /** A user back removed the dialog's entry: its Cancel ("Not now" for notifications). */
   function cancelDialog(): void {
     if (!dialog) return;
     closingFromHistory = true;
     try {
-      (dialogCancel ?? closeDialog)();
+      const stays: unknown = (dialogCancel ?? closeDialog)();
+      if (stays === false && dialog) {
+        // It stays: the back took its entry, so the browser steps forward to it again (never a
+        // push from popstate: Chrome's back button would then skip the entry below, facts 10.6).
+        nav?.keepDialog();
+        return;
+      }
       if (dialog) closeDialog();
     } finally {
       closingFromHistory = false;
@@ -553,6 +570,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // takes them first).
     if (saveOffer) wipe(saveOffer);
     saveOffer = null;
+    // The voice strip closed (Cancel, Discard, OK, Send, Escape, a back, a lock, a stop): the
+    // recorder stops and what it kept is zero-filled.
+    if (closed !== null) voice.closed(closed);
+    // The worker was terminated under the strip's error: a dead core serves nothing, so its
+    // close (OK, Escape, a back) shows the locked view (every pending set goes with it).
+    if (closed !== null && lockOnDialogClose) {
+      lockOnDialogClose = false;
+      forceLock();
+      return;
+    }
+    refreshMic();
   }
 
   /**
@@ -637,12 +665,29 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   /**
+   * Reset with no worker: the locked view, saying the reset failed. A defensive check only: no
+   * path reaches it (with chats shown and no dialog open the worker is never null; the one
+   * termination that keeps chats shown does so under the open voice strip, and its close locks).
+   */
+  function resetWithoutWorker(): void {
+    forceLock();
+    tellNotice("resetFailed");
+  }
+
+  /**
    * Ask before a reset: a shell-owned dialog (a compromised renderer can neither
    * fill nor click it). The user types RESET; the input is never prefilled and
-   * never autocompleted, and the button works only for exactly that text.
+   * never autocompleted, and the button works only for exactly that text. A worker that was
+   * slow to start or reported an error is still asked. With no worker (worker === null, a
+   * defensive check no path reaches: resetWithoutWorker) nothing is sent and the locked view
+   * says the reset failed.
    */
   function confirmReset(): void {
     if (dialog) return;
+    if (!worker) {
+      resetWithoutWorker();
+      return;
+    }
     const overlay = doc.createElement("div");
     overlay.className = "overlay";
     const box = doc.createElement("div");
@@ -685,7 +730,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     reset.addEventListener("click", () => {
       if (dialog !== overlay || input.value !== RESET_CONFIRM || screen !== "chats") return;
       closeDialog();
-      if (!worker) return;
+      if (!worker) {
+        resetWithoutWorker();
+        return;
+      }
       resetInFlight = true;
       toWorker({ t: "resetData", confirm: RESET_CONFIRM });
     });
@@ -917,6 +965,39 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     cancel.focus?.();
   }
 
+  // ---- voice notes (shell-owned: voice-controller.ts) --------------------------------
+  // The shell records, draws every control and sends; the renderer only offers its Send slot
+  // (voiceSlot) and learns voiceState (R3, R4, R5, R12).
+  const voice = new VoiceController({
+    doc,
+    env: env.voice ?? null,
+    now,
+    objectUrls,
+    layout: () => layout.mode,
+    openChat: () => (!stopped && screen === "chats" && renderer !== null ? openConv : null),
+    known: (convId) => known.has(convId),
+    dialogOpen: () => dialog !== null,
+    // The user opened it: its history entry takes nothing of the renderer's nav budget.
+    openDialog: (el, onBack) => openDialog(el, () => (onBack() ? false : closeDialog()), true),
+    closeDialog: () => closeDialog(),
+    isDialog: (el) => dialog === el,
+    sendBusy: () => sendingConv !== null,
+    replyOk: (convId, replyTo) => replyOk(convId, replyTo),
+    post: (cmd, transfer) => {
+      const w = worker;
+      if (!w || stopped || screen !== "chats") return false;
+      try {
+        w.post(cmd, transfer);
+      } catch {
+        return false;
+      }
+      sendingConv = cmd.convId;
+      return true;
+    },
+    toRenderer: (u) => renderer?.post(u),
+  });
+  const refreshMic = (): void => voice.refreshMic();
+
   // ---- routing ---------------------------------------------------------------
   /**
    * Take the current renderer out of use: it is told to "wipe" (zero-fill its drafts, send
@@ -924,6 +1005,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * task so the wipe can run first. Its pagehide handler wipes too (best effort).
    */
   function retire(): void {
+    voice.resetRenderer(); // the strip and the recorder go with the renderer it was for
     nav?.collapse(); // nothing of its levels stays in the history
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
     textTokens.clear(); // a later answer is for a renderer that is gone
@@ -962,6 +1044,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
     applyTheme(true);
+    refreshMic();
   }
 
   function toWorker(cmd: ShellCommand): void {
@@ -1129,6 +1212,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "openConversation":
         if (screen !== "chats" || !known.has(a.id)) return;
+        if (openConv !== a.id) voice.chatChanged(); // its voice slot goes with it
         openConv = a.id;
         refreshAllowed = groups.has(a.id);
         membersAsked = false;
@@ -1151,6 +1235,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // notifier shows it again, the worker stops reloading it).
         if (screen !== "chats" || openConv === null) return;
         openConv = null;
+        voice.chatChanged();
         refreshAllowed = false;
         membersAsked = false;
         membersWaiting = null;
@@ -1316,8 +1401,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         forwardSend(a);
         return;
       case "cancelAttachmentSend":
-        // Any known conversation: the send queue survives a chat switch.
-        if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
+        // Any known conversation: the send queue survives a chat switch. Never the shell's own
+        // voice upload (the renderer never started it).
+        if (screen === "chats" && known.has(a.convId) && !voice.ownsUpload(a.convId)) toWorker({ t: a.t, convId: a.convId });
         return;
       case "pictures": {
         // Each request replaces the last; only known ids reach the worker.
@@ -1328,6 +1414,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         else sendPictures(next);
         return;
       }
+      case "voiceSlot":
+        // Only shows or hides the shell's mic (refreshMic); never starts anything. Chats screen
+        // and known chats only.
+        if (screen === "chats") voice.slot(a);
+        return;
       case "removeFailedMessage":
         // Only a shown message of the open conversation (the core checks it is a failed own one).
         // A dropped one is answered as refused, so its Remove does not stay pending.
@@ -1450,6 +1541,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     const a = stopped ? null : parseRendererAction(data);
     if (a) {
       onAction(a);
+      refreshMic();
       return;
     }
     // A refused (or late) file send: its plaintext does not stay here.
@@ -1666,10 +1758,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "attachmentSendFailed":
         // The send in flight ended (only an answer naming its own conversation ends it).
         if (e.convId === sendingConv) sendingConv = null;
+        // The shell's own voice note: the renderer's queue never asked (R12); its message
+        // comes with the normal message events (a refusal before that shows in the strip).
+        if (voice.workerEvent(e)) return;
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "attachmentSendStarted":
       case "attachmentProgress":
+        if (voice.workerEvent(e)) return; // the shell's voice note (R12)
         // Ids, numbers and fixed codes only; on the chats screen, for any known
         // conversation (open or not).
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
@@ -1796,11 +1892,20 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * The worker's error or messageerror event, or it could not be created. Before a screen the
    * core did not load; after one, the renderer shows a fixed failure ("coreFailed") on any
-   * screen. Nothing is locked, wiped or terminated here: the session's own events decide.
+   * screen. Nothing is wiped here, and the worker is terminated only when a lock waits for it
+   * (forceLock), on the pair screen (pairBroken), or when a voice note the core has not stored
+   * waits for it; then what the shell still waited for is answered as failed
+   * (answerTerminated), and closing the strip's error shows the locked view. Otherwise the
+   * session's own events decide.
    */
   function onWorkerFail(): void {
     if (stopped) return;
     coreBroken = true;
+    // A voice note waiting for this worker's answer gets none now. The worker may still run (an
+    // error event is not its end): it is terminated, so it never stores the note behind the
+    // strip's error. The broken-worker path holds: a lock shows the locked view at once
+    // (forceLock), and the next unlock starts a fresh worker.
+    const voiceWaiting = voice.workerFailed();
     // A lock is waiting for this worker: it will not come now.
     if (lockTimer !== null) {
       forceLock();
@@ -1810,7 +1915,45 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       pairBroken();
       return;
     }
+    if (voiceWaiting) {
+      terminateWorker();
+      answerTerminated();
+      // The strip shows the error and stays modal; closing it shows the locked view.
+      if (dialog === null) {
+        forceLock();
+        return; // the locked view, not a core failure on a session that is gone
+      }
+      lockOnDialogClose = true;
+    }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
+  }
+
+  /**
+   * The worker was terminated with the session still shown: nothing it was asked will be
+   * answered, so the shell answers it as the worker does with no session, through its own event
+   * path (the in-flight budget is freed, no tile stays Loading): views and saves fail with
+   * "network", keeps with "network" and their keepDone, the send in flight with "locked".
+   */
+  function answerTerminated(): void {
+    const ref = (key: string): { msgId: string; index: number } => {
+      const [msgId, index] = JSON.parse(key) as [string, number];
+      return { msgId, index };
+    };
+    for (const [key, seq] of [...pendingViews]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network", purpose: "view", seq });
+    }
+    for (const [key, p] of [...pendingSaves]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network", purpose: "save", seq: p.seq });
+    }
+    droppedSaves.clear(); // their answers would only free their slots
+    for (const [key, n] of [...pendingKeeps]) {
+      onWorker({ t: "attachmentError", ...ref(key), code: "network" });
+      for (let i = 0; i < n; i++) onWorker({ t: "keepDone", ...ref(key) });
+    }
+    if (sendingConv !== null) {
+      onWorker({ t: "attachmentSendFailed", convId: sendingConv, error: "locked", notSaved: false });
+    }
+    refreshMic();
   }
 
   /**
@@ -1879,11 +2022,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * that reports lockFailed is terminated instead (forceLock).
    */
   function requestLock(): void {
-    if (!worker) return;
+    // A broken worker (also one terminated when it failed under a voice send): no grace.
     if (coreBroken) {
       forceLock();
       return;
     }
+    if (!worker) return;
     worker.post({ t: "lock" });
     nav?.collapse();
     clearForLock();
@@ -1925,6 +2069,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    */
   function forceLock(): void {
     clearLockTimer();
+    lockOnDialogClose = false;
     if (stopped) return;
     terminateWorker();
     showState("pair");
@@ -1991,6 +2136,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     onWorker(e);
+    refreshMic(); // the screen, the open chat or the send in flight may have changed
   }
 
   // ---- boot --------------------------------------------------------------------

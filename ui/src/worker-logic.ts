@@ -8,7 +8,7 @@ import {
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
-  type ErrorCode, type WorkerEvent,
+  type ErrorCode, type VoiceMeta, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -55,11 +55,12 @@ export interface CoreClient {
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS, or "send failed"; optionally with "; the failed message could
    * not be saved". `onStarted(messageId)`: the stored message's id once the send began.
+   * `voice`: the shell's voice note's metadata as JSON (`audio/mpeg`, VOICE_MESSAGE), or null.
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
     onStarted: (messageId: string) => void, replyTo: string | null, mentions: string | null,
-    styles: string | null): Promise<string>;
+    styles: string | null, voice: string | null): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
   /**
@@ -252,6 +253,11 @@ function keepsJson(k: readonly EditKeep[] | undefined): string | null {
  */
 function stylesJson(s: readonly StyleOut[] | undefined): string | null {
   return s === undefined ? null : JSON.stringify(s.map(({ start, length, style }) => ({ start, length, style })));
+}
+
+/** The shell's voice note as the core reads it (`parse_voice`: JSON, exactly waveform, durationS), or null. */
+function voiceJson(v: VoiceMeta | undefined): string | null {
+  return v === undefined ? null : JSON.stringify({ waveform: v.waveform, durationS: v.durationS });
 }
 
 /** Mentions as the core reads them (JSON, exactly start, length, member), or null for none. */
@@ -502,6 +508,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * conversation runs); cleared when its send is done or failed.
    */
   const progressAt = new Map<string, number>();
+  /**
+   * The shell's voice sends running in this generation (one entry per send, by chat). The
+   * shell's strip waits for each one's answer, so a lock or unlink answers them ("locked")
+   * before it posts the new state; their late results then post nothing (final review I1).
+   */
+  const voiceSends = new Set<{ convId: string }>();
 
   /**
    * Per conversation, the getPictures call whose answer may still post (the latest asked):
@@ -518,6 +530,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
   /** A new generation: everything of the old session's sends is forgotten. Returns it. */
   const bumpGeneration = (): number => {
+    for (const v of voiceSends) post({ t: "attachmentSendFailed", convId: v.convId, error: "locked", notSaved: false });
+    voiceSends.clear();
     progressAt.clear();
     pictureLatest.clear();
     textHolds.clear(); // held core events of the old session's text sends go with them
@@ -1594,9 +1608,20 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           if (bytes) new Uint8Array(bytes).fill(0);
           bytes = null;
         };
-        if (!c || !bytes) { wipe(); return; }
+        if (!c || !bytes) {
+          wipe();
+          // The shell's voice note is answered (its strip waits for an answer); the renderer's
+          // queue handles a lock itself.
+          if (cmd.voice) {
+            post({ t: "attachmentSendFailed", convId: cmd.convId, error: c ? "empty attachment" : "locked", notSaved: false });
+          }
+          return;
+        }
         const gen = generation;
         const convId = cmd.convId;
+        // Answered by the lock if the generation ends first (bumpGeneration), else below.
+        const voiceSend = cmd.voice ? { convId } : null;
+        if (voiceSend) voiceSends.add(voiceSend);
         const onProgress = (sent: number, total: number): void => {
           if (gen !== generation) return;
           const now = Date.now();
@@ -1619,13 +1644,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
               cmd.caption, cmd.retryOf, onProgress, onStarted, cmd.replyTo ?? null, mentionsJson(cmd.mentions),
-              stylesJson(cmd.styles));
+              stylesJson(cmd.styles), voiceJson(cmd.voice));
           } finally {
             wipe();
           }
           out = parseJson(await pending) as { message?: unknown; persistError?: unknown } | null;
         } catch (e) {
           if (gen !== generation) return;
+          if (voiceSend) voiceSends.delete(voiceSend);
           const f = attachmentSendError(e);
           // A refused second send must not reset the running upload's throttle.
           if (f.error !== "upload in progress") progressAt.delete(convId);
@@ -1633,6 +1659,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           return;
         }
         if (gen !== generation) return;
+        if (voiceSend) voiceSends.delete(voiceSend);
         progressAt.delete(convId);
         const m = out ? toMessage(out.message) : null;
         if (m) post({ t: "messages", convId: m.convId, items: [m], append: true });

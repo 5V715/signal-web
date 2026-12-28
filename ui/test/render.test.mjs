@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
-let T, R, B, M, P, Y;
+let T, R, B, M, P, Y, PB;
 before(async () => {
   installDom();
   M = await import("../build/renderer/main.js");
@@ -15,6 +15,7 @@ before(async () => {
   Y = await import("../build/bytes.js");
   B = await import("../build/renderer-bundle.js");
   P = await import("../build/protocol.js");
+  PB = await import("../build/playback.js");
 });
 
 const ALLOWED = new Set(["SPAN", "BUTTON"]);
@@ -466,7 +467,7 @@ function groupChat(sendState) {
   r.rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
   r.click(r.rowFor("Team"));
   r.els = () => elements(r.document.body);
-  r.hasComposer = () => r.els().some((e) => e.tagName === "TEXTAREA") && r.els().some((e) => e.className === "send");
+  r.hasComposer = () => r.els().some((e) => e.tagName === "TEXTAREA") && r.els().some((e) => e.classList?.contains("send"));
   return r;
 }
 
@@ -475,7 +476,7 @@ test("group_composer_only_when_send_state_is_ok", () => {
   assert.ok(r.hasComposer(), "composer for an ok group");
   const ta = r.els().find((e) => e.tagName === "TEXTAREA");
   ta.value = "hello team";
-  r.click(r.els().find((e) => e.className === "send"));
+  r.click(r.els().find((e) => e.classList?.contains("send")));
   assert.deepEqual(noToken(r.sent.at(-1)), { t: "sendText", convId: "g:abc", text: "hello team" });
   assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"), "old hint gone");
 });
@@ -1594,7 +1595,8 @@ test("an_open_visible_conversation_is_marked_read", () => {
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: [{ ...CONV, unread: 2 }, CONV2] });
   click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
-  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures").slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
+  // (The voice slot follows; it is checked in renderer_offers_the_slot_only_for_an_empty_composer.)
+  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures" && a.t !== "voiceSlot").slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
   const n = r.sent.length;
   // A new incoming message while visible: read.
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m9")] });
@@ -5359,11 +5361,12 @@ test("react_shows_desktops_six_defaults_and_toggles_ours", () => {
     assert.equal(f.last, r.document.querySelector(".msg-actions"), "focus back on the button");
     click(r.document, [...open().querySelectorAll("button.react-emoji")][1]);
     assert.deepEqual(sentOf(r, "react").at(-1), { t: "react", convId: CONV.id, msgId: "a.1", emoji: UP, remove: true });
-    // Escape closes it without sending.
-    const n = r.sent.length;
+    // Escape closes it without sending (the Send slot is free again: only that).
+    const acts = () => r.sent.filter((a) => a.t !== "voiceSlot").length;
+    const n = acts();
     key(r.document, open().querySelector("button"), "Escape");
     assert.equal(pickerOf(r.document), null);
-    assert.equal(r.sent.length, n);
+    assert.equal(acts(), n);
   } finally { f.restore(); }
 });
 
@@ -7083,7 +7086,7 @@ test("one_attachment_download_saves_exactly_that_one", () => {
   click(r.document, r.document.querySelector(".msg-actions"));
   const before = r.sent.length;
   click(r.document, menuItems(r.document)[0]);
-  assert.deepEqual(r.sent.slice(before), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
+  assert.deepEqual(r.sent.slice(before).filter((a) => a.t !== "voiceSlot"), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
 });
 
 test("viewer_has_save", () => {
@@ -7544,13 +7547,13 @@ test("renderer_reports_levels_and_follows_nav_level", () => {
   r.h.apply({ t: "navLevel", level: "chat" });
   assert.equal(viewerOf(d), null);
   assert.equal(chatsBox(d).hasAttribute("data-open"), true);
-  assert.deepEqual(r.sent, [], "nothing sent: no navBack, no close");
+  assert.deepEqual(r.sent.filter((a) => a.t !== "voiceSlot"), [], "nothing sent: no navBack, no close");
   // At or below the open levels: nothing closes.
   r.h.apply({ t: "navLevel", level: "sheet" });
   r.h.apply({ t: "navLevel", level: "viewer" });
   r.h.apply({ t: "navLevel", level: "chat" });
   assert.equal(chatsBox(d).hasAttribute("data-open"), true);
-  assert.deepEqual(r.sent, []);
+  assert.deepEqual(r.sent.filter((a) => a.t !== "voiceSlot"), []);
   // The ⋮ menu is a sheet; its own close sends one back.
   r.click(chatOverflow(d));
   key(d, overflowMenu(d), "Escape");
@@ -9329,4 +9332,731 @@ test("toolbar_line_skips_zero_width_rects_and_joins_overlapping_ones", () => {
     if (own) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect;
     r.document.createRange = origRange;
   }
+});
+
+// ---- audio player (voice notes Task 3) ------------------------------------------
+
+const WAVE = Array.from({ length: 100 }, (_, i) => (i * 53) % 256);
+const voiceAtt = (over = {}) => att({
+  contentType: "audio/mpeg", fileName: null, size: 52_000, width: 0, height: 0, blurHash: null,
+  voice: true, waveform: WAVE, durationMs: 65_000, ...over,
+});
+
+/**
+ * Fake <audio> elements for `document` (linkedom has no media): each records play/pause
+ * calls and fires the listeners the renderer added. `reject(a)` makes play() refuse.
+ */
+function fakeAudio(document, { reject = () => false } = {}) {
+  const made = [];
+  const orig = document.createElement.bind(document);
+  document.createElement = (tag, ...rest) => {
+    if (String(tag).toLowerCase() !== "audio") return orig(tag, ...rest);
+    const ls = new Map();
+    const a = {
+      src: "", preload: "", currentTime: 0, duration: Number.NaN, playbackRate: 1, paused: true, plays: 0, pauses: 0,
+      addEventListener(t, fn) { if (!ls.has(t)) ls.set(t, []); ls.get(t).push(fn); },
+      fire(t) { for (const fn of ls.get(t) ?? []) fn({ type: t }); },
+      play() {
+        a.plays += 1;
+        if (reject(a)) return Promise.reject(new DOMException("activation expired", "NotAllowedError"));
+        a.paused = false;
+        a.fire("play");
+        return Promise.resolve();
+      },
+      pause() { a.pauses += 1; if (!a.paused) { a.paused = true; a.fire("pause"); } },
+      removeAttribute(k) { if (k === "src") a.src = ""; },
+      load() {},
+    };
+    made.push(a);
+    return a;
+  };
+  return made;
+}
+
+const playBtn = (document, i = 0) => document.querySelectorAll(".audio-play")[i];
+const audioBytes = (msgId = "m1", index = 0, contentType = "audio/mpeg") =>
+  ({ t: "attachment", msgId, index, contentType, bytes: bytes() });
+
+test("player_has_desktops_controls_and_labels", () => {
+  const { document } = chatWith([voiceAtt()]);
+  const p = document.querySelector(".tile.audio");
+  assert.ok(p, "the player in place of the tile");
+  assert.ok(p.classList.contains("voice"));
+  assert.equal(p.querySelectorAll(".att-preview, .att-box").length, 0, "no image preview");
+  assert.equal(p.querySelectorAll(".bar").length, R.AUDIO_BARS);
+  assert.equal(R.AUDIO_BARS, 47);
+  for (const b of p.querySelectorAll(".bar")) assert.match(b.style.getPropertyValue("--h"), /^\d+(\.\d)?px$/);
+  assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+  const seek = p.querySelector("input.audio-seek");
+  assert.equal(seek.getAttribute("type"), "range");
+  assert.equal(seek.getAttribute("min"), "0");
+  assert.equal(seek.getAttribute("max"), "1000");
+  assert.equal(seek.getAttribute("aria-label"), "Playback time of audio attachment");
+  assert.equal(p.querySelector(".audio-time").textContent, Y.formatSize(52_000), "the size before the download (Desktop)");
+  assert.equal(p.querySelector(".audio-rate").textContent, "1");
+  assert.ok(!p.querySelector(".audio-rate").classList.contains("shown"), "the rate only while playing");
+  assert.equal(p.querySelectorAll(".att-name").length, 0, "a voice note shows no file name");
+  assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Save"), "Save stays");
+  assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Keep"), "Keep stays");
+  // The rates cycle as Desktop's; an unknown one restarts the cycle.
+  assert.deepEqual([...R.PLAYBACK_RATES], [1, 1.5, 2, 0.5]);
+  let r = 1;
+  const seen = [];
+  for (let i = 0; i < 4; i += 1) { r = R.nextRate(r); seen.push(r); }
+  assert.deepEqual(seen, [1.5, 2, 0.5, 1]);
+  assert.equal(R.nextRate(3), 1);
+  // Desktop's durationToPlaybackText.
+  assert.equal(PB.playbackText(3725), "1:02:05");
+  assert.equal(PB.playbackText(65), "1:05");
+  assert.equal(PB.playbackText(0), "0:00");
+  assert.equal(PB.playbackText(3600), "1:00:00");
+  assert.equal(PB.playbackText(59.9), "0:59");
+  for (const bad of [-1, Number.NaN, Infinity, -Infinity]) assert.equal(PB.playbackText(bad), "");
+  // Desktop's waveformToPeaks: means over strides, 0..1.
+  assert.deepEqual(R.waveformBars([0, 255, 255, 0], 2), [0.5, 0.5]);
+  const bars = R.waveformBars(WAVE, 47);
+  assert.equal(bars.length, 47);
+  assert.ok(bars.every((v) => v >= 0 && v <= 1));
+  assert.deepEqual(R.waveformBars([255], 3), [1, 1, 0], "Desktop's rounding of the stride start");
+  assert.deepEqual(R.waveformBars([], 2), [0, 0]);
+  // Audio that is no voice note: the file name, as the tile shows it.
+  const { document: d2 } = chatWith([voiceAtt({ voice: undefined, fileName: "song.mp3" })]);
+  const p2 = d2.querySelector(".tile.audio");
+  assert.ok(!p2.classList.contains("voice"));
+  assert.equal(p2.querySelector(".att-name").textContent, "song.mp3");
+  // AIFF is no audio type (Desktop): the plain tile.
+  const { document: d3 } = chatWith([voiceAtt({ contentType: "audio/aiff" })]);
+  assert.equal(d3.querySelectorAll(".audio").length, 0);
+  // The voice flag on a non-audio type gives no player either.
+  const { document: d4 } = chatWith([att({ voice: true })]);
+  assert.equal(d4.querySelectorAll(".audio").length, 0);
+});
+
+test("first_play_fetches_and_plays_from_a_blob_url", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    click(playBtn(document));
+    assert.deepEqual(sent.at(-1), { t: "openAttachment", msgId: "m1", index: 0 });
+    assert.equal(u.made.length, 0, "no URL before the bytes");
+    assert.equal(audios.length, 0);
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/);
+    h.apply(audioBytes("m1", 0, "AUDIO/MPEG; x=<script>"));
+    assert.equal(u.made.length, 1, "one blob URL");
+    assert.equal(u.made[0].blob.type, "audio/mpeg", "the base type only");
+    assert.equal(audios.length, 1, "one audio element");
+    const a = audios[0];
+    assert.equal(a.src, u.made[0].url);
+    assert.equal(a.plays, 1, "played on arrival");
+    assert.equal(document.querySelectorAll("audio").length, 0, "never in the DOM");
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Pause audio attachment");
+    // A second copy is not waited for.
+    h.apply(audioBytes());
+    assert.equal(u.made.length, 1);
+    // Time moves: the countdown and the played bars follow, in place (same button).
+    const btn = playBtn(document);
+    a.currentTime = 20.4;
+    a.fire("timeupdate");
+    assert.equal(playBtn(document), btn, "no re-render");
+    assert.equal(document.querySelector(".audio-time").textContent, "0:44");
+    const played = document.querySelectorAll(".bar.played").length;
+    assert.equal(played, Math.ceil(47 * 20.4 / 65));
+    assert.equal(document.querySelector(".audio-seek").value, String(Math.round(20.4 / 65 * 1000)));
+    // Rate: 1 -> 1.5 on the element and the button (shown while playing).
+    assert.ok(document.querySelector(".audio-rate").classList.contains("shown"));
+    click(document.querySelector(".audio-rate"));
+    assert.equal(a.playbackRate, 1.5);
+    assert.equal(document.querySelector(".audio-rate").textContent, "1.5");
+    // Seek to half.
+    const seek = document.querySelector(".audio-seek");
+    seek.value = "500";
+    seek.dispatchEvent(new (document.defaultView?.Event ?? Event)("input"));
+    assert.equal(a.currentTime, 32.5);
+    // Pause, then play again without a new request.
+    click(playBtn(document));
+    assert.equal(a.pauses, 1);
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+    const asked = sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    assert.equal(a.plays, 2);
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, asked);
+    // Ended: back to Play, the whole duration again.
+    a.paused = true;
+    a.fire("ended");
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+    assert.equal(document.querySelector(".audio-time").textContent, "1:05");
+  } finally { u.restore(); }
+});
+
+test("only_one_player_plays_at_a_time", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt(), voiceAtt({ index: 1 })]);
+    const audios = fakeAudio(document);
+    click(playBtn(document, 0));
+    h.apply(audioBytes("m1", 0));
+    click(playBtn(document, 1));
+    h.apply(audioBytes("m1", 1));
+    await settle();
+    assert.equal(audios.length, 2);
+    assert.ok(audios[0].paused, "the first paused when the second started");
+    assert.ok(!audios[1].paused);
+    assert.equal(playBtn(document, 0).getAttribute("aria-label"), "Play audio attachment");
+    assert.equal(playBtn(document, 1).getAttribute("aria-label"), "Pause audio attachment");
+  } finally { u.restore(); }
+});
+
+test("a_rejected_play_after_download_returns_to_play", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    let refuse = true;
+    const audios = fakeAudio(document, { reject: () => refuse });
+    click(playBtn(document));
+    h.apply(audioBytes());
+    assert.equal(audios[0].plays, 1);
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment", "back to Play");
+    assert.equal(u.revoked.length, 0, "the URL is kept");
+    assert.equal(audios[0].src, u.made[0].url);
+    refuse = false;
+    const asked = sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    assert.equal(audios[0].plays, 2, "plays at once");
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, asked, "no new request");
+    assert.equal(u.made.length, 1, "no new URL");
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Pause audio attachment");
+  } finally { u.restore(); }
+});
+
+test("bytes_for_a_non_audio_type_or_no_waiting_player_are_dropped", () => {
+  const u = trackUrls();
+  try {
+    // Nobody pressed Play.
+    let r = chatWith([voiceAtt()]);
+    let audios = fakeAudio(r.document);
+    r.h.apply(audioBytes());
+    // A rate change makes a player, but no request: still nothing waits.
+    r.click(r.document.querySelector(".audio-rate"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    // Play pressed, but the bytes come as another type.
+    r.click(playBtn(r.document));
+    for (const ct of ["image/png", "audio/aiff", "video/mp4", "text/html"]) r.h.apply(audioBytes("m1", 0, ct));
+    assert.equal(u.made.length, 0);
+    assert.equal(audios.length, 0);
+    // Cancelled: no longer waiting.
+    r.click(button(r.document, "Cancel"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    // An image tile waiting for its bytes gets audio bytes: dropped, no player.
+    r = chatWith([att({ contentType: "image/png" })]);
+    audios = fakeAudio(r.document);
+    r.click(button(r.document, "Show"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    assert.equal(audios.length, 0);
+    // The view's type is no audio type (a voice flag on a PDF): no player, no URL.
+    r = chatWith([att({ contentType: "application/pdf", voice: true })]);
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+  } finally { u.restore(); }
+});
+
+test("leaving_the_chat_stops_audio_and_revokes_the_url", async () => {
+  const u = trackUrls();
+  try {
+    const playing = async () => {
+      const r = chatWith([voiceAtt()]);
+      const audios = fakeAudio(r.document);
+      r.click(playBtn(r.document));
+      r.h.apply(audioBytes());
+      await settle();
+      assert.ok(!audios[0].paused);
+      return { r, a: audios[0], url: u.made.at(-1).url };
+    };
+    const stopped = ({ a, url }, label) => {
+      assert.ok(a.paused, `${label}: paused`);
+      assert.equal(a.src, "", `${label}: let go of the URL`);
+      assert.ok(u.revoked.includes(url), `${label}: URL revoked`);
+    };
+    // Chat switch.
+    let p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    stopped(p, "switch");
+    // A late timeupdate of the dropped element changes nothing.
+    p.a.currentTime = 5;
+    p.a.fire("timeupdate");
+    // Lock.
+    p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    stopped(p, "lock");
+    // Screen change.
+    p = await playing();
+    p.r.h.apply({ t: "screen", screen: "pair" });
+    stopped(p, "screen");
+    // The attachment leaves the view (the message no longer has it).
+    p = await playing();
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([])] });
+    stopped(p, "pruned");
+    // The attachment's type is no longer audio.
+    p = await playing();
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([voiceAtt({ contentType: "image/png" })])] });
+    stopped(p, "no longer audio");
+    // Coming back shows a fresh player (no URL, Play).
+    p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([voiceAtt()])] });
+    assert.equal(playBtn(p.r.document).getAttribute("aria-label"), "Play audio attachment");
+    assert.ok(p.r.document.querySelector(".audio-seek").disabled, "nothing to seek before the bytes");
+  } finally { u.restore(); }
+});
+
+test("audio_without_a_waveform_draws_no_bars", () => {
+  const { document } = chatWith([voiceAtt({ waveform: undefined, durationMs: undefined, voice: undefined, fileName: "a.m4a", contentType: "audio/mp4" })]);
+  const p = document.querySelector(".tile.audio");
+  assert.ok(p);
+  assert.equal(p.querySelectorAll(".bar").length, 0);
+  assert.equal(p.querySelectorAll(".audio-bars").length, 0);
+  assert.ok(p.querySelector("input.audio-seek"), "a plain seek bar");
+  assert.equal(p.querySelector(".audio-time").textContent, Y.formatSize(52_000), "no duration known: the size");
+  // The element's duration fills in once the bytes are loaded.
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt({ waveform: undefined, durationMs: undefined })]);
+    const audios = fakeAudio(r.document);
+    r.click(playBtn(r.document));
+    r.h.apply(audioBytes());
+    audios[0].duration = 3725;
+    audios[0].fire("loadedmetadata");
+    assert.equal(r.document.querySelector(".audio-time").textContent, "1:02:05");
+    audios[0].duration = Infinity;
+    audios[0].fire("durationchange");
+    assert.equal(r.document.querySelector(".audio-time").textContent, Y.formatSize(52_000));
+    // Bytes the browser cannot play: the URL goes, the tile says Damaged.
+    audios[0].fire("error");
+    assert.ok(u.revoked.includes(u.made[0].url));
+    assert.match(r.document.querySelector(".tile.audio .att-error").textContent, /Damaged/);
+  } finally { u.restore(); }
+});
+
+test("player_time_slot_and_rate_follow_desktop", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const time = () => document.querySelector(".audio-time").textContent;
+    const rate = () => document.querySelector(".audio-rate");
+    // Not downloaded: the size, and the rate button does nothing (MessageAudio `if (active)`).
+    assert.equal(time(), "52.0 kB");
+    const before = sent.length;
+    click(rate());
+    assert.equal(sent.length, before);
+    assert.equal(rate().textContent, "1");
+    // Loading: still the size.
+    click(playBtn(document));
+    assert.equal(time(), "52.0 kB");
+    h.apply(audioBytes());
+    await settle();
+    assert.equal(time(), "1:05", "downloaded: the countdown");
+    assert.ok(rate().classList.contains("shown"));
+    click(rate());
+    assert.equal(audios[0].playbackRate, 1.5);
+    // Paused: hidden again, its rate kept.
+    click(playBtn(document));
+    assert.ok(!rate().classList.contains("shown"));
+    assert.equal(rate().textContent, "1.5");
+  } finally { u.restore(); }
+  // Under one second, or zero: the size even when downloaded (L341-348).
+  for (const durationMs of [900, 0]) {
+    const u2 = trackUrls();
+    try {
+      const r = chatWith([voiceAtt({ durationMs })]);
+      fakeAudio(r.document);
+      r.click(playBtn(r.document));
+      r.h.apply(audioBytes());
+      assert.equal(r.document.querySelector(".audio-time").textContent, "52.0 kB", String(durationMs));
+    } finally { u2.restore(); }
+  }
+});
+
+test("seek_keys_move_by_desktops_steps", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const seek = () => document.querySelector(".audio-seek");
+    // Before the download nothing moves (no duration to step in).
+    const early = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(early, { key: "ArrowRight" });
+    seek().dispatchEvent(early);
+    assert.equal(audios.length, 0);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const a = audios[0];
+    const press = (key) => {
+      const ev = new document.defaultView.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(ev, { key });
+      seek().dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    // WaveformScrubber: arrows ±1 s, PageUp/PageDown ±5 s; the player is left-to-right.
+    for (const [key, at] of [["ArrowRight", 1], ["ArrowUp", 2], ["PageUp", 7], ["PageDown", 2], ["ArrowLeft", 1],
+      ["ArrowDown", 0], ["ArrowDown", 0], ["PageDown", 0]]) {
+      assert.equal(press(key), true, key);
+      assert.equal(a.currentTime, at, key);
+    }
+    // Clamped at the end.
+    a.currentTime = 64.5;
+    a.fire("timeupdate");
+    press("PageUp");
+    assert.equal(a.currentTime, 65);
+    // Other keys stay the range's own.
+    for (const key of ["Home", "End", "Enter", "a"]) assert.equal(press(key), false, key);
+  } finally { u.restore(); }
+});
+
+test("a_drag_on_the_seek_range_is_not_overwritten_by_time_updates", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const seek = document.querySelector(".audio-seek");
+    fire(document, seek, "pointerdown");
+    seek.value = "800";
+    audios[0].currentTime = 6.5;
+    audios[0].fire("timeupdate");
+    assert.equal(seek.value, "800", "the thumb stays under the pointer");
+    assert.equal(document.querySelector(".audio-time").textContent, "0:58", "the time still follows");
+    fire(document, seek, "pointerup");
+    audios[0].fire("timeupdate");
+    assert.equal(seek.value, "100");
+  } finally { u.restore(); }
+});
+
+test("play_while_loading_asks_again_as_show_does", () => {
+  // Every Play while loading asks again (the shell de-duplicates a request in flight), so a
+  // request the shell dropped never leaves the tile loading for good (final review M2).
+  const u = trackUrls();
+  try {
+    const { document, sent, click } = chatWith([voiceAtt()]);
+    click(playBtn(document));
+    click(playBtn(document));
+    click(playBtn(document));
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 3);
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/);
+    // After Cancel, Play asks again.
+    click(button(document, "Cancel"));
+    click(playBtn(document));
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, 4);
+  } finally { u.restore(); }
+});
+
+test("dropped_audio_bytes_are_zero_filled", () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt()]);
+    const drop = (ct = "audio/mpeg", msgId = "m1") => {
+      const buf = new Uint8Array([1, 2, 3]).buffer;
+      r.h.apply({ t: "attachment", msgId, index: 0, contentType: ct, bytes: buf });
+      return [...new Uint8Array(buf)];
+    };
+    assert.deepEqual(drop(), [0, 0, 0], "nobody waits");
+    r.click(playBtn(r.document));
+    assert.deepEqual(drop("image/png"), [0, 0, 0], "the wrong type for a waiting player");
+    assert.deepEqual(drop("audio/mpeg", "zz"), [0, 0, 0], "audio for a message not shown");
+    assert.equal(u.made.length, 0);
+  } finally { u.restore(); }
+});
+
+test("wipe_stops_audio_and_revokes_the_url", async () => {
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt()]);
+    const audios = fakeAudio(r.document);
+    r.click(playBtn(r.document));
+    r.h.apply(audioBytes());
+    await settle();
+    assert.ok(!audios[0].paused);
+    // The shell retires the renderer on lock, stop and unlink: "wipe" comes first.
+    r.h.apply({ t: "wipe" });
+    assert.ok(audios[0].paused);
+    assert.equal(audios[0].src, "");
+    assert.ok(u.revoked.includes(u.made[0].url));
+  } finally { u.restore(); }
+});
+
+test("a_hidden_rate_button_keeps_its_focus_as_desktops_scaled_button", async () => {
+  // Desktop scales PlaybackRateButton to 0 in place (PlaybackRateButton.dom.tsx useSpring
+  // `scale: visible ? 1 : 0`): still in the DOM and focusable, so focus on it never drops to
+  // <body> when a note ends or play() is refused.
+  const style = B.RENDERER_SRCDOC.match(/<style>([\s\S]*)<\/style>/)[1];
+  const rule = style.match(/\.audio-rate:not\(\.shown\)\s*\{([^}]*)\}/);
+  assert.ok(rule, "a rule for the hidden rate button");
+  assert.match(rule[1], /transform:\s*scale\(0\)/);
+  assert.doesNotMatch(rule[1], /visibility|display|pointer-events/);
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    // Before the load it does nothing (MessageAudio `if (active)`).
+    const before = sent.length;
+    click(document.querySelector(".audio-rate"));
+    assert.equal(sent.length, before);
+    assert.equal(audios.length, 0);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const rate = document.querySelector(".audio-rate");
+    assert.ok(rate.classList.contains("shown"));
+    audios[0].paused = true;
+    audios[0].fire("ended");
+    // Hidden in place: the same node, never `hidden` or disabled (a focused one keeps focus;
+    // tabindex/aria-hidden for an unfocused one: a_hidden_rate_button_is_no_tab_stop_…).
+    assert.equal(document.querySelector(".audio-rate"), rate);
+    assert.ok(!rate.classList.contains("shown"));
+    assert.ok(!rate.hidden && !rate.disabled);
+    assert.ok(document.body.contains(rate));
+  } finally { u.restore(); }
+});
+
+test("a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const rate = () => document.querySelector(".audio-rate");
+    const hiddenAttrs = (b) => b.getAttribute("tabindex") === "-1" && b.getAttribute("aria-hidden") === "true";
+    const noAttrs = (b) => !b.hasAttribute("tabindex") && !b.hasAttribute("aria-hidden");
+    // Idle: hidden, not focusable, not announced.
+    assert.ok(hiddenAttrs(rate()), "idle");
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    // Shown while playing: neither attribute.
+    assert.ok(rate().classList.contains("shown"));
+    assert.ok(noAttrs(rate()), "playing");
+    // Paused (not focused): hidden again.
+    click(playBtn(document));
+    assert.ok(hiddenAttrs(rate()), "paused");
+    click(playBtn(document));
+    await settle();
+    assert.ok(noAttrs(rate()), "playing again");
+    // Focused when the note ends: it keeps focus (no attributes) until it loses it.
+    const b = rate();
+    Object.defineProperty(document, "activeElement", { configurable: true, get: () => b });
+    try {
+      audios[0].paused = true;
+      audios[0].fire("ended");
+      assert.ok(!b.classList.contains("shown"));
+      assert.ok(noAttrs(b), "focused: still a focusable, announced button");
+    } finally { delete document.activeElement; }
+    fire(document, b, "blur");
+    assert.ok(hiddenAttrs(b), "after blur");
+    // A blur while shown changes nothing.
+    click(playBtn(document));
+    await settle();
+    fire(document, rate(), "blur");
+    assert.ok(noAttrs(rate()));
+  } finally { u.restore(); }
+});
+
+/** A settable document.activeElement whose focus() moves it and fires "focus" (linkedom has neither). */
+function focusModel(document) {
+  let active = null;
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => active });
+  const proto = document.defaultView.HTMLElement.prototype;
+  const had = Object.getOwnPropertyDescriptor(proto, "focus");
+  proto.focus = function () { active = this; fire(document, this, "focus"); };
+  return {
+    set: (e) => { active = e; },
+    restore: () => {
+      delete document.activeElement;
+      if (had) Object.defineProperty(proto, "focus", had); else delete proto.focus;
+    },
+  };
+}
+
+test("a_focused_rate_button_stays_unhidden_through_re_render_and_window_blur", async () => {
+  const u = trackUrls();
+  const r = chatWith([voiceAtt()]);
+  const f = focusModel(r.document);
+  try {
+    const { h, document, click } = r;
+    const audios = fakeAudio(document);
+    const rate = () => document.querySelector(".audio-rate");
+    const noAttrs = (b) => !b.hasAttribute("tabindex") && !b.hasAttribute("aria-hidden");
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const b = rate();
+    f.set(b);
+    audios[0].paused = true;
+    audios[0].fire("ended");
+    assert.ok(noAttrs(b), "focused when it hid");
+    // (b) The window or frame loses focus: blur fires, but the button is still the active
+    // element; coming back fires focus. It never gets aria-hidden.
+    fire(document, b, "blur");
+    assert.ok(noAttrs(b), "window blur");
+    fire(document, b, "focus");
+    assert.ok(noAttrs(b), "window focus");
+    // (a) A full re-render (Keep) restores focus to the new button: it has no attributes.
+    click(button(document, "Keep"));
+    const fresh = rate();
+    assert.notEqual(fresh, b, "re-rendered");
+    assert.equal(document.activeElement, fresh, "focus restored to the new rate button");
+    assert.ok(!fresh.classList.contains("shown"));
+    assert.ok(noAttrs(fresh), "the restored button is not hidden from focus or readers");
+    // Focus moves on: now it leaves the tab order.
+    f.set(playBtn(document));
+    fire(document, fresh, "blur");
+    assert.equal(fresh.getAttribute("tabindex"), "-1");
+    assert.equal(fresh.getAttribute("aria-hidden"), "true");
+  } finally { f.restore(); u.restore(); }
+});
+
+// ---- voice notes (Task 5): the Send slot the shell's mic covers -------------------------------
+
+test("renderer_offers_the_slot_only_for_an_empty_composer", async () => {
+  const slots = (sent) => sent.filter((a) => a.t === "voiceSlot");
+  const r = actionChat([rich({ id: "a.1", ts: Date.now(), body: "hello", canReact: true }), mine()]);
+  const send = () => r.document.querySelector(".composer .send");
+  const yes = { t: "voiceSlot", convId: CONV.id, show: true };
+  const no = { t: "voiceSlot", convId: CONV.id, show: false };
+  assert.deepEqual(slots(r.sent).at(-1), yes, "an empty composer offers the slot");
+  assert.ok(send().classList.contains("slot"), "Send keeps its box but is not shown");
+  // Typing takes it back; only changes are posted.
+  typeIn(r.document, "hi");
+  assert.deepEqual(slots(r.sent).at(-1), no);
+  assert.ok(!send().classList.contains("slot"));
+  const n = slots(r.sent).length;
+  typeIn(r.document, "hi there");
+  assert.equal(slots(r.sent).length, n, "no repeat while it stays taken");
+  typeIn(r.document, "");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // A reply: offered with the reply target (R6).
+  click(r.document, actionsBtn(r.document, "hello"));
+  assert.deepEqual(slots(r.sent).at(-1), no, "an overlay (the menu) is open");
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  assert.deepEqual(slots(r.sent).at(-1), { ...yes, replyTo: "a.1" });
+  // The strip closed without a send: the reply stays; after a send it is done.
+  r.h.apply({ t: "voiceState", state: "open", sent: false });
+  r.h.apply({ t: "voiceState", state: "idle", sent: false });
+  assert.equal(r.document.querySelector(".compose-bar").hidden, false, "still replying");
+  r.h.apply({ t: "voiceState", state: "idle", sent: true });
+  assert.equal(r.document.querySelector(".compose-bar").hidden, true, "the reply bar is gone");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // An edit takes it, as long as it lasts.
+  click(r.document, actionsBtn(r.document, "my text"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  assert.deepEqual(slots(r.sent).at(-1), no);
+  key(r.document, ta(r.document), "Escape");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // Another chat: the old one's slot is taken back first, then the new one's offered.
+  const before = slots(r.sent).length;
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV2.title)));
+  assert.deepEqual(slots(r.sent).slice(before), [no, { t: "voiceSlot", convId: CONV2.id, show: true }]);
+  // A group that may not send has no slot.
+  const g = actionChat([], GROUP);
+  assert.deepEqual(slots(g.sent).at(-1), { t: "voiceSlot", convId: GROUP.id, show: true });
+  g.h.apply({ t: "conversations", items: [{ ...GROUP, sendState: "loading" }] });
+  assert.deepEqual(slots(g.sent).at(-1), { t: "voiceSlot", convId: GROUP.id, show: false }, "no composer, no slot");
+
+  // Drafts take the slot.
+  const d = draftChat();
+  d.click(d.row("Lena"));
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: true });
+  d.paste([fileOf("IMG_1.jpg", JPEG_FILE())]);
+  await settle();
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: false });
+  d.click([...d.draftEls()[0].querySelectorAll("button")].find((b) => /^Remove /.test(b.getAttribute("aria-label") ?? "")));
+  await settle();
+  assert.equal(d.draftEls().length, 0);
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: true });
+  // Off the chats screen (a lock): taken back.
+  d.h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: false });
+});
+
+// Fix round 1, the Retry check: the shell's voice note never was in the renderer's queue, so the
+// renderer has no copy of it; the core's retry needs the file again (retryOf + bytes). A stored
+// failed voice note offers Remove only, never a Retry that could not work.
+test("a_failed_voice_note_offers_remove_and_no_retry", () => {
+  const r = sendChat();
+  r.h.apply({ t: "messages", convId: "aci:1", append: true, items: [failedMsg({ attachments: [voiceAtt()] })] });
+  assert.equal(r.btn("Retry"), undefined, "no Retry: there is no copy to send again");
+  assert.ok(r.btn("Remove"), "Remove is offered");
+  assert.ok(r.document.querySelector(".audio-player, .audio-track"), "the player still shows the stored note");
+  // The shell's voice send's events never reach the renderer, so no queue copy can appear.
+  r.h.apply({ t: "attachmentSendFailed", convId: "aci:1", error: "network", notSaved: false });
+  assert.equal(r.btn("Retry"), undefined);
+});
+
+// ---- voice notes, final review fixes ------------------------------------------------------------
+
+test("unclaimed_image_bytes_and_blob_copied_bytes_are_zero_filled", async () => {
+  // Final review M1: every attachment buffer the renderer gets is zero-filled once it is not
+  // needed: unclaimed (nothing waits, a wrong type), and right after new Blob() copied it.
+  const u = trackUrls();
+  try {
+    const r = chatWith([att({ contentType: "image/png" })]);
+    const send = (ct = "image/png", msgId = "m1") => {
+      const buf = new Uint8Array([1, 2, 3]).buffer;
+      r.h.apply({ t: "attachment", msgId, index: 0, contentType: ct, bytes: buf });
+      return [...new Uint8Array(buf)];
+    };
+    assert.deepEqual(send(), [0, 0, 0], "nobody waits");
+    r.click(button(r.document, "Show"));
+    assert.deepEqual(send("text/html"), [0, 0, 0], "a type this renderer does not decode");
+    assert.deepEqual(send("image/png", "zz"), [0, 0, 0], "a message not shown");
+    assert.equal(u.made.length, 0);
+    // Taken: the Blob holds its own copy, and the transferred buffer is zero-filled.
+    assert.deepEqual(send(), [0, 0, 0], "taken, then zero-filled");
+    assert.equal(u.made.length, 1);
+    assert.deepEqual([...new Uint8Array(await u.made[0].blob.arrayBuffer())], [1, 2, 3], "the Blob's copy");
+  } finally { u.restore(); }
+});
+
+test("audio_bytes_a_player_takes_are_zero_filled_after_the_blob_copy", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt()]);
+    fakeAudio(document);
+    click(playBtn(document));
+    const buf = new Uint8Array([1, 2, 3]).buffer;
+    h.apply({ t: "attachment", msgId: "m1", index: 0, contentType: "audio/mpeg", bytes: buf });
+    assert.equal(u.made.length, 1, "taken");
+    assert.deepEqual([...new Uint8Array(buf)], [0, 0, 0]);
+    assert.deepEqual([...new Uint8Array(await u.made[0].blob.arrayBuffer())], [1, 2, 3], "the Blob's copy");
+  } finally { u.restore(); }
+});
+
+test("play_cancel_play_recovers_when_the_cancelled_answer_comes", async () => {
+  // Final review M2: Play, Cancel, Play again before the shell freed its request (it drops the
+  // second ask), then the worker's "cancelled" answer: a further Play asks again, as Show does.
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    const asks = () => sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    click(button(document, "Cancel"));
+    click(playBtn(document));
+    assert.equal(asks(), 2);
+    h.apply({ t: "attachmentError", msgId: "m1", index: 0, code: "cancelled" });
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/, "still loading");
+    click(playBtn(document));
+    assert.equal(asks(), 3, "Play asks again while loading");
+    h.apply(audioBytes());
+    assert.equal(audios.length, 1);
+    assert.equal(audios[0].plays, 1, "and plays when the bytes come");
+  } finally { u.restore(); }
 });

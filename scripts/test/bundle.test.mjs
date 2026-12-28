@@ -93,7 +93,10 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
   const files = listFiles(out);
   for (const f of ["index.html", "bootstrap.js", "sw.js", "index-app.html", "shell.js", "shell-app.js", "shell.css",
     "worker.js", "worker-logic.js", "protocol.js", "renderer-bundle.js", "verify.mjs", "lock.mjs",
-    "vendor/noble-ed25519.js", "vendor/LICENSE-noble-ed25519", "core/signal_web_core.js",
+    "vendor/noble-ed25519.js", "vendor/LICENSE-noble-ed25519", "voice.js", "voice-worklet.js", "script-url.js",
+    "voice-strip.js", "voice-controller.js", "renderer-frame.js", "playback.js",
+    "vendor/lame/index.mjs", "vendor/lame/wrapper.mjs", "vendor/lame/LICENSE", "vendor/lame/acknowledgments.md",
+    "core/signal_web_core.js",
     "core/signal_web_core_bg.wasm", "core/snippets/signal-web-core-0123/js/idb.js", ".headers.json", "manifest.json"]) {
     assert.ok(files.includes(f), `missing ${f}`);
   }
@@ -112,6 +115,11 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
     assert.ok(files.includes(f), `missing ${f}`);
     assert.ok(Object.hasOwn(manifest.files, f), `${f} not in manifest.json files`);
     assert.ok(readFileSync(join(out, f)).equals(readFileSync(join(ROOT, "web", f))), `${f} differs from web/${f}`);
+  }
+  // The vendored MP3 encoder is signed byte for byte as committed (web/vendor/README.md pins it).
+  for (const f of ["index.mjs", "wrapper.mjs", "LICENSE", "acknowledgments.md"]) {
+    assert.ok(Object.hasOwn(manifest.files, `vendor/lame/${f}`), `vendor/lame/${f} not in manifest.json files`);
+    assert.ok(readFileSync(join(out, "vendor/lame", f)).equals(readFileSync(join(ROOT, "web/vendor/lame", f))), `vendor/lame/${f}`);
   }
   assert.equal(manifest.version, 42);
   assert.equal(manifest.channel, "release");
