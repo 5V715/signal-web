@@ -1712,9 +1712,11 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// A storage sync was asked for since the last
     /// [`Self::take_storage_wanted`] (a `FetchLatest` or a `Keys` sync).
     storage_wanted: Cell<Option<StorageWanted>>,
-    /// Validated typing messages of this batch, at most
-    /// [`crate::typing::MAX_TYPING`], for the client to apply after the
-    /// commit ([`Self::take_typing_seen`]). Memory only, never stored.
+    /// Validated typing messages, the newest per (conversation, sender,
+    /// device), of at most [`crate::typing::MAX_TYPING`] (conversation,
+    /// sender) pairs; drained per envelope by the client's `serve`
+    /// ([`Self::take_typing_seen`]), which applies them after the batch's
+    /// commit. Memory only, never stored.
     typing_seen: RefCell<Vec<crate::typing::TypingSeen>>,
 }
 
@@ -2013,9 +2015,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
         std::mem::take(&mut *self.revisions_seen.borrow_mut())
     }
 
-    /// The typing messages validated since the last call (at most
-    /// [`crate::typing::MAX_TYPING`]); the queue is cleared. Applied by the
-    /// client after the envelopes' commit.
+    /// The typing messages validated since the last call (the newest per
+    /// typer and device, of at most [`crate::typing::MAX_TYPING`]
+    /// (conversation, sender) pairs); the queue is cleared. `serve` drains
+    /// it after each envelope and applies the batch after its commit.
     pub(crate) fn take_typing_seen(&self) -> Vec<crate::typing::TypingSeen> {
         std::mem::take(&mut *self.typing_seen.borrow_mut())
     }

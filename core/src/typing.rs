@@ -24,8 +24,9 @@ use crate::model::{Event, TypingChange};
 /// L6233-6249; Android `TypingStatusRepository` L31).
 pub(crate) const TYPING_TIMEOUT_MS: u64 = 15_000;
 
-/// Most (conversation, sender, device) entries kept, and most
-/// [`TypingSeen`] queued per receive batch (INFERRED: Desktop shows 3
+/// Most (conversation, sender, device) entries kept, and most distinct
+/// (conversation, sender) pairs a receive batch ([`Batch`]) or the
+/// receiver's queue takes typing messages from (INFERRED: Desktop shows 3
 /// avatars and "+N").
 pub(crate) const MAX_TYPING: usize = 64;
 
