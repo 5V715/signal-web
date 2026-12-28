@@ -2007,13 +2007,13 @@ test("send_attachment_passes_the_reply_target_and_mentions_last", async () => {
   const { core, out, h } = await boot();
   const got = [];
   core.client.sendAttachment = async (...args) => {
-    got.push(args.slice(9));
+    got.push(args.slice(9, 12));
     throw new Error("bad mention");
   };
   await h(sendCmd({ caption: `${OBJ} look`, replyTo: "a.1", mentions: [{ start: 0, length: 1, member: HA }] }));
   assert.deepEqual(got[0], ["a.1", JSON.stringify([{ start: 0, length: 1, member: HA }]), null]);
   assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad mention", notSaved: false });
-  core.client.sendAttachment = async (...args) => { got.push(args.slice(9)); throw new Error("bad reply target"); };
+  core.client.sendAttachment = async (...args) => { got.push(args.slice(9, 12)); throw new Error("bad reply target"); };
   await h(sendCmd());
   assert.deepEqual(got[1], [null, null, null]);
   assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad reply target", notSaved: false });
@@ -2049,7 +2049,7 @@ test("styles_reach_the_core_as_json", async () => {
     ["me.1", "hi there", null, null, json], ["me.1", "hi there", null, null, null], ["me.1", "hi there", null, null, "[]"],
   ]);
   const atts = [];
-  core.client.sendAttachment = async (...args) => { atts.push(args.slice(9)); throw new Error("bad range"); };
+  core.client.sendAttachment = async (...args) => { atts.push(args.slice(9, 12)); throw new Error("bad range"); };
   await h(sendCmd({ caption: "hi there", styles }));
   await h(sendCmd({ caption: "hi there" }));
   assert.deepEqual(atts, [[null, null, json], [null, null, null]]);
@@ -3317,4 +3317,16 @@ test("conversation_removed_is_posted_once_until_listed_again", async () => {
     { t: "conversations", items: [{ ...conv, lastTs: 9 }] },
     { t: "conversationRemoved", convId: "aci:1" },
   ]);
+});
+
+test("voice_reaches_the_core_as_json", async () => {
+  const { core, out, h } = await boot();
+  const got = [];
+  core.client.sendAttachment = async (...args) => { got.push(args.slice(9)); throw new Error("bad voice note"); };
+  await h(sendCmd({ fileName: null, caption: null, width: 0, height: 0, voice: { waveform: [0, 128, 255], durationS: 1.5 }, replyTo: "a.1" }));
+  assert.deepEqual(got[0], ["a.1", null, null, JSON.stringify({ waveform: [0, 128, 255], durationS: 1.5 })]);
+  assert.deepEqual(out.at(-1), { t: "attachmentSendFailed", convId: "aci:1", error: "bad voice note", notSaved: false });
+  // Any other file: null in the voice slot (the core's plain attachment path).
+  await h(sendCmd());
+  assert.deepEqual(got[1], [null, null, null, null]);
 });

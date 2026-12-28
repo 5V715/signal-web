@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, isVoiceMeta, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -17,7 +17,8 @@ import { LOADING_TEXT, loadingIndicator } from "./loading.js";
 import { SAVE_TEXT, isFileDangerous } from "./save.js";
 import { DESKTOP_LAYOUT_ENV, NavHistory, layoutOf, type HistoryEnv, type LayoutEnv } from "./nav.js";
 import { Notifier, allowedText, UNSUPPORTED_NOTIFY_ENV, type NotifyEnv, type NotifyPermission, type NotifyText } from "./notifier.js";
-import type { VoiceEnv } from "./voice.js";
+import { MAX_PEAKS, VoiceRecorder, type VoiceEnv, type VoiceResult } from "./voice.js";
+import { placeMic, renderMicButton, renderStrip, updateStrip, type StripHandlers, type StripPhase, type StripView } from "./voice-strip.js";
 
 export interface WorkerPort {
   /** `transfer`: buffers to move, not copy (a file to send). */
@@ -276,6 +277,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // The conversation whose attachment send was forwarded and not answered yet (done or
   // failed): one send at a time across all conversations.
   let sendingConv: string | null = null;
+  // ---- voice notes (state; the controls are below) ----------------------------------
+  // The renderer's latest free Send slot (a voiceSlot with show: true) and the reply it would
+  // quote: the mic button shows there only for the open chat (R3).
+  let voiceSlot: { convId: string; replyTo?: string } | null = null;
+  // The chat whose voice note went to the worker and is not answered yet: its attachmentSend*
+  // events stay in the shell (R12: the renderer's queue never asked).
+  let voiceSending: string | null = null;
   // The renderer's latest "pictures" request, filtered to known ids: a "picture" is passed
   // on only for these (on the chats screen); anything else is zero-filled and dropped.
   let pictureIds = new Set<string>();
@@ -372,6 +380,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     loadPending = false;
     stopPending = false;
     sendingConv = null;
+    dropVoice();
+    voiceSlot = null;
+    voiceSending = null;
     pictureIds = new Set();
     picturesPending = null;
     if (picturesTimer !== null) clearTimeout(picturesTimer);
@@ -441,6 +452,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // tablet keeps them.
     if (layout.mode === "desktop") nav?.collapse();
     renderer?.post({ t: "layout", ...layout });
+    refreshMic(); // its place is the layout's (R3)
   });
 
   // ---- history: the back chain (phone and tablet) ---------------------------------------
@@ -524,6 +536,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // Every dialog is asked for by the renderer: its entry takes from the nav budget too (over
     // it, the dialog opens without one, and a back leaves its level instead of cancelling it).
     if (layout.mode !== "desktop" && nav && takeNavToken(2)) nav.pushDialog();
+    refreshMic();
   }
   let dialogCancel: (() => void) | null = null;
   /** A back is closing the dialog: its entry is gone already (no second history step). */
@@ -556,6 +569,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     // takes them first).
     if (saveOffer) wipe(saveOffer);
     saveOffer = null;
+    // The voice strip closed (Cancel, Discard, OK, Send, Escape, a back, a lock, a stop): the
+    // recorder stops and what it kept is zero-filled.
+    if (closed !== null && voice !== null && closed === voice.el) endVoice();
+    refreshMic();
   }
 
   /**
@@ -920,6 +937,303 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     cancel.focus?.();
   }
 
+  // ---- voice notes: the mic, the strip, the preview (shell-owned) ---------------------
+  // The shell records (voice.ts), draws every control (voice-strip.ts) and sends; the renderer
+  // only offers its Send slot (voiceSlot) and learns voiceState. Only a trusted click on these
+  // controls starts, stops or sends a recording (R3, R4, R5, R12).
+  const voiceEnv = env.voice ?? null;
+  /** The mic button (made once; shown by refreshMic) and whether it may record (R2). */
+  let mic: HTMLButtonElement | null = null;
+  let micSupported = false;
+  interface VoiceSession {
+    convId: string;
+    replyTo: string | undefined;
+    rec: VoiceRecorder;
+    view: StripView;
+    /** The strip (the current `dialog` while the session lasts). */
+    el: HTMLDivElement;
+    /** The finished clip (preview, limit), until it is sent or dropped (zero-filled). */
+    result: VoiceResult | null;
+    /** A stop is running: the strip's buttons wait for it. */
+    busy: boolean;
+    sent: boolean;
+    tick: unknown;
+    audio: HTMLAudioElement | null;
+    url: string | null;
+  }
+  let voice: VoiceSession | null = null;
+  /** How often the strip's timer is redrawn while recording (levels redraw it too). */
+  const VOICE_TICK_MS = 250;
+
+  /**
+   * Show the mic at the renderer's free Send slot (R3: shell-side constants per layout): on the
+   * chats screen, for the open chat only, while no shell dialog is open. While an attachment
+   * send is in flight it waits (aria-disabled, R12).
+   */
+  function refreshMic(): void {
+    const s = voiceSlot;
+    const want = !stopped && screen === "chats" && renderer !== null && s !== null && s.convId === openConv &&
+      known.has(s.convId) && dialog === null && voice === null;
+    if (!want) {
+      mic?.remove();
+      return;
+    }
+    if (mic === null) {
+      micSupported = voiceEnv?.supported() === true;
+      const b = renderMicButton(micSupported, doc);
+      b.addEventListener("click", (e) => { if (e.isTrusted === true) startVoice(); });
+      mic = b;
+    }
+    if (micSupported) {
+      if (sendingConv !== null) mic.setAttribute("aria-disabled", "true");
+      else mic.removeAttribute("aria-disabled");
+    }
+    placeMic(mic, layout.mode);
+    if (!mic.isConnected) doc.body.appendChild(mic);
+  }
+
+  /** A trusted click on the mic: the strip opens and the recorder starts (inside the click). */
+  function startVoice(): void {
+    const s = voiceSlot;
+    if (!voiceEnv || !micSupported || voice !== null || dialog !== null || stopped || screen !== "chats" || !renderer ||
+      sendingConv !== null || s === null || s.convId !== openConv || !known.has(s.convId)) return;
+    const view: StripView = { phase: "starting", elapsedMs: 0, peaks: [], playing: false, position: 0 };
+    const session: VoiceSession = {
+      convId: s.convId, replyTo: s.replyTo, view, el: doc.createElement("div"), result: null, busy: false, sent: false,
+      tick: null, audio: null, url: null,
+      rec: new VoiceRecorder(voiceEnv, (p) => voicePeak(session, p), () => voiceStop(session, "limit"),
+        () => voicePhase(session, "error")),
+    };
+    voice = session;
+    // Synchronously, in this click: its AudioContext may run (autoplay=()).
+    const started = session.rec.start();
+    session.el = stripFor(session);
+    openDialog(session.el);
+    renderer.post({ t: "voiceState", state: "open", sent: false });
+    focusStrip(session);
+    void started.then((r) => {
+      if (voice !== session) return; // cancelled meanwhile (the recorder released it all)
+      voicePhase(session, r);
+      if (r !== "recording") return;
+      armVoiceTick(session);
+      // The tab was hidden during the permission prompt: straight into the preview.
+      if (doc.visibilityState === "hidden") voiceStop(session, "preview");
+    });
+  }
+
+  function stripFor(s: VoiceSession): HTMLDivElement {
+    const el = renderStrip(s.view, voiceHandlers(s), doc);
+    // Escape is Cancel / Discard / OK (Desktop's useEscapeHandling): the strip closes.
+    el.addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key !== "Escape" || e.isTrusted !== true || voice !== s) return;
+      e.preventDefault();
+      closeDialog();
+    });
+    return el;
+  }
+
+  function focusStrip(s: VoiceSession): void {
+    const pick = { starting: ".voice-cancel", recording: ".voice-stop", preview: ".voice-play", limit: ".voice-send",
+      denied: ".voice-ok", error: ".voice-ok" }[s.view.phase];
+    s.el.querySelector<HTMLElement>(pick)?.focus?.();
+  }
+
+  /** The strip's controls (voice-strip.ts calls them for trusted clicks only). */
+  function voiceHandlers(s: VoiceSession): StripHandlers {
+    const close = (): void => { if (voice === s) closeDialog(); };
+    return {
+      cancel: close,
+      discard: close,
+      ok: close,
+      stop: () => voiceStop(s, "preview"),
+      send: () => {
+        if (s.view.phase === "recording") voiceStop(s, "send");
+        else if (s.view.phase === "preview" || s.view.phase === "limit") voiceSend(s);
+      },
+      play: () => voicePlay(s),
+      pause: () => { s.audio?.pause?.(); },
+    };
+  }
+
+  /** Redraw the strip for `phase` (the strip element is replaced: it stays the dialog). */
+  function voicePhase(s: VoiceSession, phase: StripPhase): void {
+    if (voice !== s || dialog !== s.el || s.view.phase === phase) return;
+    if (phase !== "recording") clearVoiceTick(s);
+    if (phase !== "preview") stopPreview(s);
+    s.view = { ...s.view, phase };
+    s.busy = false;
+    const next = stripFor(s);
+    s.el.replaceWith(next);
+    s.el = next;
+    dialog = next;
+    focusStrip(s);
+  }
+
+  function voicePeak(s: VoiceSession, p: number): void {
+    if (voice !== s || s.view.phase !== "recording") return;
+    const peaks = [...s.view.peaks, p];
+    if (peaks.length > MAX_PEAKS) peaks.splice(0, peaks.length - MAX_PEAKS);
+    s.view = { ...s.view, peaks, elapsedMs: s.rec.elapsedMs() };
+    updateStrip(s.el, s.view, doc);
+  }
+
+  function armVoiceTick(s: VoiceSession): void {
+    if (!voiceEnv) return;
+    s.tick = voiceEnv.setTimer(() => {
+      s.tick = null;
+      if (voice !== s || s.view.phase !== "recording") return;
+      s.view = { ...s.view, elapsedMs: s.rec.elapsedMs() };
+      updateStrip(s.el, s.view, doc);
+      armVoiceTick(s);
+    }, VOICE_TICK_MS);
+  }
+
+  function clearVoiceTick(s: VoiceSession): void {
+    if (s.tick !== null) voiceEnv?.clearTimer(s.tick);
+    s.tick = null;
+  }
+
+  /**
+   * Stop recording, then `next`: the preview (Stop, a hidden tab, a window blur), the hour's
+   * notice (the recorder stopped itself) or the send (Send while recording). A stop that gives
+   * nothing (the worklet failed or did not answer) shows the error: it never ends silently.
+   */
+  function voiceStop(s: VoiceSession, next: "preview" | "limit" | "send"): void {
+    if (voice !== s || s.view.phase !== "recording" || s.busy) return;
+    s.busy = true;
+    clearVoiceTick(s);
+    const done = s.rec.stop();
+    s.view = { ...s.view, elapsedMs: s.rec.elapsedMs() };
+    updateStrip(s.el, s.view, doc);
+    void done.then((res) => {
+      // Cancelled meanwhile: the recorder zero-filled it (cancel), nothing more to do.
+      if (voice !== s) return;
+      s.busy = false;
+      if (res === null) {
+        voicePhase(s, "error");
+        return;
+      }
+      s.result = res;
+      s.view = { ...s.view, elapsedMs: res.durationS * 1000, position: 0, playing: false };
+      if (next === "send") voiceSend(s);
+      else voicePhase(s, next);
+    });
+  }
+
+  /**
+   * Send the clip as a voice note (Desktop's format; the core sniffs and flags it), through the
+   * same gates as any send: a known chat, one send at a time, a reply this chat showed. The bytes
+   * move to the worker (no copy stays). Anything refused is zero-filled and shows the error.
+   */
+  function voiceSend(s: VoiceSession): void {
+    const res = s.result;
+    if (voice !== s || res === null || s.busy) return;
+    s.result = null;
+    stopPreview(s);
+    const meta = { waveform: res.waveform, durationS: res.durationS };
+    const w = worker;
+    if (stopped || screen !== "chats" || !w || !known.has(s.convId) || sendingConv !== null ||
+      !replyOk(s.convId, s.replyTo) || !isVoiceMeta(meta)) {
+      wipeSend(res.bytes);
+      voicePhase(s, "error");
+      return;
+    }
+    const cmd: Extract<ShellCommand, { t: "sendAttachment" }> = {
+      t: "sendAttachment", convId: s.convId, bytes: res.bytes, fileName: null, width: 0, height: 0, caption: null,
+      retryOf: null, voice: meta,
+    };
+    if (s.replyTo !== undefined) cmd.replyTo = s.replyTo;
+    try {
+      w.post(cmd, [res.bytes]);
+    } catch {
+      wipeSend(res.bytes); // not moved: its audio does not stay here
+      voicePhase(s, "error");
+      return;
+    }
+    sendingConv = s.convId;
+    voiceSending = s.convId;
+    s.sent = true;
+    closeDialog();
+  }
+
+  /** The preview plays in the shell (R5) from a blob: URL of the clip, made on the first Play. */
+  function voicePlay(s: VoiceSession): void {
+    if (voice !== s || s.view.phase !== "preview" || s.result === null) return;
+    let a = s.audio;
+    if (a === null) {
+      const url = objectUrls.create(new Blob([s.result.bytes], { type: "audio/mpeg" }));
+      s.url = url;
+      a = doc.createElement("audio");
+      const show = (playing: boolean, position: number): void => {
+        if (voice !== s || s.audio !== a) return;
+        s.view = { ...s.view, playing, position };
+        updateStrip(s.el, s.view, doc);
+      };
+      const el = a;
+      a.addEventListener("timeupdate", () => show(s.view.playing, el.currentTime || 0));
+      a.addEventListener("pause", () => show(false, el.currentTime || 0));
+      a.addEventListener("ended", () => show(false, 0));
+      a.setAttribute("src", url);
+      s.audio = a;
+    }
+    s.view = { ...s.view, playing: true };
+    updateStrip(s.el, s.view, doc);
+    const audio = a;
+    try {
+      void Promise.resolve(audio.play?.()).catch(() => {
+        if (voice === s && s.audio === audio) {
+          s.view = { ...s.view, playing: false };
+          updateStrip(s.el, s.view, doc);
+        }
+      });
+    } catch {
+      s.view = { ...s.view, playing: false };
+      updateStrip(s.el, s.view, doc);
+    }
+  }
+
+  /** The preview's audio stops and its blob: URL is revoked. */
+  function stopPreview(s: VoiceSession): void {
+    const a = s.audio;
+    s.audio = null;
+    if (a) {
+      a.pause?.();
+      a.removeAttribute("src");
+    }
+    if (s.url !== null) objectUrls.revoke(s.url);
+    s.url = null;
+  }
+
+  /**
+   * The strip closed (closeDialog): the recorder stops, the clip is zero-filled, the preview's
+   * URL revoked, and the renderer told (sent: a voice note went, so its reply is done).
+   */
+  function endVoice(): void {
+    const s = voice;
+    if (s === null) return;
+    voice = null;
+    clearVoiceTick(s);
+    stopPreview(s);
+    // Stops what still runs and zero-fills its last result; a sent clip moved to the worker
+    // (its buffer is detached) and is the worker's to zero-fill.
+    if (!s.sent) s.rec.cancel();
+    if (s.result) wipeSend(s.result.bytes);
+    s.result = null;
+    renderer?.post({ t: "voiceState", state: "idle", sent: s.sent });
+  }
+
+  /** Lock, unlink, reset, a remount or a stop: any recording or preview goes, nothing is sent. */
+  function dropVoice(): void {
+    if (voice === null) return;
+    if (dialog === voice.el) closeDialog();
+    else endVoice();
+  }
+
+  // Desktop's blur rule: switching apps stops the recording into the preview (a hidden tab too).
+  const voiceAway = (): void => { if (voice !== null) voiceStop(voice, "preview"); };
+  doc.addEventListener("visibilitychange", () => { if (doc.visibilityState === "hidden") voiceAway(); });
+  doc.defaultView?.addEventListener("blur", voiceAway);
+
   // ---- routing ---------------------------------------------------------------
   /**
    * Take the current renderer out of use: it is told to "wipe" (zero-fill its drafts, send
@@ -927,6 +1241,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * task so the wipe can run first. Its pagehide handler wipes too (best effort).
    */
   function retire(): void {
+    dropVoice(); // the strip and the recorder go with the renderer it was for
+    voiceSlot = null;
+    mic?.remove();
     nav?.collapse(); // nothing of its levels stays in the history
     notifier.clear(); // a lock, a stop or a remount: nothing stays shown or clickable
     textTokens.clear(); // a later answer is for a renderer that is gone
@@ -965,6 +1282,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     renderer.post({ t: "release", version: release, channel, signer });
     if (refused) renderer.post({ t: "buildRefused", ...refused });
     applyTheme(true);
+    refreshMic();
   }
 
   function toWorker(cmd: ShellCommand): void {
@@ -1331,6 +1649,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         else sendPictures(next);
         return;
       }
+      case "voiceSlot":
+        // Only shows or hides the shell's mic (refreshMic); never starts anything.
+        if (screen !== "chats") return;
+        if (a.show) voiceSlot = a.replyTo === undefined ? { convId: a.convId } : { convId: a.convId, replyTo: a.replyTo };
+        else if (voiceSlot?.convId === a.convId) voiceSlot = null;
+        return;
       case "removeFailedMessage":
         // Only a shown message of the open conversation (the core checks it is a failed own one).
         // A dropped one is answered as refused, so its Remove does not stay pending.
@@ -1453,6 +1777,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     const a = stopped ? null : parseRendererAction(data);
     if (a) {
       onAction(a);
+      refreshMic();
       return;
     }
     // A refused (or late) file send: its plaintext does not stay here.
@@ -1669,10 +1994,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "attachmentSendFailed":
         // The send in flight ended (only an answer naming its own conversation ends it).
         if (e.convId === sendingConv) sendingConv = null;
+        // The shell's own voice note: the renderer's queue never asked (R12); its message
+        // comes with the normal message events.
+        if (e.convId === voiceSending) {
+          voiceSending = null;
+          return;
+        }
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "attachmentSendStarted":
       case "attachmentProgress":
+        if (e.convId === voiceSending) return; // the shell's voice note (R12)
         // Ids, numbers and fixed codes only; on the chats screen, for any known
         // conversation (open or not).
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
@@ -1994,6 +2326,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     onWorker(e);
+    refreshMic(); // the screen, the open chat or the send in flight may have changed
   }
 
   // ---- boot --------------------------------------------------------------------

@@ -215,6 +215,8 @@ export interface RendererWindow {
   addEventListener(type: "message", fn: (e: MessageEvent) => void): void;
   /** The frame goes away (removed by the shell, or the tab closes): drafts and the queue are wiped. */
   addEventListener(type: "pagehide", fn: (e: Event) => void): void;
+  /** The frame was resized: the voice slot may move (desktop's narrow window wraps the chat). */
+  addEventListener(type: "resize", fn: (e: Event) => void): void;
   /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
   setInterval?(fn: () => void, ms: number): number;
   clearInterval?(id: number): void;
@@ -334,6 +336,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   banner.hidden = true;
   doc.body.insertBefore(banner, root);
 
+  /**
+   * Voice notes: the chat whose slot was last offered (`slotShown`) and what was said
+   * (`slotKey`; syncVoiceSlot posts changes only); `slotQuiet` holds it back while a chat opens.
+   */
+  let slotConv: string | null = null;
+  let slotKey = "";
+  let slotShown = false;
+  let slotQuiet = 0;
   // `transfer`: buffers to move to the shell, not copy (a file to send). True once posted.
   const send = (a: RendererAction, transfer?: Transferable[]): boolean => {
     if (!port) return false;
@@ -450,6 +460,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // Registered before the message listener (so it is in place before any content arrives).
   win.addEventListener("pagehide", () => wipeSending());
+  // A desktop window narrowed or widened: the chat may wrap under the list (sendSlotFixed).
+  win.addEventListener("resize", () => syncVoiceSlot());
   // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
   // navigates to a dropped file (the pane's own handler, which runs first, accepts drops).
   for (const type of ["dragover", "drop"] as const) {
@@ -512,6 +524,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * navBack per level that closed (the top first), then one navPush per level that opened.
    */
   function reportNav(): void {
+    syncVoiceSlot(); // an overlay opened or closed
     if (navQuiet > 0 || layout.mode === "desktop" || st.screen !== "chats") return;
     const now = navLevels();
     let k = 0;
@@ -1668,6 +1681,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function openConversationNow(id: string): void {
     if (st.current === id) return;
+    // The new chat's slot is offered only after its openConversation (the shell drops a slot
+    // for a chat it does not know as open).
+    slotQuiet++;
+    try {
+      openConversationInner(id);
+    } finally {
+      slotQuiet--;
+    }
+    syncVoiceSlot();
+  }
+
+  function openConversationInner(id: string): void {
     // The removed chat that stayed open goes for good once it is left.
     if (st.removedOpen !== null) {
       st.convs.delete(st.removedOpen);
@@ -1752,6 +1777,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     forgetCompose();
     st.current = null;
     send({ t: "closeConversation" });
+    syncVoiceSlot();
     refreshList();
     // The list first (data-open goes, the pane is inert), then the pane: while it slides out it
     // keeps the closed chat's nodes (nothing more is drawn into them), then shows the placeholder.
@@ -2249,6 +2275,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       quality: (id, q) => { void drafts.setQuality(id, q); refreshDrafts(); },
     }, doc)));
     strip.hidden = list.length === 0;
+    syncVoiceSlot(); // drafts came or went
     if (focusKey === null) return;
     const again = [...strip.querySelectorAll<HTMLElement>("[data-focus]")].find((e) => e.getAttribute("data-focus") === focusKey);
     if (again) again.focus();
@@ -3490,6 +3517,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     bar.hidden = bar.childNodes.length === 0;
     ui.sendBtn?.setAttribute("aria-label", editing !== null ? ACTION_TEXT.sendEdited : ACTION_TEXT.send);
     if (ui.attachBtn) ui.attachBtn.disabled = editing !== null;
+    syncVoiceSlot(); // a reply or an edit began or ended
   }
 
   function startReply(msgId: string): void {
@@ -3505,6 +3533,43 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function stopReply(): void {
     replyTo = null;
     refreshBars();
+  }
+
+  // ---- voice notes: the Send slot the shell's mic covers (R3) -------------------------------
+  // The renderer never records: it only says whether its Send slot is free (the composer empty,
+  // no drafts, no edit, no overlay, a chat that may send), with the reply a voice note would
+  // quote. While it offers the slot, its Send button keeps its box but is not shown (.slot), so
+  // the composer's layout does not move under the shell's button.
+  /**
+   * Is the Send button where the shell's constants put the mic? Not in desktop's narrow window,
+   * where the chat wraps under the list and the chats screen scrolls: no slot is offered there
+   * (the Send button stays as it was).
+   */
+  function sendSlotFixed(): boolean {
+    const side = ui.side;
+    const pane = ui.pane;
+    if (layout.mode !== "desktop" || !side || !pane || typeof pane.getBoundingClientRect !== "function") return true;
+    return pane.getBoundingClientRect().top <= side.getBoundingClientRect().top;
+  }
+
+  function syncVoiceSlot(): void {
+    if (slotQuiet > 0) return;
+    const convId = st.screen === "chats" ? st.current : null;
+    const ta = ui.composerText;
+    const show = convId !== null && ta !== undefined && ui.sendBtn !== undefined && ta.value === "" &&
+      drafts.list(convId).length === 0 && editing === null && sendStateOf(st.convs.get(convId)) === "ok" && !busy() &&
+      sendSlotFixed();
+    const reply = show && replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
+    ui.sendBtn?.classList.toggle("slot", show);
+    // Nothing offered is the shell's default: a chat's slot is posted when offered, and taken
+    // back (show: false) only once it was.
+    const key = convId === null || !show ? "" : JSON.stringify([convId, reply]);
+    if (key === slotKey) return;
+    if (slotShown && slotConv !== null && (!show || slotConv !== convId)) send({ t: "voiceSlot", convId: slotConv, show: false });
+    slotConv = convId;
+    slotKey = key;
+    slotShown = show;
+    if (convId !== null && show) send(reply === null ? { t: "voiceSlot", convId, show } : { t: "voiceSlot", convId, show, replyTo: reply });
   }
 
   /**
@@ -3875,6 +3940,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const look = mirrorLook(mirror, value, spans);
     mirror.replaceChildren(...renderDraftMirror(value, spans, same ? mentions.mentionSpans() : [], look, doc));
     matchMirror(ta, mirror);
+    syncVoiceSlot(); // the text changed (typed, sent, cleared)
   }
 
   /**
@@ -4403,6 +4469,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function apply(u: ViewUpdate): void {
+    applyNow(u);
+    // Whatever it changed (the screen, the chat, its send state, a reply, an overlay), the
+    // shell learns whether the Send slot is free for its mic.
+    syncVoiceSlot();
+  }
+
+  function applyNow(u: ViewUpdate): void {
     switch (u.t) {
       case "coreFailed":
         // The worker raised an error mid-session (shell-issued): Desktop's general error, once,
@@ -4676,6 +4749,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "navLevel":
         followNavLevel(u.level);
+        return;
+      case "voiceState":
+        // The shell's strip closed after a voice note went: the reply it quoted is done (as a send).
+        if (u.state === "idle" && u.sent && st.screen === "chats" && replyTo !== null) {
+          stopReply();
+          ui.composerText?.focus?.();
+        }
         return;
       case "layout": {
         // Only the attributes: renderer.css switches on them (no inline style).

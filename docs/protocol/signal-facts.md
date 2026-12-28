@@ -4399,8 +4399,82 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
   `autoplay=()` included) and the renderer iframe has `allow="microphone 'none'"` on top of its
   opaque-origin sandbox: in Chrome the iframe's `allowsFeature("microphone")` is false and its
   `getUserMedia` fails (`SecurityError`), while the top document records (e2e
-  `the_renderer_iframe_has_no_microphone`). The shell CSP gains `media-src blob:` (the preview
+  `the_renderer_iframe_has_no_microphone`, and on the shell's real frame,
+  `the_real_renderer_frame_has_no_microphone_while_the_shell_records`). The shell CSP gains `media-src blob:` (the preview
   plays in the shell; the renderer's srcdoc is bound by the shell's CSP as well as its own).
+
+### 10.6 Recording UI
+
+The shell draws and runs every recording control (`ui/src/voice-strip.ts`, `ui/src/shell-app.ts`
+"voice notes"); the renderer only offers its Send slot. The plan calls this 10.4; 10.4 is the
+player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-note tests),
+`renderer_offers_the_slot_only_for_an_empty_composer`, e2e
+`the_shell_mic_slot_covers_the_renderers_send_button`.
+
+- **The mic replaces Send in an empty composer, INFERRED** (Desktop's composer shows its mic
+  in place of Send while there is no draft; spec "Desktop behaviour unchanged except where
+  named"): signal-web offers the slot when the
+  composer is empty, with no drafts and no edit, no renderer overlay open, and a chat that may
+  send. The renderer's Send button keeps its box (`.send.slot`, `visibility: hidden`), so the
+  composer does not move.
+- **R3: shell UI at a fixed place.** `button.voice-mic` is in the top document at
+  `MIC_SLOT_PX[layout]` (desktop and tablet 24 / 20 px from the frame's right and bottom, phone
+  12 / 20; 44 px) plus the safe-area insets the frame is inset by. A renderer can only show or
+  hide it (`voiceSlot`), never move it. It shows on the chats screen for the open chat only, while
+  no shell dialog is open.
+  - **DIFFERS: no mic in desktop's narrow window.** Below about 840 px the desktop layout wraps
+    the chat under the list and the chats screen scrolls, so the Send button has no fixed place.
+    The renderer offers no slot there (its Send button stays as it was) and offers it again when
+    the window widens (`sendSlotFixed`, e2e at 800 px).
+- **Label, CONFIRMED** (`_locales/en/messages.json` L1349): "Start recording voice message".
+- **R2: unsupported browsers.** The mic is `aria-disabled` with `title` and name "Your browser
+  can't record voice messages" (signal-web's own text, spec).
+- **R12: one send at a time.** The voice send takes the shell's `sendingConv` gate; while any
+  attachment send is in flight the mic is `aria-disabled`. The worker's `attachmentSend*` events
+  for the shell's own voice send are not posted to the renderer (its queue never asked); the
+  message arrives with the normal message events.
+- **Only a trusted click.** The mic and every strip button act on `event.isTrusted` clicks
+  only (a click, or Enter / Space on the focused button); Escape too. No renderer message
+  starts, stops or sends a recording; `sendAttachment.voice` is refused from the renderer.
+- **R4: the strip is a shell dialog docked at the bottom, INFERRED** (from Desktop's
+  `ts/components/CompositionRecording.dom.tsx`, not checked line by line): it replaces the composer while recording, with
+  Cancel, the timer (`m:ss`, `h:mm:ss` from an hour, `durationToPlaybackText`), the live level
+  (the last 400 levels, newest on the right) and Send.
+  - **signal-web only: Stop** ("Stop", name "Stop recording"; the spec's button, Desktop has
+    none): stops into the preview.
+  - **signal-web only: no Stop or Send before the microphone records.** While the permission
+    prompt may show, the strip offers Cancel only.
+  - **The hint, CONFIRMED** (L1357): "Voice messages are limited to one hour. Recording will stop
+    if you switch to another app."
+  - **Escape is Cancel / Discard / OK, CONFIRMED** (`useEscapeHandling(onCancel)`); on phone
+    and tablet a back is too (the strip has its own history entry, as every shell dialog).
+  - While it is open the renderer is inert (as for every shell dialog). That also covers the
+    spec's non-goal "recording while switching chats".
+- **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a
+  tab hidden (`visibilitychange`), stop the recording into the preview (the encoder flushes;
+  the clip keeps its LAME tag). Not during the permission prompt.
+- **The hour, CONFIRMED** (L73-104): "Voice message recording stopped because the maximum time
+  limit was reached." with "Discard" and "Send anyway".
+- **Errors.** "There was an error with the voice recorder." (L1365) for a failed or busy
+  device, a worklet failure while recording (`onError`), a stop that gives nothing (the worklet
+  did not answer within 3 s, or its result was unusable) and a send the shell refuses (a reply
+  this chat never showed, a send in flight): never a silent end. A refused permission shows R7's
+  text: "To send voice messages, allow Signal Web to access your microphone." (DIFFERS: Desktop's
+  says "Signal Desktop"). Both with "OK".
+- **R5: the preview plays in the shell, INFERRED** (from Desktop's `CompositionRecordingDraft`):
+  play / pause (Desktop's audio labels, L7646, L7650), the time (the countdown while it plays, as
+  the player), "Discard" and "Send". It plays from a `blob:` URL made on the first Play and
+  revoked when the strip closes; the clip never reaches the renderer.
+- **R6: a voice note may quote, CONFIRMED** (`ts/state/ducks/composer.preload.ts` L758,
+  L770-778): the renderer's `voiceSlot` carries the reply; the shell checks it with `replyOk`.
+  After the send the renderer is told (`voiceState idle, sent: true`) and drops its reply bar.
+- **Memory.** The clip is transferred to the worker (no copy stays). Cancel, Discard, OK after
+  a failed send, a lock, unlink, reset, a remount and a stop zero-fill it, close the context and
+  the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
+  (as for saves); it is released when its URL is revoked and nothing references it.
+- **R11: no Ctrl/⌘+Shift+Y.** Desktop's shortcut ("Begin recording voice note",
+  `ts/components/conversation/AudioCapture.dom.tsx` L42-52) would need the renderer to start
+  recordings. DIFFERS.
 
 ---
 

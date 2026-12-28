@@ -51,10 +51,11 @@ function fakeHistory() {
   return h;
 }
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout, history } = {}) {
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout, history, voice } = {}) {
   const { document } = installDom();
   const env = {
     ...(notify ? { notify } : {}),
+    ...(voice ? { voice } : {}),
     ...(layout ? { layout } : {}),
     ...(history ? { history } : {}),
     doc: document,
@@ -4572,4 +4573,512 @@ test("the_default_rate_limit_clock_ignores_wall_clock_jumps", async () => {
   // At most what the real time passed in between refills, never a fresh burst.
   assert.ok(sends() - before.sends < S.SEND_BURST, `sends ${sends() - before.sends}`);
   assert.ok(calls() - before.calls < S.NAV_BURST, `history calls ${calls() - before.calls}`);
+});
+
+// ---- voice notes (Task 5): the shell's mic, strip and preview; the send ----------------------
+
+/** A fake VoiceEnv (as voice.test.mjs): context, MediaStream, AudioWorkletNode, timers on a fake clock. */
+function fakeVoice({ gum = null, supported = true } = {}) {
+  const v = {
+    t: 1000, contexts: [], streams: [], gumCalls: 0, nodes: [], timers: [],
+    supported: () => supported,
+    async getUserMedia() {
+      v.gumCalls++;
+      if (gum) throw gum;
+      const tracks = [{ stopped: false, stop() { this.stopped = true; } }];
+      const stream = { tracks, getTracks: () => tracks };
+      v.streams.push(stream);
+      return stream;
+    },
+    newContext() {
+      const ctx = {
+        closed: 0, sources: [],
+        audioWorklet: { addModule: async () => {} },
+        createMediaStreamSource(stream) {
+          const s = { stream, connect() {}, disconnect() {} };
+          ctx.sources.push(s);
+          return s;
+        },
+        close: async () => { ctx.closed++; },
+      };
+      v.contexts.push(ctx);
+      return ctx;
+    },
+    newNode(ctx, name, opts) {
+      const port = { sent: [], closed: false, onmessage: null, postMessage: (m) => port.sent.push(m), close() { port.closed = true; } };
+      const node = { ctx, name, opts, port, onprocessorerror: null, disconnect() {} };
+      v.nodes.push(node);
+      return node;
+    },
+    workletUrl: () => "https://app.example/voice-worklet.js",
+    now: () => v.t,
+    setTimer(fn, ms) { const tm = { fn, at: v.t + ms, done: false }; v.timers.push(tm); return tm; },
+    clearTimer(tm) { tm.done = true; },
+    /** Moves the clock; due timers fire. */
+    advance(ms) {
+      v.t += ms;
+      for (let fired = true; fired;) {
+        fired = false;
+        v.timers = v.timers.filter((tm) => !tm.done);
+        for (const tm of [...v.timers]) if (!tm.done && tm.at <= v.t) { tm.done = true; fired = true; tm.fn(); }
+      }
+    },
+  };
+  return v;
+}
+const vemit = (node, data) => node.port.onmessage?.({ data });
+const vtick = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
+/** A click, keydown or other event the browser would mark trusted (only these work the controls). */
+function trusted(env, el, type = "click", props = {}) {
+  const e = new env.doc.defaultView.Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(e, "isTrusted", { value: true });
+  for (const [k, val] of Object.entries(props)) Object.defineProperty(e, k, { value: val });
+  el.dispatchEvent(e);
+  return e;
+}
+const micOf = (env) => env.doc.querySelector("button.voice-mic");
+const stripOf = (env) => env.doc.querySelector(".voice-strip");
+const phaseOf = (env) => stripOf(env)?.dataset.phase ?? null;
+const inStrip = (env, sel) => stripOf(env).querySelector(sel);
+const voiceStates = (r) => r.got.filter((u) => u.t === "voiceState");
+const IDLE = { t: "voiceState", state: "idle", sent: false };
+const voiceMsg = { id: "a.1", convId: "a", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] };
+
+/** Chats a and b, a open with a.1 shown, its Send slot offered; `sent` cleared. */
+async function voiceChat({ voice = fakeVoice(), layout, history } = {}) {
+  const env = fakeEnv({ voice, layout, history });
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  w.emit(convs("a", "b"));
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "messages", convId: "a", items: [voiceMsg], append: true });
+  r.act({ t: "voiceSlot", convId: "a", show: true });
+  w.sent.length = 0;
+  return { env, h, w, r, v: voice, history, layout };
+}
+/** A trusted click on the mic, and the recorder running. Returns its worklet node. */
+async function recording(c) {
+  trusted(c.env, micOf(c.env));
+  await vtick();
+  assert.equal(phaseOf(c.env), "recording");
+  return c.v.nodes.at(-1);
+}
+const complete = (node, over = {}) => vemit(node, {
+  type: "complete", lametagFrame: new Uint8Array([0xff, 0xfb]), finalFrame: new Uint8Array([3, 4]), waveform: [0, 128, 255],
+  durationS: 1.5, ...over,
+});
+/** Recording, stopped into the preview. */
+async function previewed(c) {
+  const node = await recording(c);
+  vemit(node, { type: "chunk", chunk: new Uint8Array([1, 2, 3, 4]) });
+  c.v.advance(1500);
+  trusted(c.env, inStrip(c.env, ".voice-stop"));
+  complete(node);
+  await vtick();
+  assert.equal(phaseOf(c.env), "preview");
+  return node;
+}
+/** The ArrayBuffers given to new Blob() meanwhile (the preview's): to see them zero-filled. */
+function blobParts() {
+  const Real = globalThis.Blob;
+  const parts = [];
+  globalThis.Blob = class extends Real {
+    constructor(p, o) { super(p, o); parts.push(...p); }
+  };
+  return { parts, restore: () => { globalThis.Blob = Real; } };
+}
+const voiceSends = (w) => w.sent.filter((c) => c.t === "sendAttachment");
+
+test("only_a_trusted_click_on_the_shell_mic_records", async () => {
+  const VS = await import("../build/voice-strip.js");
+  assert.deepEqual(VS.MIC_SLOT_PX, { desktop: { right: 24, bottom: 20 }, tablet: { right: 24, bottom: 20 }, phone: { right: 12, bottom: 20 } });
+  const c = await voiceChat();
+  const { env, w, r, v } = c;
+  const mic = micOf(env);
+  assert.ok(mic, "the mic shows at the open chat's free Send slot");
+  assert.equal(mic.parentNode, env.doc.body, "shell UI, outside the renderer frame");
+  assert.equal(mic.getAttribute("type"), "button");
+  assert.equal(mic.getAttribute("aria-label"), "Start recording voice message");
+  assert.equal(mic.getAttribute("aria-disabled"), null);
+  assert.equal(mic.style.getPropertyValue("--mic-right"), "24px", "MIC_SLOT_PX.desktop");
+  assert.equal(mic.style.getPropertyValue("--mic-bottom"), "20px");
+  // A click the page made up (not trusted) does nothing; no renderer action does either.
+  mic.dispatchEvent(new env.doc.defaultView.Event("click"));
+  mic.click();
+  r.act({ t: "voiceSlot", convId: "a", show: true });
+  await vtick();
+  assert.equal(v.contexts.length + v.gumCalls, 0);
+  assert.equal(stripOf(env), null);
+  // A renderer's sendAttachment with `voice` is refused, and its buffer zero-filled.
+  const forged = sendAct({ convId: "a", fileName: null, voice: { waveform: [1], durationS: 1 } });
+  r.act(forged);
+  assert.deepEqual(voiceSends(w), []);
+  assert.deepEqual([...new Uint8Array(forged.bytes)], [0, 0, 0, 0]);
+  // The trusted click: the context is made inside it; the strip opens, the renderer is inert.
+  trusted(env, mic);
+  assert.equal(v.contexts.length, 1, "the AudioContext is made inside the click");
+  assert.equal(phaseOf(env), "starting");
+  assert.equal(inStrip(env, ".voice-stop"), null, "no Stop before the microphone records");
+  assert.equal(inStrip(env, ".voice-send"), null, "no Send either");
+  assert.equal(inStrip(env, ".voice-cancel").textContent, "Cancel");
+  assert.equal(r.inert, true);
+  assert.equal(micOf(env), null, "the mic goes while the strip is open");
+  assert.deepEqual(voiceStates(r), [{ t: "voiceState", state: "open", sent: false }]);
+  await vtick();
+  assert.equal(v.gumCalls, 1);
+  assert.equal(phaseOf(env), "recording");
+  const stop = inStrip(env, ".voice-stop");
+  assert.equal(stop.textContent, "Stop");
+  assert.equal(stop.getAttribute("aria-label"), "Stop recording");
+  assert.equal(inStrip(env, ".voice-send").textContent, "Send");
+  assert.equal(inStrip(env, ".voice-hint").textContent,
+    "Voice messages are limited to one hour. Recording will stop if you switch to another app.");
+  assert.equal(inStrip(env, ".voice-time").textContent, "0:00");
+  // Desktop's live levels, newest on the right; the timer runs.
+  const node = v.nodes[0];
+  vemit(node, { type: "peak", peak: 51 });
+  vemit(node, { type: "peak", peak: 255 });
+  assert.deepEqual([...stripOf(env).querySelectorAll(".voice-bars span")].map((s) => s.style.getPropertyValue("--h")), ["0.2", "1"]);
+  v.advance(1500);
+  assert.equal(inStrip(env, ".voice-time").textContent, "0:01");
+  // An untrusted click on Stop does nothing.
+  inStrip(env, ".voice-stop").click();
+  assert.deepEqual(node.port.sent, []);
+  trusted(env, inStrip(env, ".voice-cancel"));
+  assert.equal(stripOf(env), null);
+  assert.ok(micOf(env), "back after Cancel");
+  // Another chat's slot, the slot taken back, a shell dialog open: no mic.
+  r.act({ t: "voiceSlot", convId: "b", show: true });
+  assert.equal(micOf(env), null, "not the open chat");
+  r.act({ t: "voiceSlot", convId: "a", show: true });
+  r.act({ t: "voiceSlot", convId: "a", show: false });
+  assert.equal(micOf(env), null, "taken back");
+  r.act({ t: "voiceSlot", convId: "a", show: true });
+  r.act({ t: "openLink", url: "https://example.org/" });
+  assert.equal(micOf(env), null, "a shell dialog is open");
+  linkDialog(env).querySelector("button.cancel").click();
+  assert.ok(micOf(env));
+  // A send in flight (R12): the mic waits.
+  r.act(sendAct({ convId: "a" }));
+  assert.equal(micOf(env).getAttribute("aria-disabled"), "true");
+  trusted(env, micOf(env));
+  assert.equal(stripOf(env), null);
+  assert.equal(v.contexts.length, 1);
+  w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
+  assert.equal(micOf(env).getAttribute("aria-disabled"), null);
+  // The chat closes: gone.
+  r.act({ t: "closeConversation" });
+  assert.equal(micOf(env), null);
+});
+
+test("stop_preview_send_forwards_one_voice_attachment", async () => {
+  const P = await import("../build/protocol.js");
+  const c = await voiceChat();
+  const { env, w, r, v } = c;
+  r.act({ t: "voiceSlot", convId: "a", show: true, replyTo: "a.1" });
+  const node = await recording(c);
+  vemit(node, { type: "chunk", chunk: new Uint8Array([1, 2, 3, 4]) });
+  v.advance(1500);
+  trusted(env, inStrip(env, ".voice-stop"));
+  assert.deepEqual(node.port.sent, [{ type: "stop" }]);
+  assert.ok(v.streams[0].tracks.every((t) => t.stopped), "the microphone is released at once");
+  complete(node);
+  await vtick();
+  assert.equal(phaseOf(env), "preview");
+  assert.equal(inStrip(env, ".voice-play").getAttribute("aria-label"), "Play audio attachment");
+  assert.equal(inStrip(env, ".voice-discard").textContent, "Discard");
+  assert.equal(inStrip(env, ".voice-send").textContent, "Send");
+  assert.equal(inStrip(env, ".voice-time").textContent, "0:01");
+  // The preview plays in the shell, from a blob: URL of the clip (R5).
+  trusted(env, inStrip(env, ".voice-play"));
+  assert.equal(env.blobs.length, 1);
+  assert.equal(env.blobs[0].type, "audio/mpeg");
+  assert.equal(inStrip(env, ".voice-play").getAttribute("aria-label"), "Pause audio attachment");
+  trusted(env, inStrip(env, ".voice-send"));
+  const sent = voiceSends(w);
+  assert.equal(sent.length, 1, "one voice note");
+  const cmd = sent[0];
+  assert.deepEqual({ ...cmd, bytes: null }, {
+    t: "sendAttachment", convId: "a", bytes: null, fileName: null, width: 0, height: 0, caption: null, retryOf: null,
+    voice: { waveform: [0, 128, 255], durationS: 1.5 }, replyTo: "a.1",
+  });
+  assert.deepEqual([...new Uint8Array(cmd.bytes)], [0xff, 0xfb, 3, 4, 3, 4], "the LAME tag frame over the first frame");
+  assert.equal(w.transfers.at(-1)[0], cmd.bytes, "moved to the worker, never copied");
+  assert.ok(P.parseShellCommand(cmd), "the worker accepts it");
+  assert.equal(stripOf(env), null);
+  assert.deepEqual(env.revoked, ["blob:shell/1"], "the preview's URL is revoked");
+  assert.deepEqual(voiceStates(r).at(-1), { t: "voiceState", state: "idle", sent: true });
+  assert.equal(r.inert, false);
+  assert.ok(!r.got.some((u) => u.t === "attachment" || (u.t === "sendAttachment")), "nothing of the clip reaches the renderer");
+  // R12: the worker's events for the shell's own send stay in the shell; the mic waits for its end.
+  const before = r.got.length;
+  w.emit({ t: "attachmentSendStarted", convId: "a", messageId: "me.9" });
+  w.emit({ t: "attachmentProgress", convId: "a", sent: 1, total: 2 });
+  assert.equal(micOf(env).getAttribute("aria-disabled"), "true");
+  w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
+  assert.equal(r.got.length, before, "none posted to the renderer");
+  assert.equal(micOf(env).getAttribute("aria-disabled"), null);
+  // The renderer's own sends are answered as before.
+  r.act(sendAct({ convId: "a" }));
+  w.emit({ t: "attachmentSendFailed", convId: "a", error: "network", notSaved: false });
+  assert.equal(r.got.at(-1).t, "attachmentSendFailed");
+});
+
+test("send_while_recording_stops_first_and_a_bad_reply_is_refused", async () => {
+  const c = await voiceChat();
+  const { env, w, r } = c;
+  let node = await recording(c);
+  trusted(env, inStrip(env, ".voice-send"));
+  assert.deepEqual(node.port.sent, [{ type: "stop" }], "Send stops the recording first");
+  assert.deepEqual(voiceSends(w), []);
+  complete(node);
+  await vtick();
+  assert.equal(voiceSends(w).length, 1);
+  assert.equal(voiceSends(w)[0].replyTo, undefined);
+  w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
+  // A reply the chat never showed: refused as any send's, the clip zero-filled, the error shown.
+  r.act({ t: "voiceSlot", convId: "a", show: true, replyTo: "not.shown" });
+  const parts = blobParts();
+  try {
+    node = await recording(c);
+    trusted(env, inStrip(env, ".voice-stop"));
+    complete(node);
+    await vtick();
+    trusted(env, inStrip(env, ".voice-play"));
+    trusted(env, inStrip(env, ".voice-send"));
+  } finally { parts.restore(); }
+  assert.equal(voiceSends(w).length, 1, "nothing more sent");
+  assert.equal(phaseOf(env), "error");
+  assert.equal(inStrip(env, ".voice-text").textContent, "There was an error with the voice recorder.");
+  assert.ok(parts.parts[0].byteLength > 0 && new Uint8Array(parts.parts[0]).every((x) => x === 0), "the clip is zero-filled");
+  trusted(env, inStrip(env, ".voice-ok"));
+  assert.equal(stripOf(env), null);
+  assert.deepEqual(voiceStates(r).at(-1), IDLE);
+});
+
+test("cancel_and_discard_send_nothing_and_zero_fill", async () => {
+  const c = await voiceChat();
+  const { env, w, r, v } = c;
+  // Cancel while recording.
+  const node = await recording(c);
+  const chunk = new Uint8Array([5, 5, 5]);
+  vemit(node, { type: "chunk", chunk });
+  trusted(env, inStrip(env, ".voice-cancel"));
+  assert.deepEqual([...chunk], [0, 0, 0], "what was recorded is zero-filled");
+  assert.ok(v.streams[0].tracks.every((t) => t.stopped));
+  assert.equal(v.contexts[0].closed, 1);
+  assert.ok(node.port.closed);
+  assert.equal(stripOf(env), null);
+  assert.deepEqual(voiceStates(r).at(-1), IDLE);
+  // Discard after the preview (and Escape, which is Discard there).
+  for (const how of ["discard", "escape"]) {
+    const parts = blobParts();
+    try {
+      await previewed(c);
+      trusted(env, inStrip(env, ".voice-play"));
+      if (how === "discard") trusted(env, inStrip(env, ".voice-discard"));
+      else assert.equal(trusted(env, inStrip(env, ".voice-play"), "keydown", { key: "Escape" }).defaultPrevented, true);
+    } finally { parts.restore(); }
+    assert.equal(stripOf(env), null, how);
+    const clip = new Uint8Array(parts.parts[0]);
+    assert.ok(clip.length === 6 && clip.every((x) => x === 0), `${how}: the clip is zero-filled`);
+    assert.deepEqual(voiceStates(r).at(-1), IDLE);
+    assert.equal(env.revoked.at(-1), `blob:shell/${env.blobs.length}`, "its URL revoked");
+  }
+  assert.deepEqual(voiceSends(w), []);
+  // Escape while recording is Cancel.
+  const n2 = await recording(c);
+  trusted(env, inStrip(env, ".voice-stop"), "keydown", { key: "Escape" });
+  assert.equal(stripOf(env), null);
+  assert.ok(n2.port.closed);
+  assert.deepEqual(voiceSends(w), []);
+});
+
+test("lock_during_recording_stops_the_mic_and_sends_nothing", async () => {
+  // A user lock while recording.
+  let c = await voiceChat();
+  let node = await recording(c);
+  const chunk = new Uint8Array([7, 7]);
+  vemit(node, { type: "chunk", chunk });
+  c.r.act({ t: "lock" });
+  assert.ok(c.v.streams[0].tracks.every((t) => t.stopped), "the microphone stops");
+  assert.equal(c.v.contexts[0].closed, 1, "the AudioContext closes");
+  assert.ok(node.port.closed, "the worklet's port closes");
+  assert.deepEqual([...chunk], [0, 0]);
+  assert.equal(stripOf(c.env), null);
+  assert.equal(micOf(c.env), null);
+  assert.deepEqual(voiceStates(c.r).at(-1), IDLE);
+  assert.deepEqual(c.w.sent.map((x) => x.t), ["lock"]);
+  // A late "complete" sends nothing.
+  complete(node);
+  await vtick();
+  assert.deepEqual(voiceSends(c.w), []);
+  // Locking (any path), unlink and reset while previewing: the clip is zero-filled, nothing sent.
+  for (const ev of [{ t: "locking" }, { t: "unlinked" }, { t: "reset", ok: true }, { t: "state", state: "pair" }]) {
+    c = await voiceChat();
+    const parts = blobParts();
+    try {
+      await previewed(c);
+      trusted(c.env, inStrip(c.env, ".voice-play"));
+      c.w.emit(ev);
+    } finally { parts.restore(); }
+    assert.equal(stripOf(c.env), null, ev.t);
+    assert.equal(micOf(c.env), null, ev.t);
+    assert.ok(new Uint8Array(parts.parts[0]).every((x) => x === 0), `${ev.t}: the clip is zero-filled`);
+    assert.deepEqual(c.env.revoked.filter((u) => u === "blob:shell/1"), ["blob:shell/1"], `${ev.t}: its URL revoked`);
+    assert.deepEqual(voiceSends(c.w), [], ev.t);
+  }
+  // The shell stops (another tab took the lock) while recording.
+  c = await voiceChat();
+  node = await recording(c);
+  c.env.lostCb();
+  assert.ok(node.port.closed);
+  assert.ok(c.v.streams[0].tracks.every((t) => t.stopped));
+  assert.equal(stripOf(c.env), null);
+});
+
+test("hiding_the_tab_stops_into_preview", async () => {
+  const c = await voiceChat();
+  const { env, v } = c;
+  let node = await recording(c);
+  vemit(node, { type: "chunk", chunk: new Uint8Array([1, 2, 3, 4]) });
+  Object.defineProperty(env.doc, "visibilityState", { value: "hidden", configurable: true });
+  env.doc.dispatchEvent(new env.doc.defaultView.Event("visibilitychange"));
+  assert.deepEqual(node.port.sent, [{ type: "stop" }], "the encoder flushes");
+  assert.ok(v.streams[0].tracks.every((t) => t.stopped));
+  complete(node);
+  await vtick();
+  assert.equal(phaseOf(env), "preview", "the whole clip waits in the preview");
+  Object.defineProperty(env.doc, "visibilityState", { value: "visible", configurable: true });
+  trusted(env, inStrip(env, ".voice-discard"));
+  // A window blur too (Desktop's rule), and nothing before the microphone records.
+  trusted(env, micOf(env));
+  env.doc.defaultView.dispatchEvent(new env.doc.defaultView.Event("blur"));
+  assert.equal(phaseOf(env), "starting", "the permission prompt may blur the window: no stop then");
+  await vtick();
+  node = v.nodes.at(-1);
+  env.doc.defaultView.dispatchEvent(new env.doc.defaultView.Event("blur"));
+  assert.deepEqual(node.port.sent, [{ type: "stop" }]);
+  complete(node);
+  await vtick();
+  assert.equal(phaseOf(env), "preview");
+});
+
+test("denied_shows_the_refusal_and_ok_closes", async () => {
+  for (const [name, phase, text] of [
+    ["NotAllowedError", "denied", "To send voice messages, allow Signal Web to access your microphone."],
+    ["NotReadableError", "error", "There was an error with the voice recorder."],
+  ]) {
+    const v = fakeVoice({ gum: Object.assign(new Error("x"), { name }) });
+    const c = await voiceChat({ voice: v });
+    trusted(c.env, micOf(c.env));
+    await vtick();
+    assert.equal(phaseOf(c.env), phase, name);
+    assert.equal(inStrip(c.env, ".voice-text").textContent, text);
+    assert.equal(stripOf(c.env).querySelector("[role=alertdialog]").getAttribute("aria-labelledby"), "voice-text");
+    assert.equal(inStrip(c.env, ".voice-stop"), null);
+    assert.equal(v.contexts[0].closed, 1, "nothing left running");
+    trusted(c.env, inStrip(c.env, ".voice-ok"));
+    assert.equal(stripOf(c.env), null);
+    assert.deepEqual(voiceStates(c.r).at(-1), IDLE);
+    assert.equal(c.r.inert, false);
+    // The mic works again after OK.
+    trusted(c.env, micOf(c.env));
+    assert.equal(v.contexts.length, 2, name);
+  }
+});
+
+test("a_failed_or_silent_recorder_shows_the_error", async () => {
+  const c = await voiceChat();
+  const { env, v, w } = c;
+  // The worklet fails while recording (onError).
+  let node = await recording(c);
+  vemit(node, { type: "bogus" });
+  assert.equal(phaseOf(env), "error");
+  assert.ok(v.streams[0].tracks.every((t) => t.stopped));
+  trusted(env, inStrip(env, ".voice-ok"));
+  // A stop the worklet never answers (STOP_WAIT_MS): the error, never a silent end.
+  node = await recording(c);
+  trusted(env, inStrip(env, ".voice-stop"));
+  v.advance(3000);
+  await vtick();
+  assert.equal(phaseOf(env), "error");
+  trusted(env, inStrip(env, ".voice-ok"));
+  // An unusable result (no LAME tag frame): the error too.
+  node = await recording(c);
+  trusted(env, inStrip(env, ".voice-send"));
+  complete(node, { lametagFrame: null });
+  await vtick();
+  assert.equal(phaseOf(env), "error");
+  assert.deepEqual(voiceSends(w), []);
+});
+
+test("the_hour_limit_offers_discard_or_send_anyway", async () => {
+  const c = await voiceChat();
+  const { env, w, v } = c;
+  let node = await recording(c);
+  v.advance(3_600_000);
+  assert.deepEqual(node.port.sent, [{ type: "stop" }], "the recorder stops at the hour");
+  complete(node, { durationS: 3600 });
+  await vtick();
+  assert.equal(phaseOf(env), "limit");
+  assert.equal(inStrip(env, ".voice-text").textContent,
+    "Voice message recording stopped because the maximum time limit was reached.");
+  assert.deepEqual([...stripOf(env).querySelectorAll("button")].map((b) => b.textContent), ["Discard", "Send anyway"]);
+  trusted(env, inStrip(env, ".voice-send"));
+  assert.equal(voiceSends(w).length, 1);
+  assert.deepEqual(voiceSends(w)[0].voice, { waveform: [0, 128, 255], durationS: 3600 });
+  w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
+  // Discard there sends nothing.
+  node = await recording(c);
+  v.advance(3_600_000);
+  complete(node);
+  await vtick();
+  trusted(env, inStrip(env, ".voice-discard"));
+  assert.equal(stripOf(env), null);
+  assert.equal(voiceSends(w).length, 1);
+});
+
+test("unsupported_browser_shows_a_disabled_mic_with_the_tooltip", async () => {
+  for (const voice of [fakeVoice({ supported: false }), undefined]) {
+    const env = fakeEnv(voice ? { voice } : {});
+    await S.startShell(env);
+    const [w] = env.workers;
+    const [r] = env.renderers;
+    w.emit({ t: "state", state: "chats" });
+    w.emit(convs("a"));
+    r.act({ t: "openConversation", id: "a" });
+    r.act({ t: "voiceSlot", convId: "a", show: true });
+    const mic = micOf(env);
+    assert.ok(mic);
+    assert.equal(mic.getAttribute("aria-disabled"), "true");
+    assert.equal(mic.getAttribute("title"), "Your browser can't record voice messages");
+    assert.equal(mic.getAttribute("aria-label"), "Your browser can't record voice messages");
+    trusted(env, mic);
+    await vtick();
+    assert.equal(stripOf(env), null);
+    assert.equal(voice?.contexts.length ?? 0, 0);
+  }
+});
+
+test("phone_back_cancels_the_strip", async () => {
+  const N = await import("../build/nav.js");
+  const history = fakeHistory();
+  const c = await voiceChat({ layout: fakeLayout([N.PHONE_QUERY, N.COARSE_QUERY]), history });
+  const { env, r } = c;
+  assert.equal(micOf(env).style.getPropertyValue("--mic-right"), "12px", "MIC_SLOT_PX.phone");
+  assert.equal(micOf(env).style.getPropertyValue("--mic-bottom"), "20px");
+  const node = await recording(c);
+  assert.equal(history.navs().at(-1), "dialog", "the strip has its own entry");
+  history.userBack();
+  history.flush();
+  assert.equal(stripOf(env), null);
+  assert.ok(node.port.closed);
+  assert.ok(c.v.streams[0].tracks.every((t) => t.stopped));
+  assert.deepEqual(voiceStates(r).at(-1), IDLE);
+  // The layout moves the mic (tablet: Desktop's padding).
+  c.layout.set([N.TABLET_QUERY, N.COARSE_QUERY]);
+  assert.equal(micOf(env).style.getPropertyValue("--mic-right"), "24px");
 });

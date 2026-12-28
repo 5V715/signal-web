@@ -94,6 +94,7 @@ test("bundle_sh_builds_a_signable_dist", { skip, timeout: 600_000 }, () => {
   for (const f of ["index.html", "bootstrap.js", "sw.js", "index-app.html", "shell.js", "shell-app.js", "shell.css",
     "worker.js", "worker-logic.js", "protocol.js", "renderer-bundle.js", "verify.mjs", "lock.mjs",
     "vendor/noble-ed25519.js", "vendor/LICENSE-noble-ed25519", "voice.js", "voice-worklet.js", "script-url.js",
+    "voice-strip.js", "renderer-frame.js", "playback.js",
     "vendor/lame/index.mjs", "vendor/lame/wrapper.mjs", "vendor/lame/LICENSE", "vendor/lame/acknowledgments.md",
     "core/signal_web_core.js",
     "core/signal_web_core_bg.wasm", "core/snippets/signal-web-core-0123/js/idb.js", ".headers.json", "manifest.json"]) {

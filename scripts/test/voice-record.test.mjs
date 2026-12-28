@@ -98,15 +98,51 @@ window.topMic = async () => {
 };
 `;
 
+/** The real shell frame: ui/build/renderer-frame.js mountRenderer (shell.ts's), the real srcdoc. */
+const REAL_FRAME_JS = `import { mountRenderer } from "./renderer-frame.js";
+import { VoiceRecorder, browserVoiceEnv } from "./voice.js";
+window.port = mountRenderer(() => {});
+window.frames0 = () => [...document.querySelectorAll("iframe")].map((f) => ({
+  cls: f.className, sandbox: f.getAttribute("sandbox"), allow: f.getAttribute("allow"), srcdoc: f.srcdoc.length > 0 }));
+window.topAllows = () => (document.permissionsPolicy ?? document.featurePolicy).allowsFeature("microphone");
+window.shellRecords = async () => {
+  const r = new VoiceRecorder(browserVoiceEnv(window), () => {}, () => {});
+  const started = await r.start();
+  if (started !== "recording") return { started };
+  await new Promise((res) => setTimeout(res, 500));
+  const res = await r.stop();
+  return { started, bytes: res ? res.bytes.byteLength : 0 };
+};
+window.ready = 1;
+`;
+
+/** In the renderer frame (over CDP): what it may do with the microphone. */
+const IN_RENDERER = `(async () => {
+  const fp = document.permissionsPolicy ?? document.featurePolicy;
+  const allows = fp ? fp.allowsFeature("microphone") : null;
+  let gum;
+  if (typeof navigator.mediaDevices?.getUserMedia !== "function") gum = "no mediaDevices";
+  else {
+    try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach((t) => t.stop()); gum = "granted"; }
+    catch (e) { gum = e && e.name ? e.name : String(e); }
+  }
+  const csp = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute("content") ?? "";
+  return { allows, gum, origin: location.origin, rendererCsp: csp.includes("connect-src 'none'") };
+})()`;
+
 const PAGES = {
   "/voice-e2e.html": '<!doctype html><meta charset="utf-8"><script type="module" src="./voice-e2e.js"></script>',
   "/voice-e2e.js": VOICE_PAGE_JS,
   "/frame-e2e.html": '<!doctype html><meta charset="utf-8"><body><script type="module" src="./frame-e2e.js"></script></body>',
   "/frame-e2e.js": FRAME_PAGE_JS,
+  "/real-frame-e2e.html": '<!doctype html><meta charset="utf-8"><body><script type="module" src="./real-frame-e2e.js"></script></body>',
+  "/real-frame-e2e.js": REAL_FRAME_JS,
 };
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8" };
 
 let server, base, b;
+/** The bundle's own headers (ui/build/renderer-csp.json: the real srcdoc's hashes), for the real frame page. */
+let realHeaders;
 
 before(async () => {
   if (skip) return;
@@ -114,6 +150,7 @@ before(async () => {
   assert.ok(chrome, "Chrome not found (CHROME_BIN, google-chrome or chromium)");
   assert.ok(existsSync(join(BUILD, "voice.js")) && existsSync(join(BUILD, "vendor", "lame", "wrapper.mjs")),
     "run npm run --prefix ui build first");
+  realHeaders = buildHeaders(JSON.parse(readFileSync(join(BUILD, "renderer-csp.json"), "utf8")));
   server = http.createServer((req, res) => {
     const path = new URL(req.url, "http://x").pathname;
     let body = PAGES[path];
@@ -122,7 +159,7 @@ before(async () => {
       if (file.startsWith(BUILD + "/") && existsSync(file) && statSync(file).isFile()) body = readFileSync(file);
     }
     if (body === undefined) { res.writeHead(404, { "Content-Type": "text/plain" }); res.end("not found"); return; }
-    res.writeHead(200, { ...HEADERS, "Content-Type": TYPES[extname(path)] ?? "application/octet-stream", "Cache-Control": "no-store" });
+    res.writeHead(200, { ...(path.startsWith("/real-frame-e2e") ? realHeaders : HEADERS), "Content-Type": TYPES[extname(path)] ?? "application/octet-stream", "Cache-Control": "no-store" });
     res.end(body);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -232,8 +269,8 @@ test("a_denied_microphone_leaves_nothing_running_in_chrome", { skip, timeout: 60
 });
 
 test("the_renderer_iframe_has_no_microphone", { skip, timeout: 60_000 }, async () => {
-  // The shell's own iframe gets the same attribute (headers.test.mjs reads shell.ts).
-  assert.match(readFileSync(join(ROOT, "ui", "src", "shell.ts"), "utf8"), /iframe\.setAttribute\("allow", "microphone 'none'"\)/);
+  // The shell's own iframe gets the same attribute (headers.test.mjs reads renderer-frame.ts).
+  assert.match(readFileSync(join(ROOT, "ui", "src", "renderer-frame.ts"), "utf8"), /iframe\.setAttribute\("allow", "microphone 'none'"\)/);
   await micPermission("granted");
   await open("/frame-e2e.html");
   let frame = null;
@@ -246,4 +283,30 @@ test("the_renderer_iframe_has_no_microphone", { skip, timeout: 60_000 }, async (
   assert.ok(["SecurityError", "NotAllowedError"].includes(frame.gum), `getUserMedia in the iframe: ${frame.gum}`);
   const top = await gesture("window.topMic()");
   assert.deepEqual(top, { allows: true, gum: "granted" });
+});
+
+// The real shell frame (not a hand-built one): renderer-frame.js mountRenderer, as shell.ts mounts
+// it, with the real renderer srcdoc under the bundle's own headers. The renderer gets no
+// microphone, while the shell page beside it records.
+test("the_real_renderer_frame_has_no_microphone_while_the_shell_records", { skip, timeout: 90_000 }, async () => {
+  await micPermission("granted");
+  b.resetChild();
+  await open("/real-frame-e2e.html");
+  for (let i = 0; i < 100 && !b.hasChild(); i++) await sleep(100);
+  assert.ok(b.hasChild(), "the renderer frame runs (out of process)");
+  assert.deepEqual(await b.ev("window.frames0()"), [{ cls: "renderer", sandbox: "allow-scripts", allow: "microphone 'none'", srcdoc: true }]);
+  let inside = null;
+  for (let i = 0; i < 50; i++) {
+    inside = await b.ev(IN_RENDERER, true).catch(() => null);
+    if (inside?.rendererCsp) break;
+    await sleep(100);
+  }
+  assert.ok(inside?.rendererCsp, `the real renderer document: ${JSON.stringify(inside)}`);
+  assert.equal(inside.origin, "null", "an opaque origin");
+  assert.equal(inside.allows, false, "microphone not allowed in the renderer");
+  assert.ok(["SecurityError", "NotAllowedError", "no mediaDevices"].includes(inside.gum), `getUserMedia in the renderer: ${inside.gum}`);
+  assert.equal(await b.ev("window.topAllows()"), true, "the shell page may use the microphone");
+  const shell = await gesture("window.shellRecords()");
+  assert.equal(shell.started, "recording", JSON.stringify(shell));
+  assert.ok(shell.bytes > 0, "the shell's recording has bytes");
 });

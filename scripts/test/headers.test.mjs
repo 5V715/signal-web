@@ -98,7 +98,8 @@ test("headers_reject_bad_renderer_hashes", () => {
 
 test("trusted_types_policies_match_the_code_that_creates_them", () => {
   const shell = readFileSync(join(ROOT, "ui", "src", "shell.ts"), "utf8") +
-    readFileSync(join(ROOT, "ui", "src", "script-url.ts"), "utf8");
+    readFileSync(join(ROOT, "ui", "src", "script-url.ts"), "utf8") +
+    readFileSync(join(ROOT, "ui", "src", "renderer-frame.ts"), "utf8");
   const boot = readFileSync(join(ROOT, "web", "bootstrap.js"), "utf8");
   const created = new Set();
   for (const src of [shell, boot]) {

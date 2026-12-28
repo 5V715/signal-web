@@ -467,7 +467,7 @@ function groupChat(sendState) {
   r.rowFor = (title) => elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(title));
   r.click(r.rowFor("Team"));
   r.els = () => elements(r.document.body);
-  r.hasComposer = () => r.els().some((e) => e.tagName === "TEXTAREA") && r.els().some((e) => e.className === "send");
+  r.hasComposer = () => r.els().some((e) => e.tagName === "TEXTAREA") && r.els().some((e) => e.classList?.contains("send"));
   return r;
 }
 
@@ -476,7 +476,7 @@ test("group_composer_only_when_send_state_is_ok", () => {
   assert.ok(r.hasComposer(), "composer for an ok group");
   const ta = r.els().find((e) => e.tagName === "TEXTAREA");
   ta.value = "hello team";
-  r.click(r.els().find((e) => e.className === "send"));
+  r.click(r.els().find((e) => e.classList?.contains("send")));
   assert.deepEqual(noToken(r.sent.at(-1)), { t: "sendText", convId: "g:abc", text: "hello team" });
   assert.ok(!r.document.body.textContent.includes("Sending to groups arrives in a later version"), "old hint gone");
 });
@@ -1595,7 +1595,8 @@ test("an_open_visible_conversation_is_marked_read", () => {
   r.h.apply({ t: "screen", screen: "chats" });
   r.h.apply({ t: "conversations", items: [{ ...CONV, unread: 2 }, CONV2] });
   click(r.document, elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
-  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures").slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
+  // (The voice slot follows; it is checked in renderer_offers_the_slot_only_for_an_empty_composer.)
+  assert.deepEqual(r.sent.filter((a) => a.t !== "pictures" && a.t !== "voiceSlot").slice(-2), [{ t: "openConversation", id: CONV.id }, { t: "markRead", convId: CONV.id }]);
   const n = r.sent.length;
   // A new incoming message while visible: read.
   r.h.apply({ t: "messages", convId: CONV.id, append: true, items: [msgWith([], "m9")] });
@@ -5259,11 +5260,12 @@ test("react_shows_desktops_six_defaults_and_toggles_ours", () => {
     assert.equal(f.last, r.document.querySelector(".msg-actions"), "focus back on the button");
     click(r.document, [...open().querySelectorAll("button.react-emoji")][1]);
     assert.deepEqual(sentOf(r, "react").at(-1), { t: "react", convId: CONV.id, msgId: "a.1", emoji: UP, remove: true });
-    // Escape closes it without sending.
-    const n = r.sent.length;
+    // Escape closes it without sending (the Send slot is free again: only that).
+    const acts = () => r.sent.filter((a) => a.t !== "voiceSlot").length;
+    const n = acts();
     key(r.document, open().querySelector("button"), "Escape");
     assert.equal(pickerOf(r.document), null);
-    assert.equal(r.sent.length, n);
+    assert.equal(acts(), n);
   } finally { f.restore(); }
 });
 
@@ -6983,7 +6985,7 @@ test("one_attachment_download_saves_exactly_that_one", () => {
   click(r.document, r.document.querySelector(".msg-actions"));
   const before = r.sent.length;
   click(r.document, menuItems(r.document)[0]);
-  assert.deepEqual(r.sent.slice(before), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
+  assert.deepEqual(r.sent.slice(before).filter((a) => a.t !== "voiceSlot"), [{ t: "saveAttachment", msgId: "m1", index: 5 }]);
 });
 
 test("viewer_has_save", () => {
@@ -7444,13 +7446,13 @@ test("renderer_reports_levels_and_follows_nav_level", () => {
   r.h.apply({ t: "navLevel", level: "chat" });
   assert.equal(viewerOf(d), null);
   assert.equal(chatsBox(d).hasAttribute("data-open"), true);
-  assert.deepEqual(r.sent, [], "nothing sent: no navBack, no close");
+  assert.deepEqual(r.sent.filter((a) => a.t !== "voiceSlot"), [], "nothing sent: no navBack, no close");
   // At or below the open levels: nothing closes.
   r.h.apply({ t: "navLevel", level: "sheet" });
   r.h.apply({ t: "navLevel", level: "viewer" });
   r.h.apply({ t: "navLevel", level: "chat" });
   assert.equal(chatsBox(d).hasAttribute("data-open"), true);
-  assert.deepEqual(r.sent, []);
+  assert.deepEqual(r.sent.filter((a) => a.t !== "voiceSlot"), []);
   // The ⋮ menu is a sheet; its own close sends one back.
   r.click(chatOverflow(d));
   key(d, overflowMenu(d), "Escape");
@@ -9815,4 +9817,67 @@ test("a_focused_rate_button_stays_unhidden_through_re_render_and_window_blur", a
     assert.equal(fresh.getAttribute("tabindex"), "-1");
     assert.equal(fresh.getAttribute("aria-hidden"), "true");
   } finally { f.restore(); u.restore(); }
+});
+
+// ---- voice notes (Task 5): the Send slot the shell's mic covers -------------------------------
+
+test("renderer_offers_the_slot_only_for_an_empty_composer", async () => {
+  const slots = (sent) => sent.filter((a) => a.t === "voiceSlot");
+  const r = actionChat([rich({ id: "a.1", ts: Date.now(), body: "hello", canReact: true }), mine()]);
+  const send = () => r.document.querySelector(".composer .send");
+  const yes = { t: "voiceSlot", convId: CONV.id, show: true };
+  const no = { t: "voiceSlot", convId: CONV.id, show: false };
+  assert.deepEqual(slots(r.sent).at(-1), yes, "an empty composer offers the slot");
+  assert.ok(send().classList.contains("slot"), "Send keeps its box but is not shown");
+  // Typing takes it back; only changes are posted.
+  typeIn(r.document, "hi");
+  assert.deepEqual(slots(r.sent).at(-1), no);
+  assert.ok(!send().classList.contains("slot"));
+  const n = slots(r.sent).length;
+  typeIn(r.document, "hi there");
+  assert.equal(slots(r.sent).length, n, "no repeat while it stays taken");
+  typeIn(r.document, "");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // A reply: offered with the reply target (R6).
+  click(r.document, actionsBtn(r.document, "hello"));
+  assert.deepEqual(slots(r.sent).at(-1), no, "an overlay (the menu) is open");
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Reply"));
+  assert.deepEqual(slots(r.sent).at(-1), { ...yes, replyTo: "a.1" });
+  // The strip closed without a send: the reply stays; after a send it is done.
+  r.h.apply({ t: "voiceState", state: "open", sent: false });
+  r.h.apply({ t: "voiceState", state: "idle", sent: false });
+  assert.equal(r.document.querySelector(".compose-bar").hidden, false, "still replying");
+  r.h.apply({ t: "voiceState", state: "idle", sent: true });
+  assert.equal(r.document.querySelector(".compose-bar").hidden, true, "the reply bar is gone");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // An edit takes it, as long as it lasts.
+  click(r.document, actionsBtn(r.document, "my text"));
+  click(r.document, menuItems(r.document).find((i) => i.textContent === "Edit"));
+  assert.deepEqual(slots(r.sent).at(-1), no);
+  key(r.document, ta(r.document), "Escape");
+  assert.deepEqual(slots(r.sent).at(-1), yes);
+  // Another chat: the old one's slot is taken back first, then the new one's offered.
+  const before = slots(r.sent).length;
+  r.click(elements(r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes(CONV2.title)));
+  assert.deepEqual(slots(r.sent).slice(before), [no, { t: "voiceSlot", convId: CONV2.id, show: true }]);
+  // A group that may not send has no slot.
+  const g = actionChat([], GROUP);
+  assert.deepEqual(slots(g.sent).at(-1), { t: "voiceSlot", convId: GROUP.id, show: true });
+  g.h.apply({ t: "conversations", items: [{ ...GROUP, sendState: "loading" }] });
+  assert.deepEqual(slots(g.sent).at(-1), { t: "voiceSlot", convId: GROUP.id, show: false }, "no composer, no slot");
+
+  // Drafts take the slot.
+  const d = draftChat();
+  d.click(d.row("Lena"));
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: true });
+  d.paste([fileOf("IMG_1.jpg", JPEG_FILE())]);
+  await settle();
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: false });
+  d.click([...d.draftEls()[0].querySelectorAll("button")].find((b) => /^Remove /.test(b.getAttribute("aria-label") ?? "")));
+  await settle();
+  assert.equal(d.draftEls().length, 0);
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: true });
+  // Off the chats screen (a lock): taken back.
+  d.h.apply({ t: "screen", screen: "pair" });
+  assert.deepEqual(slots(d.sent()).at(-1), { t: "voiceSlot", convId: "aci:1", show: false });
 });

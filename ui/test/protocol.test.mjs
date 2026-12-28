@@ -2198,3 +2198,70 @@ test("attachment_view_audio_fields_are_strict", async () => {
     assert.ok(!isAudioType(t), t);
   }
 });
+
+// ---- Voice notes (Task 5): the slot, the strip's state, the shell's voice send ----
+
+test("voice_messages_are_exact_and_voice_comes_only_from_the_shell", () => {
+  // voiceSlot: renderer -> shell, exact keys, replyTo as any send's.
+  assert.deepEqual(parseRendererAction({ t: "voiceSlot", convId: "aci:1", show: true }), { t: "voiceSlot", convId: "aci:1", show: true });
+  assert.deepEqual(parseRendererAction({ t: "voiceSlot", convId: "aci:1", show: true, replyTo: "a.1" }),
+    { t: "voiceSlot", convId: "aci:1", show: true, replyTo: "a.1" });
+  assert.deepEqual(parseRendererAction({ t: "voiceSlot", convId: "aci:1", show: false }), { t: "voiceSlot", convId: "aci:1", show: false });
+  for (const bad of [
+    { t: "voiceSlot", convId: "aci:1", show: true, extra: 1 },
+    { t: "voiceSlot", convId: "aci:1", show: "yes" },
+    { t: "voiceSlot", convId: "aci:1" },
+    { t: "voiceSlot", show: true },
+    { t: "voiceSlot", convId: "", show: true },
+    { t: "voiceSlot", convId: "aci:1", show: true, replyTo: "" },
+    { t: "voiceSlot", convId: "aci:1", show: true, replyTo: 5 },
+  ]) assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  // voiceState: shell -> renderer, exact; `sent` only with "idle".
+  assert.deepEqual(parseViewUpdate({ t: "voiceState", state: "open", sent: false }), { t: "voiceState", state: "open", sent: false });
+  assert.deepEqual(parseViewUpdate({ t: "voiceState", state: "idle", sent: true }), { t: "voiceState", state: "idle", sent: true });
+  assert.deepEqual(parseViewUpdate({ t: "voiceState", state: "idle", sent: false }), { t: "voiceState", state: "idle", sent: false });
+  for (const bad of [
+    { t: "voiceState", state: "open", sent: true },
+    { t: "voiceState", state: "recording", sent: false },
+    { t: "voiceState", state: "idle" },
+    { t: "voiceState", state: "idle", sent: 1 },
+    { t: "voiceState", state: "idle", sent: false, x: 1 },
+  ]) assert.equal(parseViewUpdate(bad), null, JSON.stringify(bad));
+  // sendAttachment.voice: the shell's command only; the renderer's action refuses the key.
+  const voice = { waveform: [0, 128, 255], durationS: 1.5 };
+  const cmd = sendAtt({ fileName: null, voice });
+  assert.equal(parseRendererAction(cmd), null, "a renderer never sends a voice note");
+  assert.equal(parseRendererAction(sendAtt({ fileName: null, voice: undefined })), null, "not even an undefined voice key");
+  const p = parseShellCommand(cmd);
+  assert.deepEqual(p.voice, voice);
+  assert.equal(p.bytes, cmd.bytes);
+  assert.deepEqual(parseShellCommand(sendAtt({ fileName: null, voice, replyTo: "a.1" })).replyTo, "a.1", "a voice note may quote (R6)");
+  assert.deepEqual(parseShellCommand(sendAtt({ fileName: null, voice: { waveform: [], durationS: 3601 } })).voice, { waveform: [], durationS: 3601 });
+  assert.deepEqual(parseShellCommand(sendAtt({ fileName: null, voice: { waveform: Array(100).fill(7), durationS: 0.01 } })).voice.waveform.length, 100);
+  for (const v of [
+    { waveform: Array(101).fill(0), durationS: 1 },
+    { waveform: [256], durationS: 1 },
+    { waveform: [-1], durationS: 1 },
+    { waveform: [1.5], durationS: 1 },
+    { waveform: ["1"], durationS: 1 },
+    { waveform: [0], durationS: 0 },
+    { waveform: [0], durationS: -1 },
+    { waveform: [0], durationS: 3601.5 },
+    { waveform: [0], durationS: Number.NaN },
+    { waveform: [0], durationS: Infinity },
+    { waveform: [0], durationS: "1" },
+    { waveform: [0] },
+    { durationS: 1 },
+    { waveform: [0], durationS: 1, extra: 1 },
+    { waveform: new Uint8Array([0]), durationS: 1 },
+    null, [], "x",
+  ]) assert.equal(parseShellCommand(sendAtt({ fileName: null, voice: v })), null, JSON.stringify(v));
+  // A voice note carries no file name, caption, retry, mentions or styles (the core refuses them too).
+  for (const over of [{ fileName: "a.mp3" }, { caption: "hi" }, { retryOf: "me.1" },
+    { caption: "\uFFFC x", mentions: [{ start: 0, length: 1, member: "0123456789abcdef0123456789abcdef" }] },
+    { caption: "hi", styles: [{ start: 0, length: 2, style: "bold" }] }]) {
+    assert.equal(parseShellCommand(sendAtt({ fileName: null, voice, ...over })), null, JSON.stringify(over));
+  }
+  // The core's code for a refused voice note is a known send error.
+  assert.ok(parseWorkerEvent({ t: "attachmentSendFailed", convId: "aci:1", error: "bad voice note", notSaved: false }));
+});

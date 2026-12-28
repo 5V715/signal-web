@@ -8,8 +8,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Trusted Types policy names created by the shipped code. */
-export const TT_SRCDOC_POLICY = "signal-web-srcdoc"; // ui/src/shell.ts (renderer srcdoc)
-export const TT_SCRIPT_URL_POLICY = "signal-web-script-url"; // ui/src/shell.ts (Worker), web/bootstrap.js (register)
+export const TT_SRCDOC_POLICY = "signal-web-srcdoc"; // ui/src/renderer-frame.ts (renderer srcdoc)
+export const TT_SCRIPT_URL_POLICY = "signal-web-script-url"; // ui/src/script-url.ts (Worker, worklet), web/bootstrap.js (register)
 
 const HASH_SOURCE = /^'sha256-[A-Za-z0-9+/]{43}='$/;
 

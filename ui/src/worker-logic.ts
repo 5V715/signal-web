@@ -8,7 +8,7 @@ import {
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
-  type ErrorCode, type WorkerEvent,
+  type ErrorCode, type VoiceMeta, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -55,11 +55,12 @@ export interface CoreClient {
    * "cancelled", "upload in progress", "network", "locked", "identity changed", another of
    * ATTACHMENT_SEND_ERRORS, or "send failed"; optionally with "; the failed message could
    * not be saved". `onStarted(messageId)`: the stored message's id once the send began.
+   * `voice`: the shell's voice note's metadata as JSON (`audio/mpeg`, VOICE_MESSAGE), or null.
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
     onStarted: (messageId: string) => void, replyTo: string | null, mentions: string | null,
-    styles: string | null): Promise<string>;
+    styles: string | null, voice: string | null): Promise<string>;
   /** Cancel the running upload of `convId`'s attachment send (it rejects with "cancelled"). */
   cancelAttachmentSend(convId: string): void;
   /**
@@ -252,6 +253,11 @@ function keepsJson(k: readonly EditKeep[] | undefined): string | null {
  */
 function stylesJson(s: readonly StyleOut[] | undefined): string | null {
   return s === undefined ? null : JSON.stringify(s.map(({ start, length, style }) => ({ start, length, style })));
+}
+
+/** The shell's voice note as the core reads it (`parse_voice`: JSON, exactly waveform, durationS), or null. */
+function voiceJson(v: VoiceMeta | undefined): string | null {
+  return v === undefined ? null : JSON.stringify({ waveform: v.waveform, durationS: v.durationS });
 }
 
 /** Mentions as the core reads them (JSON, exactly start, length, member), or null for none. */
@@ -1619,7 +1625,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           try {
             pending = c.sendAttachment(convId, new Uint8Array(bytes), cmd.fileName, cmd.width, cmd.height,
               cmd.caption, cmd.retryOf, onProgress, onStarted, cmd.replyTo ?? null, mentionsJson(cmd.mentions),
-              stylesJson(cmd.styles));
+              stylesJson(cmd.styles), voiceJson(cmd.voice));
           } finally {
             wipe();
           }
