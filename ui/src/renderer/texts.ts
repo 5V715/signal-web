@@ -398,3 +398,11 @@ export const FORMAT_TEXT = Object.freeze({
  * (the header only: its chat list row has no second line here, as Desktop's empty chat).
  */
 export const NOTE_TO_SELF_TEXT = Object.freeze({ title: "Note to Self", official: "Official chat" });
+
+/**
+ * The chat list's section headers when chats are pinned (facts 7.8): Desktop's
+ * `icu:LeftPane--pinned` "Pinned" (_locales/en/messages.json L466-469) and `icu:LeftPane--chats`
+ * "Chats" (L470-473); Android's `conversation_list__pinned` / `conversation_list__chats`
+ * (strings.xml L4071-4072).
+ */
+export const LIST_HEAD_TEXT = Object.freeze({ pinned: "Pinned", chats: "Chats" });

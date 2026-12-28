@@ -26,7 +26,7 @@ import {
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
-  renderAudioPlayer, type TileActions,
+  renderAudioPlayer, type TileActions, renderListHead, splitPinned,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -36,7 +36,7 @@ import {
 } from "./compose.js";
 import { browserCodec, type Codec } from "./clean.js";
 import {
-  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LAYOUT_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LAYOUT_TEXT, LIST_HEAD_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
   actionErrorText,
   sendErrorText,
 } from "./texts.js";
@@ -1829,16 +1829,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!ui.list) return;
     const convs = sortedConvs();
     // Asked first, so that pictures no longer asked for are revoked before rows are drawn.
-    // The unfiltered order: a search filter changes what is drawn, not what is asked for.
-    requestPictures(orderedConvs().map((c) => c.id));
+    // The unfiltered order, pinned first: a search filter changes what is drawn, not what is asked for.
+    const all = splitPinned(orderedConvs());
+    requestPictures([...all.pinned, ...all.rest].map((c) => c.id));
     rowEls.clear();
-    const rows: HTMLElement[] = convs.map((c) => {
+    const drawRow = (c: Conversation): HTMLElement => {
       // The click after a long press opens nothing (a capture listener takes it first in a browser).
       const row = renderConversationRow(c, c.id === st.current, (id) => { if (!takeSwallowedClick()) openConversation(id); }, doc,
         pictures.url(c.id), (url) => brokenPicture(c.id, url));
       rowEls.set(c.id, row);
       return row;
-    });
+    };
+    // Desktop's inbox (facts 7.8): with pins, "Pinned" and the pinned chats by index, then
+    // "Chats" and the rest only if any; no headers without pins, nor while searching.
+    const split = st.search.trim() === "" ? splitPinned(convs) : null;
+    const rows: HTMLElement[] = split === null || split.pinned.length === 0
+      ? convs.map(drawRow)
+      : [
+        renderListHead(LIST_HEAD_TEXT.pinned, doc), ...split.pinned.map(drawRow),
+        ...(split.rest.length > 0 ? [renderListHead(LIST_HEAD_TEXT.chats, doc), ...split.rest.map(drawRow)] : []),
+      ];
     // Before the list has loaded, its loading line says what is happening instead.
     if (rows.length === 0 && (st.listLoaded || st.convs.size)) {
       rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));

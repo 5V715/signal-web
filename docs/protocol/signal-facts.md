@@ -4066,6 +4066,45 @@ signal-web never pins and never writes to the storage service.
   flags are not re-applied and the version is kept (never lowered). A newer one is a normal
   sync.
 
+UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `refreshList`,
+`texts.ts` `LIST_HEAD_TEXT`, `renderer.css` `.list-head`. Android at
+`c05596c69b6af86bd7383ff32c30090f6d80d0d2` for the phone layout.
+
+- **Headers and copy, CONFIRMED** (`ts/components/leftPane/LeftPaneInboxHelper.dom.tsx` L84-99,
+  L222-262, L356-362; `_locales/en/messages.json` L466-473): "Pinned" (`icu:LeftPane--pinned`)
+  before the pinned rows when there is at least one; "Chats" (`icu:LeftPane--chats`) only when
+  there are also unpinned rows; no headers without pins. Inbox only: search has its own helper,
+  so a query shows no headers and the matches by time. Android the same
+  (`conversationlist/ConversationListDataSource.java` L194-275; `conversation_list__pinned` /
+  `conversation_list__chats`, strings.xml L4071-4072) unless its remote config
+  `inlinePinnedChats` is on. signal-web counts only listed chats: a removed one (also the open
+  chat removed on the phone, which stays open but leaves the list) brings no header.
+- **Pinned-first order, CONFIRMED** (`ts/state/selectors/conversations.dom.ts`
+  `_getLeftPaneLists` L448-514, L508-512): the pinned chats by their first index in
+  `pinnedConversationIds`, each conversation once; the rest by activity as before. signal-web
+  sorts by `pinned`, then by id (one index twice, which the core never sends, stays stable).
+- **Header metrics, CONFIRMED** (`ts/components/ConversationList.dom.tsx` L252 `HEADER_ROW_HEIGHT`
+  40, L569-580; `stylesheets/_modules.scss` L4532-4546; `stylesheets/_mixins.scss` L67-75):
+  a 40 px row, `font-body-1-bold` 14 px / 20 px, weight 600, letter-spacing -0.08 px,
+  bottom-aligned with `padding-bottom: 8px`, `padding-inline-start: 16px`, ellipsis; dark theme
+  `$color-gray-05` (signal-web: the theme's `--text`). Desktop draws a `div` with `aria-label`;
+  signal-web an `h2` (a heading, the text itself). Phone, Android
+  (`res/layout/dsl_section_header.xml`; `res/values/dimens.xml` L180): min height 48 dp,
+  padding 16 dp top / 12 dp bottom, gutter 16 dp, `Signal.Text.TitleSmall`.
+- **INFERRED: Android's TitleSmall** is Material 3 TitleSmall, 14 sp / 20 sp, weight 500 (the
+  phone header's weight in signal-web).
+- **No pin glyph on rows, CONFIRMED** (`ts/components/conversationList/ConversationListItem.dom.tsx`
+  L37-38: `isPinned` is "Passed for CI, not used for rendering"). Android draws `symbol_pin_16`
+  before the name only in its inline mode, which has no headers (`ConversationListAdapter.java`
+  L183-188; `components/FromTextView.java` L81-93); its header mode draws none. A pinned row is
+  drawn exactly as unpinned.
+- **A pinned chat without activity, or deleted on the phone, is listed, CONFIRMED**
+  (`conversations.dom.ts` L471-483: pinned chats are listed without `activeAt`). A pinned contact
+  without a chat is `lookupOrCreate`d (`storageRecordOps.preload.ts` L2077-2085), so Desktop
+  shows an empty row. **INFERRED equivalence:** signal-web lists an unstored placeholder
+  conversation instead (`lastTs` 0, no unread): the row shows no time (Desktop's empty
+  conversation has none) and opens like any chat.
+
 ## 8. Phone layout and installed app
 
 Spec: `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md`; plan rulings R4-R6.

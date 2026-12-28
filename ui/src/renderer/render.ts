@@ -1517,6 +1517,34 @@ export function renderAvatar(
   return av;
 }
 
+/**
+ * A row's time: none for a chat without activity (`lastTs` 0: a pinned placeholder, facts 7.8;
+ * Desktop's empty conversation shows no time either).
+ */
+function rowTime(c: Conversation): string {
+  return c.lastTs === 0 ? "" : formatTime(c.lastTs);
+}
+
+/**
+ * The pinned chats (`pinned` set) by their index, then by id (one index twice stays stable),
+ * and the rest in the input order (Desktop's `_getLeftPaneLists`, facts 7.8). The input is
+ * not changed.
+ */
+export function splitPinned(convs: readonly Conversation[]): { pinned: Conversation[]; rest: Conversation[] } {
+  const pinned: Conversation[] = [];
+  const rest: Conversation[] = [];
+  for (const c of convs) (c.pinned !== undefined ? pinned : rest).push(c);
+  pinned.sort((a, b) => (a.pinned ?? 0) - (b.pinned ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { pinned, rest };
+}
+
+/** A chat list section header ("Pinned" / "Chats", facts 7.8): the text as a text node. */
+export function renderListHead(text: string, doc: Document = document): HTMLHeadingElement {
+  const h = el("h2", "list-head", "", doc);
+  h.appendChild(doc.createTextNode(text));
+  return h;
+}
+
 /** `picture`: the conversation's picture URL, or null (the initial only). */
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,
@@ -1535,9 +1563,9 @@ export function renderConversationRow(
   if (nts) {
     const nameRow = el("span", "name-row", "", doc);
     nameRow.append(name, officialBadge(doc));
-    top.append(nameRow, el("span", "time", formatTime(c.lastTs), doc));
+    top.append(nameRow, el("span", "time", rowTime(c), doc));
   } else {
-    top.append(name, el("span", "time", formatTime(c.lastTs), doc));
+    top.append(name, el("span", "time", rowTime(c), doc));
   }
   col.appendChild(top);
   const badge = c.unread > 0 && !selected;
