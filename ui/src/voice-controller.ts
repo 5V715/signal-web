@@ -76,12 +76,14 @@ export const VOICE_REFUSAL: Readonly<Record<AttachmentSendError, "refused" | "fa
   "bad range": "refused",
   "bad voice note": "refused",
   "bad dimensions": "refused",
+  // signal-web has no accept-safety-number action: a retry fails the same until a new message
+  // from the contact brings its new key.
+  "identity changed": "refused",
   cancelled: "failed",
   "upload in progress": "failed",
   "retry in progress": "failed",
   network: "failed",
   locked: "failed",
-  "identity changed": "failed",
   "send failed": "failed",
 });
 /** Mic and strip Send clicks this soon after the button appeared are ignored (input protection). */
@@ -214,11 +216,14 @@ export class VoiceController {
   /**
    * The worker failed (its error event): a voice note waiting in "sending" gets no answer now, so
    * the strip shows its error (OK closes it, the clip zero-filled). The send stays the shell's
-   * (a late answer of it is still not posted to the renderer, R12).
+   * (a late answer of it is still not posted to the renderer, R12). True: a voice note the core
+   * has not stored was waiting (the shell then terminates the worker, so it never stores it).
    */
-  workerFailed(): void {
+  workerFailed(): boolean {
     const s = this.#s;
+    const waiting = this.#sending !== null && !this.#sendStarted;
     if (s !== null && s.view.phase === "sending") this.#phase(s, "error");
+    return waiting;
   }
 
   /**

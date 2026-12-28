@@ -113,7 +113,9 @@ function randomBase(): number {
  * then does nothing, or closes two levels. Worse, a user back within milliseconds of a lock
  * (or any collapse) can land first: the relative go(-d) then steps from that lower entry, past
  * the base entry, so the browser leaves the app (or closes the installed one). Nothing leaks
- * and the lock still holds; nothing ever reopens.
+ * and the lock still holds; nothing ever reopens. keepDialog's go(1) can be dropped by the
+ * browser, or raced by another back: the dialog (the voice strip while sending) is then left
+ * without an entry, so the next back closes the chat level under it.
  */
 export class NavHistory {
   private entries: Entry[] = [];

@@ -1868,7 +1868,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   function onWorkerFail(): void {
     if (stopped) return;
     coreBroken = true;
-    voice.workerFailed(); // a voice note waiting for this worker's answer gets none now
+    // A voice note waiting for this worker's answer gets none now. The worker may still run (an
+    // error event is not its end): it is terminated, so it never stores the note behind the
+    // strip's error. The broken-worker path holds: a lock shows the locked view at once
+    // (forceLock), and the next unlock starts a fresh worker.
+    const voiceWaiting = voice.workerFailed();
     // A lock is waiting for this worker: it will not come now.
     if (lockTimer !== null) {
       forceLock();
@@ -1878,6 +1882,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       pairBroken();
       return;
     }
+    if (voiceWaiting) terminateWorker();
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
   }
 
@@ -1947,11 +1952,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * that reports lockFailed is terminated instead (forceLock).
    */
   function requestLock(): void {
-    if (!worker) return;
+    // A broken worker (also one terminated when it failed under a voice send): no grace.
     if (coreBroken) {
       forceLock();
       return;
     }
+    if (!worker) return;
     worker.post({ t: "lock" });
     nav?.collapse();
     clearForLock();

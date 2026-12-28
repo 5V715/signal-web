@@ -128,6 +128,9 @@ import { mountRenderer } from "./renderer-frame.js";
 import { browserHistoryEnv, browserLayoutEnv } from "./nav.js";
 import { browserVoiceEnv } from "./voice.js";
 window.sent = [];
+// Every popstate the page gets (the e2e checks a back really traversed).
+window.pops = 0;
+addEventListener("popstate", () => { window.pops++; });
 void startShell({
   doc: document,
   acquireLock: async () => true,
@@ -408,13 +411,18 @@ test("a_back_while_sending_keeps_the_strip_and_its_own_history_entry_in_chrome",
     await tap(".voice-send");
     await waitFor(`window.sent.some((c) => c.t === "sendAttachment")`, "the voice note goes to the worker");
     assert.equal(await phase(), "sending");
-    // A back while sending: the strip stays, back on its own entry (not a new one).
+    // A back while sending: the strip stays, back on its own entry (not a new one). Each back
+    // traverses (popstate on the chat's entry), then the step forward to the strip's (another).
+    let pops = await b.ev("window.pops");
     await userBack();
     assert.equal(await phase(), "sending", "the strip stays");
     assert.deepEqual(await sessionHistory(), strip, "the strip's own entry again, nothing pushed");
+    assert.equal(await b.ev("window.pops"), pops + 2, "the back traversed, and the step forward");
+    pops += 2;
     await userBack();
     assert.equal(await phase(), "sending", "a second back: still there");
     assert.deepEqual(await sessionHistory(), strip, "still its own entry");
+    assert.equal(await b.ev("window.pops"), pops + 2, "the second back traversed too");
     assert.ok(await b.ev(`document.querySelector(".chats")?.hasAttribute("data-open")`, true), "the chat stays open under it");
     // Refused before it was stored (a code that may pass later): failed; a back now is Discard.
     await b.ev(`emit({ t: "attachmentSendFailed", convId: "a", error: "network", notSaved: false })`);

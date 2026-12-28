@@ -4506,9 +4506,17 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     stays on its own entry (same state, no new entry) over two backs. INFERRED: CDP gives no
     back that applies the intervention (neither the mouse's back button nor
     `Page.navigateToHistoryEntry` skipped even entries pushed at load without activation), so
-    the e2e checks that nothing is pushed, not Chrome's skipping itself.
+    the e2e checks that nothing is pushed, not Chrome's skipping itself. Known limit: the
+    browser may drop the `go(1)` (its flooding guard), or another back may race it; the strip is
+    then left without an entry, so the next back closes the chat under it (nothing leaves the
+    app, nothing reopens; `ui/src/nav.ts`'s known limits).
   - **signal-web only: a worker failure while sending** (its error event) shows the error with
     "OK": no answer will come (test `a_worker_failure_while_sending_shows_the_error_and_ok_closes`).
+    The worker may still run after an error event, so with a voice note the core has not stored
+    waiting, the shell terminates it: it can never store the note behind the error (no
+    duplicate when the user records again). A lock then shows the locked view at once, and the
+    next unlock starts a fresh worker (test
+    `a_worker_failure_while_a_voice_note_waits_terminates_the_worker`).
     The worker answers every voice send it drops: none without a session ("locked"), and a
     lock or unlink answers the one running ("locked", before the new state, so no late answer
     reaches a new session). There is no time limit on "sending" (a large upload on a slow link
@@ -4538,12 +4546,14 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
   "sending" (the time, Send waiting) until the core stored the message (`attachmentSendStarted`);
   then it closes as sent and the shell's clip is zero-filled. A refusal before that which may
   pass later (`cancelled`, `upload in progress`, `retry in progress`, `network`, `locked`,
-  `identity changed`, `send failed`; with or without `notSaved`), and a shell refusal that may
+  `send failed`; with or without `notSaved`), and a shell refusal that may
   pass later (a send in flight), shows Desktop's error text with "Discard" and "Send" (send
   again); the clip is kept until then and zero-filled on Discard. A refusal that would come
   again with the same clip, chat and reply shows the same text with "Discard" only: the core's
-  C3 codes (`not-member`, `admins-only`, `pending`, `ended`), `too-large`, `bad voice note` and
-  the other malformed-send codes (`VOICE_REFUSAL`, every code classified; test
+  C3 codes (`not-member`, `admins-only`, `pending`, `ended`), `too-large`, `bad voice note`,
+  `identity changed` (signal-web has no accept-safety-number action: a retry fails the same
+  until a new message from the contact brings its new key) and the other malformed-send codes
+  (`VOICE_REFUSAL`, every code classified; test
   `core_refusals_that_would_come_again_offer_discard_only`), and the shell's own (a reply this
   chat never showed, an unknown chat, bad metadata; tests
   `a_chat_no_longer_known_is_refused_with_discard_only`,
@@ -4564,9 +4574,10 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
 - **Memory.** Send transfers a copy of the clip to the worker; the shell keeps its own until the
   core stored the message (then it is zero-filled), so a refusal before that can be sent again.
   Cancel, Discard, OK after a failed send, a lock, unlink, reset, a remount and a stop zero-fill
-  it, close the context and the worklet's port and stop the tracks. INFERRED: the preview's `Blob` is the browser's own copy
-  (as for saves); it is released when its URL is revoked and nothing references it. The preview's
-  `<audio>` is paused, its `src` removed and `load()` called, so it lets go of its media.
+  it, close the context and the worklet's port and stop the tracks. INFERRED: the preview's
+  `Blob` is the browser's own copy (as for saves); it is released when its URL is revoked and
+  nothing references it. The preview's `<audio>` is paused, its `src` removed and `load()`
+  called, so it lets go of its media.
 - **R11: no Ctrl/⌘+Shift+Y.** Desktop's shortcut ("Begin recording voice note",
   `ts/components/conversation/AudioCapture.dom.tsx` L42-52) would need the renderer to start
   recordings. DIFFERS.

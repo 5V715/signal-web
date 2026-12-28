@@ -5114,7 +5114,7 @@ async function sentAndWaiting(c) {
 
 test("a_voice_note_refused_before_it_is_stored_keeps_the_clip_for_send_again_or_discard", async () => {
   // Refusals that may pass later (one that would come again: core_refusals_that_would_come_again_...).
-  for (const error of ["cancelled", "identity changed", "network"]) {
+  for (const error of ["cancelled", "send failed", "network"]) {
     for (const notSaved of [false, true]) {
       const c = await voiceChat();
       const { env, w, r } = c;
@@ -5403,15 +5403,45 @@ test("a_worker_failure_while_sending_shows_the_error_and_ok_closes", async () =>
   assert.ok(new Uint8Array(clip).every((x) => x === 0), "the clip is zero-filled");
   assert.deepEqual(voiceStates(r).at(-1), IDLE);
   assert.equal(r.inert, false, "the renderer is usable again");
-  // A late answer of that send is still the shell's (R12): nothing reaches the renderer.
+  // The worker was terminated (a_worker_failure_while_a_voice_note_waits_terminates_the_worker):
+  // nothing of it reaches the renderer any more.
   const before = r.got.length;
   w.emit({ t: "attachmentSendStarted", convId: "a", messageId: "me.9" });
   w.emit({ t: "attachmentSendDone", convId: "a", notSaved: false });
   assert.equal(r.got.length, before);
   // Outside "sending", a worker failure leaves the strip alone (the preview is kept).
-  await previewed(c);
+  const d = await voiceChat();
+  await previewed(d);
+  d.w.fail();
+  assert.equal(phaseOf(d.env), "preview");
+});
+
+test("a_worker_failure_while_a_voice_note_waits_terminates_the_worker", async () => {
+  // Final Ruling: a failed worker may still run (an error event is not its end); with the voice
+  // note waiting it is terminated, so it can never store the note behind the error. The shell's
+  // path for a broken worker holds: a lock shows the locked view at once, an unlock a fresh one.
+  const c = await voiceChat();
+  const { env, w, h } = c;
+  await sentAndWaiting(c);
   w.fail();
-  assert.equal(phaseOf(env), "preview");
+  assert.equal(w.terminated, true, "terminated");
+  assert.equal(phaseOf(env), "error", "the strip says so");
+  trusted(env, inStrip(env, ".voice-ok"));
+  assert.ok(stripOf(env) === null);
+  env.renderers.at(-1).act({ t: "lock" });
+  assert.equal(h.screen, "pair");
+  assert.ok(lockedShown(env.renderers.at(-1)));
+  env.renderers.at(-1).act({ t: "retryPair" });
+  assert.equal(env.workers.length, 2, "a fresh worker on the next unlock");
+  // Nothing waiting (no voice send, or one the core already stored): not terminated, as before.
+  const d = await voiceChat();
+  d.w.fail();
+  assert.equal(d.w.terminated, false, "no voice send");
+  const e = await voiceChat();
+  await sentAndWaiting(e);
+  e.w.emit({ t: "attachmentSendStarted", convId: "a", messageId: "me.9" });
+  e.w.fail();
+  assert.equal(e.w.terminated, false, "stored already: its upload is left to run");
 });
 
 test("a_worker_failure_while_sending_shows_the_error_on_a_phone_back_too", async () => {
@@ -5443,11 +5473,12 @@ test("core_refusals_that_would_come_again_offer_discard_only", async () => {
   // pass later keeps Send. Every code is classified (VOICE_REFUSAL in voice-controller.ts).
   const P = await import("../build/protocol.js");
   const VC = await import("../build/voice-controller.js");
+  // "identity changed": signal-web has no accept-safety-number action, so a retry fails the same
+  // until a new message from the contact arrives (final Ruling).
   const persistent = ["not-member", "admins-only", "pending", "ended", "too-large", "nothing to retry",
     "bad conversation id", "message body too long", "empty attachment", "bad reply target", "bad mention", "bad range",
-    "bad voice note", "bad dimensions"];
-  const transient = ["cancelled", "upload in progress", "retry in progress", "network", "locked", "identity changed",
-    "send failed"];
+    "bad voice note", "bad dimensions", "identity changed"];
+  const transient = ["cancelled", "upload in progress", "retry in progress", "network", "locked", "send failed"];
   assert.deepEqual([...persistent, ...transient].sort(), [...P.ATTACHMENT_SEND_ERRORS].sort(), "every code, once");
   assert.deepEqual(Object.keys(VC.VOICE_REFUSAL).sort(), [...P.ATTACHMENT_SEND_ERRORS].sort());
   for (const error of [...persistent, ...transient]) {
