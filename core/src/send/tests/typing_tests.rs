@@ -628,3 +628,73 @@ fn typing_to_a_group_invite_is_not_sent() {
         assert_eq!(group_requests(&w), before);
     });
 }
+
+// ---- Fix round 3: acceptance and the group block asked under the ACI lock ----
+
+/// Run `send` while another send holds the ACI lock; `meanwhile` runs
+/// once `send` waits for the lock, then the lock is released.
+async fn under_held_lock<T>(
+    rx: &Receiver<MemoryBackend>,
+    send: impl std::future::Future<Output = T>,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> T {
+    let guard = rx.aci_lock().lock().await;
+    let other = async move {
+        meanwhile.await;
+        drop(guard);
+    };
+    // `join` polls `send` first: it runs until it waits for the lock.
+    futures::join!(send, other).0
+}
+
+#[test]
+fn typing_unaccepted_while_waiting_for_the_lock_is_not_sent() {
+    block_on(async {
+        let (us, bob) = typing_us().await;
+        let sent = under_held_lock(
+            &us.sender.receiver,
+            us.sender.send_typing(&bob, true, T0),
+            async {
+                // Bob's message arrives meanwhile: the empty chat becomes a
+                // message request.
+                let mut c = crate::receive::get_conversation(&us.store, &bob)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                c.last_ts = T0 - 1_000;
+                crate::receive::put_conversation(&us.store, &c)
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+        assert!(!sent.unwrap());
+        assert!(us.server.unauth_puts.borrow().is_empty());
+        assert!(auth_puts_to(&us, &bob).is_empty());
+    });
+}
+
+#[test]
+fn group_typing_unaccepted_or_blocked_while_waiting_for_the_lock_is_not_sent() {
+    block_on(async {
+        let w = typing_world(2).await;
+        let sent = under_held_lock(&w.rx, w.sender.send_typing(&w.conv, true, T0), async {
+            crate::accept::put_acceptance(&w.us.store, &w.conv, &Default::default())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(!sent.unwrap(), "un-accepted meanwhile");
+        assert!(w.multi().is_empty() && w.skdm_puts().is_empty());
+
+        accept_chat(&w.us.store, &w.conv).await;
+        let sent = under_held_lock(&w.rx, w.sender.send_typing(&w.conv, true, T0 + 1), async {
+            let mut b = crate::accept::Blocked::default();
+            b.block_group(crate::receive::group_identifier(&w.master_key), None);
+            crate::accept::store_blocked(&w.us.store, &b).await.unwrap();
+        })
+        .await;
+        assert!(!sent.unwrap(), "blocked meanwhile");
+        assert!(w.multi().is_empty() && w.skdm_puts().is_empty());
+    });
+}

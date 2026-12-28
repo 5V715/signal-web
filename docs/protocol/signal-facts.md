@@ -5004,7 +5004,21 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   (pending) group gets none either (`send_state` not `Ok`). Once accepted, typing goes (tests
   `typing_to_a_message_request_is_not_sent`, `typing_to_a_group_message_request_is_not_sent`,
   `typing_to_a_group_invite_is_not_sent`,
-  `composing_in_a_message_request_sends_nothing_until_accepted`).
+  `composing_in_a_message_request_sends_nothing_until_accepted`). Each send asks again under the
+  ACI lock, right before it goes (with the group block), so a chat un-accepted or blocked
+  meanwhile gets nothing, and a chat un-accepted while we type gets no further STARTED and no
+  STOPPED (the recipient times it out after 15 s) (tests
+  `typing_unaccepted_while_waiting_for_the_lock_is_not_sent`,
+  `group_typing_unaccepted_or_blocked_while_waiting_for_the_lock_is_not_sent`,
+  `typing_stops_without_a_stopped_when_the_chat_is_unaccepted`). The acceptance check uses the
+  session's listing cache, so a chat without a `sentin` flag is listed once, not on each report
+  (test `composing_in_a_message_request_lists_the_chat_once`).
+- **DIFFERS: a chat we removed ourselves (`removalStage` `justNotification`) gets no typing.**
+  Desktop keeps the composer there (`!acceptedMessageRequest && removalStage !==
+  'justNotification'`, `ts/components/CompositionArea.dom.tsx` L1098-1102, with
+  `acceptedMessageRequest` from `isConversationAccepted`, `ts/util/getConversation.preload.ts`
+  L159), so it types there; signal-web counts any removal stage as not accepted (§7.1) and sends
+  none until the chat is accepted again (owner ruling 2026-12-28, maximum security).
 - **signal-web rule: incoming expiry never waits for a send.** The typing worker expires incoming
   typers in its own loop, apart from our sends (test `incoming_expiry_runs_while_a_send_waits`).
 - **signal-web rule: only a STARTED that went out owes a STOPPED** after the setting goes off; a

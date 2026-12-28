@@ -667,9 +667,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Ok(false);
         }
         // Not a message request (a group we have not accepted).
-        if crate::receive::typing_chat(self.receiver.store(), &self.our_name(), conv_id).await?
-            != Some(crate::model::ConversationKind::Group)
-        {
+        if self.typing_chat(conv_id).await? != Some(crate::model::ConversationKind::Group) {
             return Ok(false);
         }
         let group_id = crate::receive::group_identifier(&group.master_key);
@@ -700,8 +698,15 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         if self.receiver.is_wiped() {
             return Err(crate::receive::wiped_err());
         }
-        // Not after a message that cleared the chat (module `typing`).
-        if !current() || !self.typing_allowed(started).await? {
+        // Not after a message that cleared the chat (module `typing`), and
+        // still allowed, accepted and not blocked (a sync meanwhile).
+        if !current()
+            || !self.typing_allowed(started).await?
+            || self.typing_chat(conv_id).await? != Some(crate::model::ConversationKind::Group)
+            || crate::accept::load_blocked(self.receiver.store())
+                .await?
+                .group_blocked(&group_id)
+        {
             return Ok(false);
         }
         let ts = self.next_ts(now_ms);

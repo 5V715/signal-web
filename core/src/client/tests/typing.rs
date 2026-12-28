@@ -901,3 +901,66 @@ fn composing_in_a_message_request_sends_nothing_until_accepted_run() {
     assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
     c.pool.run_until(c.client.lock());
 }
+
+// ---- Fix round 3 ----
+
+#[test]
+fn typing_stops_without_a_stopped_when_the_chat_is_unaccepted() {
+    on_big_stack(typing_stops_without_a_stopped_when_the_chat_is_unaccepted_run);
+}
+
+fn typing_stops_without_a_stopped_when_the_chat_is_unaccepted_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    // Bob's message arrives (from outside the core's view): the chat is a
+    // message request now, while we are tracked.
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        let mut cv = crate::receive::get_conversation(&store, &conv)
+            .await
+            .unwrap()
+            .unwrap();
+        cv.last_ts = T0 - 1_000;
+        crate::receive::put_conversation(&store, &cv).await.unwrap();
+        store.flush().await.unwrap();
+    });
+    c.pass(1_000);
+    c.compose(&conv, true);
+    c.pass(PAUSE_MS);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(
+        c.sent_to_bob(&mut bob),
+        vec![STARTED],
+        "nothing more, no STOPPED"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn composing_in_a_message_request_lists_the_chat_once() {
+    on_big_stack(composing_in_a_message_request_lists_the_chat_once_run);
+}
+
+fn composing_in_a_message_request_lists_the_chat_once_run() {
+    let (mut c, mut bob) = Chat::typing_bob_with(true, T0 - 1_000);
+    let (_tx, _) = c.typing_connect();
+    c.take_events();
+    let conv = bob.id.clone();
+    let listings = || crate::receive::SENT_LISTINGS.with(std::cell::Cell::get);
+    let before = listings();
+    for _ in 0..5 {
+        c.compose(&conv, true);
+        c.pass(BUMP_THROTTLE);
+    }
+    assert!(
+        listings() - before <= 1,
+        "listed {} times",
+        listings() - before
+    );
+    assert!(c.sent_to_bob(&mut bob).is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+const BUMP_THROTTLE: u64 = crate::typing::BUMP_THROTTLE_MS;

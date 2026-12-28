@@ -94,6 +94,22 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             .await
     }
 
+    /// The kind of `conv_id` when we may type there
+    /// ([`crate::receive::typing_chat`]: a chat we have and accepted), with
+    /// the session's listing cache. Reads only.
+    pub(super) async fn typing_chat(
+        &self,
+        conv_id: &str,
+    ) -> Result<Option<ConversationKind>, CoreError> {
+        crate::receive::typing_chat(
+            self.receiver.store(),
+            &self.our_name(),
+            conv_id,
+            Some(self.receiver.sent_listed()),
+        )
+        .await
+    }
+
     /// Whether a typing message may go now: a STARTED only while the
     /// setting is on.
     pub(super) async fn typing_allowed(&self, started: bool) -> Result<bool, CoreError> {
@@ -118,7 +134,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Ok(false);
         }
         // A chat we have and accepted (never a message request).
-        match crate::receive::typing_chat(self.receiver.store(), &self.our_name(), conv_id).await {
+        match self.typing_chat(conv_id).await {
             Ok(Some(ConversationKind::Direct)) => {}
             Ok(_) | Err(CoreError::Decode(_)) => return Ok(false),
             Err(e) => return Err(e),
@@ -136,9 +152,10 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             return Err(crate::receive::wiped_err());
         }
         // Again right before it goes (a sync or a send meanwhile; store
-        // reads only).
+        // reads only): still current, allowed, accepted and not blocked.
         if !current()
             || !self.typing_allowed(started).await?
+            || self.typing_chat(conv_id).await? != Some(ConversationKind::Direct)
             || self.receiver.is_blocked(&aci).await?
         {
             return Ok(false);

@@ -1430,16 +1430,19 @@ pub(crate) async fn known_chat<B: KvBackend + Clone>(
 /// chat the core has ([`known_chat`]) that we accepted
 /// ([`conversation_accepted`]): never a message request (Desktop replaces
 /// its composer there, so it never types). `me`: our ACI service id
-/// string. Reads only.
+/// string; `listed`: the session's listing cache
+/// ([`Receiver::sent_listed`]), so a chat without a `sentin` flag is
+/// listed once, not on each check. Reads only.
 pub(crate) async fn typing_chat<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     me: &str,
     id: &str,
+    listed: Option<&SentListed>,
 ) -> Result<Option<ConversationKind>, CoreError> {
     let Some(c) = known_chat(store, id).await? else {
         return Ok(None);
     };
-    if !conversation_accepted(store, Some(me), &c, None).await? {
+    if !conversation_accepted(store, Some(me), &c, listed).await? {
         return Ok(None);
     }
     Ok(Some(c.kind))

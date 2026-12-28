@@ -4801,7 +4801,8 @@ where
         // (each send asks again right before it goes).
         if !session.typing_out.borrow().tracks(conv_id) {
             let own = session.account.aci.service_id_string();
-            if !crate::receive::conversation_accepted(&session.store, Some(&own), &conv, None)
+            let listed = Some(session.receiver.sent_listed());
+            if !crate::receive::conversation_accepted(&session.store, Some(&own), &conv, listed)
                 .await?
             {
                 return Ok(());
