@@ -842,6 +842,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             expire_timer_version: version,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         let written = self
             .store()

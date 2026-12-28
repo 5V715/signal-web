@@ -391,3 +391,10 @@ export const FORMAT_TEXT = Object.freeze({
   ctrl: "Ctrl", // icu:Keyboard--Key--ctrl (L4561)
   shift: "Shift", // icu:Keyboard--Key--shift (L4573)
 });
+
+/**
+ * Our own conversation (facts 6.16): Desktop's `icu:noteToSelf` as its title everywhere, and
+ * `icu:ConversationHero--signal-official-chat-title`, which Desktop's header shows under it
+ * (the header only: its chat list row has no second line here, as Desktop's empty chat).
+ */
+export const NOTE_TO_SELF_TEXT = Object.freeze({ title: "Note to Self", official: "Official chat" });

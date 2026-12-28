@@ -551,7 +551,9 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         // Display only: a failed read skips the event (counted), not the
         // refresh.
         let conv = match get_conversation(&self.store, conv_id).await {
-            Ok(Some(conv)) => titled(&self.store, conv).await.map(Some),
+            Ok(Some(conv)) => titled(&self.store, &self.aci.service_id_string(), conv)
+                .await
+                .map(Some),
             other => other,
         };
         match conv {

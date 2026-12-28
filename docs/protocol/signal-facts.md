@@ -3556,6 +3556,84 @@ disk". Desktop: Signal-Desktop 8.42.0-alpha.1 checkout (commit 2ad75a9); strings
 - **Same as Desktop:** view-once media (the core stores no pointers), stickers (not stored),
   quote thumbnails (not stored, section 4), tombstones and expired messages have nothing to save.
 
+### 6.16 Note to Self (our own conversation)
+
+Owner report 2026-12-28: our own conversation showed in the chat list as its shortened id
+("ed83051d") with "Direct chat". Desktop: Signal-Desktop 8.42.0-alpha.1 (commit 2ad75a9);
+`ts/components/...` and `_locales/en/messages.json` read from GitHub at that commit (they are
+not in the local sparse checkout).
+
+**Desktop.**
+- **CONFIRMED** Which conversation: `isMe` (`ts/util/whatTypeOfConversation.dom.ts` L29-38),
+  our own ACI (or our own number) on a direct conversation.
+- **CONFIRMED** Its title is `icu:noteToSelf` "Note to Self" (`_locales/en/messages.json`
+  L3371-3374) in place of the contact's title: the chat list row
+  (`ts/components/conversationList/ConversationListItem.dom.tsx` L113-118), the contact and
+  picker lists (`ContactListItem.dom.tsx` L89-93), the conversation header
+  (`ts/components/conversation/ConversationHeader.dom.tsx` `HeaderInfoTitle` L93-100) and search
+  (`searchableTitle`, `ts/util/getConversation.preload.ts` L262-264, searched by
+  `ts/util/filterAndSortConversations.std.ts` L41; `ts/state/selectors/search.preload.ts`
+  L104). `getTitle` itself (`ts/util/getTitle.dom.ts`) has no case for it.
+- **CONFIRMED** The avatar: `noteToSelf` (`BaseConversationListItem.dom.tsx` L117, L191;
+  header L552; `ContactListItem.dom.tsx` L255) draws the `module-Avatar__icon--note-to-self`
+  icon (`ts/components/Avatar.dom.tsx` L225-233; `stylesheets/components/Avatar.scss` L96-120:
+  `images/icons/v3/note/note.svg` as a mask at 62.5 % in the avatar's foreground colour on its
+  colour), never our profile picture (`hasLocalImage = !noteToSelf && ...`, L167) and no badge
+  (L304).
+- **CONFIRMED** After the name an "official chat" badge, `OfficialChatInlineBadge` (a filled
+  seal with a check, decorative: `label={null}`), in the list (`ContactName.dom.tsx` L104-109,
+  for `isSignalConversation || isMe`) and the header (L93-100). The header's subtitle is
+  `icu:ConversationHero--signal-official-chat-title` "Official chat" (`isOfficialChat`,
+  L565-586; `messages.json` L5061-5064).
+- **CONFIRMED** The row's second line is the last message preview as for any chat
+  (ConversationListItem L132-230: blocked, message request, typing, draft, deleted, or the
+  last message with its status icon; else `null`, with no Note to Self or "Official chat"
+  case). An empty chat has no second line at all: `BaseConversationListItem.dom.tsx` L221-232
+  renders the message line only for `messageText || isUnread`. Sorting is the same as for any
+  chat.
+- **CONFIRMED** Pickers and contact lists (`ContactListItem.dom.tsx`): the title "Note to
+  Self" through `ContactName isMe`, so with the official-chat badge (L89-93); no About text for
+  `isMe` (L104); the call, remove and block buttons hidden for it (L128-152); the
+  `noteToSelf` avatar (L255). signal-web has no picker (no forward, no contact list).
+
+**signal-web.**
+- The core flags the conversation whose id is our ACI (`receive::is_note_to_self`, both ids
+  parsed; never a group or a `PNI:` id; no account known: none) with `noteToSelf: true` and the
+  title `names::NOTE_TO_SELF`, where every conversation the UI gets is titled
+  (`receive::titled_with`; `own`, a required argument of `titled`, `list_titled_conversations`
+  and `expiry::sweep_with`, from the session's receiver). Display only: never persisted, never
+  read back (serde skip), the stored record byte for byte the same. Core tests
+  `own_conversation_is_note_to_self`, `stored_conversation_record_never_carries_note_to_self`,
+  `sweep_update_of_our_own_conversation_is_note_to_self`,
+  `link_flow_end_to_end_with_fake_server`.
+- `parseConversation` accepts `noteToSelf` only as exactly `true` and only on a direct chat;
+  the renderer shows "Note to Self" for a flagged chat whatever its title (`conversationTitle`),
+  in the row, the header, the reply bar's author fallback and the list search (which finds it as
+  "note", not by its id).
+- The avatar: our own notepad drawing (`noteIcon`, the line-icon style, white on the chat's
+  colour, 62.5 % as Desktop), no initial, never our picture. The badge: our own drawing of the
+  seal-check shape (`officialBadge`: ten rounded scallops in the accent colour, a white check),
+  decorative. No Desktop asset is copied.
+- **DIFFERS** signal-web shows no message previews; the row's second line of other chats is
+  our kind stand-in ("Direct chat" / "Group"). Note to Self shows Desktop's empty-chat state
+  instead: no second line, only the unread badge when there is one (render test
+  `note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id`). "Official chat" is
+  only in the header, as Desktop.
+- Our own picture is never asked for: the renderer leaves Note to Self out of its pictures
+  request (open chat and rows), and the core drops our own ACI from any request
+  (`Client::get_pictures`; tests `note_to_self_is_never_in_a_pictures_request`,
+  `own_aci_is_never_a_picture`). Builds before 6.16 did ask for it (the chat was listed under
+  our ACI, and our own contact record can carry a profile key), so a record of our own picture
+  may be in the vault, counted against `TOTAL_BYTES` and never served: each connection deletes
+  it before the picture worker starts (`forget_own_picture`; test
+  `own_picture_from_an_earlier_build_is_dropped`). If signal-web ever shows our own picture
+  (as Desktop's settings do), it must not be stored under our ACI in the `picture` namespace:
+  each connection would delete it.
+- An unread badge alone on Note to Self's second line keeps to the right edge, lined up with
+  the other rows' badges (e2e `note_to_self_unread_badge_lines_up_with_the_others`).
+- Notifications are unchanged (`core/src/notify.rs` and the notifier do not use the
+  conversation's title or flag); a quote of our own message is "You" as before (`names::YOU`).
+
 ---
 
 ## 7. Message acceptance (message requests)

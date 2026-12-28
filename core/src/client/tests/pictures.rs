@@ -523,6 +523,7 @@ fn direct_conversation(id: &str) -> crate::model::Conversation {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     }
 }
 
@@ -673,4 +674,169 @@ fn open_group_queues_its_senders() {
     assert_eq!(client.inner.pictures.queued(), want);
     get(&mut pool, &client, &[&sender(2), &gid]);
     assert_eq!(client.inner.pictures.queued(), vec![sender(2)]);
+}
+
+/// Note to Self (signal-facts 6.16): our own ACI is never looked up,
+/// fetched or served as a picture, wherever it stands in the request (the
+/// renderer does not ask for it either). Dropped as the open chat, the
+/// view has no open chat.
+#[test]
+fn own_aci_is_never_a_picture() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let a = contact_with_picture(&mut pool, &e, &client, 1);
+    // Our own ACI as fetchable as any contact (a profile key, a profile
+    // naming an avatar, the blob on cdn 0): only the filter keeps it out.
+    let mut c = ContactNames::default();
+    c.profile_key = Some(KEY);
+    let store = client.store().unwrap();
+    pool.run_until(crate::receive::put_contact(&store, &me, &c))
+        .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    e.world
+        .profiles
+        .borrow_mut()
+        .insert(me.clone(), (200, json!({ "avatar": avatar_path(9) })));
+    e.world.cdn.borrow_mut().insert(
+        format!("/{}", avatar_path(9)),
+        (200, encrypt(&jpeg(9), &KEY)),
+    );
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    // Behind another chat: not served and not waiting in the queue.
+    let served = get(&mut pool, &client, &[&a, &me]);
+    assert!(!client.inner.pictures.queued().contains(&me));
+    assert_eq!(served, vec![(a.clone(), None)]);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone()]);
+    assert!(client.inner.pictures.view_open());
+    // As the open chat (an upper-case spelling is still us): dropped, and
+    // the view has no open chat.
+    let served = get(&mut pool, &client, &[&me.to_uppercase(), &a]);
+    assert_eq!(served.len(), 1);
+    assert_eq!(client.inner.pictures.view(), vec![a.clone()]);
+    assert!(
+        !client.inner.pictures.view_open(),
+        "our chat was the open one"
+    );
+    assert!(serve(&mut pool, &client, &[&me]).is_empty());
+    e.clock.advance(5_000);
+    pool.run_until_stalled();
+    assert!(!client.inner.pictures.queued().contains(&me));
+    let own_fetches = e
+        .world
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| r.1.starts_with(&format!("/v1/profile/{me}")))
+        .count();
+    assert_eq!(own_fetches, 0);
+    assert!(updated(&events).iter().all(|v| v["convId"] != me.as_str()));
+    assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+}
+
+/// An earlier build asked for our own picture (Note to Self was listed
+/// under our ACI), so a record of it may be in the vault, counted against
+/// the picture budget and never served again: each connection drops it.
+#[test]
+fn own_picture_from_an_earlier_build_is_dropped() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let store = client.store().unwrap();
+    let record = crate::pictures::PictureRecord {
+        source_tag: profile_tag(&KEY),
+        fetched_at_secs: SERVER_NOW / 1000,
+        bytes: Some(zeroize::Zeroizing::new(jpeg(9))),
+    };
+    pool.run_until(crate::pictures::store_record(
+        &store,
+        &me,
+        &record,
+        SERVER_NOW / 1000,
+    ))
+    .unwrap();
+    // Another contact's picture next to it: never touched.
+    let other = Aci::from_uuid_bytes([2; 16]).service_id_string();
+    let theirs = crate::pictures::PictureRecord {
+        source_tag: profile_tag(&KEY),
+        fetched_at_secs: SERVER_NOW / 1000,
+        bytes: Some(zeroize::Zeroizing::new(jpeg(2))),
+    };
+    pool.run_until(crate::pictures::store_record(
+        &store,
+        &other,
+        &theirs,
+        SERVER_NOW / 1000,
+    ))
+    .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let total = |pool: &mut LocalPool, store| {
+        pool.run_until(crate::pictures::load_index(store))
+            .unwrap()
+            .total()
+    };
+    assert_eq!(
+        total(&mut pool, &store),
+        (jpeg(9).len() + jpeg(2).len()) as u64
+    );
+    // The step itself, alone (a connection's other commits would flush its
+    // writes too, so a connection's ops alone would not tell): exactly the
+    // record's delete and the index's put, then its own vault commit.
+    let record_key = kept_key(&client, crate::pictures::NS_PICTURE, &me);
+    let index_key = kept_key(
+        &client,
+        crate::pictures::NS_PICTURE_INDEX,
+        crate::pictures::K_INDEX,
+    );
+    let session = client.inner.session.borrow().clone().unwrap();
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.inner.forget_own_picture(&session));
+    assert_eq!(
+        *e.backend.ops.borrow(),
+        vec![
+            ("delete", record_key),
+            ("put", index_key),
+            ("flush", vec![])
+        ],
+        "deleted, indexed, then committed"
+    );
+    // Nothing left to drop: no write, no commit.
+    e.backend.ops.borrow_mut().clear();
+    pool.run_until(client.inner.forget_own_picture(&session));
+    assert!(e.backend.ops.borrow().is_empty());
+    drop(session);
+    assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+    assert_eq!(
+        total(&mut pool, &store),
+        jpeg(2).len() as u64,
+        "only the other picture is counted"
+    );
+    let kept = pool
+        .run_until(read_record(&store, &other))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.bytes.as_deref().map(|b| b.to_vec()), Some(jpeg(2)));
+    // Each connection runs it: a record put back is gone after connecting.
+    pool.run_until(crate::pictures::store_record(
+        &store,
+        &me,
+        &record,
+        SERVER_NOW / 1000,
+    ))
+    .unwrap();
+    pool.run_until(store.flush()).unwrap();
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+    assert_eq!(total(&mut pool, &store), jpeg(2).len() as u64);
+    // Still gone after a restart; the other one stays.
+    pool.run_until(client.lock());
+    let reopened = reopen(&mut pool, &e);
+    let store = reopened.store().unwrap();
+    assert!(pool.run_until(read_record(&store, &me)).unwrap().is_none());
+    assert!(
+        pool.run_until(read_record(&store, &other))
+            .unwrap()
+            .is_some()
+    );
+    assert!(updated(&events).is_empty());
 }

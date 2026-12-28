@@ -3672,6 +3672,86 @@ function pictureChat() {
   return { h, document, window, sent, click, pagehide: () => fns.pagehide(new window.Event("pagehide")) };
 }
 
+// Our own conversation (facts 6.16): the core may still send a raw id or our name as title.
+const NTS = { id: "ed83051d-0000-4000-8000-000000000001", kind: "direct", title: "ed83051d", lastTs: 3, unread: 0,
+  autoKeep: false, noteToSelf: true };
+
+test("note_to_self_row_shows_desktops_title_icon_and_badge_never_the_id", () => {
+  installDom();
+  for (const title of ["ed83051d", "Our Name", ""]) {
+    const row = R.renderConversationRow({ ...NTS, title }, false, () => {}, document, "blob:null/self", () => {});
+    assert.equal(row.querySelector(".name").textContent, "Note to Self", title);
+    assert.ok(!row.textContent.includes("ed83051d"), "no id anywhere in the row");
+    assert.ok(!row.textContent.includes("Our Name"));
+    assert.ok(!row.textContent.includes("Direct chat"), "not a direct chat with someone");
+    // Desktop's empty chat (facts 6.16): no second line at all, so no "Official chat" here.
+    assert.ok(!row.querySelector(".kind"), "no kind line");
+    assert.ok(!row.textContent.includes("Official chat"));
+    assert.equal(row.querySelectorAll(".col > .row").length, 1, "the name line only");
+    // The notepad avatar: an icon, no initial, never our own picture (Desktop hasLocalImage).
+    const av = row.querySelector(".av");
+    assert.ok(av.classList.contains("nts"), av.className);
+    assert.equal(av.getAttribute("aria-hidden"), "true");
+    assert.equal(av.querySelector("img"), null);
+    assert.equal(av.textContent, "");
+    assert.equal(av.querySelector("svg").getAttribute("data-icon"), "note");
+    // Desktop's official-chat badge after the name, decorative.
+    const badge = row.querySelector(".name-row .official");
+    assert.ok(badge, "badge");
+    assert.equal(badge.getAttribute("aria-hidden"), "true");
+    assert.equal(badge.querySelector("svg").getAttribute("data-icon"), "official");
+    // Desktop's seal-check shape (our own drawing): a scalloped seal, not a disc, and a check.
+    assert.ok(!badge.querySelector("circle"), "not a disc");
+    assert.ok(badge.querySelector("path.official-seal"));
+    assert.ok(badge.querySelector("path.official-check"));
+  }
+  // Unread: the second line holds the badge only (Desktop: messageText || isUnread).
+  const unread = R.renderConversationRow({ ...NTS, unread: 4 }, false, () => {});
+  const lines = unread.querySelectorAll(".col > .row");
+  assert.equal(lines.length, 2);
+  assert.equal(lines[1].textContent, "4");
+  assert.ok(!lines[1].querySelector(".kind"));
+  assert.equal(R.renderConversationRow({ ...NTS, unread: 4 }, true, () => {}).querySelectorAll(".col > .row").length, 1,
+    "selected: no badge, no second line");
+  // Every other chat as before: no badge, its initial, "Direct chat".
+  const plain = R.renderConversationRow(CONV, false, () => {});
+  assert.equal(plain.querySelector(".official"), null);
+  assert.equal(plain.querySelector(".av").textContent, "L");
+  assert.equal(plain.querySelector(".kind").textContent, "Direct chat");
+  assert.equal(plain.querySelector(".av svg"), null);
+});
+
+test("note_to_self_header_and_list_order", () => {
+  const { document, window } = installDom();
+  const parent = {};
+  const fns = {};
+  const h = M.startRenderer({ parent, addEventListener: (t, fn) => { fns[t] = fn; } }, document);
+  fns.message({ source: parent, ports: [{ postMessage: () => {} }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV, NTS, CONV2] });
+  // Sorted by time as every chat (Max 2 < Note to Self 3).
+  const names = [...document.querySelectorAll(".conv .name")].map((e) => e.textContent);
+  assert.deepEqual(names, ["Note to Self", "Max", "Lena"]);
+  rowOf(document, "Note to Self").dispatchEvent(new window.Event("click"));
+  const head = document.querySelector(".pane-head");
+  assert.equal(head.querySelector(".title").textContent, "Note to Self");
+  assert.ok(head.querySelector(".official"), "badge in the header");
+  assert.ok(head.textContent.includes("Official chat"), head.textContent);
+  assert.ok(!head.textContent.includes("Direct chat"));
+  assert.ok(!head.textContent.includes("ed83051d"));
+  assert.ok(head.querySelector(".av.nts svg"), "the notepad avatar in the header");
+  // Search finds it by Desktop's searchable title.
+  const search = document.querySelector("input.search");
+  const shown = (q) => {
+    search.value = q;
+    search.dispatchEvent(new window.Event("input"));
+    return [...document.querySelectorAll(".conv")].filter((b) => !b.hidden && b.style.display !== "none")
+      .map((b) => b.querySelector(".name").textContent);
+  };
+  assert.deepEqual(shown("note"), ["Note to Self"]);
+  assert.deepEqual(shown("ed83"), []);
+});
+
 test("a_row_with_a_picture_shows_a_decorative_img_over_the_initial", () => {
   installDom();
   const row = R.renderConversationRow(CONV, false, () => {}, document, "blob:null/7", () => {});
@@ -3839,6 +3919,27 @@ test("the_pictures_request_says_open_only_when_its_first_id_is_the_open_chat", (
     "the same ids, now open: sent again");
   r.click(rowOf(r.document, "Chat 1"));
   assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1", "g:top"], open: true });
+});
+
+test("note_to_self_is_never_in_a_pictures_request", () => {
+  // Its avatar is the notepad (facts 6.16): our own picture is never asked for, open or not.
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  const convs = [NTS, { id: "aci:1", kind: "direct", title: "Chat 1", lastTs: 2, unread: 0, autoKeep: false }];
+  r.h.apply({ t: "conversations", items: convs });
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: false });
+  r.click(rowOf(r.document, "Note to Self"));
+  assert.ok(r.document.querySelector(".pane-head .av.nts"), "our chat is open");
+  for (const a of r.sent.filter((x) => x.t === "pictures")) {
+    assert.ok(!a.ids.includes(NTS.id), JSON.stringify(a));
+  }
+  // Moving between the two: our chat open is never "open" in a request.
+  r.h.apply({ t: "conversations", items: [NTS], complete: true });
+  r.click(rowOf(r.document, "Chat 1"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: true });
+  r.click(rowOf(r.document, "Note to Self"));
+  assert.deepEqual(lastPictures(r.sent), { t: "pictures", ids: ["aci:1"], open: false });
+  for (const a of r.sent.filter((x) => x.t === "pictures")) assert.ok(!a.ids.includes(NTS.id));
 });
 
 test("review_focus_4_wipe_lock_pagehide_and_screen_change_revoke_every_picture_url", () => {

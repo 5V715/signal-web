@@ -77,6 +77,11 @@ pub fn display_name(contact: Option<&ContactNames>, service_id: &str) -> String 
 /// `icu:you`, `_locales/en/messages.json` L1381-1384).
 pub const YOU: &str = "You";
 
+/// What our own conversation is called everywhere the UI shows its
+/// title (Desktop's `icu:noteToSelf`, `_locales/en/messages.json`
+/// L3371-3374; signal-facts 6.16). Never our own name or id.
+pub const NOTE_TO_SELF: &str = "Note to Self";
+
 /// What a group without a title is called where no id may be shown (a
 /// private reply's group, Desktop's `icu:Quote__unknown-group`).
 pub const UNKNOWN_GROUP: &str = "Unknown group";
@@ -265,6 +270,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         assert_eq!(conversation_title(&conv, None, None), "+4930123456");
         let mut c = ContactNames::default();
@@ -295,6 +301,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         let info = GroupInfo {
             title: Some("Team".into()),

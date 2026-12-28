@@ -1400,6 +1400,27 @@ fn link_flow_end_to_end() {
             .iter()
             .any(|e| e["type"] == "messageAdded" && e["message"]["body"] == "note")
     );
+    // Our own conversation is Note to Self (signal-facts 6.16): never its
+    // id, flagged for the UI; Alice's is not.
+    let convs: Value =
+        serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    let convs = convs.as_array().unwrap();
+    let mine = convs.iter().find(|c| c["id"] == me).expect("listed");
+    assert_eq!(mine["title"], "Note to Self");
+    assert_eq!(mine["noteToSelf"], true);
+    let theirs = convs.iter().find(|c| c["id"] == alice_id).unwrap();
+    assert!(theirs.get("noteToSelf").is_none(), "{theirs}");
+    let ours: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == me)
+        .cloned()
+        .collect();
+    assert!(!ours.is_empty(), "the send reported our conversation");
+    for e in &ours {
+        assert_eq!(e["conversation"]["title"], "Note to Self", "{e}");
+        assert_eq!(e["conversation"]["noteToSelf"], true, "{e}");
+    }
 
     pool.run_until(client.lock());
     pool.run_until_stalled();
@@ -2848,6 +2869,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2935,6 +2957,7 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     };
     pool.run_until(crate::receive::put_conversation(
         &client.store().unwrap(),
@@ -2988,6 +3011,7 @@ fn report_imported_counts_unreadable_titles_without_content() {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         pool.run_until(crate::receive::put_conversation(&store, &c))
             .unwrap();
@@ -4609,6 +4633,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 expire_timer_version: 0,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             },
         )
         .await
@@ -4808,6 +4833,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 expire_timer_version: 0,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             },
         )
         .await
@@ -5331,6 +5357,7 @@ fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
                 expire_timer_version: 0,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             },
         )
         .await
@@ -5432,6 +5459,7 @@ fn import_batch_updates_reach_the_sink_together_before_history_imported() {
                         expire_timer_version: 0,
                         send_state: None,
                         hidden: None,
+                        note_to_self: None,
                     },
                 },
             );
@@ -7053,6 +7081,7 @@ async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, i
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         },
     )
     .await
@@ -7777,6 +7806,7 @@ fn group_conv(id: &str) -> Conversation {
         expire_timer_version: 0,
         send_state: None,
         hidden: None,
+        note_to_self: None,
     }
 }
 

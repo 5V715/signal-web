@@ -109,6 +109,14 @@ pub struct Conversation {
     /// record layout carries it), never read from outside.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// `Some(true)` only for our own conversation (our ACI), which the UI
+    /// shows as Desktop's "Note to Self" (signal-facts 6.16), with the
+    /// title [`crate::names::NOTE_TO_SELF`]. Set where the UI gets the
+    /// conversation ([`crate::receive::titled`]); `None` otherwise and in
+    /// the stored record. Never persisted (no record layout carries it),
+    /// never read from outside.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub note_to_self: Option<bool>,
 }
 
 /// Whether the composer of a group conversation may send (constraint C3,
@@ -704,6 +712,8 @@ impl fmt::Debug for Conversation {
             .field("expire_timer_s", &self.expire_timer_s)
             .field("expire_timer_version", &self.expire_timer_version)
             .field("send_state", &self.send_state)
+            .field("hidden", &self.hidden)
+            .field("note_to_self", &self.note_to_self)
             .finish()
     }
 }
@@ -2058,6 +2068,7 @@ mod persist {
                 expire_timer_version: c.expire_timer_version,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             }
         }
     }
@@ -2589,6 +2600,7 @@ mod v1 {
                 expire_timer_version: 0,
                 send_state: None,
                 hidden: None,
+                note_to_self: None,
             }
         }
     }
@@ -3139,6 +3151,7 @@ impl ConversationRecord {
                     expire_timer_version: 0,
                     send_state: None,
                     hidden: None,
+                    note_to_self: None,
                 })
             }),
         }
@@ -4437,6 +4450,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: Some(SendState::AdminsOnly),
             hidden: None,
+            note_to_self: None,
         };
         assert_eq!(jv(&c)["sendState"], json!("admins-only"));
         // Never read back from JSON (display only).
@@ -4617,6 +4631,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         assert_eq!(
             j(&Event::ConversationUpdated { conversation }),
@@ -6929,6 +6944,7 @@ mod tests {
                     expire_timer_version: 0,
                     send_state: None,
                     hidden: None,
+                    note_to_self: None,
                 }
             );
         }
@@ -6997,6 +7013,7 @@ mod tests {
             expire_timer_version: 7,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         let bytes = encode_conversation(&c).unwrap();
         assert_eq!(bytes[0], 3, "V3");
@@ -7066,6 +7083,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         assert_eq!(
             ConversationRecord::decode(&bytes).unwrap(),
@@ -7159,6 +7177,7 @@ mod tests {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         })
         .unwrap();
         for tag in 2..=31u8 {
@@ -7271,6 +7290,7 @@ mod tests {
             expire_timer_version: 3,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         let ev = Event::ConversationUpdated {
             conversation: conv.clone(),

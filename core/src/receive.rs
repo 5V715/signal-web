@@ -643,9 +643,18 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
 /// for a group its [`SendState`](crate::model::SendState) from the stored
 /// group state ([`crate::model::send_state`]; no record or no state yet:
 /// loading), and `hidden` ([`accept::is_hidden`]) as
-/// [`Conversation::hidden`]. Every conversation the UI gets passes here.
-pub(crate) fn titled_with(mut c: Conversation, names: &Names, hidden: bool) -> Conversation {
+/// [`Conversation::hidden`]. Our own conversation (`own`: our ACI, see
+/// [`is_note_to_self`]) is titled [`names::NOTE_TO_SELF`] and flagged
+/// [`Conversation::note_to_self`], whatever its name record says. Every
+/// conversation the UI gets passes here.
+pub(crate) fn titled_with(
+    mut c: Conversation,
+    names: &Names,
+    hidden: bool,
+    own: &str,
+) -> Conversation {
     c.hidden = hidden.then_some(true);
+    c.note_to_self = None;
     match names {
         Names::Contact(contact) => {
             c.title = names::conversation_title(&c, contact.as_ref(), None);
@@ -657,7 +666,24 @@ pub(crate) fn titled_with(mut c: Conversation, names: &Names, hidden: bool) -> C
                 .then(|| crate::model::send_state(group.as_ref().and_then(|g| g.state.as_ref())));
         }
     }
+    if is_note_to_self(&c, Some(own)) {
+        c.title = names::NOTE_TO_SELF.to_owned();
+        c.note_to_self = Some(true);
+    }
     c
+}
+
+/// Whether `c` is our own conversation, Desktop's Note to Self (signal-facts
+/// 6.16): a direct conversation whose id is the ACI `own` (both parsed, so
+/// the spelling of either does not matter). `None` (no account known), a
+/// group or a PNI id: never.
+pub(crate) fn is_note_to_self(c: &Conversation, own: Option<&str>) -> bool {
+    let Some(own) = own.and_then(Aci::parse_from_service_id_string) else {
+        return false;
+    };
+    c.kind == ConversationKind::Direct
+        && !c.id.starts_with("PNI:")
+        && Aci::parse_from_service_id_string(&c.id) == Some(own)
 }
 
 /// Display names looked up so far while building views (by contact id), so
@@ -1187,14 +1213,16 @@ async fn quote_view<B: KvBackend + Clone>(
 /// record that does not decode (damaged, unknown version) counts as
 /// absent, so it never blocks receiving or listing (an unreadable
 /// acceptance record hides nothing); a storage error reading either is
-/// returned.
+/// returned. `own`: our ACI (Note to Self, [`titled_with`]); required, so
+/// no caller can leave it out (a string that is not an ACI: nobody).
 pub(crate) async fn titled<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
+    own: &str,
     c: Conversation,
 ) -> Result<Conversation, CoreError> {
     let names = names_of(store, c.kind, &c.id).await?;
     let hidden = accept::is_hidden(store, &c.id).await?;
-    Ok(titled_with(c, &names, hidden))
+    Ok(titled_with(c, &names, hidden, own))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
@@ -1202,6 +1230,7 @@ pub(crate) async fn titled<B: KvBackend + Clone>(
 /// asked of the vault in one round first.
 pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
+    own: &str,
 ) -> Result<Vec<Conversation>, CoreError> {
     let convs = list_conversations(store).await?;
     let keys: Vec<(&str, &str)> = convs
@@ -1211,7 +1240,7 @@ pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     store.prefetch(&keys).await?;
     let mut out = vec![];
     for c in convs {
-        out.push(titled(store, c).await?);
+        out.push(titled(store, own, c).await?);
     }
     Ok(out)
 }
@@ -3246,7 +3275,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         if let Some(c) = conv {
             events.push(Event::ConversationUpdated {
-                conversation: titled(&self.store, c).await?,
+                conversation: titled(&self.store, &self.our_aci_str(), c).await?,
             });
         }
         Ok(events)
@@ -3484,9 +3513,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match names {
             Some(n) => {
                 let hidden = accept::is_hidden(&self.store, &conv.id).await?;
-                Ok(titled_with(conv, &n, hidden))
+                Ok(titled_with(conv, &n, hidden, &self.our_aci_str()))
             }
-            None => titled(&self.store, conv).await,
+            None => titled(&self.store, &self.our_aci_str(), conv).await,
         }
     }
 
@@ -3512,6 +3541,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             expire_timer_version: 0,
             send_state: None,
             hidden: None,
+            note_to_self: None,
         };
         Ok((c, Some(names)))
     }
@@ -3761,7 +3791,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             out.receipts = self.receipt_targets(&conv, sent_any, &out.reads).await?;
         }
         out.events.push(Event::ConversationUpdated {
-            conversation: titled(&self.store, conv).await?,
+            conversation: titled(&self.store, &self.our_aci_str(), conv).await?,
         });
         Ok(out)
     }
@@ -3875,7 +3905,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     message: message_view(&self.store, Some(&self.our_aci_str()), &msg).await?,
                 },
                 Event::ConversationUpdated {
-                    conversation: titled(&self.store, conv).await?,
+                    conversation: titled(&self.store, &self.our_aci_str(), conv).await?,
                 },
             ],
             Some(read),
