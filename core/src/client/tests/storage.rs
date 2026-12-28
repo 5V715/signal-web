@@ -143,20 +143,36 @@ fn contact(aci: Aci, blocked: bool, whitelisted: bool, hidden: bool) -> Rec {
 pub(super) struct Published {
     plaintexts: Vec<Vec<u8>>,
     sealed: Vec<Vec<u8>>,
+    /// The storage id of each record, in order.
+    raws: Vec<[u8; 16]>,
 }
 
 /// Put the manifest `version` with `recs` on the fake storage host,
 /// encrypted under `master` (the records replace all earlier ones).
 pub(super) fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Published {
+    let raws: Vec<[u8; 16]> = recs.iter().map(|_| rand::random()).collect();
+    publish_as(w, master, version, recs, &raws)
+}
+
+/// [`publish`] with the storage id of each record given (an unchanged
+/// record keeps its id).
+fn publish_as(
+    w: &World,
+    master: &[u8; 32],
+    version: u64,
+    recs: &[Rec],
+    raws: &[[u8; 16]],
+) -> Published {
     let k = StorageKey::from_master(master);
     let mut ids = vec![];
     let mut items = HashMap::new();
     let mut out = Published {
         plaintexts: vec![],
         sealed: vec![],
+        raws: raws.to_vec(),
     };
-    for r in recs {
-        let raw: [u8; 16] = rand::random();
+    for (r, raw) in recs.iter().zip(raws) {
+        let raw = *raw;
         let (ty, plain) = match r {
             Rec::Contact {
                 aci,
@@ -278,11 +294,7 @@ impl Chat {
             crate::storage_service::sync::StorageStateRecord::decode,
         ))
         .unwrap()
-        .map(
-            |crate::storage_service::sync::StorageStateRecord::V1 { manifest_version }| {
-                manifest_version
-            },
-        )
+        .map(|r| r.version())
     }
 
     /// The stored typing indicators setting (`None`: none read yet).
@@ -2473,6 +2485,62 @@ fn configuration_sync_then_storage_last_wins_run() {
     assert_eq!(c.typing(), Some(true));
     // A Configuration sync without the field leaves it.
     c.phone_sends(&own, &tx, 5, configuration(None));
+    assert_eq!(c.typing(), Some(true));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Desktop merges a record only when its storage id is new
+/// (storage.preload.ts L2012-2017, L2449): an unchanged ACCOUNT record in
+/// a newer manifest does not undo a later Configuration sync.
+#[test]
+fn unchanged_account_record_keeps_the_configuration_setting() {
+    on_big_stack(unchanged_account_record_keeps_the_configuration_setting_run);
+}
+
+fn unchanged_account_record_keeps_the_configuration_setting_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let a_id = a.service_id_string();
+    let recs = |pins: Vec<Pin>| {
+        vec![Rec::Account {
+            typing: false,
+            pins,
+        }]
+    };
+    let v3 = publish(&c.e.world, &MASTER, 3, &recs(vec![Pin::Aci(a)]));
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(false));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    c.phone_sends(&own, &tx, 1, configuration(Some(true)));
+    assert_eq!(c.typing(), Some(true));
+    // v4 with the same ACCOUNT record (same storage id): the setting stays.
+    publish_as(&c.e.world, &MASTER, 4, &recs(vec![Pin::Aci(a)]), &v3.raws);
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.typing(), Some(true));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    // v5 with a changed ACCOUNT record (a new storage id): it wins.
+    publish(&c.e.world, &MASTER, 5, &recs(vec![]));
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(5));
+    assert_eq!(c.typing(), Some(false));
+    assert_eq!(c.pinned(), Some(vec![]));
+    // A manifest without an ACCOUNT record keeps a later Configuration
+    // sync's setting.
+    c.phone_sends(&own, &tx, 4, configuration(Some(true)));
+    publish(
+        &c.e.world,
+        &MASTER,
+        6,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    c.phone_sends(&own, &tx, 5, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(6));
     assert_eq!(c.typing(), Some(true));
     c.pool.run_until(c.client.lock());
 }

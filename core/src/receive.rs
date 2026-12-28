@@ -3470,8 +3470,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             // setting, always replaced, an absent field counting as off
             // (`Boolean(readReceipts)`); and the typing indicators setting
             // only when present (`typingIndicators === true || === false`,
-            // L2494-2496), the same record the storage sync writes, so the
-            // last one received wins (signal-facts §11.3).
+            // L2494-2496), the same record the storage sync writes from a
+            // new ACCOUNT record (signal-facts §11.3). A STARTED later in
+            // the batch reads the staged value at the gate (test
+            // `configuration_off_gates_typing_later_in_the_batch`).
             // (In this envelope's commit; the persist lock is held.)
             Some(sp::sync_message::Content::Configuration(c)) => {
                 self.store_read_receipts(c.read_receipts.unwrap_or(false))

@@ -5048,18 +5048,36 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   default is off (`ts/util/Settings.dom.ts` L9-11). signal-web stores it as `client/storage-typing`
   (a `V1`-tagged `bool`, decoded strictly; absent or undecodable reads as off) in the sync's
   one commit with the pins and the version, and writes it only when it changed. A manifest
-  without an ACCOUNT record that decodes leaves the stored value (none yet: off is stored, as
-  an empty pin list is) (tests `account_record_typing_setting_is_stored`,
-  `typing_setting_follows_the_phone`, `typing_record_round_trip_and_strict_decode`,
-  `manifest_without_account_keeps_pins`, `no_typing_before_the_setting_is_read`).
+  without an ACCOUNT record that decodes leaves the stored value (tests
+  `account_record_typing_setting_is_stored`, `typing_setting_follows_the_phone`,
+  `typing_record_round_trip_and_strict_decode`, `manifest_without_account_keeps_pins`).
+- **CONFIRMED: only a new ACCOUNT record is merged.** Desktop fetches and merges only the
+  records whose storage id is not known locally (`ts/services/storage.preload.ts` L2012-2017
+  `remoteOnlySet`, L2449), so an unchanged ACCOUNT record in a newer manifest does not undo a
+  later Configuration sync. signal-web keeps the storage id of the ACCOUNT record last applied
+  in the storage state record (`client/storage-state` `V2`, with the manifest version; a `Keys`
+  sync's reset forgets it) and applies `typingIndicators` only from a record with another id
+  (test `unchanged_account_record_keeps_the_configuration_setting`). The pins are still
+  re-applied from every ACCOUNT record read: an unchanged record holds the same pins and
+  nothing else writes them, so the result is the same.
+- **INFERRED: none yet, off is stored; equivalent to Desktop's unset item.** With no ACCOUNT
+  record and no Configuration sync, Desktop's `typingIndicators` item stays unset and reads as
+  `false` (`getTypingIndicatorSetting`, `get('typingIndicators', false)`, `Settings.dom.ts`
+  L9-11; bg L2510). signal-web stores `false` at the first applied manifest, as it stores an
+  empty pin list; it behaves the same, and it ends the one-time account read (below) on an
+  account without an ACCOUNT record (tests `credentials_and_keys_never_reach_the_vault_or_events`,
+  `no_typing_before_the_setting_is_read`).
 - **CONFIRMED: the Configuration sync.** Desktop's `onConfiguration` stores
   `typingIndicators` only when it is a boolean (`=== true || === false`, bg L2470-2501,
   L2494-2496; `SignalService.proto` L652, field 3). signal-web's existing Configuration arm
   (`Receiver::on_sync_message`, `core/src/receive.rs`, from our own other devices only) stores
   it in the envelope's commit when present and leaves it when absent; the read receipt setting
   is handled as before. Both syncs write the same record, Desktop's single `typingIndicators`
-  item, so the last one received wins (tests `configuration_sync_sets_typing`,
-  `configuration_sync_then_storage_last_wins`).
+  item, so the last one applied wins: a Configuration sync, or a storage sync with a new
+  ACCOUNT record (above) (tests `configuration_sync_sets_typing`,
+  `configuration_sync_then_storage_last_wins`). A STARTED later in the same receive batch
+  reads the value the sync staged and is dropped (test
+  `configuration_off_gates_typing_later_in_the_batch`).
 - **CONFIRMED (owner ruling 2026-12-28, as Desktop): turned off while our STARTED is out.**
   After the commit that stores "off", our refresh timers and any pending STARTED are dropped;
   a chat whose STARTED went out gets exactly one STOPPED at its pause (Desktop's pause timeout
@@ -5071,9 +5089,11 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   while off (bg L2509-2512) but keeps the typers it shows until their timers end; signal-web
   sends `typing off` for every typer right after the commit (after a storage sync's
   `conversationUpdated` events, or after the receive batch's events), so nothing is shown while
-  the setting is off, as the spec says. A STARTED earlier in the same receive batch as the
-  Configuration sync that turns it off is not shown either (test
-  `typing_in_the_batch_that_turns_it_off_is_not_shown`).
+  the setting is off, as the spec says. No STARTED of the receive batch whose Configuration
+  sync turns it off is shown, before or after the sync (tests
+  `typing_in_the_batch_that_turns_it_off_is_not_shown`,
+  `typing_after_the_configuration_off_in_one_batch_is_not_shown`). While it stays off, a
+  later sync does no typing work (test `storage_sync_while_off_does_no_typing_work`).
 - **INFERRED: the one-time account-only read on upgrade.** The account counts as read when
   both the pins and the setting are stored. An install that synced before the setting was read
   asks for the latest manifest once; when that is not newer than the stored version, only its

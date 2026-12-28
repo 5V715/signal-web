@@ -13342,3 +13342,36 @@ fn configuration_sync_sets_typing() {
         assert!(!rx.take_typing_changed());
     });
 }
+
+/// The gate reads the setting a Configuration sync staged earlier in the
+/// same batch (not committed yet): a later STARTED is dropped.
+#[test]
+fn configuration_off_gates_typing_later_in_the_batch() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let off = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Configuration(
+                sp::sync_message::Configuration {
+                    typing_indicators: Some(false),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &off, T0).await, T0)
+            .await
+            .unwrap();
+        let ts = T0 + 1;
+        rx.handle(
+            &send(&a, &us, &typing(Some(ts), STARTED, None), ts).await,
+            ts,
+        )
+        .await
+        .unwrap();
+        assert!(rx.take_typing_seen().is_empty());
+        rx.commit().await.unwrap();
+        assert!(rx.take_typing_changed());
+    });
+}

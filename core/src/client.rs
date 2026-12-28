@@ -1626,6 +1626,9 @@ struct Session<B: KvBackend + Clone> {
     /// Bumped when `typing_in` changed or `typing_out` queued a value
     /// (wakes the typing worker).
     typing_wake: Pulse,
+    /// The typing setting `apply_typing_setting` last saw (`None`: not
+    /// yet): an "off" it already applied is not applied again.
+    typing_applied: Cell<Option<bool>>,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1710,6 +1713,7 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_stop: Cell::new(None),
             typing_in: RefCell::default(),
             typing_out: RefCell::default(),
+            typing_applied: Cell::new(None),
             typing_wake: Pulse::default(),
         })
     }
@@ -7510,9 +7514,10 @@ where
                     emit(sink, e);
                 }
                 // A Configuration sync of this batch stored the typing
-                // setting: applied first. Off, this batch's typing is
-                // dropped too (what came after the sync in the batch was
-                // already dropped by the receive gate).
+                // setting: applied first. Off, all of this batch's typing
+                // is dropped, whether it came before or after the sync
+                // (tests `typing_in_the_batch_that_turns_it_off_is_not_shown`,
+                // `typing_after_the_configuration_off_in_one_batch_is_not_shown`).
                 let shown =
                     !s.receiver.take_typing_changed() || self.apply_typing_setting(s, sink).await;
                 let typing = if shown {
@@ -7550,10 +7555,13 @@ where
     /// be read), every incoming typer goes off at once (`typing` events to
     /// `sink`) and our own typing stops ([`crate::typing::Outgoing::setting_off`]:
     /// a STARTED already out still gets its one STOPPED at its pause, as
-    /// Desktop; nothing else goes). Whether it is on.
+    /// Desktop; nothing else goes). An "off" already applied is not
+    /// applied again (nothing could have started meanwhile: showing and
+    /// sending check the setting). Whether it is on.
     async fn apply_typing_setting(&self, s: &Session<B>, sink: &EventSink) -> bool {
-        if s.receiver.typing_enabled().await.unwrap_or(false) {
-            return true;
+        let on = s.receiver.typing_enabled().await.unwrap_or(false);
+        if s.typing_applied.replace(Some(on)) == Some(on) || on {
+            return on;
         }
         let off = s.typing_in.borrow_mut().clear_all();
         s.typing_out.borrow_mut().setting_off();

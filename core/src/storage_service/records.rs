@@ -143,12 +143,14 @@ impl From<Undecryptable> for ItemsError {
 /// What [`decode_items`] keeps of a batch: the records acceptance takes
 /// and, when the batch held the ACCOUNT record and it decoded, its pinned
 /// list (possibly empty) and its `typingIndicators` (absent: `false`, the
-/// proto3 default). `typing` is `Some` exactly when `pinned` is. `Debug`
-/// prints counts and the flag only.
+/// proto3 default) and its storage id. `typing` and `account_id` are
+/// `Some` exactly when `pinned` is. `Debug` prints counts and the flag
+/// only.
 pub(crate) struct Decoded {
     pub remotes: Vec<Remote>,
     pub pinned: Option<Vec<String>>,
     pub typing: Option<bool>,
+    pub account_id: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Decoded {
@@ -156,7 +158,8 @@ impl fmt::Debug for Decoded {
         f.debug_struct("Decoded")
             .field("remotes", &self.remotes.len())
             .field("pinned", &self.pinned.as_ref().map(Vec::len))
-            .field("typing", &self.typing)
+            .field("typing_indicators", &self.typing)
+            .field("account_id", &self.account_id.is_some())
             .finish()
     }
 }
@@ -347,6 +350,7 @@ pub(crate) fn decode_items(
     let mut out = Vec::new();
     let mut pinned = None;
     let mut typing = None;
+    let mut account_id = None;
     for item in items {
         if item.key.is_empty() || item.value.is_empty() {
             return Err(ItemsError::Undecryptable);
@@ -390,6 +394,7 @@ pub(crate) fn decode_items(
             (Some(Record::Account(mut a)), Some(Type::Account)) if pinned.is_none() => {
                 pinned = Some(pinned_ids(&mut a));
                 typing = Some(a.typing_indicators);
+                account_id = Some(item.key.clone());
             }
             (Some(Record::Account(mut a)), _) => wipe_pinned_keys(&mut a),
             _ => {}
@@ -399,5 +404,6 @@ pub(crate) fn decode_items(
         remotes: out,
         pinned,
         typing,
+        account_id,
     })
 }

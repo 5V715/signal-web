@@ -40,7 +40,7 @@ use crate::account::Account;
 use crate::chat::Clock;
 use crate::client::{Signal, TransportFactory, unless_stopped};
 use crate::model::{
-    Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
+    Event, Layout, V1, V2, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
 use crate::net::tls::Roots;
 use crate::receive::{
@@ -57,18 +57,67 @@ pub(crate) const K_STORAGE_STATE: &str = "storage-state";
 const STATE_WHAT: &str = "storage state";
 
 /// The version of the last manifest applied (Desktop `manifestVersion`):
-/// the next sync asks only for a newer one. `V1` is postcard discriminant
-/// 1 followed by the version; there is no M1 layout, unknown versions and
-/// trailing bytes are errors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the next sync asks only for a newer one. `V2` also holds the storage id
+/// of the ACCOUNT record whose typing setting was last applied: Desktop
+/// merges a record only when its storage id is new (storage.preload.ts
+/// L2012-2017, L2449), so an unchanged ACCOUNT record does not undo a
+/// later Configuration sync (signal-facts §11.3). `V1` is postcard
+/// discriminant 1 followed by the version, `V2` discriminant 2 followed by
+/// the version and the id (1 to [`MAX_ACCOUNT_ID`] bytes); there is no M1
+/// layout, unknown versions, an id out of bounds and trailing bytes are
+/// errors. `Debug` prints the version and the id's length only.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum StorageStateRecord {
-    V1 { manifest_version: u64 },
+    V1 {
+        manifest_version: u64,
+    },
+    V2 {
+        manifest_version: u64,
+        account_id: Vec<u8>,
+    },
+}
+
+/// Longest ACCOUNT storage id kept (the phone's are 16 bytes); a longer
+/// one is not stored, so its setting applies at every sync.
+pub(crate) const MAX_ACCOUNT_ID: usize = 64;
+
+impl std::fmt::Debug for StorageStateRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V1 { manifest_version } => f
+                .debug_struct("V1")
+                .field("manifest_version", manifest_version)
+                .finish(),
+            Self::V2 {
+                manifest_version,
+                account_id,
+            } => f
+                .debug_struct("V2")
+                .field("manifest_version", manifest_version)
+                .field("account_id_len", &account_id.len())
+                .finish(),
+        }
+    }
+}
+
+fn account_id_ok(id: &[u8]) -> bool {
+    (1..=MAX_ACCOUNT_ID).contains(&id.len())
 }
 
 impl StorageStateRecord {
     pub(crate) fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        let Self::V1 { manifest_version } = self;
-        encode_tagged(STATE_WHAT, V1, manifest_version)
+        match self {
+            Self::V1 { manifest_version } => encode_tagged(STATE_WHAT, V1, manifest_version),
+            Self::V2 {
+                manifest_version,
+                account_id,
+            } => {
+                if !account_id_ok(account_id) {
+                    return Err(record_err(STATE_WHAT, "account id out of bounds"));
+                }
+                encode_tagged(STATE_WHAT, V2, &(manifest_version, account_id))
+            }
+        }
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
@@ -76,17 +125,40 @@ impl StorageStateRecord {
             Layout::Version(V1) => Ok(Self::V1 {
                 manifest_version: exact(STATE_WHAT, &bytes[1..])?,
             }),
+            Layout::Version(V2) => {
+                let (manifest_version, account_id): (u64, Vec<u8>) =
+                    exact(STATE_WHAT, &bytes[1..])?;
+                if !account_id_ok(&account_id) {
+                    return Err(record_err(STATE_WHAT, "account id out of bounds"));
+                }
+                Ok(Self::V2 {
+                    manifest_version,
+                    account_id,
+                })
+            }
             Layout::Version(tag) => Err(unknown_version(STATE_WHAT, tag)),
             Layout::M1 => Err(record_err(STATE_WHAT, "not a versioned record")),
         }
     }
+
+    /// The manifest version (tests).
+    #[cfg(test)]
+    pub(crate) fn version(&self) -> u64 {
+        match self {
+            Self::V1 { manifest_version }
+            | Self::V2 {
+                manifest_version, ..
+            } => *manifest_version,
+        }
+    }
 }
 
-/// The stored manifest version; none, or a record that does not decode:
-/// 0 (the next sync reads the latest manifest).
-pub(crate) async fn load_version<B: KvBackend + Clone>(
+/// The stored manifest version and ACCOUNT storage id; none, or a record
+/// that does not decode: 0 and none (the next sync reads the latest
+/// manifest and applies its ACCOUNT record).
+pub(crate) async fn load_state<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
-) -> Result<u64, CoreError> {
+) -> Result<(u64, Option<Vec<u8>>), CoreError> {
     match store
         .get_with(
             crate::client::NS,
@@ -95,24 +167,52 @@ pub(crate) async fn load_version<B: KvBackend + Clone>(
         )
         .await
     {
-        Ok(Some(StorageStateRecord::V1 { manifest_version })) => Ok(manifest_version),
-        Ok(None) | Err(CoreError::Decode(_)) => Ok(0),
+        Ok(Some(StorageStateRecord::V1 { manifest_version })) => Ok((manifest_version, None)),
+        Ok(Some(StorageStateRecord::V2 {
+            manifest_version,
+            account_id,
+        })) => Ok((manifest_version, Some(account_id))),
+        Ok(None) | Err(CoreError::Decode(_)) => Ok((0, None)),
         Err(e) => Err(e),
     }
 }
 
-/// Stage `version` as the stored manifest version (buffered; the caller
-/// holds the persist lock and commits).
+/// The stored manifest version ([`load_state`]).
+pub(crate) async fn load_version<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<u64, CoreError> {
+    Ok(load_state(store).await?.0)
+}
+
+/// Stage `version` as the stored manifest version, with no ACCOUNT id (a
+/// `Keys` sync's reset: the next ACCOUNT record applies) (buffered; the
+/// caller holds the persist lock and commits).
 pub(crate) async fn store_version<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     version: u64,
 ) -> Result<(), CoreError> {
-    let bytes = StorageStateRecord::V1 {
-        manifest_version: version,
-    }
-    .encode()?;
+    store_state(store, version, None).await
+}
+
+/// Stage `version` and the ACCOUNT storage id `account_id` (none, or out
+/// of bounds: none kept) (buffered; the caller holds the persist lock and
+/// commits).
+pub(crate) async fn store_state<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    version: u64,
+    account_id: Option<&[u8]>,
+) -> Result<(), CoreError> {
+    let rec = match account_id.filter(|id| account_id_ok(id)) {
+        Some(id) => StorageStateRecord::V2 {
+            manifest_version: version,
+            account_id: id.to_vec(),
+        },
+        None => StorageStateRecord::V1 {
+            manifest_version: version,
+        },
+    };
     store
-        .put_encoded(crate::client::NS, K_STORAGE_STATE, &bytes)
+        .put_encoded(crate::client::NS, K_STORAGE_STATE, &rec.encode()?)
         .await
 }
 
@@ -209,9 +309,11 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 ///    the group record of each pinned group not known yet whose
 ///    GroupV2Record the batch holds (key only, as a first group message
 ///    stores it; Desktop's `ensureGroup`, signal-facts §7.8), the pins,
-///    the typing setting and the version staged, then committed. Without
-///    an ACCOUNT record that decodes the stored pins and setting stay
-///    (none stored yet: an empty list and off, Desktop's default). The
+///    the typing setting (only from an ACCOUNT record whose storage id is
+///    new, as Desktop) and the version with that id staged, then
+///    committed. Without an ACCOUNT record that decodes the stored pins
+///    and setting stay (none stored yet: an empty list and off, which
+///    reads as Desktop's unset item). The
 ///    caller applies the setting after the commit (the client's
 ///    `apply_typing_setting`). Nothing is applied when
 ///    the effective key changed meanwhile (a `Keys` sync; its own sync
@@ -264,6 +366,8 @@ struct Fetched {
     remotes: Vec<Remote>,
     pinned: Option<Vec<String>>,
     typing: Option<bool>,
+    /// The ACCOUNT record's storage id (with `typing`).
+    account_id: Option<Vec<u8>>,
 }
 
 /// Steps 2-3 of [`run_sync`] with the storage key of `master`; the
@@ -322,6 +426,7 @@ where
     let mut remotes = Vec::new();
     let mut pinned = None;
     let mut typing = None;
+    let mut account_id = None;
     for batch in ids.chunks(MAX_READ_KEYS) {
         let items = read(s, &creds, batch)
             .await
@@ -335,6 +440,7 @@ where
                 }
                 if typing.is_none() {
                     typing = d.typing;
+                    account_id = d.account_id;
                 }
             }
             Err(ItemsError::Undecryptable) => return Err(SyncOutcome::Undecryptable),
@@ -350,6 +456,7 @@ where
         remotes,
         pinned,
         typing,
+        account_id,
     })
 }
 
@@ -390,6 +497,7 @@ where
         remotes,
         pinned,
         typing,
+        account_id,
     } = fetched;
     // One round for the reads under the locks, before the gate: a read
     // there would hold off receiving for a round trip each. Nothing is
@@ -417,7 +525,11 @@ where
             Remote::Contact { .. } => None,
         })
         .collect();
-    let mut extra = vec![(crate::client::NS, K_PINNED), (crate::client::NS, K_TYPING)];
+    let mut extra = vec![
+        (crate::client::NS, K_PINNED),
+        (crate::client::NS, K_TYPING),
+        (crate::client::NS, K_STORAGE_STATE),
+    ];
     for (id, gid) in &learnable {
         extra.push((NS_GROUP, id.as_str()));
         extra.push((NS_GROUPIDX, gid.as_str()));
@@ -446,12 +558,22 @@ where
         let Ok(old_typing) = load_typing(s.store).await else {
             return None;
         };
+        let Ok((_, old_account)) = load_state(s.store).await else {
+            return None;
+        };
         // No ACCOUNT record that decodes: the stored pins and setting stay.
         let new_pins = pinned
             .clone()
             .or_else(|| old_pins.clone())
             .unwrap_or_default();
-        let new_typing = typing.or(old_typing).unwrap_or(false);
+        // The setting of an ACCOUNT record whose storage id is new only, as
+        // Desktop merges (storage.preload.ts L2012-2017, L2449): an
+        // unchanged record does not undo a later Configuration sync. The
+        // pins are re-applied from every ACCOUNT record read: an unchanged
+        // record has the same pins, and nothing else writes them.
+        let fresh = account_id.is_some() && *account_id != old_account;
+        let new_typing = typing.filter(|_| fresh).or(old_typing).unwrap_or(false);
+        let new_account = account_id.as_deref().or(old_account.as_deref());
         let written = async {
             let mut changed = BTreeSet::new();
             for r in remotes {
@@ -486,12 +608,11 @@ where
                     }
                 }
             }
-            // One item with the Configuration sync's: the last received
-            // wins (signal-facts §11.3).
+            // One item with the Configuration sync's (signal-facts §11.3).
             if old_typing != Some(new_typing) {
                 store_typing(s.store, new_typing).await?;
             }
-            store_version(s.store, *version).await?;
+            store_state(s.store, *version, new_account).await?;
             Ok::<_, CoreError>(Changed {
                 ids: changed,
                 old_pins: old_pins.unwrap_or_default(),

@@ -1185,3 +1185,59 @@ fn no_typing_before_the_setting_is_read_run() {
     assert!(c.sent_to_bob(&mut bob).is_empty());
     c.pool.run_until(c.client.lock());
 }
+
+/// [Configuration off, STARTED] in one batch: the STARTED is not shown.
+#[test]
+fn typing_after_the_configuration_off_in_one_batch_is_not_shown() {
+    on_big_stack(typing_after_the_configuration_off_in_one_batch_is_not_shown_run);
+}
+
+fn typing_after_the_configuration_off_in_one_batch_is_not_shown_run() {
+    let (mut c, tx, _bob) = Chat::typing_bob(true);
+    let own = c.own_phone();
+    let a = c.pool.run_until(Alice::new());
+    c.push_from(&tx, &a, 0, 1, &text("hi", T0 - 1000), T0 - 1000);
+    c.take_events();
+    let off = c.own_envelope(&own, 2, configuration(Some(false)));
+    let typing = c.envelope_from(&a, 1, &started(T0 + 3), T0 + 3);
+    c.push_batch(&tx, vec![(2, off), (3, typing)]);
+    assert_eq!(c.typing(), Some(false));
+    assert!(typing_events(&c.take_events()).is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+/// While the setting stays off, a storage sync does no typing work (no
+/// `setting_off`, no wake of the typing workers); a change does.
+#[test]
+fn storage_sync_while_off_does_no_typing_work() {
+    on_big_stack(storage_sync_while_off_does_no_typing_work_run);
+}
+
+fn storage_sync_while_off_does_no_typing_work_run() {
+    let (mut c, _bob) = Chat::typing_bob_offline(false);
+    c.e.world.storage.on.set(true);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: false,
+            pins: vec![],
+        }],
+    );
+    let (tx, _) = c.typing_connect();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(false));
+    let before = c.client.session().unwrap().typing_wake.count();
+    c.storage_typing(&own, &tx, 1, 4, false, vec![]);
+    assert_eq!(c.client.session().unwrap().typing_wake.count(), before);
+    // On, then off again: that change does the work.
+    c.storage_typing(&own, &tx, 2, 5, true, vec![]);
+    assert_eq!(c.typing(), Some(true));
+    let on = c.client.session().unwrap().typing_wake.count();
+    c.storage_typing(&own, &tx, 3, 6, false, vec![]);
+    assert_eq!(c.typing(), Some(false));
+    assert!(c.client.session().unwrap().typing_wake.count() > on);
+    c.pool.run_until(c.client.lock());
+}
