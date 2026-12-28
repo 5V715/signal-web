@@ -4368,7 +4368,13 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
     track, node or context running (test `denied_or_busy_microphone_leaves_nothing_running`).
   - **The hour, CONFIRMED** (`CompositionRecording.dom.tsx` L73-104): at one hour the recorder
     stops by itself and reports it (`onLimit`); the recording up to then is kept for "Send
-    anyway".
+    anyway". signal-web checks it on every worklet message and on a clock timer, so a
+    suspended context (no messages) still stops at the hour.
+  - **signal-web only: failures.** A worklet `processorerror`, or a message outside Desktop's
+    shapes and ranges (levels and waveform bytes are integers 0..255, at most 100 waveform
+    bytes, a finite duration >= 0), ends the attempt: everything is released and zero-filled. During
+    `start` it resolves "error" (also when it happens while the permission prompt is open);
+    once recording it calls `onError`, and `stop()` gives null.
 - **Output sample rate, CONFIRMED by running Desktop's build:** `wrapper.c` sets no output rate,
   so LAME picks it: at VBR quality 7 an input of 32 kHz or more (a 44.1 or 48 kHz context) gives
   **32 kHz** mono MPEG-1 Layer III frames (observed up to 96 kbps on white noise: MPEG-1 has

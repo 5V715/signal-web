@@ -82,18 +82,25 @@ export interface VoiceEnv {
   supported(): boolean;
   getUserMedia(): Promise<MediaStream>;
   newContext(): AudioContext;
+  /** `new AudioWorkletNode(ctx, name, options)`. */
+  newNode(ctx: AudioContext, name: string, options: AudioWorkletNodeOptions): AudioWorkletNode;
   /** The encoder worklet's URL (the trusted `./voice-worklet.js` only). */
   workletUrl(): string;
   /** Monotonic ms clock. */
   now(): number;
+  /** A one-shot timer (setTimeout) and its cancel. */
+  setTimer(fn: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
 }
 
 interface VoiceWindow {
   isSecureContext: boolean;
   navigator: { mediaDevices?: { getUserMedia?: (c: MediaStreamConstraints) => Promise<MediaStream> } };
   AudioContext?: typeof AudioContext;
-  AudioWorkletNode?: unknown;
+  AudioWorkletNode?: typeof AudioWorkletNode;
   performance: { now(): number };
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
 }
 
 /** The real VoiceEnv of a (top) window, with Desktop's input constraints. */
@@ -106,35 +113,44 @@ export function browserVoiceEnv(win: Window): VoiceEnv {
     getUserMedia: () => w.navigator.mediaDevices!.getUserMedia!({ audio: { channelCount: { ideal: 1 } } }),
     // No options: the device's sample rate, as Desktop (`audioRecorder.dom.ts` L21).
     newContext: () => new w.AudioContext!(),
+    newNode: (ctx, name, options) => new w.AudioWorkletNode!(ctx, name, options),
     workletUrl: () => scriptUrl("./voice-worklet.js"),
     now: () => w.performance.now(),
+    setTimer: (fn, ms) => w.setTimeout(fn, ms),
+    clearTimer: (h) => w.clearTimeout(h),
   };
 }
 
-/** What the worklet posts (voice-worklet.ts). */
-type WorkletMessage =
-  | { type: "chunk"; chunk: Uint8Array }
-  | { type: "peak"; peak: number }
-  | { type: "complete"; lametagFrame: Uint8Array; finalFrame: Uint8Array; waveform: number[]; durationS: number };
-
 type State = "idle" | "starting" | "recording" | "stopping";
 
+/** A "complete" from a cancelled recording that may still arrive: zero-filled, for this long. */
+const DRAIN_MS = 1000;
+
 const isBytes = (v: unknown): v is Uint8Array => v instanceof Uint8Array;
+const isLevel = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
 const wipe = (b: Uint8Array | ArrayBuffer): void => {
   // A buffer transferred away (to the worker) is detached: nothing is left here to fill.
   if (b.byteLength > 0) (b instanceof Uint8Array ? b : new Uint8Array(b)).fill(0);
 };
+/** Zero-fills whatever bytes a worklet message carries. */
+function wipeMessage(m: unknown): void {
+  if (typeof m !== "object" || m === null) return;
+  for (const v of Object.values(m)) if (isBytes(v)) wipe(v);
+}
 
 /**
  * One voice recording at a time: `start` → `stop` (or `cancel`), then again. Calls out of
  * order change nothing (`start` then resolves "error", `stop` the last result or null).
+ * Messages from the worklet are checked (Desktop's shapes and ranges); anything else is a
+ * failure, as is the worklet's `processorerror`.
  */
 export class VoiceRecorder {
   readonly #env: VoiceEnv;
   readonly #onPeak: (p: number) => void;
   readonly #onLimit: () => void;
+  readonly #onError: () => void;
   #state: State = "idle";
-  /** Bumped by every start and cancel: callbacks of an older recording do nothing. */
+  /** Bumped by every start, cancel and failure: callbacks of an older attempt do nothing. */
   #gen = 0;
   #ctx: AudioContext | null = null;
   #node: AudioWorkletNode | null = null;
@@ -143,26 +159,34 @@ export class VoiceRecorder {
   #chunks: Uint8Array[] = [];
   #startedAt = 0;
   #elapsed = 0;
+  #limitTimer: unknown = null;
   #result: Promise<VoiceResult | null> | null = null;
   #resolve: ((r: VoiceResult | null) => void) | null = null;
   #last: VoiceResult | null = null;
 
-  constructor(env: VoiceEnv, onPeak: (p: number) => void, onLimit: () => void) {
+  /**
+   * `onError`: a recording that had started ended by a failure (the worklet failed or sent
+   * something malformed). Everything is released then; a pending or later `stop()` gives null.
+   */
+  constructor(env: VoiceEnv, onPeak: (p: number) => void, onLimit: () => void, onError: () => void = () => {}) {
     this.#env = env;
     this.#onPeak = onPeak;
     this.#onLimit = onLimit;
+    this.#onError = onError;
   }
 
   /**
    * Opens the microphone (the permission prompt, if any, comes now) and starts encoding.
    * "denied": permission refused (`NotAllowedError`, `SecurityError`); "error": anything else
-   * (busy or missing device, the worklet failed). Either way nothing is left running.
+   * (busy or missing device, the worklet failed, a cancel meanwhile). Either way nothing is
+   * left running. The previous result, if any, is zero-filled.
    */
   start(): Promise<"recording" | "denied" | "error"> {
     if (this.#state !== "idle") return Promise.resolve("error");
     const gen = ++this.#gen;
     this.#state = "starting";
     this.#result = null;
+    if (this.#last) wipe(this.#last.bytes);
     this.#last = null;
     this.#elapsed = 0;
     // Made synchronously, inside the click that starts it, so it may run (autoplay=()).
@@ -177,65 +201,93 @@ export class VoiceRecorder {
 
   async #open(ctx: AudioContext, gen: number): Promise<"recording" | "denied" | "error"> {
     let stream: MediaStream | null = null;
+    // After every await: a cancel or a failure meanwhile has released this attempt (its
+    // context is closed); whatever came since is released here (the finally below).
+    const stale = () => gen !== this.#gen || this.#state !== "starting";
     try {
       await ctx.audioWorklet.addModule(this.#env.workletUrl());
-      if (gen !== this.#gen) return "error";
-      const node = new AudioWorkletNode(ctx, WORKLET_NAME, { numberOfInputs: 1, numberOfOutputs: 0 });
+      if (stale()) return "error";
+      const node = this.#env.newNode(ctx, WORKLET_NAME, { numberOfInputs: 1, numberOfOutputs: 0 });
       this.#node = node;
-      node.port.onmessage = (e: MessageEvent) => this.#message(gen, e.data as WorkletMessage);
+      node.port.onmessage = (e: MessageEvent) => this.#message(gen, e.data);
       node.onprocessorerror = () => { if (gen === this.#gen) this.#fail(); };
       stream = await this.#env.getUserMedia();
-      if (gen !== this.#gen) return "error";
+      if (stale()) return "error";
       this.#stream = stream;
       const source = ctx.createMediaStreamSource(stream);
       this.#source = source;
       source.connect(node);
       this.#startedAt = this.#env.now();
       this.#state = "recording";
+      this.#armLimit(gen, VOICE_MAX_MS);
       return "recording";
     } catch (e) {
-      if (gen === this.#gen) this.#fail();
+      if (!stale()) this.#fail();
       const name = (e as { name?: unknown } | null)?.name;
       return name === "NotAllowedError" || name === "SecurityError" ? "denied" : "error";
     } finally {
-      // A stream that came after a cancel (or that could not be used) is released at once.
+      // A stream that came after a cancel or failure (or that could not be used) is released at once.
       if (stream && this.#stream !== stream) stopTracks(stream);
+      if (gen !== this.#gen || this.#state === "idle") {
+        if (this.#ctx === ctx) this.#release();
+      }
     }
   }
 
-  #message(gen: number, m: WorkletMessage): void {
-    if (gen !== this.#gen || typeof m !== "object" || m === null) return;
-    if (m.type === "chunk" && isBytes(m.chunk)) {
-      if (this.#state === "recording" || this.#state === "stopping") this.#chunks.push(m.chunk);
-    } else if (m.type === "peak" && typeof m.peak === "number") {
-      if (this.#state === "recording") this.#onPeak(m.peak);
-    } else if (m.type === "complete" && this.#state === "stopping") {
-      this.#complete(m);
+  /** The hour by the clock too, so a suspended context (no worklet messages) still stops. */
+  #armLimit(gen: number, ms: number): void {
+    this.#limitTimer = this.#env.setTimer(() => {
+      this.#limitTimer = null;
+      if (gen !== this.#gen || this.#state !== "recording") return;
+      const left = VOICE_MAX_MS - this.elapsedMs();
+      if (left > 0) this.#armLimit(gen, left);
+      else this.#limit();
+    }, ms);
+  }
+
+  #limit(): void {
+    void this.stop();
+    this.#onLimit();
+  }
+
+  #message(gen: number, m: unknown): void {
+    if (gen !== this.#gen) { wipeMessage(m); return; }
+    const t = (m as { type?: unknown } | null)?.type;
+    if (t === "chunk" && isBytes((m as { chunk: unknown }).chunk)) {
+      const chunk = (m as { chunk: Uint8Array }).chunk;
+      if (this.#state === "recording" || this.#state === "stopping") this.#chunks.push(chunk);
+      else wipe(chunk);
+    } else if (t === "peak" && isLevel((m as { peak: unknown }).peak)) {
+      if (this.#state === "recording") this.#onPeak((m as { peak: number }).peak);
+    } else if (t === "complete" && this.#state === "stopping") {
+      this.#complete(m as Record<string, unknown>);
+      return;
+    } else {
+      wipeMessage(m);
+      this.#fail();
       return;
     }
-    if (this.#state === "recording" && this.elapsedMs() >= VOICE_MAX_MS) {
-      void this.stop();
-      this.#onLimit();
-    }
+    if (this.#state === "recording" && this.elapsedMs() >= VOICE_MAX_MS) this.#limit();
   }
 
-  #complete(m: Extract<WorkletMessage, { type: "complete" }>): void {
+  #complete(m: Record<string, unknown>): void {
     const { lametagFrame, finalFrame, waveform, durationS } = m;
     const parts = [...this.#chunks, ...(isBytes(finalFrame) ? [finalFrame] : [])];
     this.#chunks = [];
     const total = parts.reduce((n, p) => n + p.length, 0);
     let result: VoiceResult | null = null;
-    if (isBytes(lametagFrame) && lametagFrame.length <= total && Array.isArray(waveform) &&
-      typeof durationS === "number" && Number.isFinite(durationS)) {
+    if (isBytes(lametagFrame) && isBytes(finalFrame) && lametagFrame.length <= total &&
+      Array.isArray(waveform) && waveform.length <= MAX_WAVEFORM && waveform.every(isLevel) &&
+      typeof durationS === "number" && Number.isFinite(durationS) && durationS >= 0) {
       const bytes = new Uint8Array(total);
       let at = 0;
       for (const p of parts) { bytes.set(p, at); at += p.length; }
       // The LAME tag frame (full duration, for VBR) over the placeholder first frame.
       bytes.set(lametagFrame);
-      result = { bytes: bytes.buffer, waveform: waveform.slice(0, MAX_WAVEFORM), durationS };
+      result = { bytes: bytes.buffer, waveform: [...waveform as number[]], durationS };
     }
     for (const p of parts) wipe(p);
-    if (isBytes(lametagFrame)) wipe(lametagFrame);
+    wipeMessage(m);
     this.#last = result;
     this.#release();
     this.#settle(result);
@@ -250,6 +302,7 @@ export class VoiceRecorder {
     if (this.#state !== "recording") return this.#result ?? Promise.resolve(null);
     this.#state = "stopping";
     this.#elapsed = this.#env.now() - this.#startedAt;
+    this.#clearLimit();
     this.#result = new Promise((res) => { this.#resolve = res; });
     this.#node?.port.postMessage({ type: "stop" });
     if (this.#stream) stopTracks(this.#stream);
@@ -260,12 +313,14 @@ export class VoiceRecorder {
   /** Stops everything and zero-fills what was recorded, and the last result if any. */
   cancel(): void {
     if (this.#state === "idle" && !this.#last) return;
+    // The worklet may have posted its "complete" already: zero-fill it when it lands.
+    const drain = this.#state === "stopping";
     this.#gen++;
     for (const c of this.#chunks) wipe(c);
     this.#chunks = [];
     if (this.#last) wipe(this.#last.bytes);
     this.#last = null;
-    this.#release();
+    this.#release(drain);
     this.#settle(null);
     this.#result = null;
     this.#elapsed = 0;
@@ -276,29 +331,53 @@ export class VoiceRecorder {
     return this.#state === "recording" ? this.#env.now() - this.#startedAt : this.#elapsed;
   }
 
-  /** Something failed: nothing is kept, nothing runs. */
+  /** Something failed: nothing is kept, nothing runs; a started recording reports it. */
   #fail(): void {
+    const wasRecording = this.#state === "recording";
+    this.#gen++;
     for (const c of this.#chunks) wipe(c);
     this.#chunks = [];
     this.#release();
     this.#settle(null);
     this.#result = null;
     this.#elapsed = 0;
+    if (wasRecording) this.#onError();
   }
 
-  /** Releases the microphone, the worklet and the context; the state is idle afterwards. */
-  #release(): void {
+  #clearLimit(): void {
+    if (this.#limitTimer !== null) this.#env.clearTimer(this.#limitTimer);
+    this.#limitTimer = null;
+  }
+
+  /**
+   * Releases the microphone, the worklet and the context; the state is idle afterwards.
+   * `drain`: the node's port stays open a moment to zero-fill a "complete" in flight.
+   */
+  #release(drain = false): void {
+    this.#clearLimit();
     if (this.#stream) stopTracks(this.#stream);
     this.#stream = null;
     this.#source?.disconnect();
     this.#source = null;
-    if (this.#node) {
-      this.#node.port.onmessage = null;
-      this.#node.onprocessorerror = null;
-      this.#node.port.close();
-      this.#node.disconnect();
-    }
+    const node = this.#node;
     this.#node = null;
+    if (node) {
+      node.onprocessorerror = null;
+      node.disconnect();
+      if (drain) {
+        const timer = this.#env.setTimer(() => node.port.close(), DRAIN_MS);
+        node.port.onmessage = (e: MessageEvent) => {
+          wipeMessage(e.data);
+          if ((e.data as { type?: unknown } | null)?.type === "complete") {
+            this.#env.clearTimer(timer);
+            node.port.close();
+          }
+        };
+      } else {
+        node.port.onmessage = null;
+        node.port.close();
+      }
+    }
     const ctx = this.#ctx;
     this.#ctx = null;
     if (ctx) void ctx.close().catch(() => {});

@@ -45,10 +45,10 @@ test("waveform_and_peaks_match_desktop", () => {
   assert.deepEqual(w.collect(), [...Array(50).fill(0), ...Array(50).fill(255)]);
 });
 
-/** A fake VoiceEnv, context, MediaStream and AudioWorkletNode (the global the recorder uses). */
+/** A fake VoiceEnv: context, MediaStream, AudioWorkletNode and timers (on the fake clock). */
 function fakeEnv({ gum = null, sourceThrows = false } = {}) {
   const env = {
-    t: 1000, contexts: [], streams: [], gumCalls: 0, nodes: [],
+    t: 1000, contexts: [], streams: [], gumCalls: 0, nodes: [], timers: [],
     supported: () => true,
     async getUserMedia() {
       env.gumCalls++;
@@ -73,17 +73,25 @@ function fakeEnv({ gum = null, sourceThrows = false } = {}) {
       env.contexts.push(ctx);
       return ctx;
     },
+    newNode(ctx, name, opts) {
+      const port = { sent: [], closed: false, onmessage: null, postMessage: (m) => port.sent.push(m), close() { port.closed = true; } };
+      const node = { ctx, name, opts, port, disconnected: 0, onprocessorerror: null, disconnect() { node.disconnected++; } };
+      env.nodes.push(node);
+      return node;
+    },
     workletUrl: () => "https://app.example/voice-worklet.js",
     now: () => env.t,
-  };
-  globalThis.AudioWorkletNode = class {
-    constructor(ctx, name, opts) {
-      this.ctx = ctx; this.name = name; this.opts = opts; this.disconnected = 0;
-      const port = { sent: [], closed: false, onmessage: null, postMessage: (m) => port.sent.push(m), close() { port.closed = true; } };
-      this.port = port;
-      env.nodes.push(this);
-    }
-    disconnect() { this.disconnected++; }
+    setTimer(fn, ms) { const tm = { fn, at: env.t + ms, done: false }; env.timers.push(tm); return tm; },
+    clearTimer(tm) { tm.done = true; },
+    /** Moves the clock; due timers fire. */
+    advance(ms) {
+      env.t += ms;
+      for (let fired = true; fired;) {
+        fired = false;
+        for (const tm of env.timers) if (!tm.done && tm.at <= env.t) { tm.done = true; fired = true; tm.fn(); }
+      }
+    },
+    live: () => env.timers.filter((tm) => !tm.done).length,
   };
   return env;
 }
@@ -264,20 +272,191 @@ test("cancel_zero_fills_and_stops", async () => {
   assert.equal(env.contexts.at(-1).closed, 1);
 });
 
+test("a_worklet_failure_during_the_prompt_leaves_nothing_running", async () => {
+  // Review I1: processorerror while getUserMedia waits for the permission prompt.
+  const env = fakeEnv();
+  let errors = 0;
+  const r = new VoiceRecorder(env, () => {}, () => {}, () => errors++);
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  const base = env.getUserMedia;
+  env.getUserMedia = async () => { await gate; return base(); };
+  const starting = r.start();
+  await tick();
+  env.nodes[0].onprocessorerror();
+  assert.equal(env.contexts[0].closed, 1);
+  release();
+  assert.equal(await starting, "error");
+  assert.ok(env.streams[0].tracks.every((t) => t.stopped), "the late stream is stopped");
+  assert.deepEqual(env.contexts[0].sources, [], "never connected");
+  assert.equal(await r.stop(), null, "stop does not hang");
+  assert.equal(errors, 0, "start's own result reports it");
+  assert.equal(env.live(), 0, "no timer left");
+  // The same after addModule: the node fails before the prompt even opens.
+  const env2 = fakeEnv();
+  const r2 = new VoiceRecorder(env2, () => {}, () => {});
+  const base2 = env2.newNode.bind(env2);
+  let failNext = true;
+  env2.newNode = (...a) => {
+    const n = base2(...a);
+    if (failNext) queueMicrotask(() => n.onprocessorerror?.());
+    failNext = false;
+    return n;
+  };
+  assert.equal(await r2.start(), "error");
+  assert.ok(env2.streams.every((st) => st.tracks.every((t) => t.stopped)));
+  assert.equal(env2.contexts[0].closed, 1);
+  assert.equal(await r2.start(), "recording", "it records again");
+  r2.cancel();
+});
+
+test("a_failure_while_recording_reports_on_error_and_releases", async () => {
+  for (const bad of [
+    null, { type: "nope" }, { type: "chunk", chunk: [1, 2] }, { type: "peak", peak: 256 }, { type: "peak", peak: -1 },
+    { type: "peak", peak: 1.5 }, { type: "peak", peak: "9" }, { type: "complete", lametagFrame: new Uint8Array(1),
+      finalFrame: new Uint8Array(1), waveform: [], durationS: 1 },
+    "processorerror",
+  ]) {
+    const env = fakeEnv();
+    let errors = 0;
+    const r = new VoiceRecorder(env, () => {}, () => {}, () => errors++);
+    assert.equal(await r.start(), "recording");
+    const [node] = env.nodes;
+    const kept = new Uint8Array([1, 2, 3]);
+    emit(node, { type: "chunk", chunk: kept });
+    if (bad === "processorerror") node.onprocessorerror(); else emit(node, bad);
+    const what = JSON.stringify(bad);
+    assert.equal(errors, 1, what);
+    assert.ok(env.streams[0].tracks.every((t) => t.stopped), what);
+    assert.equal(env.contexts[0].closed, 1, what);
+    assert.equal(node.port.closed, true, what);
+    assert.ok(kept.every((x) => x === 0), `${what}: chunks zero-filled`);
+    assert.equal(await r.stop(), null, what);
+    assert.equal(env.live(), 0, what);
+  }
+  // A failure while stopping: the pending stop gives null (no second report).
+  const env = fakeEnv();
+  let errors = 0;
+  const r = new VoiceRecorder(env, () => {}, () => {}, () => errors++);
+  assert.equal(await r.start(), "recording");
+  const done = r.stop();
+  env.nodes[0].onprocessorerror();
+  assert.equal(await done, null);
+  assert.equal(errors, 0);
+});
+
+test("a_malformed_complete_gives_no_voice_note", async () => {
+  const ok = { lametagFrame: new Uint8Array([1]), finalFrame: new Uint8Array([2, 3]), waveform: [0, 255], durationS: 1 };
+  for (const patch of [{ waveform: Array(101).fill(1) }, { waveform: [256] }, { waveform: [1.5] }, { waveform: [-1] },
+    { waveform: "x" }, { durationS: NaN }, { durationS: -1 }, { durationS: Infinity }, { finalFrame: [2, 3] },
+    { lametagFrame: null }]) {
+    const env = fakeEnv();
+    const r = new VoiceRecorder(env, () => {}, () => {});
+    assert.equal(await r.start(), "recording");
+    const done = r.stop();
+    const m = { type: "complete", ...ok, lametagFrame: new Uint8Array([1]), finalFrame: new Uint8Array([2, 3]), ...patch };
+    emit(env.nodes[0], m);
+    assert.equal(await done, null, JSON.stringify(patch));
+    assert.equal(env.contexts[0].closed, 1);
+    for (const v of Object.values(m)) if (v instanceof Uint8Array) assert.ok(v.every((x) => x === 0), "zero-filled");
+  }
+  const env = fakeEnv();
+  const r = new VoiceRecorder(env, () => {}, () => {});
+  assert.equal(await r.start(), "recording");
+  const done = r.stop();
+  emit(env.nodes[0], { type: "complete", ...ok });
+  assert.deepEqual((await done).waveform, [0, 255]);
+});
+
+test("start_and_cancel_zero_fill_what_they_drop", async () => {
+  const env = fakeEnv();
+  const r = new VoiceRecorder(env, () => {}, () => {});
+  // A new start drops the last result: zero-filled first.
+  assert.equal(await r.start(), "recording");
+  let done = r.stop();
+  emit(env.nodes[0], { type: "complete", lametagFrame: new Uint8Array([1]), finalFrame: new Uint8Array([2, 3]), waveform: [], durationS: 1 });
+  const res = await done;
+  assert.equal(await r.start(), "recording");
+  assert.ok(new Uint8Array(res.bytes).every((x) => x === 0));
+  // Cancel while stopping: the "complete" still in flight is zero-filled when it lands.
+  done = r.stop();
+  const node = env.nodes[1];
+  r.cancel();
+  assert.equal(await done, null);
+  assert.equal(node.port.closed, false, "the port drains");
+  const tag = new Uint8Array([9, 9]);
+  const last = new Uint8Array([8, 8, 8]);
+  emit(node, { type: "complete", lametagFrame: tag, finalFrame: last, waveform: [1], durationS: 1 });
+  assert.ok(tag.every((x) => x === 0) && last.every((x) => x === 0));
+  assert.equal(node.port.closed, true);
+  assert.equal(env.live(), 0);
+  // If it never lands, the port closes after the drain time.
+  assert.equal(await r.start(), "recording");
+  r.stop();
+  r.cancel();
+  assert.equal(env.nodes[2].port.closed, false);
+  env.advance(1000);
+  assert.equal(env.nodes[2].port.closed, true);
+});
+
+test("the_hour_limit_holds_without_worklet_messages", async () => {
+  // A suspended context posts nothing: the clock's timer stops the recording at the hour.
+  const env = fakeEnv();
+  let limits = 0;
+  const r = new VoiceRecorder(env, () => {}, () => limits++);
+  assert.equal(await r.start(), "recording");
+  const [node] = env.nodes;
+  env.advance(VOICE_MAX_MS - 1);
+  assert.equal(limits, 0);
+  env.advance(1);
+  assert.equal(limits, 1);
+  assert.deepEqual(node.port.sent, [{ type: "stop" }]);
+  assert.ok(env.streams[0].tracks.every((t) => t.stopped));
+  env.advance(VOICE_MAX_MS);
+  assert.equal(limits, 1, "once");
+  // A timer that fires early (a throttled tab's clock) re-arms for what is left.
+  const env2 = fakeEnv();
+  let limits2 = 0;
+  const r2 = new VoiceRecorder(env2, () => {}, () => limits2++);
+  assert.equal(await r2.start(), "recording");
+  env2.timers[0].at = env2.t + 10;
+  env2.advance(10);
+  assert.equal(limits2, 0);
+  assert.equal(env2.live(), 1);
+  env2.advance(VOICE_MAX_MS - 10);
+  assert.equal(limits2, 1);
+  // Stop and cancel clear it.
+  const env3 = fakeEnv();
+  const r3 = new VoiceRecorder(env3, () => {}, () => { throw new Error("no limit"); });
+  assert.equal(await r3.start(), "recording");
+  r3.stop();
+  assert.equal(env3.live(), 0);
+  r3.cancel();
+  env3.advance(2 * VOICE_MAX_MS);
+  assert.equal(r.elapsedMs(), VOICE_MAX_MS);
+});
+
 test("browser_voice_env_asks_desktops_constraints", async () => {
   const calls = [];
   class AudioContext { constructor(...args) { calls.push(["ctx", args]); } }
+  class AudioWorkletNode { constructor(...args) { calls.push(["node", args]); } }
   const win = {
     isSecureContext: true,
     navigator: { mediaDevices: { getUserMedia: async (c) => { calls.push(["gum", c]); return {}; } } },
-    AudioContext, AudioWorkletNode: class {},
+    AudioContext, AudioWorkletNode,
     performance: { now: () => 42 },
+    setTimeout: (fn, ms) => { calls.push(["timer", ms]); return 7; },
+    clearTimeout: (h) => calls.push(["clear", h]),
   };
   const env = browserVoiceEnv(win);
   assert.equal(env.supported(), true);
   await env.getUserMedia();
-  env.newContext();
-  assert.deepEqual(calls, [["gum", { audio: { channelCount: { ideal: 1 } } }], ["ctx", []]]);
+  const ctx = env.newContext();
+  assert.ok(env.newNode(ctx, "n", { numberOfInputs: 1 }) instanceof AudioWorkletNode);
+  assert.equal(env.setTimer(() => {}, 5), 7);
+  env.clearTimer(7);
+  assert.deepEqual(calls, [["gum", { audio: { channelCount: { ideal: 1 } } }], ["ctx", []],
+    ["node", [ctx, "n", { numberOfInputs: 1 }]], ["timer", 5], ["clear", 7]]);
   assert.equal(env.now(), 42);
   assert.match(env.workletUrl(), /\/voice-worklet\.js$/);
   assert.equal(browserVoiceEnv({ ...win, isSecureContext: false }).supported(), false);
@@ -331,7 +510,7 @@ test("the_worklet_encodes_desktops_mp3_and_the_shells_waveform", async () => {
   try {
     const env = fakeEnv();
     // The fake node hands the real worklet's port to the recorder.
-    globalThis.AudioWorkletNode = class { constructor() { this.port = w.port; } disconnect() {} };
+    env.newNode = () => ({ port: w.port, disconnect() {} });
     w.port.onmessage = null;
     const peaks = [];
     const r = new VoiceRecorder(env, (p) => peaks.push(p), () => {});
