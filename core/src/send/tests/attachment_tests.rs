@@ -1272,7 +1272,7 @@ fn voice(bytes: Vec<u8>, meta: crate::model::AudioMeta) -> OutgoingAttachment {
 }
 
 fn bad_voice(e: &CoreError) -> bool {
-    matches!(e, CoreError::Protocol(m) if m == crate::send::attachment::ERR_BAD_VOICE)
+    matches!(e, CoreError::Protocol(m) if m == crate::client::ERR_BAD_VOICE)
 }
 
 #[test]
@@ -1493,6 +1493,9 @@ fn a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused() {
     let huge = format!(r#"{{"waveform":[1],"durationS":1{}}}"#, " ".repeat(1024));
     for bad in [
         r#"{"waveform":[1],"durationS":0}"#,
+        // Positive, but 0 ms once rounded.
+        r#"{"waveform":[1],"durationS":1e-300}"#,
+        r#"{"waveform":[1],"durationS":0.0004}"#,
         r#"{"waveform":[1],"durationS":-1}"#,
         r#"{"waveform":[1],"durationS":null}"#,
         r#"{"waveform":[1],"durationS":4000}"#,
@@ -1516,8 +1519,56 @@ fn a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused() {
     }
     // The refusal crosses to the UI as its fixed text.
     let t = crate::client::attachment_send_error_text(&CoreError::Protocol(
-        crate::send::attachment::ERR_BAD_VOICE.into(),
+        crate::client::ERR_BAD_VOICE.into(),
     ));
     assert_eq!(t, "bad voice note");
     assert!(crate::client::ATTACHMENT_SEND_ERRORS.contains(&t.as_str()));
+}
+
+#[test]
+fn a_voice_note_out_of_bounds_from_rust_is_refused() {
+    // `OutgoingAttachment::voice` is bounds-checked by the send itself, not
+    // only by `parse_voice`: at most 100 waveform bytes, 1 ms ..= 3601 s.
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        let bad = [
+            voice_meta(&[1; 101], 1000),
+            voice_meta(&[1], 0),
+            voice_meta(&[1], 3_601_001),
+            crate::model::AudioMeta {
+                waveform: vec![1],
+                duration_ms: None,
+            },
+        ];
+        for meta in bad {
+            let a = voice(mp3(4), meta.clone());
+            let e = send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+                .await
+                .unwrap_err();
+            assert!(bad_voice(&e), "{meta:?}: {e:?}");
+        }
+        assert!(
+            crate::receive::list_messages(&us.store, &bob)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(up.calls.get(), 0);
+        assert!(us.server.form_gets.borrow().is_empty());
+        // The edges go.
+        let a = voice(mp3(4), voice_meta(&[255; 100], 3_601_000));
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap();
+        let a = voice(mp3(4), voice_meta(&[], 1));
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW + 1, &|| false)
+            .await
+            .unwrap();
+        let d = bob_got(&us, &bob, 1).await;
+        assert_eq!(d.attachments[0].audio_duration_seconds, Some(0.001));
+    });
 }

@@ -4255,6 +4255,32 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 2).
   - Revisions of an edited message keep no audio metadata (edits keep the original's
     attachments, facts 3.6; the current list carries it).
 
+### 10.3 Sending
+
+Desktop's sent fields are the ones in 10.1: `audio/mpeg`, `VOICE_MESSAGE`, `audioWaveform`
+and `audioDurationSeconds`. The core sends them the same way (`send::attachment`,
+`client::parse_voice`; tests `a_voice_note_goes_out_as_desktop_sends_it`,
+`a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused`,
+`a_voice_note_out_of_bounds_from_rust_is_refused`). signal-web adds its own checks on the send
+side:
+
+- **DIFFERS: duration bounds.** The duration must be finite, at most 3601 s
+  (`MAX_VOICE_SECONDS`: Desktop's one-hour stop plus a second for the encoder flush), and at
+  least 1 ms once rounded to whole ms, as it is stored and sent. The waveform is at most 100
+  bytes. Desktop checks nothing on send; its recorder never produces anything outside these
+  bounds. Anything else is `bad voice note`, both from the shell's JSON and on the Rust path.
+- **INFERRED: no caption, file name, mentions or styles.** Desktop's recorder sends a voice
+  note with none of these (`audioRecorder.preload.ts` L191-194 builds the attachment from the
+  recording only). signal-web refuses a voice note that has any of them, with `bad voice note`,
+  before anything is stored or uploaded. A reply is allowed (R6).
+- **The MP3 sniff rule (core `sniff`).** Bytes count as `audio/mpeg` when they start with an
+  ID3v2 tag (`ID3`, major version 2..=4, syncsafe size). They also count when they start with an
+  MPEG audio Layer III frame header and, if the file is longer than that frame, a second valid
+  header follows at the frame's length. A voice note must sniff as `audio/mpeg`.
+  - **Side effect:** ordinary `.mp3` files are now sent as `audio/mpeg` instead of
+    `application/octet-stream`. They keep their file name and carry no flag. Desktop sends the
+    file's real MIME type too, so this moves signal-web closer to Desktop.
+
 ---
 
 ## Design deltas

@@ -12,7 +12,8 @@
 //!    sent without a file name (as Desktop does, signal-facts §2.7.7); for
 //!    other files the name is cleaned ([`clean_file_name`]). A voice note
 //!    ([`OutgoingAttachment::voice`]) must sniff as `audio/mpeg` and comes
-//!    with no file name, no caption and no body ranges, else
+//!    with no file name, no caption and no body ranges, and its metadata
+//!    must be in bounds ([`voice_in_bounds`]), else
 //!    [`ERR_BAD_VOICE`]; it goes as Desktop sends one: flag
 //!    `VOICE_MESSAGE`, `audioWaveform` (when not empty) and
 //!    `audioDurationSeconds` (signal-facts 10).
@@ -85,9 +86,11 @@ use super::compose::Compose;
 use super::{MAX_BODY_BYTES, Requester, SendFailure, SendOutcome, Sender, perr};
 use crate::CoreError;
 use crate::attachment::{MAX_UPLOAD_CIPHERTEXT_BYTES, encrypt_attachment, fits_upload};
+use crate::client::{ERR_BAD_VOICE, MAX_VOICE_MS};
 use crate::expiry;
 use crate::model::{
-    AttachmentRef, AudioMeta, Event, Integrity, Message, MessageStatus, VOICE_MESSAGE_FLAG,
+    AttachmentRef, AudioMeta, Event, Integrity, MAX_WAVEFORM, Message, MessageStatus,
+    VOICE_MESSAGE_FLAG,
 };
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::APPLICATION_OCTET_STREAM;
@@ -106,10 +109,6 @@ pub const MAX_FILE_NAME_BYTES: usize = 255;
 /// Longest extension kept when a long file name is shortened (bytes, with
 /// the dot).
 const MAX_KEPT_EXTENSION_BYTES: usize = 16;
-
-/// A voice note that is no MP3, or that comes with a file name, a
-/// caption, mentions or styles, or bad metadata (a fixed text).
-pub const ERR_BAD_VOICE: &str = "bad voice note";
 
 /// A file to send. `Debug` shows only sizes and whether a name and voice
 /// metadata are set; the bytes are wiped on drop, the name too.
@@ -274,6 +273,16 @@ pub(crate) fn pointer_of(r: &AttachmentRef) -> sp::AttachmentPointer {
         audio_duration_seconds: audio_duration_seconds(r.audio.as_ref()),
         ..Default::default()
     }
+}
+
+/// Whether a voice note's metadata may be sent: at most [`MAX_WAVEFORM`]
+/// waveform bytes and a duration of 1 ms ..= [`MAX_VOICE_MS`] (what
+/// [`crate::client::parse_voice`] lets through; checked again here for the
+/// Rust callers of the send).
+fn voice_in_bounds(a: &AudioMeta) -> bool {
+    a.waveform.len() <= MAX_WAVEFORM
+        && a.duration_ms
+            .is_some_and(|d| (1..=MAX_VOICE_MS).contains(&d))
 }
 
 /// `AttachmentPointer.audioWaveform` of `audio`: left out when empty.
@@ -541,8 +550,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             Some(r) => &r.ranges,
             None => &compose.ranges,
         };
-        if voice.is_some()
-            && (content_type != "audio/mpeg"
+        if let Some(meta) = &voice
+            && (!meta.as_ref().is_some_and(voice_in_bounds)
+                || content_type != "audio/mpeg"
                 || att.file_name.is_some()
                 || has_caption
                 || !ranges.is_empty())

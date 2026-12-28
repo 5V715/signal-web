@@ -238,7 +238,7 @@ use crate::receive::{
     list_titled_conversations, put_conversation, titled,
 };
 use crate::sealed::unauth::{UnauthChat, UnauthConn};
-use crate::send::attachment::{ERR_BAD_VOICE, Uploader};
+use crate::send::attachment::Uploader;
 use crate::send::{MAX_READS_PER_SYNC, OutgoingAttachment, Requester, Sender};
 use crate::store::{EncryptedStore, KvBackend, VaultKv, vault_err};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -902,7 +902,7 @@ impl VoiceIn {
     fn to_meta(&self) -> AudioMeta {
         AudioMeta {
             waveform: self.waveform.clone(),
-            // `parse_voice` bounds it to 0 < d <= 3601: exact in u32.
+            // `parse_voice` bounds it to 1 ms ..= 3601 s: exact in u32.
             duration_ms: Some((f64::from(self.duration_s) * 1000.0).round() as u32),
         }
     }
@@ -912,13 +912,17 @@ impl VoiceIn {
 /// plus a second for the encoder's flush.
 pub const MAX_VOICE_SECONDS: f64 = 3601.0;
 
+/// [`MAX_VOICE_SECONDS`] in ms: the longest voice note a send takes.
+pub const MAX_VOICE_MS: u32 = 3_601_000;
+
 /// Longest voice JSON [`parse_voice`] reads (bytes).
 const MAX_VOICE_JSON: usize = 1024;
 
 /// The voice note of a send from the shell: JSON
 /// `{"waveform":[u8…],"durationS":number}`, exactly these keys, at most
 /// [`MAX_VOICE_JSON`] bytes, a waveform of at most [`MAX_WAVEFORM`]
-/// entries, a duration finite and `0 < d <= `[`MAX_VOICE_SECONDS`].
+/// entries, a duration finite and `0 < d <= `[`MAX_VOICE_SECONDS`] that is
+/// at least 1 ms once rounded to whole ms (as it is stored and sent).
 /// Anything else is [`ERR_BAD_VOICE`] (nothing of the input is echoed).
 pub fn parse_voice(json: &str) -> Result<VoiceIn, CoreError> {
     #[derive(serde::Deserialize)]
@@ -936,12 +940,19 @@ pub fn parse_voice(json: &str) -> Result<VoiceIn, CoreError> {
     if v.waveform.len() > MAX_WAVEFORM || !d.is_finite() || d <= 0.0 || d > MAX_VOICE_SECONDS {
         return Err(bad());
     }
-    Ok(VoiceIn {
+    let voice = VoiceIn {
         waveform: v.waveform,
         duration_s: d as f32,
-    })
+    };
+    if voice.to_meta().duration_ms < Some(1) {
+        return Err(bad());
+    }
+    Ok(voice)
 }
 
+/// A voice note that is no MP3, comes with a file name, a caption, mentions
+/// or styles, or has metadata out of bounds (a fixed text).
+pub const ERR_BAD_VOICE: &str = "bad voice note";
 /// The reply target of a send is not a message that can be replied to.
 pub const ERR_BAD_REPLY: &str = "bad reply target";
 /// A mention of a send is malformed, or names no member of the group.
@@ -1165,14 +1176,13 @@ const ATTACHMENT_SEND_TEXTS: [&str; 10] = [
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
     ERR_BAD_RANGE,
-    "bad voice note",
+    ERR_BAD_VOICE,
 ];
 
 /// Every text [`attachment_send_error_text`] can give (before the note);
 /// `bad dimensions` is the wasm layer's own. The UI's parser accepts
-/// exactly these (its parity test reads this list: texts are spelled out
-/// or `ERR_` constants of this file, so `bad voice note` is
-/// [`ERR_BAD_VOICE`] spelled out).
+/// exactly these (its parity test reads this list: texts spelled out or
+/// `ERR_` constants of this file).
 pub const ATTACHMENT_SEND_ERRORS: [&str; 20] = [
     "not-member",
     "admins-only",
@@ -1189,7 +1199,7 @@ pub const ATTACHMENT_SEND_ERRORS: [&str; 20] = [
     ERR_BAD_REPLY,
     ERR_BAD_MENTION,
     ERR_BAD_RANGE,
-    "bad voice note",
+    ERR_BAD_VOICE,
     "network",
     "locked",
     "identity changed",
