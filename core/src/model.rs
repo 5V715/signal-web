@@ -625,7 +625,8 @@ pub const MAX_AUDIO_DURATION_MS: u32 = 86_400_000;
 
 /// A received audio attachment's metadata (`audioWaveform`,
 /// `audioDurationSeconds`), within bounds: at most [`MAX_WAVEFORM`] bytes
-/// (0 silence … 255 loudest) and at most [`MAX_AUDIO_DURATION_MS`].
+/// (0 silence … 255 loudest) and at most [`MAX_AUDIO_DURATION_MS`]; never
+/// empty (no waveform and no duration is no meta).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AudioMeta {
     pub waveform: Vec<u8>,
@@ -633,8 +634,11 @@ pub struct AudioMeta {
 }
 
 impl AudioMeta {
+    /// Within the bounds, and not empty: a meta with no waveform and no
+    /// duration is `None` (one form, as receive gives it).
     fn in_bounds(&self) -> bool {
-        self.waveform.len() <= MAX_WAVEFORM
+        (!self.waveform.is_empty() || self.duration_ms.is_some())
+            && self.waveform.len() <= MAX_WAVEFORM
             && self.duration_ms.is_none_or(|d| d <= MAX_AUDIO_DURATION_MS)
     }
 }
@@ -2856,40 +2860,53 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         .iter()
         .map(|a| a.audio.as_ref().map(Into::into))
         .collect();
-    let revision_ranges: Vec<Vec<persist::RangeV6<'_>>> = m
-        .revisions
-        .iter()
-        .map(|r| r.ranges.iter().map(Into::into).collect())
-        .collect();
-    let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
-    let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
-    let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
-    let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
-    let not_delivered: Vec<[u8; 16]> = m
-        .not_delivered
-        .iter()
-        .map(|a| uuid::Uuid::from(*a).into_bytes())
-        .collect();
-    encode_tagged(
-        "message",
-        V9,
-        &(
-            persist::MessageV2::from(m),
-            not_delivered,
-            NotKept::to_byte(m.not_kept),
-            revisions,
-            m.edited_at,
-            m.deleted,
-            &m.index_ts,
-            quote,
-            ranges,
-            reactions,
-            revision_ranges,
-            m.delete_failed,
-            m.edit_failed,
-            m.delivered_some,
-            audio,
-        ),
+    // Postcard has no tuple framing: the nested tuple is the flat `V8`
+    // payload followed by the list (pinned by the V9 test's tail bytes).
+    encode_tagged("message", V9, &(v8_payload(m), audio))
+}
+
+/// The `V8` payload of `m` (unchecked; see [`encode_message`]).
+type V8Out<'a> = (
+    persist::MessageV2<'a>,
+    Vec<[u8; 16]>,
+    u8,
+    Vec<persist::RevisionV5<'a>>,
+    Option<u64>,
+    bool,
+    &'a [u64],
+    Option<persist::QuoteV6<'a>>,
+    Vec<persist::RangeV6<'a>>,
+    Vec<persist::ReactionV7<'a>>,
+    Vec<Vec<persist::RangeV6<'a>>>,
+    Option<u64>,
+    Option<u64>,
+    Option<bool>,
+);
+
+/// `m` as the `V8` payload tuple: shared by the writer and the tests' `V8`
+/// writer, so the head of a `V9` record is the `V8` layout by construction.
+fn v8_payload(m: &Message) -> V8Out<'_> {
+    (
+        persist::MessageV2::from(m),
+        m.not_delivered
+            .iter()
+            .map(|a| uuid::Uuid::from(*a).into_bytes())
+            .collect(),
+        NotKept::to_byte(m.not_kept),
+        m.revisions.iter().map(Into::into).collect(),
+        m.edited_at,
+        m.deleted,
+        &m.index_ts,
+        m.quote.as_ref().map(Into::into),
+        m.ranges.iter().map(Into::into).collect(),
+        m.reactions.iter().map(Into::into).collect(),
+        m.revisions
+            .iter()
+            .map(|r| r.ranges.iter().map(Into::into).collect())
+            .collect(),
+        m.delete_failed,
+        m.edit_failed,
+        m.delivered_some,
     )
 }
 
@@ -2900,10 +2917,9 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 
 impl MessageRecord {
     /// Decode a stored message record (`V9`; `V8` with no audio metadata;
-    /// `V7` with no revision ranges
-    /// and no failed delete; `V6` with no reactions; `V5`
-    /// with no quote and no ranges; `V4` with no revisions, not
-    /// edited and not deleted; `V3` with `not_kept` false;
+    /// `V7` with no revision ranges and no failed delete; `V6` with no
+    /// reactions; `V5` with no quote and no ranges; `V4` with no revisions,
+    /// not edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
     /// `V1`). A `V3`/`V4` list over [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
@@ -4289,40 +4305,7 @@ mod tests {
         {
             return Err(CoreError::Storage("message record: inconsistent".into()));
         }
-        let revision_ranges: Vec<Vec<persist::RangeV6<'_>>> = m
-            .revisions
-            .iter()
-            .map(|r| r.ranges.iter().map(Into::into).collect())
-            .collect();
-        let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
-        let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
-        let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
-        let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
-        let not_delivered: Vec<[u8; 16]> = m
-            .not_delivered
-            .iter()
-            .map(|a| uuid::Uuid::from(*a).into_bytes())
-            .collect();
-        encode_tagged(
-            "message",
-            V8,
-            &(
-                persist::MessageV2::from(m),
-                not_delivered,
-                NotKept::to_byte(m.not_kept),
-                revisions,
-                m.edited_at,
-                m.deleted,
-                &m.index_ts,
-                quote,
-                ranges,
-                reactions,
-                revision_ranges,
-                m.delete_failed,
-                m.edit_failed,
-                m.delivered_some,
-            ),
-        )
+        encode_tagged("message", V8, &v8_payload(m))
     }
 
     use super::*;
@@ -8072,6 +8055,8 @@ mod tests {
         for bad in [
             meta(&[0; MAX_WAVEFORM + 1], None),
             meta(&[], Some(MAX_AUDIO_DURATION_MS + 1)),
+            // Empty: no waveform and no duration is `None`, not a meta.
+            meta(&[], None),
         ] {
             let mut b = m.clone();
             b.attachments[0].audio = bad.clone();

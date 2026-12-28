@@ -1148,7 +1148,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V6 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V9 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -12320,5 +12320,56 @@ fn hostile_audio_metadata_is_bounded_or_dropped() {
             Some(MAX_WAVEFORM)
         );
         assert_eq!(v.attachments[1].duration_ms, None);
+    });
+}
+
+#[test]
+fn an_edit_of_received_audio_keeps_its_meta_on_the_message_only() {
+    use super::edit::Outcome;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // Plain audio (flags 0): an edit of a flagged voice note is dropped
+        // (Desktop's rule), so this is the audio an edit can reach.
+        let song = sp::AttachmentPointer {
+            content_type: Some("audio/mpeg".into()),
+            file_name: Some("song.mp3".into()),
+            flags: Some(0),
+            audio_waveform: Some(vec![0, 128, 255]),
+            audio_duration_seconds: Some(1.5),
+            ..pointer(1)
+        };
+        let c = data(Some("one"), T0, vec![song]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let edit = sp::EditMessage {
+            target_sent_timestamp: Some(T0),
+            data_message: Some(sp::DataMessage {
+                body: Some("two".into()),
+                timestamp: Some(T0 + 1),
+                ..Default::default()
+            }),
+        };
+        let e = Receiver::<MemoryBackend>::held_edit(&a.aci(), &a.aci(), &edit, T0 + 1).unwrap();
+        let Outcome::Applied(m) = rx.try_apply(&e).await.unwrap() else {
+            panic!("the edit applies");
+        };
+        let meta = Some(AudioMeta {
+            waveform: vec![0, 128, 255],
+            duration_ms: Some(1500),
+        });
+        assert_eq!(m.body, "two");
+        assert_eq!(
+            m.attachments[0].audio, meta,
+            "the current attachment keeps it"
+        );
+        assert_eq!(
+            m.revisions[0].attachments[0].audio, None,
+            "the revision has none"
+        );
+        // What is stored is exactly the message in memory.
+        let stored = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(stored, *m);
     });
 }
