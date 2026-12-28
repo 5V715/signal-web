@@ -385,6 +385,7 @@ fn pointer(cdn_number: u32, cdn_id: Option<u64>, cdn_key: Option<&str>) -> Attac
         caption: None,
         upload_ts: 0,
         flags: 0,
+        audio: None,
     }
 }
 

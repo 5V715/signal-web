@@ -1874,6 +1874,7 @@ async fn store_with_attachments<B: KvBackend + Clone + 'static, K: Clock + Clone
             caption: None,
             upload_ts: ts,
             flags: 0,
+            audio: None,
         });
     }
     put_attachment_message(client, &id, &sender, ts, refs.clone()).await;

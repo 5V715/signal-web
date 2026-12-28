@@ -325,6 +325,7 @@ fn placeholder(meta: &Meta) -> AttachmentRef {
         caption: None,
         upload_ts: 0,
         flags: 0,
+        audio: None,
     }
 }
 

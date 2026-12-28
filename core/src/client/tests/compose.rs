@@ -82,6 +82,7 @@ pub(super) fn image(content_type: &str, name: Option<&str>) -> crate::model::Att
         caption: None,
         upload_ts: 1,
         flags: 0,
+        audio: None,
     }
 }
 

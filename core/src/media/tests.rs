@@ -33,6 +33,7 @@ fn att(size: u32, upload_ts: u64, located: bool) -> AttachmentRef {
         caption: Some("secret caption".into()),
         upload_ts,
         flags: 0,
+        audio: None,
     }
 }
 

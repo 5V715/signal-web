@@ -453,7 +453,17 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let previous = Revision {
             ts: newest_ts(&msg),
             body: std::mem::replace(&mut msg.body, String::clone(&e.body)),
-            attachments: msg.attachments.clone(),
+            // Revisions keep no audio metadata (the `V9` record has it
+            // only for the current attachments, which edits keep).
+            attachments: msg
+                .attachments
+                .iter()
+                .cloned()
+                .map(|mut a| {
+                    a.audio = None;
+                    a
+                })
+                .collect(),
             // Its own ranges go with it (Desktop's `editHistory`).
             ranges: std::mem::take(&mut msg.ranges),
         };

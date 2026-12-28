@@ -4193,6 +4193,68 @@ Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 3).
   spoiler. Asserted as such in `test/contrast.test.mjs` (`SELECTED_SPOILER_MIN`); owner sign-off
   in the PR.
 
+## 10. Voice notes
+
+Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 2). Desktop
+`signalapp/Signal-Desktop` `main` @ `2ad75a9d` (8.42.0-alpha.1).
+
+### 10.1 Desktop's voice-note format
+
+- **Content type, CONFIRMED** (`ts/state/ducks/audioRecorder.preload.ts` L191,
+  `ts/types/MIME.std.ts` L24): `audio/mpeg` (`AUDIO_MPEG`).
+- **Container and codec, CONFIRMED** (`ts/services/audioRecorder.dom.ts` L22, L79,
+  `packages/lame/wrapper.c` `lame_set_mode(gf, MONO)`): MP3 (LAME, MPEG audio Layer III), mono.
+- **Encoder settings, CONFIRMED** (`ts/workers/mp3Encoder.std.ts` L13-14, L21-25,
+  `packages/lame/wrapper.c` `wrapper_init`): VBR `vbr_mtrh`, VBR quality `q = 7`, max bitrate
+  90 kbps.
+- **Sample rate, CONFIRMED** (`audioRecorder.dom.ts` L21, `mp3Encoder.std.ts` L23): the
+  `AudioContext`'s (`globalThis.sampleRate`); the context is made without options, so it is the
+  device's rate (typically 48 000 Hz).
+- **Input, CONFIRMED** (`audioRecorder.dom.ts` L114-118, `mp3Encoder.std.ts` L73):
+  `getUserMedia({ audio: { channelCount: { ideal: 1 } } })`, first channel only.
+- **VBR header, CONFIRMED** (`audioRecorder.dom.ts` L97-99): the LAME tag frame is written over
+  the first frame after the flush.
+- **Attachment flag, CONFIRMED** (`audioRecorder.preload.ts` L194, `protos/SignalService.proto`
+  L926-931): `AttachmentPointer.Flags.VOICE_MESSAGE` = 1.
+- **Waveform, CONFIRMED** (`ts/util/waveformBuilder.std.ts` L5-86, proto L957-959):
+  `audioWaveform` (field 21), at most 100 bytes, 0 silence … 255 loudest: the RMS per bucket,
+  `toPeak` = `round(max(0, 10·log10(ms) + 60) / 60 · 255)`.
+- **Duration, CONFIRMED** (`mp3Encoder.std.ts` L54-56, `ts/util/uploadAttachment.preload.ts`
+  L226-229): `audioDurationSeconds` (field 22, float) = samples / sample rate.
+- **Live level, CONFIRMED** (`mp3Encoder.std.ts` L17-18, L100-116, `audioRecorder.preload.ts`
+  L25): a peak every 100 ms (`PEAK_EVERY_S = 0.1`), mean square → `toPeak`; the strip keeps the
+  last 400 (`MAX_PEAKS`).
+- **Maximum length, CONFIRMED** (`ts/components/CompositionRecording.dom.tsx` L73-104): one hour
+  (`DurationInSeconds.HOUR`), then "Voice message recording stopped because the maximum time
+  limit was reached." with Discard / Send anyway.
+- **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): the recording stops into
+  a draft on window `blur`.
+- **Voice or plain audio, CONFIRMED** (`ts/util/Attachment.std.ts` `isVoiceMessage`, facts 4.6):
+  the `VOICE_MESSAGE` flag, or audio with no file name (the legacy Android rule). signal-web:
+  `AttachmentView.voice` (core `MessageView::from`), with an empty file name counted as none,
+  as for quotes.
+- **Audio test, CONFIRMED** (`ts/util/Attachment.std.ts` L190-197, `ts/types/MIME.std.ts`
+  L51-52): the type starts with `audio/` and does not end with `aiff`. signal-web: core
+  `model::is_audio`, shared with the quote kind (facts 4.6).
+
+### 10.2 Receive bounds
+
+- **Desktop, CONFIRMED** (`ts/textsecure/processDataMessage.preload.ts` L78, L153-158,
+  `ts/util/isValidDuration.std.ts` L4-6): the waveform is cut to 100 bytes; the duration is
+  kept only if it is a finite number `>= 0`.
+- **signal-web (core `receive::attachment_ref`, kept in `MessageRecord::V9`):** the waveform is
+  cut to 100 bytes (`MAX_WAVEFORM`); the duration is kept only when finite and within
+  `0 ..= 86_400` s (`MAX_AUDIO_DURATION_MS`), stored in whole ms (rounded). A pointer left with
+  an empty waveform and no duration keeps no audio metadata. Test
+  `hostile_audio_metadata_is_bounded_or_dropped`.
+  - **DIFFERS: an upper bound of 24 h** on the duration (Desktop has none). Desktop's own
+    recordings stop at one hour, so no Desktop voice note is affected.
+  - **DIFFERS (R10): audio metadata only on audio types.** Desktop keeps a waveform on any
+    attachment; signal-web keeps waveform and duration only where `is_audio` holds (a smaller
+    surface; nothing but audio shows them).
+  - Revisions of an edited message keep no audio metadata (edits keep the original's
+    attachments, facts 3.6; the current list carries it).
+
 ---
 
 ## Design deltas

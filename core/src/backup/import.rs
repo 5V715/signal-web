@@ -2088,6 +2088,7 @@ fn attachment(p: &proto::FilePointer, flags: u32) -> AttachmentRef {
         caption: bounded(p.caption.as_deref()),
         upload_ts: 0,
         flags,
+        audio: None,
     };
     if let Some(l) = &p.locator_info {
         locate(&mut r, l);
@@ -2135,6 +2136,7 @@ fn locate(r: &mut AttachmentRef, l: &proto::file_pointer::LocatorInfo) {
         caption: r.caption.take(),
         upload_ts: l.transit_tier_upload_timestamp.unwrap_or(0),
         flags: r.flags,
+        audio: None,
     };
     // CDN 0 locators are numeric ids, CDN 2/3 ones keys.
     if cdn_number == 0 {
