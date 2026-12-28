@@ -1526,22 +1526,28 @@ function rowTime(c: Conversation): string {
 }
 
 /**
- * The pinned chats (`pinned` set) by their index, then by id (one index twice stays stable),
+ * The pinned chats (`pinned` an integer) by their index, then by id (one index twice stays stable),
  * and the rest in the input order (Desktop's `_getLeftPaneLists`, facts 7.8). The input is
  * not changed.
  */
 export function splitPinned(convs: readonly Conversation[]): { pinned: Conversation[]; rest: Conversation[] } {
   const pinned: Conversation[] = [];
   const rest: Conversation[] = [];
-  for (const c of convs) (c.pinned !== undefined ? pinned : rest).push(c);
+  // Only an integer index pins (the boundary admits 0..31; defence in depth here).
+  for (const c of convs) (Number.isInteger(c.pinned) ? pinned : rest).push(c);
   pinned.sort((a, b) => (a.pinned ?? 0) - (b.pinned ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { pinned, rest };
 }
 
-/** A chat list section header ("Pinned" / "Chats", facts 7.8): the text as a text node. */
+/**
+ * A chat list section header ("Pinned" / "Chats", facts 7.8): the text as a text node in an
+ * inner span, which carries the ellipsis (a flex container's own text cannot).
+ */
 export function renderListHead(text: string, doc: Document = document): HTMLHeadingElement {
   const h = el("h2", "list-head", "", doc);
-  h.appendChild(doc.createTextNode(text));
+  const span = el("span", "list-head-text", "", doc);
+  span.appendChild(doc.createTextNode(text));
+  h.appendChild(span);
   return h;
 }
 

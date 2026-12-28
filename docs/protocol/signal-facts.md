@@ -4087,10 +4087,15 @@ UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `re
   40, L569-580; `stylesheets/_modules.scss` L4532-4546; `stylesheets/_mixins.scss` L67-75):
   a 40 px row, `font-body-1-bold` 14 px / 20 px, weight 600, letter-spacing -0.08 px,
   bottom-aligned with `padding-bottom: 8px`, `padding-inline-start: 16px`, ellipsis; dark theme
-  `$color-gray-05` (signal-web: the theme's `--text`). Desktop draws a `div` with `aria-label`;
-  signal-web an `h2` (a heading, the text itself). Phone, Android
+  `$color-gray-05` (signal-web: the theme's `--text`). Phone, Android
   (`res/layout/dsl_section_header.xml`; `res/values/dimens.xml` L180): min height 48 dp,
   padding 16 dp top / 12 dp bottom, gutter 16 dp, `Signal.Text.TitleSmall`.
+- **DIFFERS: an `h2`, not a `div` with `aria-label`.** Desktop draws the header as a plain
+  `div` whose `aria-label` repeats its visible text (`ts/components/ConversationList.dom.tsx`
+  L570-579). ARIA 1.2 prohibits `aria-label` on a generic `div`, and the label adds nothing to
+  the text. signal-web draws an `h2` (its text in an inner span that carries the ellipsis) under
+  the list's `h1`: the same name, and screen-reader users can jump between the sections by
+  heading.
 - **INFERRED: Android's TitleSmall** is Material 3 TitleSmall, 14 sp / 20 sp, weight 500 (the
   phone header's weight in signal-web).
 - **No pin glyph on rows, CONFIRMED** (`ts/components/conversationList/ConversationListItem.dom.tsx`

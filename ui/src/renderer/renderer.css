@@ -178,8 +178,9 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .list-head {
   margin: 0; height: 40px; box-sizing: border-box; display: flex; align-items: flex-end; padding: 0 16px 8px;
   font-size: 14px; line-height: 20px; font-weight: 600; letter-spacing: -0.08px; color: var(--text);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+/* The ellipsis is on the text's own box: a flex container's text is an anonymous item. */
+.list-head-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge {
   flex: none; min-width: 20px; height: 20px; border-radius: 10px; background: var(--primary); color: var(--on-primary);
   font-size: 12px; display: flex; align-items: center; justify-content: center; padding: 0 6px; box-sizing: border-box;

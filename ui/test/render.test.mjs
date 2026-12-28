@@ -10165,7 +10165,11 @@ test("list_head_is_text", async () => {
   for (const text of [X.LIST_HEAD_TEXT.pinned, "<b>x</b>"]) {
     const h = R.renderListHead(text, document);
     assert.ok(h.tagName === "H2" && h.className === "list-head");
-    assert.ok(h.childNodes.length === 1 && h.firstChild.nodeType === 3, "a single text node");
+    // One inner span (it carries the ellipsis: a flex container's text cannot) with one text node.
+    assert.ok(h.childNodes.length === 1 && h.firstChild.tagName === "SPAN" && h.firstChild.className === "list-head-text");
+    const span = h.firstChild;
+    assert.ok(span.childNodes.length === 1 && span.firstChild.nodeType === 3, "a single text node");
+    assert.ok(span.attributes.length === 1, "no attribute but the class");
     assert.ok(h.textContent === text);
   }
   const input = [{ ...CONV2, pinned: 1 }, CONV, { ...PIN_G, pinned: 0 }, PIN_C3];
@@ -10174,6 +10178,14 @@ test("list_head_is_text", async () => {
   assert.deepEqual(pinned.map((c) => c.id), [PIN_G.id, CONV2.id]);
   assert.deepEqual(rest.map((c) => c.id), [CONV.id, PIN_C3.id]);
   assert.ok(input.length === copy.length && input.every((c, i) => c === copy[i]), "input not mutated");
+});
+
+test("split_pinned_takes_only_integer_indexes", () => {
+  // Defence in depth: the boundary admits only 0..31 integers, but a non-integer never pins here.
+  const odd = [null, 1.5, NaN, Infinity, "0", true, {}].map((p, i) => ({ ...CONV, id: "aci:o" + i, pinned: p }));
+  const { pinned, rest } = R.splitPinned([...odd, { ...CONV2, pinned: 3 }]);
+  assert.deepEqual(pinned.map((c) => c.id), [CONV2.id]);
+  assert.deepEqual(rest.map((c) => c.id), odd.map((c) => c.id));
 });
 
 test("pictures_are_asked_pinned_first", () => {

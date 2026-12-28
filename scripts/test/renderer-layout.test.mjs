@@ -893,7 +893,7 @@ test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, asyn
   const html = page(srcdoc, css);
   const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const nts = { id: "11111111-2222-4333-8444-555555555555", kind: "direct", title: "x", lastTs: 3, unread: 0, autoKeep: false, noteToSelf: true, pinned: 0 };
+  const nts = { id: "11111111-2222-4333-8444-555555555555", kind: "direct", title: "x", lastTs: 1e12 + 10, unread: 0, autoKeep: false, noteToSelf: true, pinned: 0 };
   const group = { id: "g:" + "ab".repeat(32), kind: "group", title: "Crew", lastTs: 1e12, unread: 3, autoKeep: false, sendState: "ok", pinned: 1 };
   const placeholder = { id: "22222222-2222-4333-8444-555555555555", kind: "direct", title: "Pia", lastTs: 0, unread: 0, autoKeep: false, pinned: 2 };
   const rest = Array.from({ length: 6 }, (_, i) => ({ id: "c" + i, kind: "direct", title: "Chat " + i, lastTs: 1e12 + i, unread: i === 2 ? 12 : 0, autoKeep: false }));
@@ -940,7 +940,25 @@ test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, asyn
         else assert.equal(h.height, 40, `${mode}: ${JSON.stringify(h)}`);
         assert.ok(Math.abs(h.text - 16) <= 0.5, `${mode}: the header text sits 16 px in ${JSON.stringify(h)}`);
         assert.equal(h.clipped, false, `${mode}: header not clipped`);
+        // Desktop font-body-1-bold 600; Android TitleSmall 500 (INFERRED) in phone.
+        assert.equal(h.weight, mode === "phone" ? "500" : "600", `${mode}: header weight`);
       }
+      // A header too long for the list ends in an ellipsis inside its gutters (a test-only text
+      // set on a clone; the real copy is fixed).
+      const long = await b.ev(`(() => {
+        const list = document.querySelector("nav.list"), h = list.querySelector(".list-head").cloneNode(true);
+        const t = h.querySelector(".list-head-text") ?? h;
+        t.textContent = "Pinned ".repeat(40);
+        list.appendChild(h);
+        const hr = h.getBoundingClientRect(), tr = t.getBoundingClientRect(), cs = getComputedStyle(t);
+        const out = { overflowing: t.scrollWidth > t.clientWidth, ellipsis: cs.textOverflow, inner: t !== h,
+          right: hr.right - tr.right, headW: hr.width, listW: list.clientWidth };
+        h.remove();
+        return out;
+      })()`, true);
+      assert.deepEqual({ inner: long.inner, overflowing: long.overflowing, ellipsis: long.ellipsis }, { inner: true, overflowing: true, ellipsis: "ellipsis" },
+        `${mode}: ${JSON.stringify(long)}`);
+      assert.ok(long.right >= 15.5 && long.headW <= long.listW, `${mode}: the text stays inside the gutter ${JSON.stringify(long)}`);
       assert.equal(g.pins, 0, `${mode}: no pin glyph`);
       assert.equal(g.phTime, "", `${mode}: the placeholder shows no time`);
       assert.equal(g.phBadge, false, `${mode}: the placeholder has no badge`);
