@@ -664,7 +664,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     close.focus?.();
   }
 
-  /** Reset with no worker: the locked view, saying the reset failed. */
+  /**
+   * Reset with no worker: the locked view, saying the reset failed. A defensive check only: no
+   * path reaches it (with chats shown and no dialog open the worker is never null; the one
+   * termination that keeps chats shown does so under the open voice strip, and its close locks).
+   */
   function resetWithoutWorker(): void {
     forceLock();
     tellNotice("resetFailed");
@@ -673,10 +677,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * Ask before a reset: a shell-owned dialog (a compromised renderer can neither
    * fill nor click it). The user types RESET; the input is never prefilled and
-   * never autocompleted, and the button works only for exactly that text. With no worker
-   * (worker === null) nothing could reset: no dialog (or, at the click, nothing sent); the
-   * locked view says the reset failed (forceLock: the next unlock's fresh worker can reset). A
-   * worker that was slow to start or reported an error is still asked.
+   * never autocompleted, and the button works only for exactly that text. A worker that was
+   * slow to start or reported an error is still asked. With no worker (worker === null, a
+   * defensive check no path reaches: resetWithoutWorker) nothing is sent and the locked view
+   * says the reset failed.
    */
   function confirmReset(): void {
     if (dialog) return;
@@ -1915,8 +1919,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       terminateWorker();
       answerTerminated();
       // The strip shows the error and stays modal; closing it shows the locked view.
-      if (dialog !== null) lockOnDialogClose = true;
-      else forceLock();
+      if (dialog === null) {
+        forceLock();
+        return; // the locked view, not a core failure on a session that is gone
+      }
+      lockOnDialogClose = true;
     }
     renderer?.post(screen === null ? WORKER_LOAD_FAILED : { t: "coreFailed" });
   }

@@ -4529,9 +4529,11 @@ player (Task 3), so it is 10.6 here. Tests: `ui/test/shell.test.mjs` (the voice-
     lock or unlink answers the one running ("locked", before the new state, so no late answer
     reaches a new session). There is no time limit on "sending" (a large upload on a slow link
     can take long; Desktop has none).
-  - **Reset** is refused only with no worker (`worker === null`): no dialog (or nothing sent at
-    its click), and the locked view says the reset failed. A worker that was slow to start or
-    reported an error is still asked (test `reset_is_refused_only_with_no_live_worker`).
+  - **Reset** still asks a worker that was slow to start or reported an error (test
+    `a_slow_or_erroring_worker_still_gets_the_reset`). With no worker (`worker === null`) the
+    dialog would not open and its click would send nothing, the locked view saying the reset
+    failed; that is a defensive check no path reaches (with chats shown and no dialog open the
+    worker is never null), so no test covers it.
   - While it is open the renderer is inert (as for every shell dialog). That also covers the
     spec's non-goal "recording while switching chats".
 - **Switching apps, CONFIRMED** (`CompositionRecording.dom.tsx` L45-51): a window `blur`, and a

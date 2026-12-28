@@ -5504,9 +5504,9 @@ test("a_terminated_workers_pending_views_saves_and_keeps_are_answered_as_failed"
   assert.equal(phaseOf(env), "error");
 });
 
-test("reset_is_refused_only_with_no_live_worker", async () => {
-  // Final Ruling: Reset (the dialog and its click) is refused only when there is no worker
-  // (worker === null), not because the core was slow to start or reported an error.
+test("a_slow_or_erroring_worker_still_gets_the_reset", async () => {
+  // Final Ruling: Reset is refused only with no worker (worker === null, a defensive check no
+  // path reaches); a core that was slow to start or reported an error is still asked.
   // A slow start: the start timeout fired, then the state came. Reset still works.
   const env = fakeEnv();
   env.coreStartTimeoutMs = 5;
