@@ -7977,6 +7977,75 @@ mod tests {
         assert!(decode_message(&short).is_err());
     }
 
+    /// The `V8` layout pinned byte for byte, independent of
+    /// [`v8_payload`] (which the `V9` writer shares): a stored `V8` record
+    /// must keep decoding, and the head of `V9` must stay this layout.
+    #[test]
+    fn v8_record_bytes_are_pinned() {
+        let mut m = message(vec![]);
+        m.revisions = vec![Revision {
+            ts: m.ts - 1,
+            body: "h".into(),
+            attachments: vec![],
+            ranges: vec![BodyRange::Style {
+                start: 0,
+                length: 1,
+                style: Style::Bold,
+            }],
+        }];
+        m.edited_at = Some(m.ts + 1);
+        let bytes = encode_v8(&m).unwrap();
+        let str_ = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+        // Postcard varints of 1_700_000_000_000, + 123, - 1, + 1.
+        let ts = [128, 208, 149, 255, 188, 49];
+        let received = [251, 208, 149, 255, 188, 49];
+        let earlier = [255, 207, 149, 255, 188, 49];
+        let later = [129, 208, 149, 255, 188, 49];
+        let want = [
+            &[8][..], // tag V8
+            // The V2 payload: id, conv id, sender, ts, body, outgoing,
+            // status (received), received ts, no attachments, no timers.
+            &str_("11111111-2222-4333-8444-555555555555.1700000000000"),
+            &str_("11111111-2222-4333-8444-555555555555"),
+            &str_("11111111-2222-4333-8444-555555555555"),
+            &ts,
+            &str_("hi"),
+            &[0, 0],
+            &received,
+            &[0, 0, 0],
+            // V4: no not_delivered, not_kept none.
+            &[0, 0],
+            // V5: one revision (ts, body, no attachments), edited_at,
+            // not deleted, no index_ts.
+            &[1],
+            &earlier,
+            &str_("h"),
+            &[0],
+            &[1],
+            &later,
+            &[0, 0],
+            // V6: no quote, no ranges; V7: no reactions.
+            &[0, 0, 0],
+            // V8: one list of revision ranges with one style (variant 1,
+            // start 0, length 1, bold), no delete_failed, no edit_failed,
+            // no delivered_some.
+            &[1, 1, 1, 0, 1, 0],
+            &[0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(&bytes[..], &want[..]);
+        assert_eq!(
+            MessageRecord::decode(&want).unwrap(),
+            MessageRecord::V8(m.clone())
+        );
+        // The V9 head is the V8 layout: tag 9, the same payload, then the
+        // (empty) audio list.
+        let v9 = encode_message(&m).unwrap();
+        assert_eq!(v9[0], 9);
+        assert_eq!(&v9[1..v9.len() - 1], &bytes[1..]);
+        assert_eq!(v9[v9.len() - 1], 0, "no attachments: an empty list");
+    }
+
     // ------------------------------------------------- V9: audio metadata
 
     fn audio_attachment(seed: u8, content_type: &str, audio: Option<AudioMeta>) -> AttachmentRef {

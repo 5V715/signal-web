@@ -1237,6 +1237,7 @@ fn a_failed_attachment_json_commit_without_a_loop_tears_the_session_down() {
             &[],
             &[],
             None,
+            None,
             |_, _| {},
             &mut |_| {},
         ),

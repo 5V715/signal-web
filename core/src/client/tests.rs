@@ -8105,6 +8105,7 @@ fn outgoing(bytes: Vec<u8>) -> OutgoingAttachment {
         file_name: Some("pic.png".into()),
         width: 3,
         height: 2,
+        voice: None,
     }
 }
 
@@ -8528,6 +8529,7 @@ fn send_attachment_json_has_the_send_text_shape_and_reports_progress() {
             &[],
             &[],
             None,
+            None,
             |sent, total| progress.borrow_mut().push((sent, total)),
             &mut |_| {},
         ))
@@ -8575,6 +8577,7 @@ fn one_attachment_upload_per_conversation() {
             &[],
             &[],
             None,
+            None,
             |_, _| {},
             &mut |_| {},
         ))
@@ -8598,6 +8601,7 @@ fn one_attachment_upload_per_conversation() {
         None,
         &[],
         &[],
+        None,
         None,
         |_, _| {},
         &mut |_| {},
@@ -8624,6 +8628,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             &[],
             &[],
             None,
+            None,
             |_, _| client.cancel_attachment_send(other),
             &mut |_| {},
         ))
@@ -8638,6 +8643,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
             None,
             &[],
             &[],
+            None,
             None,
             |_, _| client.cancel_attachment_send(&me.to_uppercase()),
             &mut |_| {},
@@ -8658,6 +8664,7 @@ fn cancel_attachment_send_cancels_that_conversations_upload() {
         None,
         &[],
         &[],
+        None,
         None,
         |_, _| {},
         &mut |_| {},
@@ -8753,6 +8760,7 @@ fn attachment_send_on_a_locked_client_is_locked() {
             None,
             &[],
             &[],
+            None,
             None,
             |_, _| {},
             &mut |_| {},
@@ -8866,6 +8874,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
         &[],
         &[],
         None,
+        None,
         |_, _| {
             if !progressed.get() {
                 let ops = e.backend.ops.borrow();
@@ -8951,6 +8960,7 @@ fn lock_mid_upload_aborts_and_leaves_not_sent() {
             None,
             &[],
             &[],
+            None,
             Some(&id),
             |_, _| {},
             &mut |_| {},
@@ -9053,6 +9063,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         &[],
         &[],
         None,
+        None,
         |_, _| p1.set(true),
         Box::leak(Box::new(|_: &str| {})),
     ));
@@ -9078,6 +9089,7 @@ fn the_upload_slot_is_free_while_the_own_copy_is_kept() {
         None,
         &[],
         &[],
+        None,
         None,
         |_, _| p2.set(true),
         Box::leak(Box::new(|_: &str| {})),
@@ -9125,6 +9137,7 @@ fn paused_send<'a>(
             None,
             &[],
             &[],
+            None,
             None,
             |_, _| progressed.set(true),
             Box::leak(Box::new(|_: &str| {})),
@@ -9226,6 +9239,7 @@ fn a_pending_record_swept_for_its_expiry_shows_nothing() {
                 None,
                 &[],
                 &[],
+                None,
                 None,
                 |_, _| progressed.set(true),
                 Box::leak(Box::new(|_: &str| {})),
@@ -9354,6 +9368,7 @@ fn started_reports_the_placeholder_before_upload() {
             &[],
             &[],
             None,
+            None,
             |_, _| {},
             &mut |id| ids.borrow_mut().push(id.to_owned()),
         ))
@@ -9428,6 +9443,7 @@ fn started_not_called_when_refused() {
             &[],
             &[],
             None,
+            None,
             |_, _| {},
             &mut started,
         ))
@@ -9466,6 +9482,7 @@ fn started_on_retry_is_the_retried_id() {
             None,
             &[],
             &[],
+            None,
             Some(&failed),
             |_, _| {},
             &mut |id| {

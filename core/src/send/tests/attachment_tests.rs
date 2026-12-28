@@ -117,6 +117,7 @@ pub(super) fn att(bytes: Vec<u8>, name: Option<&str>, w: u32, h: u32) -> Outgoin
         file_name: name.map(str::to_owned),
         width: w,
         height: h,
+        voice: None,
     }
 }
 
@@ -1241,4 +1242,282 @@ fn a_resend_whose_original_expired_or_rotted_meanwhile_stores_what_went_out() {
             assert!(by.ids.is_empty(), "{:?}", by.ids.len());
         }
     });
+}
+
+// ------------------------------------------------------------ voice notes
+
+/// `frames` MPEG-1 Layer III frames (64 kbps, 48 kHz: 192 bytes each),
+/// random after each header: sniffed as `audio/mpeg`.
+fn mp3(frames: usize) -> Vec<u8> {
+    let mut v = vec![0u8; 192 * frames];
+    SystemRng.fill_bytes(&mut v);
+    for f in v.chunks_mut(192) {
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0x54, 0xC4]);
+    }
+    v
+}
+
+fn voice_meta(waveform: &[u8], ms: u32) -> crate::model::AudioMeta {
+    crate::model::AudioMeta {
+        waveform: waveform.to_vec(),
+        duration_ms: Some(ms),
+    }
+}
+
+/// `bytes` as a voice note with `meta`: no name, no pixel size.
+fn voice(bytes: Vec<u8>, meta: crate::model::AudioMeta) -> OutgoingAttachment {
+    let mut a = att(bytes, None, 0, 0);
+    a.voice = Some(meta);
+    a
+}
+
+fn bad_voice(e: &CoreError) -> bool {
+    matches!(e, CoreError::Protocol(m) if m == crate::send::attachment::ERR_BAD_VOICE)
+}
+
+#[test]
+fn a_voice_note_goes_out_as_desktop_sends_it() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        with_phone(&us).await;
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        let a = voice(mp3(10), voice_meta(&[1, 2, 3], 2500));
+        let out = send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap();
+        assert!(out.uploaded);
+        let d = bob_got(&us, &bob, 0).await;
+        assert_eq!(d.body, None);
+        let p = &d.attachments[0];
+        assert_eq!(p.content_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(p.flags, Some(1), "VOICE_MESSAGE");
+        assert_eq!(p.audio_waveform.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(p.audio_duration_seconds, Some(2.5));
+        assert_eq!(p.file_name, None);
+        assert_eq!((p.width, p.height), (None, None));
+        assert_eq!(p.caption, None);
+        // The sync transcript carries the same pointer.
+        let own = auth_puts_to(&us, &us.aci_str());
+        assert_eq!(own.len(), 1);
+        let remotes = us.server.remotes.borrow();
+        let (_, c) = open(&us, &remotes[&us.aci_str()], 1, &own[0]).await;
+        let m = sent_of(&c).message.unwrap();
+        assert_eq!(m.attachments, d.attachments, "the same pointer");
+        // Stored with its metadata, as a received one would be.
+        let sent = out.outcome.message;
+        assert_eq!(
+            sent.attachments[0].audio,
+            Some(voice_meta(&[1, 2, 3], 2500))
+        );
+        assert_eq!(sent.attachments[0].flags, 1);
+        let stored = crate::receive::get_message(&us.store, &bob, &sent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, sent);
+        let view = serde_json::to_value(MessageView::from(&stored)).unwrap();
+        let v = &view["attachments"][0];
+        assert_eq!(v["voice"], true);
+        assert_eq!(v["waveform"], json!([1, 2, 3]));
+        assert_eq!(v["durationMs"], 2500);
+        // An empty waveform is left out of the pointer; the duration goes.
+        let a = voice(mp3(3), voice_meta(&[], 1000));
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW + 1, &|| false)
+            .await
+            .unwrap();
+        let d = bob_got(&us, &bob, 1).await;
+        assert_eq!(d.attachments[0].audio_waveform, None);
+        assert_eq!(d.attachments[0].audio_duration_seconds, Some(1.0));
+        // An ordinary file carries no flag and no audio fields.
+        let a = att(mp3(3), Some("song.mp3"), 0, 0);
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW + 2, &|| false)
+            .await
+            .unwrap();
+        let d = bob_got(&us, &bob, 2).await;
+        let p = &d.attachments[0];
+        assert_eq!(p.content_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(p.file_name.as_deref(), Some("song.mp3"));
+        assert_eq!(
+            (p.flags, p.audio_waveform.as_ref(), p.audio_duration_seconds),
+            (None, None, None)
+        );
+    });
+}
+
+#[test]
+fn a_failed_voice_note_shows_its_player_and_a_retry_resends_its_meta() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        up.cdn.borrow_mut().fail_next_body = Some(404);
+        let bytes = mp3(10);
+        let a = voice(bytes.clone(), voice_meta(&[9, 8], 4200));
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW, &|| false)
+            .await
+            .unwrap_err();
+        let failed = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(failed.status, MessageStatus::Failed);
+        let p = &failed.attachments[0];
+        assert!(p.is_unavailable());
+        assert_eq!(p.flags, 1);
+        assert_eq!(p.audio, Some(voice_meta(&[9, 8], 4200)));
+        let view = serde_json::to_value(MessageView::from(&failed)).unwrap();
+        assert_eq!(view["attachments"][0]["waveform"], json!([9, 8]));
+        assert_eq!(view["attachments"][0]["durationMs"], 4200);
+        // The retry brings no metadata of its own: the stored one goes.
+        let again = att(bytes.clone(), None, 0, 0);
+        let out = send_with(
+            &us.sender,
+            &up,
+            &bob,
+            &again,
+            None,
+            Some(&failed.id),
+            NOW + 60_000,
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.outcome.message.id, failed.id);
+        let d = bob_got(&us, &bob, 0).await;
+        let p = &d.attachments[0];
+        assert_eq!(p.flags, Some(1));
+        assert_eq!(p.audio_waveform.as_deref(), Some(&[9u8, 8][..]));
+        assert_eq!(p.audio_duration_seconds, Some(4.2));
+        assert_eq!(
+            out.outcome.message.attachments[0].audio,
+            Some(voice_meta(&[9, 8], 4200))
+        );
+        // A retry of a voice note is checked as one: not with other bytes.
+        up.cdn.borrow_mut().fail_next_body = Some(404);
+        send_with(&us.sender, &up, &bob, &a, None, None, NOW + 1, &|| false)
+            .await
+            .unwrap_err();
+        let failed = crate::receive::list_messages(&us.store, &bob)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.status == MessageStatus::Failed)
+            .unwrap();
+        let calls = up.calls.get();
+        let e = send_with(
+            &us.sender,
+            &up,
+            &bob,
+            &att(png(100), None, 0, 0),
+            None,
+            Some(&failed.id),
+            NOW + 60_000,
+            &|| false,
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_voice(&e), "{e:?}");
+        assert_eq!(up.calls.get(), calls, "nothing uploaded");
+    });
+}
+
+#[test]
+fn a_voice_note_that_is_not_mp3_or_has_a_caption_is_refused() {
+    let mut pool = LocalPool::new();
+    let us = pool.run_until(us_ahead());
+    let up = CdnUp::new(&pool, us.sender.receiver.clone());
+    let bob = bob_name();
+    pool.run_until(async {
+        add_bob(&us, &bob, &[1], Some(BOB_PROFILE_KEY)).await;
+        let meta = voice_meta(&[1, 2, 3], 2500);
+        let named = {
+            let mut a = voice(mp3(4), meta.clone());
+            a.file_name = Some("note.mp3".into());
+            a
+        };
+        let cases: Vec<(OutgoingAttachment, Option<&str>)> = vec![
+            (voice(png(1000), meta.clone()), None),
+            (voice(noise(1000), meta.clone()), None),
+            (voice(mp3(4), meta.clone()), Some("hello")),
+            (voice(mp3(4), meta.clone()), Some("")),
+            (named, None),
+        ];
+        for (a, caption) in &cases {
+            let e = send_with(&us.sender, &up, &bob, a, *caption, None, NOW, &|| false)
+                .await
+                .unwrap_err();
+            assert!(bad_voice(&e), "{a:?} {caption:?}: {e:?}");
+        }
+        // Nothing stored, nothing uploaded, nothing sent.
+        assert!(
+            crate::receive::list_messages(&us.store, &bob)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(up.calls.get(), 0);
+        assert!(us.server.form_gets.borrow().is_empty());
+        assert!(us.server.unauth_puts.borrow().is_empty());
+    });
+    // The shell's JSON: durations out of range, NaN (no JSON number: null)
+    // and anything malformed are refused with the fixed text.
+    use crate::client::{MAX_VOICE_SECONDS, VoiceIn, parse_voice};
+    let ok = parse_voice(r#"{"waveform":[1,2,3],"durationS":2.5}"#).unwrap();
+    assert_eq!(
+        ok,
+        VoiceIn {
+            waveform: vec![1, 2, 3],
+            duration_s: 2.5
+        }
+    );
+    let full = format!(
+        r#"{{"waveform":[{}],"durationS":{MAX_VOICE_SECONDS}}}"#,
+        vec!["255"; 100].join(",")
+    );
+    assert_eq!(parse_voice(&full).unwrap().waveform, vec![255; 100]);
+    assert_eq!(
+        parse_voice(r#"{"waveform":[],"durationS":0.001}"#)
+            .unwrap()
+            .waveform,
+        Vec::<u8>::new()
+    );
+    let long = format!(
+        r#"{{"waveform":[{}],"durationS":1}}"#,
+        vec!["1"; 101].join(",")
+    );
+    let huge = format!(r#"{{"waveform":[1],"durationS":1{}}}"#, " ".repeat(1024));
+    for bad in [
+        r#"{"waveform":[1],"durationS":0}"#,
+        r#"{"waveform":[1],"durationS":-1}"#,
+        r#"{"waveform":[1],"durationS":null}"#,
+        r#"{"waveform":[1],"durationS":4000}"#,
+        r#"{"waveform":[1],"durationS":3601.01}"#,
+        r#"{"waveform":[1],"durationS":1e400}"#,
+        r#"{"waveform":[1],"durationS":"2"}"#,
+        r#"{"waveform":[1]}"#,
+        r#"{"durationS":1}"#,
+        r#"{"waveform":[256],"durationS":1}"#,
+        r#"{"waveform":[-1],"durationS":1}"#,
+        r#"{"waveform":[1],"durationS":1,"extra":0}"#,
+        r#"{"waveform":[1],"duration_s":1}"#,
+        "null",
+        "[]",
+        "",
+        long.as_str(),
+        huge.as_str(),
+    ] {
+        let r = parse_voice(bad);
+        assert!(matches!(&r, Err(e) if bad_voice(e)), "{bad:.80}: {r:?}");
+    }
+    // The refusal crosses to the UI as its fixed text.
+    let t = crate::client::attachment_send_error_text(&CoreError::Protocol(
+        crate::send::attachment::ERR_BAD_VOICE.into(),
+    ));
+    assert_eq!(t, "bad voice note");
+    assert!(crate::client::ATTACHMENT_SEND_ERRORS.contains(&t.as_str()));
 }

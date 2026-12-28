@@ -177,12 +177,18 @@ export class Client {
    * "; the failed message could not be saved". `replyTo` / `mentions` / `styles`: as sendText,
    * over the caption (ignored with `retryOf`, which resends the stored quote and ranges); a bad
    * one rejects with "bad reply target" / "bad mention" / "bad range" before anything is stored
-   * or uploaded.
+   * or uploaded. `voice`: null/absent, or a voice note from the shell as JSON
+   * `{"waveform":[u8…],"durationS":number}` (at most 1024 bytes, at most 100 waveform bytes,
+   * 0 < durationS <= 3601), parsed before the bytes are used: the bytes must be MP3, with no
+   * file name, caption, mentions or styles; it goes as Desktop sends one ("audio/mpeg", flag
+   * VOICE_MESSAGE, waveform and duration). Anything else rejects with "bad voice note" before
+   * anything is stored or uploaded (with `retryOf` a well-formed one is not used: a retry
+   * resends the stored waveform and duration).
    */
   sendAttachment(convId: string, bytes: Uint8Array, fileName: string | null, width: number, height: number,
     caption: string | null, retryOf: string | null, onProgress: (sent: number, total: number) => void,
     onStarted: (messageId: string) => void, replyTo?: string | null, mentions?: string | null,
-    styles?: string | null): Promise<string>;
+    styles?: string | null, voice?: string | null): Promise<string>;
   /**
    * Cancel the running sendAttachment upload of `convId`: it rejects with "cancelled",
    * nothing is sent and the message is stored failed. Acts only during the upload: once the

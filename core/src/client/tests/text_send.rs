@@ -266,3 +266,113 @@ fn a_styled_text_is_stored_and_sent_with_its_ranges() {
     assert_eq!(dm.required_protocol_version, Some(6));
     c.pool.run_until(c.client.lock());
 }
+
+/// `frames` MPEG-1 Layer III frames (192 bytes each): sniffed as MP3.
+fn mp3_file(frames: usize, seed: u8) -> Vec<u8> {
+    let mut v = sample(192 * frames, seed);
+    for f in v.chunks_mut(192) {
+        f[..4].copy_from_slice(&[0xFF, 0xFB, 0x54, 0xC4]);
+    }
+    v
+}
+
+fn voice_file(bytes: Vec<u8>) -> OutgoingAttachment {
+    OutgoingAttachment {
+        bytes: Zeroizing::new(bytes),
+        file_name: None,
+        width: 0,
+        height: 0,
+        voice: None,
+    }
+}
+
+#[test]
+fn a_voice_note_from_the_shell_goes_out_with_its_reply_and_refuses_ranges() {
+    use super::compose::{is_err, mention, msg, put_msg, stored_count, style_in};
+    use crate::model::Style;
+    let (mut pool, e) = env();
+    let (client, phone, _tx, _events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let me = phone.aci.service_id_string();
+    let orig = msg(&me, &me, T0 - 1000, "the plan", true);
+    put_msg(&mut pool, &client, &orig, ConversationKind::Direct);
+    let v = parse_voice(r#"{"waveform":[1,2,3],"durationS":2.5}"#).unwrap();
+    // With styles or mentions: refused before anything is stored or uploaded.
+    let uploads = e.world.upload_log.borrow().len();
+    let before = stored_count(&mut pool, &client, &me);
+    let styles = [style_in(0, 1, Style::Bold)];
+    let mentions = [mention(0, "x")];
+    for (m, s) in [(&[][..], &styles[..]), (&mentions[..], &[][..])] {
+        let r = pool.run_until(client.send_attachment_json(
+            &me,
+            voice_file(mp3_file(8, 1)),
+            None,
+            None,
+            m,
+            s,
+            Some(&v),
+            None,
+            |_, _| {},
+            &mut |_| {},
+        ));
+        assert!(is_err(&r, "bad voice note"), "{r:?}");
+        assert_eq!(
+            attachment_send_error_text(&r.unwrap_err()),
+            "bad voice note"
+        );
+    }
+    // Not MP3: refused the same way.
+    let r = pool.run_until(client.send_attachment_json(
+        &me,
+        voice_file(png_file(950, 2)),
+        None,
+        None,
+        &[],
+        &[],
+        Some(&v),
+        None,
+        |_, _| {},
+        &mut |_| {},
+    ));
+    assert!(is_err(&r, "bad voice note"), "{r:?}");
+    assert_eq!(e.world.upload_log.borrow().len(), uploads);
+    assert_eq!(stored_count(&mut pool, &client, &me), before);
+    // A voice note may quote (R6): sent with the quote and its metadata.
+    let json = pool
+        .run_until(client.send_attachment_json(
+            &me,
+            voice_file(mp3_file(8, 3)),
+            None,
+            Some(&orig.id),
+            &[],
+            &[],
+            Some(&v),
+            None,
+            |_, _| {},
+            &mut |_| {},
+        ))
+        .unwrap();
+    let out: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(out["message"]["status"], "sent");
+    assert_eq!(out["message"]["quote"]["text"], "the plan");
+    let a = &out["message"]["attachments"][0];
+    assert_eq!(a["contentType"], "audio/mpeg");
+    assert_eq!(a["voice"], true);
+    assert_eq!(a["waveform"], json!([1, 2, 3]));
+    assert_eq!(a["durationMs"], 2500);
+    assert!(a.get("fileName").is_none_or(Value::is_null), "{a}");
+    let id = out["message"]["id"].as_str().unwrap();
+    let store = client.store().unwrap();
+    let stored = pool
+        .run_until(crate::receive::get_message(&store, &me, id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.attachments[0].flags, 1);
+    assert_eq!(
+        stored.attachments[0].audio,
+        Some(crate::model::AudioMeta {
+            waveform: vec![1, 2, 3],
+            duration_ms: Some(2500),
+        })
+    );
+    pool.run_until(client.lock());
+}
