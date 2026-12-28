@@ -88,6 +88,12 @@ export class Client {
    */
   markConversationRead(convId: string): Promise<void>;
   /**
+   * The user is composing in chat `convId`; `hasText`: the draft is not empty. Resolves
+   * `undefined`, also when locked, not linked or with the typing setting off (nothing happens
+   * then); rejects only when the setting could not be read.
+   */
+  composing(convId: string, hasText: boolean): Promise<void>;
+  /**
    * Delete all signal-web data from the vault, then lock. Only proceeds when `confirm` is
    * exactly "RESET"; rejects otherwise (nothing changes) or when the wipe failed (locked anyway).
    */

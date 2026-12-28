@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  COMPOSING_MS, CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -211,6 +211,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // forwarded to a group whose state is "ok" (the core checks it once more).
   const groups = new Map<string, SendState>();
   let openConv: string | null = null;
+  // Typing indicators: when "composer has text" was last forwarded (COMPOSING_MS apart at most),
+  // and whether the last report forwarded for each chat was "has text" (only then is an empty
+  // one forwarded). Known chats only; forgotten with the session.
+  let composingAt = Number.NEGATIVE_INFINITY;
+  const composingText = new Set<string>();
   // The open group may have its state refreshed once per open, and once more each time
   // the worker reports it "unavailable" (its Retry); a renderer cannot make the core
   // fetch repeatedly.
@@ -352,6 +357,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     retrying.clear();
     textTokens.clear();
     openConv = null;
+    composingAt = Number.NEGATIVE_INFINITY;
+    composingText.clear();
     refreshAllowed = false;
     shownMsgs.clear();
     shownFailed.clear();
@@ -1414,6 +1421,22 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         else sendPictures(next);
         return;
       }
+      case "composing": {
+        // Typing indicators: the open chat only, on the chats screen, where its composer may send
+        // (a group "ok"; the core refuses unknown chats and message requests too). "Has text" at
+        // most once per COMPOSING_MS; "empty" once after a forwarded "has text". The core owns
+        // every timer and send: this only bounds what a renderer can make the worker do.
+        if (screen !== "chats" || a.convId !== openConv || !known.has(a.convId)) return;
+        if (groups.has(a.convId) && groups.get(a.convId) !== "ok") return;
+        if (a.hasText) {
+          const t = now();
+          if (t - composingAt < COMPOSING_MS) return;
+          composingAt = t;
+          composingText.add(a.convId);
+        } else if (!composingText.delete(a.convId)) return;
+        toWorker({ t: "composing", convId: a.convId, hasText: a.hasText });
+        return;
+      }
       case "voiceSlot":
         // Only shows or hides the shell's mic (refreshMic); never starts anything. Chats screen
         // and known chats only.
@@ -1689,6 +1712,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         replyIds.delete(e.convId);
         // Ids the renderer was given only (the worker sends no others either).
         if (known.has(e.convId)) renderer?.post(e);
+        return;
+      case "typing":
+        // Typing indicators: for a known chat on the chats screen only; never notifies.
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "actionDone":
       case "actionFailed":

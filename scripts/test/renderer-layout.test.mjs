@@ -987,3 +987,127 @@ test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, asyn
     srv.close();
   }
 });
+
+// Typing indicators (facts 11.4): Desktop's bubble and row animation, Android's dots on the phone.
+test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const s = Array.from({ length: 5 }, (_, i) => `0a1b2c3d-4e5f-4a6b-8c7d-00000000000${i + 1}`);
+  const ana = { id: "aci:ana", kind: "direct", title: "Ana", lastTs: 1e12 + 2, unread: 0, autoKeep: false };
+  const crew = { id: "g:" + "cd".repeat(32), kind: "group", title: "Crew", lastTs: 1e12 + 1, unread: 2, autoKeep: false, sendState: "ok" };
+  const rest = Array.from({ length: 4 }, (_, i) => ({ id: "c" + i, kind: "direct", title: "Chat " + i, lastTs: 1e12 - i, unread: 0, autoKeep: false }));
+  const crewMsgs = [
+    { id: "s1.1", convId: crew.id, sender: s[0], ts: 1e12, body: "Hi all", outgoing: false, status: "received", attachments: [], senderName: "Sam" },
+    { id: "s2.1", convId: crew.id, sender: s[1], ts: 1e12 + 1, body: "Hey Sam", outgoing: false, status: "received", attachments: [], senderName: "Tia" },
+  ];
+  const anaMsgs = [{ id: "a.1", convId: ana.id, sender: "aci:ana", ts: 1e12, body: "Are you there?", outgoing: false, status: "received", attachments: [] }];
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, mode, touch } of [
+      { width: 1600, mode: "desktop", touch: false }, { width: 1024, mode: "tablet", touch: true }, { width: 380, mode: "phone", touch: true },
+    ]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch && width === 380 }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      const inR = (expr) => b.ev(expr, true);
+      const until = async (expr, label) => {
+        for (let i = 0; i < 100; i++) {
+          if (await inR(expr)) return;
+          await sleep(50);
+        }
+        assert.fail(`${mode}: ${label}`);
+      };
+      const open = async (title) => {
+        await inR(`[...document.querySelectorAll(".conv")].find((r) => r.querySelector(".name").textContent === ${JSON.stringify(title)}).click()`);
+        await sleep(300); // the phone's slide
+      };
+      const typingAll = (on) => [
+        { t: "typing", convId: ana.id, sender: s[0], on }, ...s.map((x) => ({ t: "typing", convId: crew.id, sender: x, on })),
+      ];
+      const rows = `Object.fromEntries([...document.querySelectorAll(".conv")].map((r) => [r.querySelector(".name").textContent,
+        { h: r.getBoundingClientRect().height, anim: !!r.querySelector(".typing-anim.row"), kind: !!r.querySelector(".kind") }]))`;
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [ana, crew, ...rest] });
+      await until(`document.querySelectorAll(".conv").length === 6`, "rows drawn");
+      const before = await inR(rows);
+      for (const u of typingAll(true)) await post(u);
+      await until(`document.querySelectorAll(".conv .typing-anim.row").length === 2`, "row animations");
+      const during = await inR(rows);
+      for (const t of ["Ana", "Crew"]) {
+        assert.deepEqual({ anim: during[t].anim, kind: during[t].kind }, { anim: true, kind: false }, `${mode}: ${t}'s row`);
+        assert.ok(Math.abs(during[t].h - before[t].h) <= 0.5, `${mode}: ${t}'s row keeps its height ${before[t].h} -> ${during[t].h}`);
+      }
+      assert.deepEqual({ anim: during["Chat 0"].anim, kind: during["Chat 0"].kind }, { anim: false, kind: true }, `${mode}: others keep their line`);
+      // Crew open: the bubble is the messages section's last child, with 3 avatars and "+2".
+      await open("Crew");
+      await post({ t: "messages", convId: crew.id, append: true, first: true, items: crewMsgs });
+      await until(`!!document.querySelector(".messages > .msg.in.typing")`, "the bubble");
+      await sleep(100);
+      const g = await inR(`(() => {
+        const sec = document.querySelector(".messages"), bub = sec.lastElementChild, app = document.querySelector(".app");
+        const r = bub.getBoundingClientRect(), dot = bub.querySelector(".dot"), rowDot = document.querySelector(".conv .typing-anim.row .dot");
+        return { last: bub.matches(".msg.in.typing"), avs: bub.querySelectorAll(".av:not(.typing-more)").length,
+          more: bub.querySelector(".typing-more")?.textContent ?? null, label: bub.querySelector(".typing-more")?.getAttribute("aria-label") ?? null,
+          inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0,
+          sw: app.scrollWidth, cw: app.clientWidth, ssw: sec.scrollWidth, scw: sec.clientWidth,
+          dot: getComputedStyle(dot).width, rowDot: rowDot ? getComputedStyle(rowDot).width : null,
+          bubbleH: bub.querySelector(".bubble").getBoundingClientRect().height, title: bub.querySelector(".typing-anim").title };
+      })()`);
+      assert.deepEqual({ last: g.last, avs: g.avs, more: g.more, label: g.label, inside: g.inside },
+        { last: true, avs: 3, more: "+2", label: "2 others are typing.", inside: true }, `${mode}: ${JSON.stringify(g)}`);
+      assert.equal(g.sw, g.cw, `${mode}: no sideways scroll`);
+      assert.equal(g.ssw, g.scw, `${mode}: no sideways scroll in the messages`);
+      assert.equal(g.dot, mode === "phone" ? "10px" : "6px", `${mode}: dot size`);
+      if (mode !== "phone") {
+        assert.equal(g.rowDot, "6px", `${mode}: the row's dots`);
+        assert.equal(g.bubbleH, 44, `${mode}: Desktop's 44 px bubble`);
+      }
+      assert.equal(g.title, "Typing animation for this chat");
+      if (process.env.TYPING_SHOT) {
+        const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+        writeFileSync(join(process.env.TYPING_SHOT, `typing-${mode}.png`), Buffer.from(shot.data, "base64"));
+      }
+      // All off: the bubble and the row animations go.
+      for (const u of typingAll(false)) await post(u);
+      await until(`!document.querySelector(".typing-anim")`, "all typing gone");
+      assert.equal(await inR(`document.querySelectorAll(".conv .kind").length`), 6, `${mode}: every row has its line again`);
+      // bubble_shows_again_on_return: Ana open, then the list (back, or another chat), then Ana again.
+      await post({ t: "typing", convId: ana.id, sender: s[0], on: true });
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await until(`!!document.querySelector(".messages > .msg.in.typing")`, "Ana's bubble");
+      assert.equal(await inR(`document.querySelectorAll(".messages > .msg.in.typing .av").length`), 0, `${mode}: no avatars in a direct chat`);
+      if (mode === "phone") {
+        await inR(`document.querySelector(".nav-back").click()`);
+        await sleep(300);
+      } else await open("Crew");
+      await until(`!!document.querySelector(".conv .typing-anim.row")`, "Ana's row keeps it");
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await until(`document.querySelector(".messages")?.lastElementChild?.matches(".msg.in.typing") === true`, "bubble_shows_again_on_return");
+      // lock_clears_typing_in_the_renderer: the pair screen, then chats again: no animation anywhere.
+      await post({ t: "screen", screen: "pair" });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [ana, crew, ...rest] });
+      await until(`document.querySelectorAll(".conv").length === 6`, "rows after the lock");
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await sleep(100);
+      assert.equal(await inR(`document.querySelectorAll(".typing-anim").length`), 0, `${mode}: lock_clears_typing_in_the_renderer`);
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

@@ -5102,6 +5102,75 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   ACCOUNT record is read and the version is kept (as for the pins, 7.8) (test
   `existing_install_reads_typing_once`).
 
+### 11.4 View
+
+Desktop files under `ts/components/`; Android under `app/src/main/res/` and
+`app/src/main/java/org/thoughtcrime/securesms/`. signal-web: `ui/src/renderer/render.ts`
+(`renderTypingAnimation`, `renderTypingBubble`, `renderConversationRow`), `main.ts`,
+`renderer.css`; the boundary in `ui/src/protocol.ts`, `worker-logic.ts`, `shell-app.ts`.
+
+- **CONFIRMED: the bubble** (`conversation/TypingBubble.dom.tsx` L19, L55-67, L208-245,
+  L247-279, L384-421; `stylesheets/_modules.scss` L1228-1279, L1532-1539): an incoming message
+  row (`.msg.in.typing`) under the newest messages (Timeline L1356; signal-web always holds the
+  newest page, so the bubble is the messages section's last child). In a group, up to **3**
+  avatars of **28 px**, the newest typers by arrival, drawn right to left and overlapping by
+  4 px, then the overflow "+N"; a direct chat has none. The bubble holds the animation in a
+  16 px high container; 44 px tall in all.
+- **CONFIRMED: the animation** (`conversation/TypingAnimation.dom.tsx` L21-47; `_modules.scss`
+  L2121-2210): three 6 px dots at opacity .4 with spacers, `@keyframes typing` 1600 ms ease
+  infinite (20 %: `scale(1.3)`, opacity 1; 40 %: back to .4), delays 160 / 320 ms; 38 px wide
+  (30 px in the bubble), 8 px high. The chat list's (`typing-animation-bare`) animates opacity
+  only. Colour: the bubble's text colour, `--muted` in the row (Desktop: white in the dark
+  theme, `$color-gray-60` in the light one).
+- **CONFIRMED: the copy** (`_locales/en/messages.json`): `icu:typingAlt` "Typing animation for
+  this chat" (L1305-1308) is the `title` and `aria-label` of every animation (signal-web adds
+  `role="img"`, as the element has no text); the overflow avatar is labelled
+  `icu:TypingBubble__avatar--overflow-count` "{count} other is typing." / "{count} others are
+  typing." (L12114-12117) and shows "+N" (Android `ConversationTypingView__plus_d`,
+  `values/strings.xml` L819). In code: `TYPING_TEXT` (`ui/src/renderer/texts.ts`).
+- **CONFIRMED (owner ruling 2026-12-28): the row shows the animated dots, no text**
+  (`conversationList/ConversationListItem.dom.tsx` L109-110, L136-149, L148-149; Android
+  `conversationlist/ConversationListItem.java` L443-452): the second line's "Direct chat" /
+  "Group" is replaced by the animation; the unread badge stays. Lines Desktop puts first keep
+  theirs: of those the renderer knows only a group invite (`sendState` "pending", Desktop's
+  message request line). Blocked chats and direct message requests get no `typing` from the
+  core (11.1), and the renderer has no flag for them. Note to Self never shows typing.
+- **CONFIRMED: Android's phone values** (`layout/typing_indicator_view.xml` L12-39;
+  `components/TypingIndicatorView.java` L19-25, L75-117; `layout/conversation_typing_view.xml`
+  L5-11, L15-109, L121-145; `values/dimens.xml` L91; `layout/conversation_list_item_view.xml`
+  L109-118): in `[data-layout="phone"]` the dots are 10 px with 2 px margins, at rest alpha .4
+  and scale .75, each rising to full over 300 ms and falling over 300 ms of a 1500 ms linear
+  cycle (`@keyframes typing-android`), offsets 0 / 150 / 300 ms; the bubble's card pads 12 px;
+  avatars 28 px, each the next 16 px further along; the row's dots 4 px down.
+- **The boundary.** The worker forwards the core's `typing` event strictly parsed
+  (`parseCoreTyping`: exactly `type`, `convId`, `sender`, `on`, own data properties; `sender`
+  a lowercase canonical UUID) and never as `incoming` (no notification, badge or unread
+  change); a late event of a locked session is dropped by the worker's generation. The shell
+  passes it on for known chats on the chats screen only. The renderer keeps at most 32 typers
+  in each of at most 64 chats (`MAX_TYPERS_PER_CHAT`, `MAX_TYPING_CHATS`; a new one past that
+  is dropped) and clears them on leaving the chats screen (a lock) and with a removed chat. The
+  composer reports `{t: "composing", convId, hasText}`: "has text" at most once per 300 ms
+  (`COMPOSING_MS`, leading edge), "empty" once after a reported "has text". The shell forwards
+  it only for the open, known chat on the chats screen, where the composer may send (a group
+  "ok"), with the same 300 ms bound; the worker calls `composing` only for the chat the shell
+  opened in this session. The core owns every timer and send (11.2).
+- **DIFFERS: no entrance animation.** Desktop's bubble enters and leaves with react-spring
+  (TypingBubble L208-245); signal-web shows and removes it at once.
+- **DIFFERS: group avatars are the coloured initial.** Desktop draws each typer's avatar
+  picture; the renderer holds pictures per chat only, so a typer shows Desktop's coloured
+  circle with the initial of the name from the loaded messages, blank when no loaded message
+  names them.
+- **DIFFERS (place only): the overflow avatar's class** is `av typing-more` (the plan's
+  `overflow` is the ⋮ button's class, styled in phone and tablet).
+- **DIFFERS (place only): "hidden when the only typer sent the last item".** Desktop hides the
+  bubble when its only typer's message came after the STARTED (TypingBubble L384-421); the core
+  clears a typer whose message arrives (11.1), so the renderer needs no check of its own.
+- **INFERRED: reduced motion.** With `prefers-reduced-motion: reduce` the dots stand still at
+  rest (opacity .4; on the phone also scale .75). Neither Desktop nor Android checks it.
+- **INFERRED: no typing while editing.** The composer reports no "has text" while it edits our
+  message: an edit is no new message to announce (Desktop's behaviour while editing was not
+  checked).
+
 ---
 
 ## Design deltas

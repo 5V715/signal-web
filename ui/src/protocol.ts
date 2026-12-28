@@ -84,6 +84,18 @@ export interface Conversation {
 export const MAX_PINNED = 32;
 
 /**
+ * Typing indicators (facts 11): the shell forwards the renderer's "composer has text" at most
+ * once per COMPOSING_MS (Desktop's `throttle(bumpTyping, 300)`); the renderer keeps at most
+ * MAX_TYPERS_PER_CHAT typers in each of at most MAX_TYPING_CHATS chats (a new one past that is dropped).
+ */
+export const COMPOSING_MS = 300;
+export const MAX_TYPERS_PER_CHAT = 32;
+export const MAX_TYPING_CHATS = 64;
+
+/** A typer: a lowercase canonical ACI UUID (the core's service id string of an ACI). */
+const TYPER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
  * Mirrors core/src/model.rs `AttachmentView` (JSON, camelCase): preview metadata
  * only; the attachment key, digest and CDN location never leave the core.
  */
@@ -490,6 +502,11 @@ export type RendererAction =
    * stops or sends anything: only a trusted click on the shell's own controls does.
    */
   | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
+  /**
+   * Typing indicators: the open chat's composer has text (`hasText`, at most once per
+   * COMPOSING_MS) or became empty (once). Only a report: the core decides what is sent.
+   */
+  | { t: "composing"; convId: string; hasText: boolean }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -850,7 +867,12 @@ export type ViewUpdate =
    * has and the renderer its list.
    */
   | { t: "members"; convId: string; items: MemberView[] }
-  | { t: "members"; convId: string; failed: true };
+  | { t: "members"; convId: string; failed: true }
+  /**
+   * Typing indicators (core `typing`): `sender` (a canonical ACI) started (`on`) or stopped
+   * typing in known chat `convId`. Shown only, never notifies; nothing about it is stored.
+   */
+  | { t: "typing"; convId: string; sender: string; on: boolean };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -868,7 +890,7 @@ type Forwarded = Extract<ViewUpdate, {
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "conversationRemoved" | "historyAction" |
     "historyHalted" | "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
-    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed";
+    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing";
 }>;
 
 export type WorkerEvent =
@@ -984,7 +1006,9 @@ export type ShellCommand =
    */
   | { t: "removeFailedMessage"; convId: string; messageId: string }
   /** The stored pictures of known conversations (PicturesRequest); answered with "picture" updates. */
-  | PicturesRequest;
+  | PicturesRequest
+  /** The open chat's composer has text or became empty (the core's typing throttle decides what is sent). */
+  | { t: "composing"; convId: string; hasText: boolean };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -2369,9 +2393,41 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const items = membersOf(own(o, "items"));
       return convId !== null && items !== null ? { t, convId, items } : null;
     }
+    case "typing": {
+      if (!exactKeys(o, ["convId", "sender", "on"])) return null;
+      const v = typingOf(o);
+      return v ? { t, ...v } : null;
+    }
     default:
       return null;
   }
+}
+
+/** `convId` (1..LIMITS.id), `sender` (a lowercase canonical ACI UUID) and `on` (a boolean), own data properties. */
+function typingOf(o: Rec): { convId: string; sender: string; on: boolean } | null {
+  const convId = str(o, "convId", LIMITS.id);
+  const sender = own(o, "sender");
+  const on = bool(o, "on");
+  return convId !== null && typeof sender === "string" && TYPER_ID.test(sender) && on !== null ? { convId, sender, on } : null;
+}
+
+/** `composing`: exactly "t", `convId` (1..LIMITS.id) and `hasText` (a boolean). */
+function composingOf(o: Rec): { t: "composing"; convId: string; hasText: boolean } | null {
+  if (!exactKeys(o, ["convId", "hasText"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const hasText = bool(o, "hasText");
+  return convId !== null && hasText !== null ? { t: "composing", convId, hasText } : null;
+}
+
+/**
+ * The core's `typing` event (facts 11.1), as the worker reads it: exactly `type`, `convId`,
+ * `sender` and `on`, all own data properties; `convId` 1..LIMITS.id code units, `sender` a
+ * lowercase canonical UUID, `on` a boolean. Anything else: null.
+ */
+export function parseCoreTyping(x: unknown): { convId: string; sender: string; on: boolean } | null {
+  const o = rec(x);
+  if (!o || !onlyKeys(o, ["type", "convId", "sender", "on"]) || own(o, "type") !== "typing") return null;
+  return typingOf(o);
 }
 
 /** Exactly "t", `convId` and `messageId` (both 1..LIMITS.id code units). */
@@ -2530,6 +2586,8 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     }
     case "pictures":
       return parsePictures(o);
+    case "composing":
+      return composingOf(o);
     default:
       return null;
   }
@@ -2915,6 +2973,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
     }
     case "pictures":
       return parsePictures(o);
+    case "composing":
+      return composingOf(o);
     default:
       return null;
   }

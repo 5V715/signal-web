@@ -5649,3 +5649,84 @@ test("a_chat_no_longer_known_is_refused_with_discard_only", async () => {
   assert.ok(stripOf(env) === null);
   assert.deepEqual(toR.at(-1), IDLE);
 });
+
+// ---- typing indicators (Task 4) ---------------------------------------------------------------
+
+const TYPER = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+test("shell_forwards_composing_for_the_open_chat_at_most_every_300ms", async () => {
+  const { env, w, r } = await chatsWith("a", "b");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  const composings = () => w.sent.filter((c) => c.t === "composing");
+  const at = (ms, hasText, convId = "a") => { env.clock = ms; r.act({ t: "composing", convId, hasText }); };
+  env.clock = 1000;
+  // 10 keystrokes in 100 ms: one.
+  for (let i = 0; i < 10; i++) at(1000 + i * 10, true);
+  assert.deepEqual(composings(), [{ t: "composing", convId: "a", hasText: true }]);
+  // 300 ms after the last one forwarded: the next.
+  at(1299, true);
+  assert.equal(composings().length, 1, "299 ms later: not yet");
+  at(1300, true);
+  assert.equal(composings().length, 2);
+  // Empty once per change to empty, never throttled away; a second empty is not forwarded.
+  at(1310, false);
+  at(1320, false);
+  assert.deepEqual(composings().slice(2), [{ t: "composing", convId: "a", hasText: false }]);
+  // Text again within 300 ms of the last text: throttled, and so is the empty after it.
+  at(1330, true);
+  at(1340, false);
+  assert.equal(composings().length, 3);
+  at(1700, true);
+  at(1710, false);
+  assert.deepEqual(composings().slice(3), [{ t: "composing", convId: "a", hasText: true }, { t: "composing", convId: "a", hasText: false }]);
+  // A known chat that is not open, an unknown one, a malformed one: dropped.
+  at(5000, true, "b");
+  at(6000, true, "attacker-aci");
+  env.clock = 7000;
+  r.act({ t: "composing", convId: "a", hasText: "yes" });
+  r.act({ t: "composing", convId: "a", hasText: true, sender: TYPER });
+  assert.equal(composings().length, 5);
+  // Closed (phone back): nothing is open.
+  r.act({ t: "closeConversation" });
+  at(8000, true);
+  assert.equal(composings().length, 5, "no open chat");
+  // Another screen: dropped.
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "state", state: "link" });
+  at(9000, true);
+  assert.equal(composings().length, 5, "not on the chats screen");
+});
+
+test("shell_forwards_composing_only_where_a_composer_may_send", async () => {
+  // A group whose state is not "ok" (an invite, not a member, ended, admins only) has no composer.
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  const g = (id, sendState) => ({ id, kind: "group", title: id, lastTs: 1, unread: 0, autoKeep: false, sendState });
+  w.emit({ t: "conversations", items: [g("g:ok", "ok"), g("g:pending", "pending"), g("g:ended", "ended")] });
+  let t = 0;
+  for (const id of ["g:pending", "g:ended", "g:ok"]) {
+    r.act({ t: "openConversation", id });
+    env.clock = (t += 1000);
+    r.act({ t: "composing", convId: id, hasText: true });
+  }
+  assert.deepEqual(w.sent.filter((c) => c.t === "composing"), [{ t: "composing", convId: "g:ok", hasText: true }]);
+});
+
+test("shell_forwards_typing_for_known_chats_only", async () => {
+  const { w, r } = await chatsWith("a", "b");
+  const typings = () => r.got.filter((u) => u.t === "typing");
+  w.emit({ t: "typing", convId: "a", sender: TYPER, on: true });
+  w.emit({ t: "typing", convId: "b", sender: TYPER, on: false }); // known, not open: the row shows it
+  w.emit({ t: "typing", convId: "attacker-aci", sender: TYPER, on: true });
+  w.emit({ t: "typing", convId: "a", sender: "x", on: true }); // malformed
+  assert.deepEqual(typings(), [
+    { t: "typing", convId: "a", sender: TYPER, on: true },
+    { t: "typing", convId: "b", sender: TYPER, on: false },
+  ]);
+  // It never reaches the notifier as an incoming message would, and the worker gets nothing back.
+  assert.deepEqual(w.sent, []);
+});

@@ -14,7 +14,7 @@ import {
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
-  isAudioType, isSendCaption, isSendRefusal, validRanges,
+  isAudioType, isSendCaption, isSendRefusal, validRanges, COMPOSING_MS, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, conversationKind, conversationTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -26,7 +26,7 @@ import {
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
-  renderAudioPlayer, type TileActions, renderListHead, splitPinned,
+  renderAudioPlayer, type TileActions, renderListHead, splitPinned, renderTypingBubble,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -238,6 +238,8 @@ export interface RendererOptions {
   codec?: Codec;
   /** For tests only: the drafts budget (default DRAFT_BUDGET_BYTES), to check its wiring. */
   draftBudget?: number;
+  /** For tests only: the monotonic ms clock of the composing report (default performance.now). */
+  now?: () => number;
 }
 
 export interface RendererHandle {
@@ -1825,6 +1827,55 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (ui.pane) ui.pane.inert = phone && !open;
   }
 
+  /**
+   * Typing indicators (facts 11.4): who types in each chat, in arrival order (Desktop keys
+   * typers by sender, ordered by the first STARTED). At most MAX_TYPING_CHATS chats of
+   * MAX_TYPERS_PER_CHAT typers; a new one past either is dropped. Shown only; cleared with the
+   * chats screen (a lock) and with a removed chat. `typingEl`: the open chat's bubble, if drawn.
+   */
+  const typing = new Map<string, string[]>();
+  let typingEl: HTMLElement | null = null;
+  const typersOf = (convId: string): readonly string[] =>
+    st.convs.get(convId)?.noteToSelf === true ? [] : typing.get(convId) ?? [];
+  const nowMs = opts.now ?? (() => performance.now());
+  function setTyping(convId: string, sender: string, on: boolean): boolean {
+    const list = typing.get(convId);
+    if (!on) {
+      const i = list?.indexOf(sender) ?? -1;
+      if (!list || i < 0) return false;
+      list.splice(i, 1);
+      if (list.length === 0) typing.delete(convId);
+      return true;
+    }
+    if (list?.includes(sender)) return false;
+    if (list) {
+      if (list.length >= MAX_TYPERS_PER_CHAT) return false;
+      list.push(sender);
+    } else {
+      if (typing.size >= MAX_TYPING_CHATS) return false;
+      typing.set(convId, [sender]);
+    }
+    return true;
+  }
+  /** The open chat's typing bubble (null: nobody types), with names from its loaded messages. */
+  function typingBubble(convId: string): HTMLElement | null {
+    const senders = typersOf(convId);
+    if (senders.length === 0) return null;
+    const c = st.convs.get(convId);
+    const names = new Map<string, string>();
+    if (c?.kind === "group") for (const m of sortedMsgs()) if (m.senderName !== undefined) names.set(m.sender, m.senderName);
+    return renderTypingBubble(c?.kind === "group" ? "group" : "direct", senders, names, doc);
+  }
+  /** Redraw only the open chat's bubble (the messages section's last child); kept at the end if it was there. */
+  function refreshTypingBubble(): void {
+    if (!msgSection || !st.current) return;
+    const nearEnd = msgSection.scrollHeight - msgSection.scrollTop - msgSection.clientHeight <= NEAR_BOTTOM_PX;
+    typingEl?.remove();
+    typingEl = typingBubble(st.current);
+    if (typingEl) msgSection.appendChild(typingEl);
+    if (nearEnd) msgSection.scrollTop = msgSection.scrollHeight;
+  }
+
   function refreshList(): void {
     if (!ui.list) return;
     const convs = sortedConvs();
@@ -1836,7 +1887,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const drawRow = (c: Conversation): HTMLElement => {
       // The click after a long press opens nothing (a capture listener takes it first in a browser).
       const row = renderConversationRow(c, c.id === st.current, (id) => { if (!takeSwallowedClick()) openConversation(id); }, doc,
-        pictures.url(c.id), (url) => brokenPicture(c.id, url));
+        pictures.url(c.id), (url) => brokenPicture(c.id, url), typersOf(c.id).length > 0);
       rowEls.set(c.id, row);
       return row;
     };
@@ -2127,7 +2178,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (hasFiles(e)) return;
       try { pastedText = e.dataTransfer?.getData("text/plain") ?? null; } catch { pastedText = null; }
     });
+    // Typing indicators (facts 11.4): "has text" at most once per COMPOSING_MS (leading edge),
+    // never while editing; "empty" once after a "has text" was reported. Only for a chat that
+    // may send and is not Note to Self. Only a report: the core owns every timer and send.
+    let composingAt = Number.NEGATIVE_INFINITY;
+    let composingText = false;
+    const reportComposing = (): void => {
+      const cur = st.convs.get(convId);
+      if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
+      if (ta.value !== "") {
+        const t = nowMs();
+        if (editing !== null || t - composingAt < COMPOSING_MS) return;
+        composingAt = t;
+        composingText = true;
+        send({ t: "composing", convId, hasText: true });
+      } else if (composingText) {
+        composingText = false;
+        send({ t: "composing", convId, hasText: false });
+      }
+    };
     ta.addEventListener("input", (e) => {
+      reportComposing();
       const kind = (e as InputEvent).inputType;
       if ((kind === "insertFromPaste" || kind === "insertFromDrop") && pastedText !== null) {
         mentions.applyClip(ta.value, caretOf(ta) ?? ta.value.length, pastedText);
@@ -4380,6 +4451,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     }
     // Outcomes that happened while this chat was closed (the list is a polite live region).
     for (const text of st.openNotes) nodes.push(el("div", "note err", text, doc));
+    // Who types, always last (Desktop: under the newest page, which is always loaded here).
+    typingEl = typingBubble(convId);
+    if (typingEl) nodes.push(typingEl);
     msgSection.replaceChildren(...nodes);
     if (was) restoreFocus(was);
     if (scrollToEnd) msgSection.scrollTop = msgSection.scrollHeight;
@@ -4528,6 +4602,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // The shell collapses its history when the chats screen goes: nothing is reported.
         // Drawn again on chats: what closed is reported (the shell keeps its entries).
         const again = st.screen === "chats" && u.screen === "chats";
+        // Typing is of this session's chats screen only (a lock leaves it).
+        if (u.screen !== "chats") typing.clear();
         navQuiet++;
         try {
           show(u.screen);
@@ -4647,6 +4723,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // New incoming messages while the conversation is open and visible.
         if (u.append && u.items.some((m) => !m.outgoing && m.status === "received")) markSeen();
         return;
+      case "typing":
+        // Shown only: never a badge, unread change or notification.
+        if (st.screen !== "chats" || !setTyping(u.convId, u.sender, u.on)) return;
+        {
+          // The rows are drawn anew: a focused row keeps the focus (typing comes unasked).
+          const focused = [...rowEls].find(([, row]) => row === doc.activeElement)?.[0];
+          refreshList();
+          if (focused !== undefined) rowEls.get(focused)?.focus();
+        }
+        if (u.convId === st.current) refreshTypingBubble();
+        return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);
         if (u.convId === st.current) st.removing.delete(u.messageId);
@@ -4661,6 +4748,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "conversationRemoved": {
         // Deleted on the phone (Desktop keeps a synced delete's open chat open, empty).
         // Sends already running or waiting are not cancelled (R7); their notes stay.
+        typing.delete(u.convId);
         if (u.convId !== st.current) {
           st.convs.delete(u.convId);
           refreshList();
