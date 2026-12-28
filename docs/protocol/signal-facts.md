@@ -5123,10 +5123,9 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   (11 px / 14 px, 600). The bubble pads 8 px (`$message-padding-vertical`; 7 px plus its 1 px
   border) around the 16 px animation container: **32 px**. Desktop's 44 px is the outer row
   (the 32 px bubble and its 6 px margins, TypingBubble L249-252).
-- **INFERRED: the spacer lays out at 0 px.** An empty `flex: 0 1 24px` item adds nothing to
-  its box's max-content width in Chromium, so it shrinks to 0 and "+N" sits 8 px (the box's
-  margin) from the bubble; signal-web uses Desktop's CSS, so Desktop's own Chromium draws it
-  the same (not checked in a running Desktop). The e2e test measures 8 px.
+- **CONFIRMED: the spacer lays out at 0 px** (reproduced with Desktop's markup and CSS in
+  Chromium). An empty `flex: 0 1 24px` item adds nothing to its box's max-content width, so it
+  shrinks to 0 and "+N" sits 8 px (the box's margin) from the bubble. The e2e test measures 8 px.
 - **DIFFERS (place only): the outer row.** signal-web's messages are 10 px apart (the section's
   gap), not 6 px margins, so the typing row is the bubble's 32 px plus that gap.
 - **CONFIRMED: the animation** (`conversation/TypingAnimation.dom.tsx` L21-47; `_modules.scss`
@@ -5157,8 +5156,16 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   and scale .75, each rising to full over 300 ms and falling over 300 ms of a 1500 ms linear
   cycle (`@keyframes typing-android`), offsets 0 / 150 / 300 ms; the bubble's card pads 12 px;
   avatars 28 px, each the next 16 px further along; the row's dots 4 px down. Dot to dot: 14 px.
-- **DIFFERS: the phone's "+N" overlaps by 4 px, as Desktop's.** Android's 16 px step (12 px
-  overlap) would hide its "+" under the oldest avatar in Desktop's order.
+- **CONFIRMED: the phone's avatars follow Android** (`layout/conversation_typing_view.xml`, the
+  `typing_count` block; `ConversationTypingView.java` L88-110). No ring around them. Past 3
+  typers, 2 avatars and the count "+(n−2)" in slot 3, 16 px after the second avatar (12 px over
+  it) and drawn on top of it (later in the XML); desktop and tablet keep Desktop's 3 avatars and
+  "+(n−3)". CSS only, on `data-layout`: the renderer builds both counts (`typing-more` and
+  `typing-more phone`) and marks the third avatar `not-phone`; each layout hides the other's.
+  The e2e test checks 2 avatars, "+3" for five typers, the 12 px overlap and that the count is
+  the element at its centre.
+- **DIFFERS (place only): which two avatars on the phone.** Android shows its list's first two
+  typists (L89-97); signal-web keeps Desktop's choice and order, the newest two, newest leftmost.
 - **The boundary.** The worker forwards the core's `typing` event strictly parsed
   (`parseCoreTyping`: exactly `type`, `convId`, `sender`, `on`, own data properties; `sender`
   a lowercase canonical UUID) and never as `incoming` (no notification, badge or unread

@@ -10228,8 +10228,13 @@ test("typing_bubble_group_shows_three_avatars_and_overflow", () => {
   // Desktop's DOM (TypingBubble L206-238), shown right to left by row-reverse: the spacer, the
   // "+N", then the newest three in arrival order. On screen: newest leftmost, ..., "+N" by the bubble.
   const box = b.querySelector(".typing-avs");
+  // The phone's (CSS-only, `data-layout`): Android's "+(n−2)" with the two newest avatars
+  // (ConversationTypingView.java L105-108); the third avatar and Desktop's "+N" are not drawn there.
   assert.deepEqual([...box.children].map((e) => e.getAttribute("class")),
-    ["typing-spacer", "av typing-more", ...[s[2], s[3], s[4]].map((x) => R.avatarClass(x))]);
+    ["typing-spacer", "av typing-more", "av typing-more phone", R.avatarClass(s[2]) + " not-phone", ...[s[3], s[4]].map((x) => R.avatarClass(x))]);
+  const phone = box.querySelector(".typing-more.phone");
+  assert.ok(phone.textContent === "+3" && phone.getAttribute("aria-label") === "3 others are typing.");
+  assert.ok(phone.getAttribute("role") === "img");
   assert.deepEqual(avs.map((a) => a.textContent), ["C", "D", ""], "the initial of a known name, else blank");
   for (const a of avs) assert.ok(a.getAttribute("aria-hidden") === "true");
   const over = b.querySelector(".av.typing-more");
@@ -10241,12 +10246,16 @@ test("typing_bubble_group_shows_three_avatars_and_overflow", () => {
   assert.deepEqual(clsOf(bubble), ["bubble"]);
   assert.ok(bubble.children.length === 1 && bubble.firstElementChild.getAttribute("class") === "typing-anim");
   // One extra: the singular copy.
-  const one = R.renderTypingBubble("group", typers(4), new Map(), document).querySelector(".av.typing-more");
+  const four = R.renderTypingBubble("group", typers(4), new Map(), document);
+  const one = four.querySelector(".av.typing-more");
   assert.ok(one.textContent === "+1");
   assert.ok(one.getAttribute("aria-label") === "1 other is typing.");
+  assert.ok(four.querySelector(".typing-more.phone").textContent === "+2");
+  assert.ok(four.querySelectorAll(".not-phone").length === 1);
   // Three or fewer: no overflow.
   const three = R.renderTypingBubble("group", typers(3), new Map(), document);
   assert.ok(three.querySelector(".typing-more") === null);
+  assert.ok(three.querySelector(".not-phone") === null, "three or fewer: all of them on the phone too");
   assert.ok(three.querySelectorAll(".av").length === 3);
   const two = R.renderTypingBubble("group", typers(2), new Map(), document);
   assert.ok(two.querySelectorAll(".av").length === 2);

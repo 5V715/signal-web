@@ -985,6 +985,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   background: #3b3b3b; color: #b9b9b9; font-size: 11px; line-height: 14px; letter-spacing: 0.06px; font-weight: 600;
 }
 :root[data-theme="light"] .typing-avs > .av.typing-more { background: #e9e9e9; color: #5e5e5e; }
+/* The phone's count (Android's "+(n−2)") is drawn in the phone layout only (below). */
+.typing-avs > .av.typing-more.phone { display: none; }
 .msg.typing .bubble { flex: none; padding: 7px 12px; display: flex; align-items: center; }
 .msg.typing .bubble > .typing-anim { width: 30px; height: 16px; }
 /* Reduced motion: still dots at rest (INFERRED); the phone's below. */
@@ -1114,8 +1116,12 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout="phone"] .typing-anim.bare { margin-top: 4px; }
 :root[data-layout="phone"] .msg.typing .bubble { padding: 12px; }
 :root[data-layout="phone"] .typing-avs > .av:not(:last-child) { margin-left: -12px; }
-/* The "+N" keeps Desktop's 4 px: the 12 px step would hide its "+" under the oldest avatar. */
-:root[data-layout="phone"] .typing-avs > .av.typing-more { margin-left: -4px; }
+/* Android past three typers (ConversationTypingView.java L105-108): two avatars and "+(n−2)" in
+   slot 3, drawn over the avatar before it (later in the XML: on top); no ring around the avatars. */
+:root[data-layout="phone"] .typing-avs > .av.typing-more:not(.phone),
+:root[data-layout="phone"] .typing-avs > .av.not-phone { display: none; }
+:root[data-layout="phone"] .typing-avs > .av.typing-more.phone { display: flex; z-index: 1; }
+:root[data-layout="phone"] .typing-avs > .av { outline: 0 none; }
 @media (prefers-reduced-motion: reduce) {
   :root[data-layout="phone"] .typing-anim .dot,
   :root[data-layout="phone"] .typing-anim.bare .dot { animation: none; }

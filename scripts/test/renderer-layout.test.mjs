@@ -1060,15 +1060,22 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         const rowAnim = document.querySelector(".conv .typing-anim.bare");
         // Pitch from layout boxes (offsetLeft ignores the dots' scale animation).
         const pitch = (a) => { const d = [...a.querySelectorAll(".dot")]; return [d[1].offsetLeft - d[0].offsetLeft, d[2].offsetLeft - d[1].offsetLeft]; };
+        // What is drawn: the phone shows Android's count and two avatars, desktop and tablet Desktop's.
+        const shown = (e) => getComputedStyle(e).display !== "none";
+        const items = [...bub.querySelectorAll(".typing-avs > .av")].filter(shown);
         // Left to right on screen: the avatars and "+N" by their left edge.
-        const order = [...bub.querySelectorAll(".typing-avs > .av")].sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left)
+        const order = [...items].sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left)
           .map((e) => e.classList.contains("typing-more") ? "+" : e.textContent || "?");
         const bubBox = bub.querySelector(".bubble").getBoundingClientRect();
-        const more = bub.querySelector(".typing-more"), newest = bub.querySelector(".typing-avs").lastElementChild;
-        // The avatar just left of "+N" (its DOM successor in the row-reverse box) covers at most 4 px of it.
-        const moreCover = more.nextElementSibling.getBoundingClientRect().right - more.getBoundingClientRect().left;
-        return { last: bub.matches(".msg.in.typing"), avs: bub.querySelectorAll(".av:not(.typing-more)").length,
-          more: bub.querySelector(".typing-more")?.textContent ?? null, label: bub.querySelector(".typing-more")?.getAttribute("aria-label") ?? null,
+        const mores = items.filter((e) => e.classList.contains("typing-more"));
+        const more = mores[0], newest = bub.querySelector(".typing-avs").lastElementChild;
+        // The drawn avatar just left of "+N" (its next drawn DOM sibling in the row-reverse box).
+        const left = items[items.indexOf(more) + 1];
+        const moreCover = left.getBoundingClientRect().right - more.getBoundingClientRect().left;
+        const mr = more.getBoundingClientRect();
+        const onTop = document.elementFromPoint(mr.left + mr.width / 2, mr.top + mr.height / 2) === more;
+        return { last: bub.matches(".msg.in.typing"), avs: items.filter((e) => !e.classList.contains("typing-more")).length, mores: mores.length,
+          more: more.textContent, label: more.getAttribute("aria-label"), onTop,
           inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0,
           sw: app.scrollWidth, cw: app.clientWidth, ssw: sec.scrollWidth, scw: sec.clientWidth,
           dot: getComputedStyle(dot).width, rowDot: rowDot ? getComputedStyle(rowDot).width : null,
@@ -1076,19 +1083,30 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
           rowW: rowAnim ? rowAnim.getBoundingClientRect().width : null, rowPitch: rowAnim ? pitch(rowAnim) : null, bubPitch: pitch(bub.querySelector(".typing-anim")),
           order, moreNextToBubble: more.getBoundingClientRect().right > newest.getBoundingClientRect().right, gap: bubBox.left - more.getBoundingClientRect().right,
           dotColor: getComputedStyle(dot).backgroundColor, rowDotColor: rowDot ? getComputedStyle(rowDot).backgroundColor : null,
-          moreBg: getComputedStyle(more).backgroundColor, moreColor: getComputedStyle(more).color, ring: getComputedStyle(newest).outlineWidth, moreCover,
+          moreBg: getComputedStyle(more).backgroundColor, moreColor: getComputedStyle(more).color, ring: getComputedStyle(newest).outlineWidth, ringStyle: getComputedStyle(newest).outlineStyle, moreCover,
           dbg: [...bub.querySelector(".typing-avs").children].map((e) => [e.className, Math.round(e.getBoundingClientRect().left), Math.round(e.getBoundingClientRect().width)]).concat([["bubble", Math.round(bubBox.left), 0]]) };
       })()`);
-      assert.deepEqual({ last: g.last, avs: g.avs, more: g.more, label: g.label, inside: g.inside },
-        { last: true, avs: 3, more: "+2", label: "2 others are typing.", inside: true }, `${mode}: ${JSON.stringify(g)}`);
+      // Five typers: Desktop's 3 avatars and "+2"; on the phone Android's 2 avatars and "+3" in slot 3
+      // (ConversationTypingView.java L105-108).
+      assert.deepEqual({ last: g.last, avs: g.avs, mores: g.mores, more: g.more, label: g.label, inside: g.inside },
+        mode === "phone"
+          ? { last: true, avs: 2, mores: 1, more: "+3", label: "3 others are typing.", inside: true }
+          : { last: true, avs: 3, mores: 1, more: "+2", label: "2 others are typing.", inside: true }, `${mode}: ${JSON.stringify(g)}`);
       assert.equal(g.sw, g.cw, `${mode}: no sideways scroll`);
       assert.equal(g.ssw, g.scw, `${mode}: no sideways scroll in the messages`);
       assert.equal(g.dot, mode === "phone" ? "10px" : "6px", `${mode}: dot size`);
       // Desktop: the newest avatar leftmost, "+N" next to the bubble (TypingBubble L206-238).
       assert.equal(g.order.at(-1), "+", `${mode}: "+N" next to the bubble ${JSON.stringify(g.order)}`);
       assert.ok(g.moreNextToBubble, `${mode}: "+N" right of the avatars`);
-      assert.equal(g.ring, "3px", `${mode}: the 3 px avatar ring`);
-      assert.ok(g.moreCover <= 4.5, `${mode}: "+N" readable (covered ${g.moreCover} px)`);
+      if (mode === "phone") {
+        // Android: no ring; the count 12 px over the avatar before it, drawn on top.
+        assert.deepEqual([g.ring, g.ringStyle], ["0px", "none"], `${mode}: no avatar ring`);
+        assert.ok(Math.abs(g.moreCover - 12) <= 0.5, `${mode}: Android's 12 px overlap (${g.moreCover})`);
+        assert.ok(g.onTop, `${mode}: "+N" drawn on top`);
+      } else {
+        assert.equal(g.ring, "3px", `${mode}: the 3 px avatar ring`);
+        assert.ok(g.moreCover <= 4.5, `${mode}: "+N" readable (covered ${g.moreCover} px)`);
+      }
       assert.deepEqual({ dot: g.dotColor, row: g.rowDotColor, bg: g.moreBg, fg: g.moreColor },
         { dot: "rgb(255, 255, 255)", row: "rgb(255, 255, 255)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" },
         `${mode}: Desktop's dark theme colours`);
@@ -1114,7 +1132,7 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
       // Desktop's light theme: gray-60 dots, a gray-05 / gray-60 "+N".
       await post({ t: "theme", mode: "light" });
       await sleep(50);
-      const light = await inR(`(() => { const b = document.querySelector(".messages > .msg.in.typing"), more = b.querySelector(".typing-more");
+      const light = await inR(`(() => { const b = document.querySelector(".messages > .msg.in.typing"), more = [...b.querySelectorAll(".typing-more")].find((e) => getComputedStyle(e).display !== "none");
         const row = document.querySelector(".conv .typing-anim.bare .dot");
         return { dot: getComputedStyle(b.querySelector(".dot")).backgroundColor, row: getComputedStyle(row).backgroundColor,
           bg: getComputedStyle(more).backgroundColor, fg: getComputedStyle(more).color }; })()`);

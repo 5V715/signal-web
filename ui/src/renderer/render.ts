@@ -1621,6 +1621,9 @@ const TYPING_AVATARS = 3;
  * in arrival order, each its colour and the initial of its name in `names` (else blank). On
  * screen: the newest leftmost (painted on top), the older ones, "+N" next to the bubble; then
  * the bubble with the animation. Names are text only; ids only choose a fixed colour class.
+ * The phone layout (CSS on `data-layout`, no new data) draws Android's instead past
+ * TYPING_AVATARS typers (ConversationTypingView.java L105-108): two avatars and a "+(n−2)" in
+ * slot 3; so a second count (`phone`) is built, and the oldest shown avatar is `not-phone`.
  */
 export function renderTypingBubble(
   kind: "direct" | "group", senders: readonly string[], names: ReadonlyMap<string, string>, doc: Document = document,
@@ -1631,18 +1634,23 @@ export function renderTypingBubble(
     avs.appendChild(el("div", "typing-spacer", "", doc));
     const shown = senders.slice(-TYPING_AVATARS);
     const rest = senders.length - shown.length;
-    if (rest > 0) {
-      const over = el("span", "av typing-more", TYPING_TEXT.plus(rest), doc);
+    const count = (cls: string, n: number): void => {
+      const over = el("span", cls, TYPING_TEXT.plus(n), doc);
       over.setAttribute("role", "img");
-      over.setAttribute("aria-label", TYPING_TEXT.overflow(rest));
+      over.setAttribute("aria-label", TYPING_TEXT.overflow(n));
       avs.appendChild(over);
+    };
+    if (rest > 0) {
+      count("av typing-more", rest);
+      count("av typing-more phone", rest + 1);
     }
-    for (const s of shown) {
+    shown.forEach((s, i) => {
       const name = names.get(s);
-      const av = el("span", avatarClass(s), name !== undefined ? initialOf(name) : "", doc);
+      const cls = rest > 0 && i === 0 ? avatarClass(s) + " not-phone" : avatarClass(s);
+      const av = el("span", cls, name !== undefined ? initialOf(name) : "", doc);
       av.setAttribute("aria-hidden", "true");
       avs.appendChild(av);
-    }
+    });
     row.appendChild(avs);
   }
   const bubble = el("div", "bubble", "", doc);
