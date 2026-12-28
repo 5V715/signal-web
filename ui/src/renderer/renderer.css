@@ -393,6 +393,42 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .att-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 /* Every tile button is a >= 44 px touch target, one row height; tighter padding keeps the tile compact. */
 .att-actions .secondary { height: 44px; min-width: 44px; padding: 0 10px; font-size: 13px; }
+/* Audio player (Desktop's MessageAudio): in a tile, so the surface colours of both themes and
+   both bubbles apply (no white-on-white). Players stay left-to-right whatever the page's direction
+   (MessageAudio.scss, Waveform.scss). Bar heights come from --h, a px value render.ts computes. */
+.tile.audio { min-width: 240px; }
+.audio-row { display: flex; align-items: center; gap: 8px; direction: ltr; }
+.audio-play {
+  flex: none; width: 44px; height: 44px; border-radius: 50%; border: 0; padding: 0;
+  display: flex; align-items: center; justify-content: center; background: var(--primary); color: var(--on-primary);
+}
+.audio-play:hover:not(:disabled) { background: var(--primary-hover); }
+.audio-play:focus-visible, .audio-rate:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.audio-track { position: relative; flex: 1 1 auto; min-width: 0; height: 44px; display: flex; align-items: center; }
+.audio-bars { display: flex; align-items: center; gap: 2px; height: 20px; pointer-events: none; }
+.audio-bars .bar {
+  flex: none; width: 2px; height: var(--h, 2px); border-radius: 2px; background: var(--text); opacity: 0.4;
+  transition: height 250ms, opacity 250ms;
+}
+.audio-bars .bar.played { opacity: 0.85; }
+.audio-seek { width: 100%; height: 44px; margin: 0; accent-color: var(--accent); }
+/* Over the bars the range is the (invisible) control; the bars show the position. */
+.audio-track.has-bars .audio-seek { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.audio-track.has-bars .audio-seek:disabled { cursor: default; }
+.audio-track.has-bars:has(.audio-seek:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.audio-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; direction: ltr; padding-left: 52px; }
+.audio-time { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+/* PlaybackRateButton: a 38 x 18 pill inside a 44 px touch target. */
+.audio-rate {
+  min-width: 44px; height: 44px; padding: 0; border: 0; border-radius: 4px; color: var(--text-2);
+  background: linear-gradient(var(--subtle), var(--subtle)) center / 38px 18px no-repeat;
+  font-size: 11px; font-weight: 700; line-height: 18px; letter-spacing: 0.05px; font-variant-numeric: tabular-nums;
+  display: flex; align-items: center; justify-content: center;
+}
+.audio-rate::after { content: "×"; }
+@media (prefers-reduced-motion: reduce) {
+  .audio-bars .bar { transition: none; }
+}
 .toggle {
   margin-left: auto; flex: none; height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--text); font-size: 13px;

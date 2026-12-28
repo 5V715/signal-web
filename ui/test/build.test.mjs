@@ -239,3 +239,29 @@ test("index_pages_link_the_manifest_and_theme_colour", () => {
     assert.deepEqual([...html.matchAll(/<title>([^<]*)<\/title>/g)].map((m) => m[1]), ["signal-web"], name);
   }
 });
+
+test("renderer_csp_allows_blob_media_only", async () => {
+  const m = RENDERER_SRCDOC.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/);
+  assert.ok(m, "CSP meta present");
+  const dirs = m[1].split(";").map((d) => d.trim()).filter(Boolean).map((d) => d.split(/\s+/));
+  const names = dirs.map((d) => d[0]);
+  // In order: media-src right after img-src, everything else as before.
+  assert.deepEqual(names, ["default-src", "script-src", "style-src", "img-src", "media-src", "connect-src", "form-action",
+    "base-uri", "require-trusted-types-for", "trusted-types", "webrtc"]);
+  const get = (k) => dirs.find((d) => d[0] === k).slice(1).join(" ");
+  assert.equal(get("media-src"), "blob:");
+  assert.equal(get("img-src"), "blob:");
+  assert.equal(get("default-src"), "'none'");
+  assert.equal(get("connect-src"), "'none'");
+  assert.equal(get("form-action"), "'none'");
+  assert.equal(get("base-uri"), "'none'");
+  assert.equal(get("require-trusted-types-for"), "'script'");
+  assert.equal(get("trusted-types"), "'none'");
+  assert.equal(get("webrtc"), "'block'");
+  assert.match(get("script-src"), /^'sha256-[A-Za-z0-9+/]+=*'$/);
+  assert.match(get("style-src"), /^'sha256-[A-Za-z0-9+/]+=*'$/);
+  // The function builds the same list.
+  const { rendererDocument } = await import("../build.mjs");
+  const { csp } = rendererDocument("1", "a{}");
+  assert.match(csp, /; img-src blob:; media-src blob:; connect-src 'none';/);
+});

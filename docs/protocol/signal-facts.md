@@ -4281,6 +4281,41 @@ side:
     `application/octet-stream`. They keep their file name and carry no flag. Desktop sends the
     file's real MIME type too, so this moves signal-web closer to Desktop.
 
+### 10.4 The player
+
+The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows Desktop's
+`MessageAudio`. Tests: `player_has_desktops_controls_and_labels`,
+`first_play_fetches_and_plays_from_a_blob_url`, `a_rejected_play_after_download_returns_to_play`.
+
+- **Bars, CONFIRMED** (`ts/components/conversation/MessageAudio.dom.tsx` L83-86,
+  `ts/hooks/useComputePeaks.dom.ts` `waveformToPeaks`, `ts/components/conversation/Waveform.dom.tsx`):
+  47 bars (`BAR_COUNT`), each the mean of its stride of the waveform / 255. Heights are
+  `max(4, 20 · value)` px (2 px before the download); bars before the position are played, and
+  the bar at the position is drawn full height. signal-web: `AUDIO_BARS`, `waveformBars`.
+- **Rates, CONFIRMED** (`ts/components/PlaybackRateButton.dom.tsx` L85-123,
+  `stylesheets/components/PlaybackRateButton.scss` L52-53): `1, 1.5, 2, 0.5`, cycled; the texts are
+  "1", "1.5", "2", ".5" with a CSS "×". signal-web: `PLAYBACK_RATES`, `nextRate`.
+- **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
+  L9-27): the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:
+  `playbackText` (`ui/src/playback.ts`).
+  - **DIFFERS: before the download** Desktop shows the file size in place of the time.
+    signal-web shows the sender's duration (R8: the countdown from the whole length) and keeps
+    the size on the tile's line below.
+- **Labels, CONFIRMED** (`_locales/en/messages.json` L7646, L7650, L7662): "Play audio
+  attachment", "Pause audio attachment", "Playback time of audio attachment".
+- **One at a time, CONFIRMED** (`ts/services/globalMessageAudio.std.ts`, one global `Audio`):
+  starting a player pauses the one that plays.
+- **DIFFERS (R9): no computed waveform.** Desktop decodes audio without a waveform
+  (`computeWaveform`) to draw its bars; signal-web draws a plain seek bar instead, so untrusted
+  bytes are never decoded by WebAudio in the renderer.
+- **DIFFERS: the rate button is always shown.** Desktop shows it only while playing (and the
+  played dot is gone); signal-web keeps it in place so the tile does not change size.
+- **signal-web only: memory.** The bytes come from `openAttachment` ("view") and play from a
+  `blob:` URL (renderer CSP `media-src blob:`) on an `<audio>` element that is never in the DOM.
+  A chat switch, lock, wipe or screen change pauses it and revokes the URL (`revokeAll`). A
+  `play()` refused after a slow download (the click's activation expired; `autoplay=()` stays)
+  returns the button to Play with the bytes kept, and the next click plays at once.
+
 ---
 
 ## Design deltas

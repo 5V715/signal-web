@@ -2164,3 +2164,37 @@ test("nav_messages_carry_only_a_level", () => {
   assert.equal(parseWorkerEvent({ t: "navLevel", level: "list" }), null);
   assert.equal(parseShellCommand({ t: "navPush", level: "chat" }), null);
 });
+
+test("attachment_view_audio_fields_are_strict", async () => {
+  const { isAudioType } = await import("../build/protocol.js");
+  const audio = { ...att, contentType: "audio/mpeg", fileName: null, width: 0, height: 0, blurHash: null };
+  const one = (a) => parseWorkerEvent(messages([{ ...msg, attachments: [a] }]))?.items[0].attachments[0] ?? null;
+  // Accepted: each field alone and all together; absent fields stay absent.
+  const wave = Array.from({ length: 100 }, (_, i) => (i * 37) % 256);
+  assert.deepEqual(one({ ...audio, voice: true, waveform: wave, durationMs: 65_000 }),
+    { ...audio, voice: true, waveform: wave, durationMs: 65_000 });
+  assert.deepEqual(one({ ...audio, waveform: [0] }), { ...audio, waveform: [0] });
+  assert.deepEqual(one({ ...audio, waveform: [255] }).waveform, [255]);
+  assert.equal(one({ ...audio, durationMs: 0 }).durationMs, 0);
+  assert.equal(one({ ...audio, durationMs: 86_400_000 }).durationMs, 86_400_000);
+  const plain = one(audio);
+  for (const k of ["voice", "waveform", "durationMs"]) assert.ok(!Reflect.ownKeys(plain).includes(k), k);
+  // Rejected: the whole view (and so the event), as for other bad fields.
+  const bad = [
+    { waveform: Array(101).fill(1) }, { waveform: [256] }, { waveform: [1.5] }, { waveform: ["a"] }, { waveform: [-1] },
+    { waveform: [] }, { waveform: "abc" }, { waveform: null }, { waveform: [Number.NaN] },
+    { durationMs: -1 }, { durationMs: 1e9 }, { durationMs: 1.5 }, { durationMs: 86_400_001 }, { durationMs: "5" },
+    { durationMs: null }, { durationMs: Infinity }, { durationMs: Number.NaN },
+    { voice: false }, { voice: 1 }, { voice: "true" }, { voice: null },
+  ];
+  for (const b of bad) {
+    const m = { ...msg, attachments: [{ ...audio, ...b }] };
+    assert.equal(parseWorkerEvent(messages([m])), null, JSON.stringify(b));
+    assert.equal(parseViewUpdate(messages([m])), null, JSON.stringify(b));
+  }
+  // Desktop's audio test (MIME.isAudio): audio/*, but not AIFF; parameters and case ignored.
+  for (const t of ["audio/mpeg", "audio/aac", "audio/ogg; codecs=opus", "AUDIO/MP4", "audio/x-m4a"]) assert.ok(isAudioType(t), t);
+  for (const t of ["audio/aiff", "audio/x-aiff", "AUDIO/AIFF", "video/mp4", "image/png", "audio", "audio/", "xaudio/mpeg", ""]) {
+    assert.ok(!isAudioType(t), t);
+  }
+});

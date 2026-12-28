@@ -85,6 +85,25 @@ export interface AttachmentView {
   caption: string | null;
   /** The decrypted bytes are kept in the vault. */
   kept: boolean;
+  /**
+   * A voice message (flag VOICE_MESSAGE, or legacy audio without a file name); only ever
+   * `true`. The flag can sit on any type: the player is chosen by `isAudioType`, never by this.
+   */
+  voice?: true;
+  /** The sender's audio waveform: 1..LIMITS.waveform integers 0 (silence) .. 255 (loudest). */
+  waveform?: number[];
+  /** The sender's audio duration in milliseconds, an integer 0..LIMITS.durationMs. */
+  durationMs?: number;
+}
+
+/**
+ * Desktop's audio test (`MIME.isAudio`, ts/types/MIME.std.ts L51-52; `isAudio`,
+ * ts/util/Attachment.std.ts L190-197): an `audio/` type that does not end with `aiff`.
+ * Parameters and case are ignored, as `imageType` does; an empty subtype is no audio type.
+ */
+export function isAudioType(ct: string): boolean {
+  const base = (ct.split(";")[0] ?? "").trim().toLowerCase();
+  return base.startsWith("audio/") && base.length > "audio/".length && !base.endsWith("aiff");
 }
 
 /** Mirrors core/src/model.rs `MessageView` (JSON, camelCase). */
@@ -947,6 +966,10 @@ export const LIMITS = Object.freeze({
   blurHash: 64,
   /** Attachments per message (the core keeps at most 32). */
   attachments: 32,
+  /** An audio waveform's bytes (core `MAX_WAVEFORM`, Desktop's 100). */
+  waveform: 100,
+  /** An audio duration in milliseconds (core: at most 86 400 s). */
+  durationMs: 86_400_000,
   qrMin: 21,
   qrMax: 177,
   /** Days of the media picker (core `MEDIA_WINDOW_DAYS`: Signal's CDN window). */
@@ -1916,7 +1939,25 @@ export function parseAttachmentView(x: unknown): AttachmentView | null {
   const kept = bool(o, "kept");
   if (index === null || contentType === null || fileName === undefined || size === null || width === null ||
     height === null || blurHash === undefined || caption === undefined || kept === null) return null;
-  return { index, contentType, fileName, size, width, height, blurHash, caption, kept };
+  const v: AttachmentView = { index, contentType, fileName, size, width, height, blurHash, caption, kept };
+  // The audio fields (core Task 1): each absent, or exactly as the core bounds it.
+  const keys = Reflect.ownKeys(o);
+  if (keys.includes("voice")) {
+    if (own(o, "voice") !== true) return null;
+    v.voice = true;
+  }
+  if (keys.includes("waveform")) {
+    const w = list(o, "waveform", LIMITS.waveform, (x) =>
+      typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 255 ? x : null);
+    if (w === null || w.length === 0) return null;
+    v.waveform = w;
+  }
+  if (keys.includes("durationMs")) {
+    const d = own(o, "durationMs");
+    if (typeof d !== "number" || !Number.isInteger(d) || d < 0 || d > LIMITS.durationMs) return null;
+    v.durationMs = d;
+  }
+  return v;
 }
 
 /** Strict: exactly the known keys (the not-delivered pair only as notDeliveredOf allows). */

@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { installDom, elements } from "./dom.mjs";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
-let T, R, B, M, P, Y;
+let T, R, B, M, P, Y, PB;
 before(async () => {
   installDom();
   M = await import("../build/renderer/main.js");
@@ -15,6 +15,7 @@ before(async () => {
   Y = await import("../build/bytes.js");
   B = await import("../build/renderer-bundle.js");
   P = await import("../build/protocol.js");
+  PB = await import("../build/playback.js");
 });
 
 const ALLOWED = new Set(["SPAN", "BUTTON"]);
@@ -9228,4 +9229,312 @@ test("toolbar_line_skips_zero_width_rects_and_joins_overlapping_ones", () => {
     if (own) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect;
     r.document.createRange = origRange;
   }
+});
+
+// ---- audio player (voice notes Task 3) ------------------------------------------
+
+const WAVE = Array.from({ length: 100 }, (_, i) => (i * 53) % 256);
+const voiceAtt = (over = {}) => att({
+  contentType: "audio/mpeg", fileName: null, size: 52_000, width: 0, height: 0, blurHash: null,
+  voice: true, waveform: WAVE, durationMs: 65_000, ...over,
+});
+
+/**
+ * Fake <audio> elements for `document` (linkedom has no media): each records play/pause
+ * calls and fires the listeners the renderer added. `reject(a)` makes play() refuse.
+ */
+function fakeAudio(document, { reject = () => false } = {}) {
+  const made = [];
+  const orig = document.createElement.bind(document);
+  document.createElement = (tag, ...rest) => {
+    if (String(tag).toLowerCase() !== "audio") return orig(tag, ...rest);
+    const ls = new Map();
+    const a = {
+      src: "", preload: "", currentTime: 0, duration: Number.NaN, playbackRate: 1, paused: true, plays: 0, pauses: 0,
+      addEventListener(t, fn) { if (!ls.has(t)) ls.set(t, []); ls.get(t).push(fn); },
+      fire(t) { for (const fn of ls.get(t) ?? []) fn({ type: t }); },
+      play() {
+        a.plays += 1;
+        if (reject(a)) return Promise.reject(new DOMException("activation expired", "NotAllowedError"));
+        a.paused = false;
+        a.fire("play");
+        return Promise.resolve();
+      },
+      pause() { a.pauses += 1; if (!a.paused) { a.paused = true; a.fire("pause"); } },
+      removeAttribute(k) { if (k === "src") a.src = ""; },
+      load() {},
+    };
+    made.push(a);
+    return a;
+  };
+  return made;
+}
+
+const playBtn = (document, i = 0) => document.querySelectorAll(".audio-play")[i];
+const audioBytes = (msgId = "m1", index = 0, contentType = "audio/mpeg") =>
+  ({ t: "attachment", msgId, index, contentType, bytes: bytes() });
+
+test("player_has_desktops_controls_and_labels", () => {
+  const { document } = chatWith([voiceAtt()]);
+  const p = document.querySelector(".tile.audio");
+  assert.ok(p, "the player in place of the tile");
+  assert.ok(p.classList.contains("voice"));
+  assert.equal(p.querySelectorAll(".att-preview, .att-box").length, 0, "no image preview");
+  assert.equal(p.querySelectorAll(".bar").length, R.AUDIO_BARS);
+  assert.equal(R.AUDIO_BARS, 47);
+  for (const b of p.querySelectorAll(".bar")) assert.match(b.style.getPropertyValue("--h"), /^\d+(\.\d)?px$/);
+  assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+  const seek = p.querySelector("input.audio-seek");
+  assert.equal(seek.getAttribute("type"), "range");
+  assert.equal(seek.getAttribute("min"), "0");
+  assert.equal(seek.getAttribute("max"), "1000");
+  assert.equal(seek.getAttribute("aria-label"), "Playback time of audio attachment");
+  assert.equal(p.querySelector(".audio-time").textContent, "1:05", "the duration before playing");
+  assert.equal(p.querySelector(".audio-rate").textContent, "1");
+  assert.equal(p.querySelectorAll(".att-name").length, 0, "a voice note shows no file name");
+  assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Save"), "Save stays");
+  assert.ok([...p.querySelectorAll("button")].some((b) => b.textContent === "Keep"), "Keep stays");
+  // The rates cycle as Desktop's; an unknown one restarts the cycle.
+  assert.deepEqual([...R.PLAYBACK_RATES], [1, 1.5, 2, 0.5]);
+  let r = 1;
+  const seen = [];
+  for (let i = 0; i < 4; i += 1) { r = R.nextRate(r); seen.push(r); }
+  assert.deepEqual(seen, [1.5, 2, 0.5, 1]);
+  assert.equal(R.nextRate(3), 1);
+  // Desktop's durationToPlaybackText.
+  assert.equal(PB.playbackText(3725), "1:02:05");
+  assert.equal(PB.playbackText(65), "1:05");
+  assert.equal(PB.playbackText(0), "0:00");
+  assert.equal(PB.playbackText(3600), "1:00:00");
+  assert.equal(PB.playbackText(59.9), "0:59");
+  for (const bad of [-1, Number.NaN, Infinity, -Infinity]) assert.equal(PB.playbackText(bad), "");
+  // Desktop's waveformToPeaks: means over strides, 0..1.
+  assert.deepEqual(R.waveformBars([0, 255, 255, 0], 2), [0.5, 0.5]);
+  const bars = R.waveformBars(WAVE, 47);
+  assert.equal(bars.length, 47);
+  assert.ok(bars.every((v) => v >= 0 && v <= 1));
+  assert.deepEqual(R.waveformBars([255], 3), [1, 1, 0], "Desktop's rounding of the stride start");
+  assert.deepEqual(R.waveformBars([], 2), [0, 0]);
+  // Audio that is no voice note: the file name, as the tile shows it.
+  const { document: d2 } = chatWith([voiceAtt({ voice: undefined, fileName: "song.mp3" })]);
+  const p2 = d2.querySelector(".tile.audio");
+  assert.ok(!p2.classList.contains("voice"));
+  assert.equal(p2.querySelector(".att-name").textContent, "song.mp3");
+  // AIFF is no audio type (Desktop): the plain tile.
+  const { document: d3 } = chatWith([voiceAtt({ contentType: "audio/aiff" })]);
+  assert.equal(d3.querySelectorAll(".audio").length, 0);
+  // The voice flag on a non-audio type gives no player either.
+  const { document: d4 } = chatWith([att({ voice: true })]);
+  assert.equal(d4.querySelectorAll(".audio").length, 0);
+});
+
+test("first_play_fetches_and_plays_from_a_blob_url", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    click(playBtn(document));
+    assert.deepEqual(sent.at(-1), { t: "openAttachment", msgId: "m1", index: 0 });
+    assert.equal(u.made.length, 0, "no URL before the bytes");
+    assert.equal(audios.length, 0);
+    assert.match(document.querySelector(".tile.audio .att-meta").textContent, /Loading…/);
+    h.apply(audioBytes("m1", 0, "AUDIO/MPEG; x=<script>"));
+    assert.equal(u.made.length, 1, "one blob URL");
+    assert.equal(u.made[0].blob.type, "audio/mpeg", "the base type only");
+    assert.equal(audios.length, 1, "one audio element");
+    const a = audios[0];
+    assert.equal(a.src, u.made[0].url);
+    assert.equal(a.plays, 1, "played on arrival");
+    assert.equal(document.querySelectorAll("audio").length, 0, "never in the DOM");
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Pause audio attachment");
+    // A second copy is not waited for.
+    h.apply(audioBytes());
+    assert.equal(u.made.length, 1);
+    // Time moves: the countdown and the played bars follow, in place (same button).
+    const btn = playBtn(document);
+    a.currentTime = 20.4;
+    a.fire("timeupdate");
+    assert.equal(playBtn(document), btn, "no re-render");
+    assert.equal(document.querySelector(".audio-time").textContent, "0:44");
+    const played = document.querySelectorAll(".bar.played").length;
+    assert.equal(played, Math.ceil(47 * 20.4 / 65));
+    assert.equal(document.querySelector(".audio-seek").value, String(Math.round(20.4 / 65 * 1000)));
+    // Rate: 1 -> 1.5 on the element and the button.
+    click(document.querySelector(".audio-rate"));
+    assert.equal(a.playbackRate, 1.5);
+    assert.equal(document.querySelector(".audio-rate").textContent, "1.5");
+    // Seek to half.
+    const seek = document.querySelector(".audio-seek");
+    seek.value = "500";
+    seek.dispatchEvent(new (document.defaultView?.Event ?? Event)("input"));
+    assert.equal(a.currentTime, 32.5);
+    // Pause, then play again without a new request.
+    click(playBtn(document));
+    assert.equal(a.pauses, 1);
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+    const asked = sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    assert.equal(a.plays, 2);
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, asked);
+    // Ended: back to Play, the whole duration again.
+    a.paused = true;
+    a.fire("ended");
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment");
+    assert.equal(document.querySelector(".audio-time").textContent, "1:05");
+  } finally { u.restore(); }
+});
+
+test("only_one_player_plays_at_a_time", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, click } = chatWith([voiceAtt(), voiceAtt({ index: 1 })]);
+    const audios = fakeAudio(document);
+    click(playBtn(document, 0));
+    h.apply(audioBytes("m1", 0));
+    click(playBtn(document, 1));
+    h.apply(audioBytes("m1", 1));
+    await settle();
+    assert.equal(audios.length, 2);
+    assert.ok(audios[0].paused, "the first paused when the second started");
+    assert.ok(!audios[1].paused);
+    assert.equal(playBtn(document, 0).getAttribute("aria-label"), "Play audio attachment");
+    assert.equal(playBtn(document, 1).getAttribute("aria-label"), "Pause audio attachment");
+  } finally { u.restore(); }
+});
+
+test("a_rejected_play_after_download_returns_to_play", async () => {
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    let refuse = true;
+    const audios = fakeAudio(document, { reject: () => refuse });
+    click(playBtn(document));
+    h.apply(audioBytes());
+    assert.equal(audios[0].plays, 1);
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Play audio attachment", "back to Play");
+    assert.equal(u.revoked.length, 0, "the URL is kept");
+    assert.equal(audios[0].src, u.made[0].url);
+    refuse = false;
+    const asked = sent.filter((x) => x.t === "openAttachment").length;
+    click(playBtn(document));
+    assert.equal(audios[0].plays, 2, "plays at once");
+    assert.equal(sent.filter((x) => x.t === "openAttachment").length, asked, "no new request");
+    assert.equal(u.made.length, 1, "no new URL");
+    await settle();
+    assert.equal(playBtn(document).getAttribute("aria-label"), "Pause audio attachment");
+  } finally { u.restore(); }
+});
+
+test("bytes_for_a_non_audio_type_or_no_waiting_player_are_dropped", () => {
+  const u = trackUrls();
+  try {
+    // Nobody pressed Play.
+    let r = chatWith([voiceAtt()]);
+    let audios = fakeAudio(r.document);
+    r.h.apply(audioBytes());
+    // A rate change makes a player, but no request: still nothing waits.
+    r.click(r.document.querySelector(".audio-rate"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    // Play pressed, but the bytes come as another type.
+    r.click(playBtn(r.document));
+    for (const ct of ["image/png", "audio/aiff", "video/mp4", "text/html"]) r.h.apply(audioBytes("m1", 0, ct));
+    assert.equal(u.made.length, 0);
+    assert.equal(audios.length, 0);
+    // Cancelled: no longer waiting.
+    r.click(button(r.document, "Cancel"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    // An image tile waiting for its bytes gets audio bytes: dropped, no player.
+    r = chatWith([att({ contentType: "image/png" })]);
+    audios = fakeAudio(r.document);
+    r.click(button(r.document, "Show"));
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+    assert.equal(audios.length, 0);
+    // The view's type is no audio type (a voice flag on a PDF): no player, no URL.
+    r = chatWith([att({ contentType: "application/pdf", voice: true })]);
+    r.h.apply(audioBytes());
+    assert.equal(u.made.length, 0);
+  } finally { u.restore(); }
+});
+
+test("leaving_the_chat_stops_audio_and_revokes_the_url", async () => {
+  const u = trackUrls();
+  try {
+    const playing = async () => {
+      const r = chatWith([voiceAtt()]);
+      const audios = fakeAudio(r.document);
+      r.click(playBtn(r.document));
+      r.h.apply(audioBytes());
+      await settle();
+      assert.ok(!audios[0].paused);
+      return { r, a: audios[0], url: u.made.at(-1).url };
+    };
+    const stopped = ({ a, url }, label) => {
+      assert.ok(a.paused, `${label}: paused`);
+      assert.equal(a.src, "", `${label}: let go of the URL`);
+      assert.ok(u.revoked.includes(url), `${label}: URL revoked`);
+    };
+    // Chat switch.
+    let p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    stopped(p, "switch");
+    // A late timeupdate of the dropped element changes nothing.
+    p.a.currentTime = 5;
+    p.a.fire("timeupdate");
+    // Lock.
+    p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lock")));
+    stopped(p, "lock");
+    // Screen change.
+    p = await playing();
+    p.r.h.apply({ t: "screen", screen: "pair" });
+    stopped(p, "screen");
+    // The attachment leaves the view (the message no longer has it).
+    p = await playing();
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([])] });
+    stopped(p, "pruned");
+    // The attachment's type is no longer audio.
+    p = await playing();
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: false, items: [msgWith([voiceAtt({ contentType: "image/png" })])] });
+    stopped(p, "no longer audio");
+    // Coming back shows a fresh player (no URL, Play).
+    p = await playing();
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Max")));
+    p.r.click(elements(p.r.document.body).find((e) => e.tagName === "BUTTON" && e.textContent.includes("Lena")));
+    p.r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [msgWith([voiceAtt()])] });
+    assert.equal(playBtn(p.r.document).getAttribute("aria-label"), "Play audio attachment");
+    assert.ok(p.r.document.querySelector(".audio-seek").disabled, "nothing to seek before the bytes");
+  } finally { u.restore(); }
+});
+
+test("audio_without_a_waveform_draws_no_bars", () => {
+  const { document } = chatWith([voiceAtt({ waveform: undefined, durationMs: undefined, voice: undefined, fileName: "a.m4a", contentType: "audio/mp4" })]);
+  const p = document.querySelector(".tile.audio");
+  assert.ok(p);
+  assert.equal(p.querySelectorAll(".bar").length, 0);
+  assert.equal(p.querySelectorAll(".audio-bars").length, 0);
+  assert.ok(p.querySelector("input.audio-seek"), "a plain seek bar");
+  assert.equal(p.querySelector(".audio-time").textContent, "", "no duration known yet");
+  // The element's duration fills in once the bytes are loaded.
+  const u = trackUrls();
+  try {
+    const r = chatWith([voiceAtt({ waveform: undefined, durationMs: undefined })]);
+    const audios = fakeAudio(r.document);
+    r.click(playBtn(r.document));
+    r.h.apply(audioBytes());
+    audios[0].duration = 3725;
+    audios[0].fire("loadedmetadata");
+    assert.equal(r.document.querySelector(".audio-time").textContent, "1:02:05");
+    audios[0].duration = Infinity;
+    audios[0].fire("durationchange");
+    assert.equal(r.document.querySelector(".audio-time").textContent, "");
+    // Bytes the browser cannot play: the URL goes, the tile says Damaged.
+    audios[0].fire("error");
+    assert.ok(u.revoked.includes(u.made[0].url));
+    assert.match(r.document.querySelector(".tile.audio .att-error").textContent, /Damaged/);
+  } finally { u.restore(); }
 });

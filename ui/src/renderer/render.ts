@@ -9,10 +9,11 @@ import {
   type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState, type StyleKind,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
+import { playbackText } from "../playback.js";
 import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
-  ACTION_TEXT, ATTACH_AGAIN_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
+  ACTION_TEXT, ATTACH_AGAIN_TEXT, AUDIO_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
   EMOJI_TEXT, FORMAT_TEXT, REACTION_TEXT, SPOILER_LABEL,
 } from "./texts.js";
 import type { Draft, DraftSpan } from "./compose.js";
@@ -1682,6 +1683,219 @@ export function renderAttachmentTile(a: AttachmentView, v: TileView, h: TileHand
   else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
   info.appendChild(actions);
   tile.append(media, info);
+  return tile;
+}
+
+// ---- audio player --------------------------------------------------------------
+// Desktop's MessageAudio (ts/components/conversation/MessageAudio.dom.tsx): play/pause, a
+// waveform scrubber (here a range input over the bars), the countdown and the rate button.
+// The bars come only from the sender's waveform (R9: nothing is decoded to compute one).
+
+/** Bars of the waveform (`BAR_COUNT`, MessageAudio.dom.tsx L83). */
+export const AUDIO_BARS = 47;
+/** Bar heights in px (`BAR_NOT_DOWNLOADED_HEIGHT`, `BAR_MIN_HEIGHT`, `BAR_MAX_HEIGHT`, L84-86). */
+const BAR_IDLE_PX = 2;
+const BAR_MIN_PX = 4;
+const BAR_MAX_PX = 20;
+/** The seek range's steps (the input's max). */
+const SEEK_STEPS = 1000;
+
+/** Desktop's playback rates, in cycle order (PlaybackRateButton.dom.tsx L115). */
+export const PLAYBACK_RATES = [1, 1.5, 2, 0.5] as const;
+
+/** The rate after `r` (`nextPlaybackRate`): an unknown rate starts the cycle again at 1's successor. */
+export function nextRate(r: number): number {
+  const i = (PLAYBACK_RATES as readonly number[]).indexOf(r);
+  return PLAYBACK_RATES[(i + 1) % PLAYBACK_RATES.length] ?? 1;
+}
+
+/**
+ * Desktop's `waveformToPeaks` (ts/hooks/useComputePeaks.dom.ts): `bars` means of
+ * `waveform`'s 0..255 values over equal strides, each 0..1 (a stride without a value is 0).
+ */
+export function waveformBars(waveform: readonly number[], bars: number): number[] {
+  const out: number[] = [];
+  const stride = waveform.length / bars;
+  for (let i = 0; i < bars; i += 1) {
+    let mean = 0;
+    let count = 0;
+    for (let j = Math.round(i * stride); j < Math.min((i + 1) * stride, waveform.length); j += 1) {
+      const v = waveform[j] ?? 0;
+      mean += Math.min(255, Math.max(0, v)) / 255;
+      count += 1;
+    }
+    out.push(Math.min(1, mean / (count + 1e-23)));
+  }
+  return out;
+}
+
+/** What the renderer knows about one audio attachment's player. */
+export interface AudioView {
+  /** Blob URL of the bytes (null: not fetched yet). */
+  url: string | null;
+  /** Play was pressed and the bytes have not arrived yet. */
+  loading: boolean;
+  playing: boolean;
+  /** Seconds played. */
+  position: number;
+  /** Seconds in all (the sender's, else the element's once known), or null. */
+  duration: number | null;
+  rate: number;
+  error: AttachmentCode | null;
+  /** Keep was pressed and the copy is not complete yet (as TileView.keeping). */
+  keeping?: boolean;
+}
+
+export interface AudioHandlers {
+  play(): void;
+  pause(): void;
+  /** Move to `fraction` (0..1) of the duration. */
+  seek(fraction: number): void;
+  /** The rate button: the next of PLAYBACK_RATES. */
+  rate(): void;
+  save(): void;
+  keep(): void;
+  unkeep(): void;
+  /** Cancel the running open or keep. */
+  cancel(): void;
+}
+
+/** The rate button's text (`icu:MessageAudio--playbackRate*`); CSS adds the "×". */
+function rateText(r: number): string {
+  return r === 1.5 ? AUDIO_TEXT.rate1p5 : r === 2 ? AUDIO_TEXT.rate2 : r === 0.5 ? AUDIO_TEXT.ratep5 : AUDIO_TEXT.rate1;
+}
+
+/** The played fraction 0..1 (0 without a known duration). */
+function playedFraction(v: AudioView): number {
+  if (v.duration === null || !(v.duration > 0) || !Number.isFinite(v.position)) return 0;
+  return Math.min(1, Math.max(0, v.position / v.duration));
+}
+
+function playIcon(playing: boolean, doc: Document): SVGElement {
+  const svg = svgEl("svg", { viewBox: "0 0 24 24", width: "20", height: "20", "aria-hidden": "true", focusable: "false" }, doc);
+  svg.appendChild(svgEl("path", { d: playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M8 5v14l11-7z", fill: "currentColor" }, doc));
+  return svg;
+}
+
+/**
+ * Repaint the moving parts of a player drawn by renderAudioPlayer, in place (focus and a
+ * running drag stay): the play/pause button, the seek position, the played bars, the
+ * countdown and the rate. Everything else changes through a new renderAudioPlayer.
+ */
+export function updateAudioPlayer(node: HTMLElement, a: AttachmentView, v: AudioView): void {
+  const doc = node.ownerDocument;
+  const play = node.querySelector<HTMLButtonElement>(".audio-play");
+  if (play) {
+    const label = v.playing ? AUDIO_TEXT.pause : AUDIO_TEXT.play;
+    if (play.getAttribute("aria-label") !== label) {
+      play.setAttribute("aria-label", label);
+      play.setAttribute("data-state", v.playing ? "pause" : "play");
+      play.replaceChildren(playIcon(v.playing, doc));
+    }
+  }
+  const f = playedFraction(v);
+  const seek = node.querySelector<HTMLInputElement>(".audio-seek");
+  if (seek) {
+    const value = String(Math.round(f * SEEK_STEPS));
+    if (seek.value !== value) seek.value = value;
+    seek.setAttribute("aria-valuetext", playbackText(v.duration === null ? 0 : f * v.duration));
+    seek.disabled = v.url === null || v.duration === null || !(v.duration > 0);
+  }
+  const bars = [...node.querySelectorAll<HTMLElement>(".audio-bars .bar")];
+  if (bars.length > 0) {
+    const peaks = waveformBars(a.waveform ?? [], bars.length);
+    // Waveform.dom.tsx: a bar is played below the position; the one at it is drawn full height.
+    const at = bars.length * f;
+    bars.forEach((b, i) => {
+      const played = i < at;
+      let px = Math.max(v.url === null ? BAR_IDLE_PX : BAR_MIN_PX, BAR_MAX_PX * (peaks[i] ?? 0));
+      if (played && i + 1 >= at) px = BAR_MAX_PX;
+      b.style.setProperty("--h", `${px.toFixed(1)}px`);
+      b.classList.toggle("played", played);
+    });
+  }
+  const time = node.querySelector<HTMLElement>(".audio-time");
+  // R8: the countdown (duration - position), as Desktop; the whole duration before playing.
+  if (time) time.textContent = v.duration === null ? "" : playbackText(Math.max(0, v.duration - v.position));
+  const rate = node.querySelector<HTMLButtonElement>(".audio-rate");
+  if (rate) rate.textContent = rateText(v.rate);
+}
+
+/**
+ * The player of an audio attachment, in place of the tile's preview: play/pause, the seek
+ * range (over AUDIO_BARS bars when the sender gave a waveform), the countdown and the rate;
+ * then the tile's own lines and actions (the file name only for audio that is no voice note).
+ */
+export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandlers, doc: Document = document): HTMLDivElement {
+  const tile = el("div", a.voice ? "tile audio voice" : "tile audio", "", doc);
+  const row = el("div", "audio-row", "", doc);
+  const play = el("button", "audio-play", "", doc);
+  play.setAttribute("type", "button");
+  // Pause only while playing; anything else is a Play (which also asks for the bytes again).
+  play.addEventListener("click", () => {
+    if (play.getAttribute("data-state") === "pause") h.pause();
+    else h.play();
+  });
+  const track = el("div", a.waveform ? "audio-track has-bars" : "audio-track", "", doc);
+  if (a.waveform) {
+    const bars = el("div", "audio-bars", "", doc);
+    bars.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < AUDIO_BARS; i += 1) bars.appendChild(el("span", "bar", "", doc));
+    track.appendChild(bars);
+  }
+  const seek = el("input", "audio-seek", "", doc);
+  seek.setAttribute("type", "range");
+  seek.setAttribute("min", "0");
+  seek.setAttribute("max", String(SEEK_STEPS));
+  seek.setAttribute("step", "1");
+  seek.setAttribute("aria-label", AUDIO_TEXT.slider);
+  seek.value = "0";
+  seek.addEventListener("input", () => {
+    const n = Number(seek.value);
+    if (Number.isFinite(n)) h.seek(Math.min(1, Math.max(0, n / SEEK_STEPS)));
+  });
+  track.appendChild(seek);
+  row.append(play, track);
+  const meta = el("div", "audio-meta", "", doc);
+  const time = el("span", "audio-time", "", doc);
+  // As Desktop's countdown (aria-hidden): the slider's aria-valuetext tells the position.
+  time.setAttribute("aria-hidden", "true");
+  const rate = el("button", "audio-rate", "", doc);
+  rate.setAttribute("type", "button");
+  rate.addEventListener("click", h.rate);
+  meta.append(time, rate);
+  const info = el("div", "att-info", "", doc);
+  if (!a.voice && a.fileName !== null) {
+    const name = safeText(a.fileName, doc);
+    name.className = "att-name";
+    name.setAttribute("dir", "auto");
+    info.appendChild(name);
+  }
+  const lines: string[] = [formatSize(a.size)];
+  if (v.loading) lines.push("Loading…");
+  if (v.keeping) lines.push("Keeping…");
+  info.appendChild(el("span", "att-meta", lines.join(" · "), doc));
+  if (a.caption !== null) {
+    const cap = safeText(a.caption, doc);
+    cap.className = "att-caption";
+    cap.setAttribute("dir", "auto");
+    info.appendChild(cap);
+  }
+  if (v.error !== null && ATTACHMENT_ERROR_TEXT[v.error] !== "") {
+    const err = el("div", "att-error", ATTACHMENT_ERROR_TEXT[v.error], doc);
+    err.setAttribute("role", "status");
+    info.appendChild(err);
+  }
+  const actions = el("div", "att-actions", "", doc);
+  if (v.loading || v.keeping) actions.appendChild(button("Cancel", "secondary att-cancel", h.cancel, doc));
+  actions.appendChild(button("Save", "secondary", h.save, doc));
+  if (a.kept) actions.appendChild(button("Kept ✓ (remove)", "secondary", h.unkeep, doc));
+  else if (!v.keeping) actions.appendChild(button("Keep", "secondary", h.keep, doc));
+  info.appendChild(actions);
+  // An error after which opening cannot succeed: no Play.
+  if (v.error !== null && FINAL.has(v.error) && v.url === null) play.disabled = true;
+  tile.append(row, meta, info);
+  updateAudioPlayer(tile, a, v);
   return tile;
 }
 

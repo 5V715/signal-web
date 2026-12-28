@@ -14,7 +14,7 @@ import {
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
-  isSendCaption, isSendRefusal, validRanges,
+  isAudioType, isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -26,6 +26,7 @@ import {
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
+  nextRate, renderAudioPlayer, updateAudioPlayer, type AudioView,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
@@ -176,6 +177,12 @@ const HISTORY_NOTES = {
 const PAUSED_NOTES: ReadonlySet<string> = new Set([HISTORY_NOTES.stopped, HISTORY_NOTES.halted]);
 
 const tileKey = (msgId: string, index: number): string => `${index}:${msgId}`;
+
+/** An audio blob's type: the content type's lowercased base when it is a plain token pair, else none. */
+function audioBlobType(contentType: string): string {
+  const base = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+  return /^audio\/[a-z0-9][a-z0-9.+-]{0,126}$/.test(base) ? base : "";
+}
 
 /** The same ranges (both absent counts as the same). */
 function sameRanges(a: readonly RangeView[] | undefined, b: readonly RangeView[] | undefined): boolean {
@@ -578,8 +585,153 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const t = st.tiles.get(key);
     // The viewer shows this URL: it closes before the URL goes.
     if (viewer?.key === key) closeViewer(false);
+    // An audio player stops and lets go of the URL before it is revoked.
+    dropPlayer(key);
     if (t?.url) URL.revokeObjectURL(t.url);
     st.tiles.delete(key);
+  }
+
+  // ---- audio players -----------------------------------------------------------
+  // One per audio tile that was played or had its rate changed, by tileKey. The <audio>
+  // element is never in the DOM; it plays the tile's blob URL (st.tiles) and goes with it
+  // (dropTile: chat switch, lock, wipe, prune). Memory only; one plays at a time, as
+  // Desktop's single global player (VoiceNotesPlaybackContext).
+
+  interface Player {
+    audio: HTMLAudioElement | null;
+    playing: boolean;
+    /** Seconds played. */
+    position: number;
+    /** The element's duration, once finite (used without the sender's durationMs). */
+    elementDuration: number | null;
+    rate: number;
+    /** Play was pressed before the bytes came: play them on arrival. */
+    wantPlay: boolean;
+    /** Counts play() calls: only the latest one's rejection resets the button. */
+    seq: number;
+  }
+  const players = new Map<string, Player>();
+
+  function playerOf(key: string): Player {
+    let p = players.get(key);
+    if (!p) {
+      p = { audio: null, playing: false, position: 0, elementDuration: null, rate: 1, wantPlay: false, seq: 0 };
+      players.set(key, p);
+    }
+    return p;
+  }
+
+  function dropPlayer(key: string): void {
+    const p = players.get(key);
+    if (!p) return;
+    players.delete(key);
+    const a = p.audio;
+    p.audio = null;
+    p.playing = false;
+    p.wantPlay = false;
+    if (!a) return;
+    try {
+      a.pause();
+      a.removeAttribute("src");
+      a.load?.();
+    } catch {
+      // Already gone: nothing holds the URL any more.
+    }
+  }
+
+  function audioViewOf(key: string, a: AttachmentView): AudioView {
+    const t = st.tiles.get(key);
+    const p = players.get(key);
+    const duration = a.durationMs !== undefined ? a.durationMs / 1000 : p?.elementDuration ?? null;
+    return {
+      url: t?.url ?? null, loading: t?.loading ?? false, error: t?.error ?? null, keeping: t?.keeping === true,
+      playing: p?.playing ?? false, position: p?.position ?? 0, duration, rate: p?.rate ?? 1,
+    };
+  }
+
+  /** Repaint a player's moving parts in place (no re-render: focus and a drag stay). */
+  function paintPlayer(key: string, msgId: string, index: number): void {
+    const node = tileEls.get(key);
+    const found = shownAttachment(msgId, index);
+    if (!node || !found || !node.isConnected) return;
+    updateAudioPlayer(node, found.a, audioViewOf(key, found.a));
+  }
+
+  /** Play `key`'s loaded audio; every other player pauses first. */
+  function startPlaying(key: string, msgId: string, index: number): void {
+    const p = players.get(key);
+    const audio = p?.audio;
+    if (!p || !audio) return;
+    for (const [k, o] of players) {
+      if (k === key || !o.playing) continue;
+      o.playing = false;
+      o.audio?.pause();
+      const i = k.indexOf(":");
+      paintPlayer(k, k.slice(i + 1), Number(k.slice(0, i)));
+    }
+    audio.playbackRate = p.rate;
+    p.playing = true;
+    const seq = ++p.seq;
+    paintPlayer(key, msgId, index);
+    let started: Promise<void> | undefined;
+    try {
+      started = audio.play();
+    } catch (e) {
+      started = Promise.reject(e);
+    }
+    // Refused (the click's activation expired during a slow download, autoplay=()): back to
+    // Play with the bytes kept; the next click plays at once.
+    Promise.resolve(started).catch(() => {
+      if (players.get(key) !== p || p.seq !== seq) return;
+      p.playing = false;
+      paintPlayer(key, msgId, index);
+    });
+  }
+
+  /** A player for bytes that just arrived: its own <audio> element on the tile's blob URL. */
+  function loadPlayer(key: string, msgId: string, index: number, url: string): void {
+    const p = playerOf(key);
+    const audio = doc.createElement("audio");
+    audio.preload = "auto";
+    const mine = (): boolean => players.get(key) === p && p.audio === audio;
+    audio.addEventListener("timeupdate", () => {
+      if (!mine() || !Number.isFinite(audio.currentTime)) return;
+      p.position = Math.max(0, audio.currentTime);
+      paintPlayer(key, msgId, index);
+    });
+    const meta = (): void => {
+      if (!mine()) return;
+      const d = audio.duration;
+      p.elementDuration = Number.isFinite(d) && d >= 0 ? d : null;
+      paintPlayer(key, msgId, index);
+    };
+    audio.addEventListener("loadedmetadata", meta);
+    audio.addEventListener("durationchange", meta);
+    audio.addEventListener("pause", () => {
+      if (!mine() || !p.playing) return;
+      p.playing = false;
+      paintPlayer(key, msgId, index);
+    });
+    audio.addEventListener("ended", () => {
+      if (!mine()) return;
+      p.playing = false;
+      p.position = 0;
+      try { audio.currentTime = 0; } catch { /* not seekable: the next play starts over anyway */ }
+      paintPlayer(key, msgId, index);
+    });
+    // Bytes the browser cannot decode: the URL goes and the tile says so, as a broken image.
+    audio.addEventListener("error", () => {
+      if (!mine()) return;
+      dropTile(key);
+      st.tiles.set(key, { url: null, loading: false, error: "damaged" });
+      refreshTile(msgId, index);
+    });
+    audio.playbackRate = p.rate;
+    audio.src = url;
+    p.audio = audio;
+    if (p.position > 0) {
+      try { audio.currentTime = p.position; } catch { p.position = 0; }
+    }
   }
 
   // ---- full-screen viewer ----------------------------------------------------
@@ -729,22 +881,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       closeReactions("drop");
       closeAction("drop");
       closeEmojiDialog(false);
-      for (const key of [...st.tiles.keys()]) dropTile(key);
+      for (const key of new Set([...st.tiles.keys(), ...players.keys()])) dropTile(key);
       refocusKey = null;
     });
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
   function pruneTiles(): void {
-    for (const key of [...st.tiles.keys()]) {
+    for (const key of new Set([...st.tiles.keys(), ...players.keys()])) {
       const i = key.indexOf(":");
       const m = st.msgs.get(key.slice(i + 1));
       const index = Number(key.slice(0, i));
       const a = m?.attachments.find((x) => x.index === index);
       const t = st.tiles.get(key);
-      // A shown or loading tile whose attachment is no longer an allowlisted image goes too.
-      const notImage = a !== undefined && imageType(a.contentType) === null && (t?.url != null || t?.loading === true);
-      if (!m || m.convId !== st.current || !a || notImage) dropTile(key);
+      // A shown or loading tile whose attachment is no longer of its kind goes too: an
+      // allowlisted image without a player, or an audio type with one.
+      const shown = t?.url != null || t?.loading === true;
+      const kindOk = a !== undefined && (isAudioType(a.contentType)
+        ? !shown || players.has(key)
+        : !players.has(key) && (!shown || imageType(a.contentType) !== null));
+      if (!m || m.convId !== st.current || !a || !kindOk) dropTile(key);
     }
   }
 
@@ -2275,6 +2431,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   const tileEls = new Map<string, HTMLElement>();
 
   function tileFor(m: Message, a: AttachmentView): HTMLElement {
+    if (isAudioType(a.contentType)) return playerFor(m, a);
     const key = tileKey(m.id, a.index);
     const v: TileView = st.tiles.get(key) ?? { url: null, loading: false, error: null };
     const msgId = m.id;
@@ -2317,13 +2474,93 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return node;
   }
 
+  /**
+   * An audio attachment's tile: the player (renderAudioPlayer) in place of the preview, with
+   * the tile's Save, Keep and Cancel. The first Play opens the attachment ("view").
+   */
+  function playerFor(m: Message, a: AttachmentView): HTMLElement {
+    const key = tileKey(m.id, a.index);
+    const msgId = m.id;
+    const index = a.index;
+    const audioShown = (): boolean => {
+      const f = shownAttachment(msgId, index);
+      return f !== null && isAudioType(f.a.contentType);
+    };
+    const node = renderAudioPlayer(a, audioViewOf(key, a), {
+      play: () => {
+        if (!audioShown()) return;
+        const p = playerOf(key);
+        const t = st.tiles.get(key);
+        if (t?.url && p.audio) { startPlaying(key, msgId, index); return; }
+        // Stays a Play while loading: a dropped request can be asked for again.
+        p.wantPlay = true;
+        st.tiles.set(key, { url: null, loading: true, error: null, keeping: t?.keeping === true });
+        refreshTile(msgId, index);
+        send({ t: "openAttachment", msgId, index });
+      },
+      pause: () => {
+        const p = players.get(key);
+        if (!p) return;
+        p.wantPlay = false;
+        p.playing = false;
+        p.audio?.pause();
+        paintPlayer(key, msgId, index);
+      },
+      seek: (fraction) => {
+        const found = shownAttachment(msgId, index);
+        const p = players.get(key);
+        if (!found || !p?.audio) return;
+        const d = audioViewOf(key, found.a).duration;
+        if (d === null || !(d > 0)) return;
+        p.position = Math.min(d, Math.max(0, fraction * d));
+        try { p.audio.currentTime = p.position; } catch { /* not seekable yet */ }
+        paintPlayer(key, msgId, index);
+        // Desktop's updatePosition: moving the position also plays.
+        if (!p.playing) startPlaying(key, msgId, index);
+      },
+      rate: () => {
+        if (!audioShown()) return;
+        const p = playerOf(key);
+        p.rate = nextRate(p.rate);
+        if (p.audio) p.audio.playbackRate = p.rate;
+        paintPlayer(key, msgId, index);
+      },
+      save: () => send({ t: "saveAttachment", msgId, index }),
+      keep: () => {
+        if (!shownAttachment(msgId, index)) return;
+        const cur = st.tiles.get(key) ?? { url: null, loading: false, error: null };
+        st.tiles.set(key, { ...cur, keeping: true, error: null });
+        refreshTile(msgId, index);
+        send({ t: "keepAttachment", msgId, index });
+      },
+      unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
+      cancel: () => {
+        const cur = st.tiles.get(key);
+        if (!cur || (!cur.loading && !cur.keeping)) return;
+        const p = players.get(key);
+        if (p) p.wantPlay = false;
+        st.tiles.set(key, { url: cur.url, loading: false, error: null, keeping: false });
+        refreshTile(msgId, index);
+        send({ t: "cancelAttachment", msgId, index });
+      },
+    }, doc);
+    tileEls.set(key, node);
+    return node;
+  }
+
   /** Re-render one tile in place (no full message re-render, no scroll jump). */
   function refreshTile(msgId: string, index: number): void {
     const key = tileKey(msgId, index);
     const old = tileEls.get(key);
     const found = shownAttachment(msgId, index);
     if (!old || !found || !old.parentNode) return;
-    old.parentNode.replaceChild(tileFor(found.m, found.a), old);
+    // A player's control that had focus keeps it in the new tile.
+    const active = doc.activeElement;
+    const kept = active && old.contains(active)
+      ? [".audio-play", ".audio-seek", ".audio-rate"].find((c) => (active as Element).matches?.(c)) : undefined;
+    const node = tileFor(found.m, found.a);
+    old.parentNode.replaceChild(node, old);
+    if (kept) node.querySelector<HTMLElement>(kept)?.focus?.();
   }
 
   /** The not-delivered status handlers of message `m` of `convId` (open state, Retry). */
@@ -4583,6 +4820,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         const found = shownAttachment(u.msgId, u.index);
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
+        if (found && isAudioType(found.a.contentType)) {
+          // A player waiting for its bytes (Play pressed), of an audio type on both sides.
+          const p = players.get(key);
+          if (!t || !t.loading || t.url !== null || !p?.wantPlay || !isAudioType(u.contentType)) return;
+          const url = URL.createObjectURL(new Blob([u.bytes], { type: audioBlobType(u.contentType) }));
+          st.tiles.set(key, { url, loading: false, error: null, keeping: t.keeping === true });
+          loadPlayer(key, u.msgId, u.index, url);
+          refreshTile(u.msgId, u.index);
+          p.wantPlay = false;
+          startPlaying(key, u.msgId, u.index);
+          return;
+        }
         const type = imageType(u.contentType);
         if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) return;
         const url = URL.createObjectURL(new Blob([u.bytes], { type }));
@@ -4603,6 +4852,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // whether it came from the history import, so an imported failed one reads the same
         // (DIFFERS, facts 6.15).
         const code = u.code === "unavailable" && found.m.outgoing && found.m.status === "failed" ? "gone" : u.code;
+        const p = players.get(key);
+        if (p) p.wantPlay = false;
         st.tiles.set(key, { url: t?.url ?? null, loading: false, error: code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;

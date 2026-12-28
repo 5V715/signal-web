@@ -91,6 +91,8 @@ export function rendererDocument(script, style) {
     `script-src ${scriptHash}`,
     `style-src ${styleHash}`,
     "img-src blob:",
+    // Received audio plays from a blob: URL of bytes the renderer already holds (voice notes).
+    "media-src blob:",
     "connect-src 'none'",
     "form-action 'none'",
     "base-uri 'none'",
