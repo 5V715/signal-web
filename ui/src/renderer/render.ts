@@ -1921,8 +1921,13 @@ export function renderAudioPlayer(a: AttachmentView, v: AudioView, h: AudioHandl
   const rate = el("button", "audio-rate", "", doc);
   rate.setAttribute("type", "button");
   rate.addEventListener("click", h.rate);
-  // Hidden while it had focus: it leaves the tab order once focus moves on.
-  rate.addEventListener("blur", () => { if (!rate.classList.contains("shown")) hideRate(rate); });
+  // Hidden while it had focus: it leaves the tab order once focus moves on. A blur from the
+  // window or frame losing focus keeps it the active element: then it stays as it is.
+  rate.addEventListener("blur", () => {
+    if (!rate.classList.contains("shown") && rate.ownerDocument.activeElement !== rate) hideRate(rate);
+  });
+  // Focused (a restore after a re-render, or the window back): never hidden from focus or readers.
+  rate.addEventListener("focus", () => unhideRate(rate));
   meta.append(time, rate);
   // The size is in the time slot (Desktop): the meta line only says Loading… / Keeping….
   const info = tileInfo(a, v, h, doc, { name: !a.voice, meta: [] });

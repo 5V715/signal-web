@@ -9762,3 +9762,57 @@ test("a_hidden_rate_button_is_no_tab_stop_or_announcement_unless_it_has_focus", 
     assert.ok(noAttrs(rate()));
   } finally { u.restore(); }
 });
+
+/** A settable document.activeElement whose focus() moves it and fires "focus" (linkedom has neither). */
+function focusModel(document) {
+  let active = null;
+  Object.defineProperty(document, "activeElement", { configurable: true, get: () => active });
+  const proto = document.defaultView.HTMLElement.prototype;
+  const had = Object.getOwnPropertyDescriptor(proto, "focus");
+  proto.focus = function () { active = this; fire(document, this, "focus"); };
+  return {
+    set: (e) => { active = e; },
+    restore: () => {
+      delete document.activeElement;
+      if (had) Object.defineProperty(proto, "focus", had); else delete proto.focus;
+    },
+  };
+}
+
+test("a_focused_rate_button_stays_unhidden_through_re_render_and_window_blur", async () => {
+  const u = trackUrls();
+  const r = chatWith([voiceAtt()]);
+  const f = focusModel(r.document);
+  try {
+    const { h, document, click } = r;
+    const audios = fakeAudio(document);
+    const rate = () => document.querySelector(".audio-rate");
+    const noAttrs = (b) => !b.hasAttribute("tabindex") && !b.hasAttribute("aria-hidden");
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const b = rate();
+    f.set(b);
+    audios[0].paused = true;
+    audios[0].fire("ended");
+    assert.ok(noAttrs(b), "focused when it hid");
+    // (b) The window or frame loses focus: blur fires, but the button is still the active
+    // element; coming back fires focus. It never gets aria-hidden.
+    fire(document, b, "blur");
+    assert.ok(noAttrs(b), "window blur");
+    fire(document, b, "focus");
+    assert.ok(noAttrs(b), "window focus");
+    // (a) A full re-render (Keep) restores focus to the new button: it has no attributes.
+    click(button(document, "Keep"));
+    const fresh = rate();
+    assert.notEqual(fresh, b, "re-rendered");
+    assert.equal(document.activeElement, fresh, "focus restored to the new rate button");
+    assert.ok(!fresh.classList.contains("shown"));
+    assert.ok(noAttrs(fresh), "the restored button is not hidden from focus or readers");
+    // Focus moves on: now it leaves the tab order.
+    f.set(playBtn(document));
+    fire(document, fresh, "blur");
+    assert.equal(fresh.getAttribute("tabindex"), "-1");
+    assert.equal(fresh.getAttribute("aria-hidden"), "true");
+  } finally { f.restore(); u.restore(); }
+});
