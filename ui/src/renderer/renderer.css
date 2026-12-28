@@ -255,18 +255,190 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .mention { padding: 0 2px; border-radius: 4px; unicode-bidi: isolate; background: var(--primary-soft); color: var(--primary-soft-text); }
 .msg.out .mention { background: var(--primary-hover); color: var(--on-primary); }
 .quote .mention { padding: 0; background: none; color: inherit; }
-/* A hidden spoiler: a solid cover with no text inside (the text is added on reveal). No
-   opacity (Desktop uses 50 %): faded, the cover would miss 3:1 on the outgoing bubble. */
+/* A hidden spoiler: a cover of sparkle dots, after Signal-Android (SpoilerPaint.kt: layers of
+   1.5 dp round dots in the text colour at 90/70/50 % alpha, drifting at 1.6-16 dp/s on each
+   axis, each respawning after 0.35-1.1 s), with no text inside (the text is added on reveal).
+   Compositor only, so many spoilers cost no main-thread work per frame: the dots are painted
+   once, on two pseudo-elements larger than the spoiler by a tile on each side and clipped by
+   it, which drift by `transform` a whole tile per loop (seamless); the second one also blinks
+   by `opacity`, fully on or off. No alpha (faded dots would miss their measured pairs): the
+   bright dots are the bubble's text colour, the dim ones its muted colour, both measured on
+   the bubble and the quote box in test/contrast.test.mjs. Desktop draws no particles (a solid
+   50 % cover, MessageTextRenderer.scss). */
 .spoiler {
-  display: inline-block; max-width: 100%; height: 1em; vertical-align: -0.1em; border-radius: 4px;
-  cursor: pointer; background: var(--muted);
+  display: inline-block; position: relative; overflow: hidden; max-width: 100%; height: 1em;
+  vertical-align: -0.1em; border-radius: 4px; cursor: pointer; --sp-dot: var(--text); --sp-dot-2: var(--muted);
 }
-.msg.out .spoiler { background: var(--on-primary-muted); }
+.spoiler::before, .spoiler::after { content: ""; position: absolute; inset: -32px -128px; pointer-events: none; }
+/* Always on: 128 dots per 128x32 px tile (taller than a line; most spoilers are narrower than
+   128 px, and the longest, w8 at about 150 px, repeat only a small part of it), about 0.031 dots
+   per square px; a larger tile would mean larger composited layers. The blinking layer below adds a minority
+   (12 per 56x20 px, about 0.011), so the cover keeps about 3/4 of its dots while it is off. */
+.spoiler::before {
+  background-image:
+    radial-gradient(circle at 42px 5px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 51px 21px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 7px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 106px 18px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 13px 12px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 75px 2px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 117px 17px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 28px 2px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 54px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 71px 14px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 8px 27px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 122px 8px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 81px 21px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 74px 19px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 6px 18px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 110px 5px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 38px 14px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 19px 18px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 40px 18px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 105px 22px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 24px 4px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 82px 7px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 48px 4px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 71px 23px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 27px 16px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 88px 18px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 55px 25px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 75px 30px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 59px 12px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 39px 8px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 102px 6px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 90px 25px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 32px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 74px 10px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 68px 16px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 113px 11px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 94px 15px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 37px 20px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 126px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 97px 11px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 20px 30px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 63px 14px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 6px 22px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 102px 29px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 105px 11px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 44px 23px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 64px 19px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 103px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 61px 23px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 86px 3px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 90px 10px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 114px 22px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 45px 1px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 121px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 79px 4px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 64px 2px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 28px 25px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 37px 5px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 95px 8px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 51px 13px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 118px 28px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 22px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 36px 29px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 18px 27px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 20px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 30px 22px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 63px 27px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 76px 6px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 34px 10px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 1px 5px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 54px 18px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 95px 2px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 59px 29px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 112px 25px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 122px 28px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 1px 19px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 27px 20px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 123px 12px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 78px 12px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 61px 4px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 89px 6px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 118px 1px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 98px 17px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 34px 17px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 47px 30px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 99px 8px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 104px 26px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 98px 28px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 31px 27px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 4px 26px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 120px 24px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 45px 12px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 11px 8px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 108px 1px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 84px 12px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 117px 13px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 101px 23px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 122px 3px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 79px 27px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 77px 16px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 85px 30px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 17px 1px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 125px 24px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 25px 27px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 4px 9px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 28px 10px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 65px 8px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 106px 30px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 113px 17px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 8px 11px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 13px 17px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 58px 18px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 115px 30px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 9px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 125px 17px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 108px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 18px 14px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 10px 22px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 31px 14px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 20px 23px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 51px 29px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 29px 6px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 3px 13px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 15px 30px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 14px 3px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 35px 25px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 69px 30px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 115px 3px, var(--sp-dot-2) 0.9px, transparent 1.35px);
+  background-size: 128px 32px;
+  animation: sp-drift-a 9.6s linear infinite;
+}
+.spoiler::after {
+  background-image:
+    radial-gradient(circle at 29px 18px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 50px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 38px 7px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 12px 17px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 31px 6px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 7px 15px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 20px 5px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 52px 2px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 39px 13px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 40px 1px, var(--sp-dot-2) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 5px 2px, var(--sp-dot) 0.9px, transparent 1.35px),
+    radial-gradient(circle at 3px 7px, var(--sp-dot-2) 0.9px, transparent 1.35px);
+  background-size: 56px 20px;
+  animation: sp-drift-b 5s linear infinite, sp-blink 1.1s steps(1, end) infinite;
+}
+/* A tile per loop: 13.3 and 3.3 px/s (a), 11.2 and 4 px/s (b) on the two axes. */
+@keyframes sp-drift-a { to { transform: translate(128px, -32px); } }
+@keyframes sp-drift-b { to { transform: translate(-56px, 20px); } }
+/* The second layer is off for 30 % of each 1.1 s (Android's dots live 0.35-1.1 s). */
+@keyframes sp-blink { 70% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .spoiler::before, .spoiler::after { animation: none; }
+}
+.msg.out .spoiler { --sp-dot: var(--on-primary); --sp-dot-2: var(--on-primary-muted); }
 .quote .spoiler { cursor: inherit; }
 .spoiler.w1 { width: 2ch; } .spoiler.w2 { width: 4ch; } .spoiler.w3 { width: 6ch; } .spoiler.w4 { width: 8ch; }
 .spoiler.w5 { width: 10ch; } .spoiler.w6 { width: 12ch; } .spoiler.w7 { width: 14ch; } .spoiler.w8 { width: 16ch; }
-.spoiler.revealed { display: inline; height: auto; border-radius: 0; cursor: auto; background: none; }
-/* The outgoing cover above outranks `.spoiler.revealed`; lift it there too (white on a light cover). */
+.spoiler.revealed { display: inline; position: static; overflow: visible; height: auto; border-radius: 0; cursor: auto; background: none; }
+.spoiler.revealed::before, .spoiler.revealed::after { content: none; }
+/* Lift the outgoing cover too, at its specificity (it once outranked `.spoiler.revealed`). */
 .msg.out .spoiler.revealed { background: none; }
 .spoiler[role="button"]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .msg.out .spoiler[role="button"]:focus-visible { outline-color: var(--on-primary); }
