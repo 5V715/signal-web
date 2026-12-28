@@ -2,8 +2,8 @@
 
 //! Read-only storage service reader (signal-facts §7.4; research §1): the
 //! phone's contact and group flags (blocked, whitelisted, hidden) and,
-//! from the ACCOUNT record, the pinned chats only (§7.8) from
-//! `storage.signal.org`.
+//! from the ACCOUNT record, the pinned chats (§7.8) and the typing
+//! indicators setting (§11.3) only, from `storage.signal.org`.
 //!
 //! - [`keys`]: the key chain (master key → storage key → manifest and item
 //!   keys), AES-256-GCM opening, and the [`keys::KeysRecord`] a `Keys` sync

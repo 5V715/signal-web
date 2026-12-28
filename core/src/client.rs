@@ -6468,6 +6468,9 @@ where
     /// new trigger (Desktop's debounced, serialized job,
     /// `storage.preload.ts` L3298-3338). Then, by outcome
     /// (L1366-1394, L2888-2897):
+    /// - `Done`: a stop in progress is cancelled, and the typing setting
+    ///   it may have changed applies (`apply_typing_setting`; its events
+    ///   to `sink`);
     /// - `NoKey`: the backoff is reset and the phone asked for its keys
     ///   once;
     /// - `Undecryptable`: a stop is due after the backoff's wait
@@ -6482,7 +6485,7 @@ where
     /// - anything else: nothing (the next trigger tries again), except a
     ///   sync cut off by the connection's end, which the next connection
     ///   runs again.
-    async fn storage_worker(&self, s: &Session<B>, chat: &Chat, ended: &Signal) {
+    async fn storage_worker(&self, s: &Session<B>, chat: &Chat, sink: &EventSink, ended: &Signal) {
         use crate::storage_service::sync::SyncOutcome;
         loop {
             // A stop that is due, or moot after a `Keys` sync.
@@ -6549,8 +6552,12 @@ where
                     let due = self.clock.now_ms().saturating_add(wait);
                     s.storage_stop.set(Some((due, keys_seen)));
                 }
-                // The key works.
-                SyncOutcome::Done => s.storage_stop.set(None),
+                // The key works. The setting it may have changed applies
+                // now, after its commit and its `conversationUpdated`s.
+                SyncOutcome::Done => {
+                    s.storage_stop.set(None);
+                    self.apply_typing_setting(s, sink).await;
+                }
                 // Cut off by the connection's end: the next one tries again.
                 SyncOutcome::Failed if ended.is_set() => {
                     s.storage_pending.set(true);
@@ -7325,7 +7332,7 @@ where
                     // Boxed: it holds the send paths, a large future.
                     Box::pin(self.action_worker(s, &served)),
                     // Boxed: kept off the connection future's stack.
-                    Box::pin(self.storage_worker(s, &chat, &served)),
+                    Box::pin(self.storage_worker(s, &chat, sink, &served)),
                 ),
             )
             .await;
@@ -7499,8 +7506,21 @@ where
                 // A reaction notification a later envelope of this batch
                 // took back (removal, delete for everyone) is not shown.
                 crate::receive::drop_taken_back(&mut events);
-                let typing = typing.apply(&mut s.typing_in.borrow_mut(), self.clock.now_ms());
-                for e in events.iter().chain(&typing) {
+                for e in &events {
+                    emit(sink, e);
+                }
+                // A Configuration sync of this batch stored the typing
+                // setting: applied first. Off, this batch's typing is
+                // dropped too (what came after the sync in the batch was
+                // already dropped by the receive gate).
+                let shown =
+                    !s.receiver.take_typing_changed() || self.apply_typing_setting(s, sink).await;
+                let typing = if shown {
+                    typing.apply(&mut s.typing_in.borrow_mut(), self.clock.now_ms())
+                } else {
+                    vec![]
+                };
+                for e in &typing {
                     emit(sink, e);
                 }
                 if !typing.is_empty() {
@@ -7522,6 +7542,27 @@ where
                 return;
             }
         }
+    }
+
+    /// Apply the stored typing indicators setting (signal-facts §11.3)
+    /// after a commit that may have changed it (a storage sync, or a
+    /// receive batch with a Configuration sync): when it is off (or cannot
+    /// be read), every incoming typer goes off at once (`typing` events to
+    /// `sink`) and our own typing stops ([`crate::typing::Outgoing::setting_off`]:
+    /// a STARTED already out still gets its one STOPPED at its pause, as
+    /// Desktop; nothing else goes). Whether it is on.
+    async fn apply_typing_setting(&self, s: &Session<B>, sink: &EventSink) -> bool {
+        if s.receiver.typing_enabled().await.unwrap_or(false) {
+            return true;
+        }
+        let off = s.typing_in.borrow_mut().clear_all();
+        s.typing_out.borrow_mut().setting_off();
+        for e in &off {
+            emit(sink, e);
+        }
+        // The workers' deadlines changed.
+        s.typing_wake.bump();
+        false
     }
 
     /// While the connection is up (`ended` not fired): incoming typers

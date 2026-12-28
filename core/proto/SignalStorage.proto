@@ -13,11 +13,12 @@
 //   hidden 20, aciBinary 25, pniBinary 26, blockedAtTimestamp 27 only),
 //   GroupV2Record L167-191 (masterKey 1, blocked 2, whitelisted 3,
 //   blockedAtTimestamp 13 only),
-//   AccountRecord L198-338: only pinnedConversations 14 (L286) and its
+//   AccountRecord L198-338: only typingIndicators 8 (L280),
+//   pinnedConversations 14 (L286) and its
 //   PinnedConversation L212-227 with contact 1 (Contact: serviceId 1 and
 //   serviceIdBinary 3 only; e164 2 left out) and groupMasterKey 4
 //   (legacyGroupId 3 and releaseNotes 5 left out). Every other account
-//   field (profile key, payment entropy, e164, settings) is left out.
+//   field (profile key, payment entropy, e164, other settings) is left out.
 // Every other field (profile and identity keys, names, account data) is not
 // declared: prost skips it while decoding, so it never reaches memory as a
 // field. The package is `signalstorage` (not Desktop's `signalservice`) so its
@@ -110,5 +111,6 @@ message AccountRecord {
     }
   }
 
+  bool typingIndicators = 8;
   repeated PinnedConversation pinnedConversations = 14;
 }

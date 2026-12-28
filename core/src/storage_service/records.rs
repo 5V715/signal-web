@@ -7,9 +7,10 @@
 //! its version and keeps the CONTACT and GROUPV2 identifiers and the first
 //! ACCOUNT one. [`decode_items`] opens the records read for those
 //! identifiers and keeps what acceptance needs ([`Remote`]) and, of the
-//! ACCOUNT record, the pinned list only ([`pinned_ids`]): the trimmed proto
-//! declares no other account field (profile key, payment entropy, e164),
-//! so prost skips them. Plaintexts are `Zeroizing` and dropped right after
+//! ACCOUNT record, the pinned list ([`pinned_ids`]) and the typing
+//! indicators setting only: the trimmed proto declares no other account
+//! field (profile key, payment entropy, e164, other settings), so prost
+//! skips them. Plaintexts are `Zeroizing` and dropped right after
 //! decoding; a group's master key and the manifest's `recordIkm` are moved
 //! into `Zeroizing` buffers and their decoded copies wiped, and every
 //! pinned group's master key is wiped once its id is derived.
@@ -141,10 +142,13 @@ impl From<Undecryptable> for ItemsError {
 
 /// What [`decode_items`] keeps of a batch: the records acceptance takes
 /// and, when the batch held the ACCOUNT record and it decoded, its pinned
-/// list (possibly empty). `Debug` prints counts only.
+/// list (possibly empty) and its `typingIndicators` (absent: `false`, the
+/// proto3 default). `typing` is `Some` exactly when `pinned` is. `Debug`
+/// prints counts and the flag only.
 pub(crate) struct Decoded {
     pub remotes: Vec<Remote>,
     pub pinned: Option<Vec<String>>,
+    pub typing: Option<bool>,
 }
 
 impl fmt::Debug for Decoded {
@@ -152,6 +156,7 @@ impl fmt::Debug for Decoded {
         f.debug_struct("Decoded")
             .field("remotes", &self.remotes.len())
             .field("pinned", &self.pinned.as_ref().map(Vec::len))
+            .field("typing", &self.typing)
             .finish()
     }
 }
@@ -322,8 +327,9 @@ pub(super) fn wipe_pinned_keys(account: &mut proto::AccountRecord) {
 /// - a group whose master key is not 32 bytes (storageRecordOps.preload.ts
 ///   L1442-1444).
 ///
-/// Of the ACCOUNT record only the pinned list is kept ([`pinned_ids`]);
-/// one that does not decode leaves [`Decoded::pinned`] `None`.
+/// Of the ACCOUNT record only the pinned list ([`pinned_ids`]) and
+/// `typingIndicators` are kept; one that does not decode leaves
+/// [`Decoded::pinned`] and [`Decoded::typing`] `None`.
 pub(crate) fn decode_items(
     key: &StorageKey,
     manifest: &Manifest,
@@ -340,6 +346,7 @@ pub(crate) fn decode_items(
     let ikm = manifest.record_ikm.as_ref().map(|v| v.as_slice());
     let mut out = Vec::new();
     let mut pinned = None;
+    let mut typing = None;
     for item in items {
         if item.key.is_empty() || item.value.is_empty() {
             return Err(ItemsError::Undecryptable);
@@ -382,6 +389,7 @@ pub(crate) fn decode_items(
             (Some(Record::GroupV2(mut g)), _) => g.master_key.zeroize(),
             (Some(Record::Account(mut a)), Some(Type::Account)) if pinned.is_none() => {
                 pinned = Some(pinned_ids(&mut a));
+                typing = Some(a.typing_indicators);
             }
             (Some(Record::Account(mut a)), _) => wipe_pinned_keys(&mut a),
             _ => {}
@@ -390,5 +398,6 @@ pub(crate) fn decode_items(
     Ok(Decoded {
         remotes: out,
         pinned,
+        typing,
     })
 }

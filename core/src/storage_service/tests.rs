@@ -1408,6 +1408,7 @@ fn pin_group(key: &[u8]) -> PinnedConversation {
 fn pin_bytes(p: PinnedConversation) -> Vec<u8> {
     proto::AccountRecord {
         pinned_conversations: vec![p],
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -1607,6 +1608,7 @@ fn account_record_decodes_to_pinned() {
     let rec = || {
         Record::Account(proto::AccountRecord {
             pinned_conversations: vec![pin_bin(a), pin_group(&gkey(5))],
+            ..Default::default()
         })
     };
     let m = manifest(
@@ -1625,10 +1627,10 @@ fn account_record_decodes_to_pinned() {
     let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
     assert_eq!(got.remotes.len(), 1);
     assert_eq!(got.pinned, Some(vec![a.service_id_string(), gid(5)]));
-    // Debug: counts only.
+    // Debug: counts and the flag only.
     let dbg = format!("{got:?}");
     assert!(
-        !dbg.contains(&a.service_id_string()) && !dbg.contains("g:"),
+        !dbg.contains(&a.service_id_string()) && !dbg.contains(&gid(5)),
         "{dbg}"
     );
     // An empty list is still a list read.
@@ -1671,6 +1673,7 @@ fn account_record_decodes_to_pinned() {
     );
     let other = Record::Account(proto::AccountRecord {
         pinned_conversations: vec![pin_group(&gkey(6))],
+        ..Default::default()
     });
     let items = vec![
         item(&k, b"a", Some(&IKM), rec()),
@@ -1765,4 +1768,81 @@ fn pinned_record_round_trip_and_strict_decode() {
     assert_eq!(block_on(load_pinned(&s)).unwrap(), Some(ids));
     block_on(s.put_encoded(crate::client::NS, K_PINNED, &[7, 7])).unwrap();
     assert_eq!(block_on(load_pinned(&s)).unwrap(), None);
+}
+
+#[test]
+fn account_typing_indicators_decoded() {
+    let k = key();
+    let m = manifest(
+        vec![
+            (b"c".to_vec(), Type::Contact),
+            (b"a".to_vec(), Type::Account),
+        ],
+        Some(&IKM),
+    );
+    let both = [b"c".to_vec(), b"a".to_vec()];
+    let account = |typing: bool| {
+        Record::Account(proto::AccountRecord {
+            typing_indicators: typing,
+            pinned_conversations: vec![pin_group(&gkey(1))],
+        })
+    };
+    for on in [true, false] {
+        let items = vec![item(&k, b"a", Some(&IKM), account(on))];
+        let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+        assert_eq!(got.typing, Some(on));
+        assert_eq!(got.pinned, Some(vec![gid(1)]));
+    }
+    // Field 8 on the wire, as the phone writes it.
+    let wire = [
+        len_field(14, &pin_bytes(pin_group(&gkey(2)))),
+        vec![0x40, 1],
+    ]
+    .concat();
+    let decoded = proto::AccountRecord::decode(&wire[..]).unwrap();
+    assert!(decoded.typing_indicators);
+    // Absent: the proto3 default, off.
+    let items = vec![item(
+        &k,
+        b"a",
+        Some(&IKM),
+        Record::Account(Default::default()),
+    )];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, Some(false));
+    // No ACCOUNT record: none.
+    let items = vec![item(&k, b"c", Some(&IKM), contact(random_aci()))];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+    // An ACCOUNT record that does not decode: none.
+    let items = vec![proto::StorageItem {
+        key: b"a".to_vec(),
+        value: seal(&k.item_key(b"a", Some(&IKM)), &[0xff, 0xff]),
+    }];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+    // Under a CONTACT identifier: none.
+    let items = vec![item(&k, b"c", Some(&IKM), account(true))];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+}
+
+#[test]
+fn typing_record_round_trip_and_strict_decode() {
+    use super::typing::{K_TYPING, load_typing, store_typing};
+    let s = store();
+    assert_eq!(block_on(load_typing(&s)).unwrap(), None);
+    for on in [true, false] {
+        block_on(store_typing(&s, on)).unwrap();
+        assert_eq!(block_on(load_typing(&s)).unwrap(), Some(on));
+    }
+    let put = |b: &[u8]| block_on(s.put_encoded(crate::client::NS, K_TYPING, b)).unwrap();
+    // V1, then the postcard bool.
+    put(&[1, 1]);
+    assert_eq!(block_on(load_typing(&s)).unwrap(), Some(true));
+    // An unknown tag, a byte that is no bool, trailing bytes, nothing.
+    for bad in [&[2u8, 1][..], &[1, 2], &[1, 1, 0], &[1], &[]] {
+        put(bad);
+        assert_eq!(block_on(load_typing(&s)).unwrap(), None, "{bad:?}");
+    }
 }

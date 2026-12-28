@@ -427,8 +427,16 @@ impl Chat {
     /// [`Self::typing_bob_offline`] whose chat has its newest message at
     /// `last_ts` (not 0: a message request until accepted).
     fn typing_bob_with(on: bool, last_ts: u64) -> (Chat, TypingBob) {
+        Chat::typing_bob_setting(Some(on), last_ts)
+    }
+
+    /// [`Self::typing_bob_with`] with the setting `on` stored (`None`:
+    /// none, as before it is ever read).
+    fn typing_bob_setting(on: Option<bool>, last_ts: u64) -> (Chat, TypingBob) {
         let mut c = offline();
-        c.set_typing(on);
+        if let Some(on) = on {
+            c.set_typing(on);
+        }
         let id = random_aci().service_id_string();
         let remote = c.pool.run_until(crate::send::tests::Remote::new(&[1]));
         c.e.world
@@ -964,3 +972,216 @@ fn composing_in_a_message_request_lists_the_chat_once_run() {
 }
 
 const BUMP_THROTTLE: u64 = crate::typing::BUMP_THROTTLE_MS;
+
+// ---- The setting (signal-facts §11.3): stored by the storage and
+// Configuration syncs, gating sending and showing ----
+
+use super::storage::{MASTER, Pin, Rec, configuration, fetch_latest, publish};
+
+/// The one-time pre-keys our phone's first message takes (the contacts'
+/// are at 0..).
+const PHONE_AT: usize = 20;
+
+impl Chat {
+    /// A new contact with a direct chat (its text is envelope `id`, its
+    /// pre-key 0), then its STARTED (envelope `id + 1`, pre-key 1).
+    fn alice_typing(&mut self, tx: &Push, id: u64) -> (Alice, String) {
+        let a = self.pool.run_until(Alice::new());
+        let a_id = a.aci.service_id_string();
+        self.push_from(tx, &a, 0, id, &text("hi", T0 - 1000), T0 - 1000);
+        self.push_from(tx, &a, 1, id + 1, &started(T0 + id), T0 + id);
+        (a, a_id)
+    }
+
+    /// `content` as a sync message from our phone `own` (envelope `id`;
+    /// its first one takes the one-time pre-keys at [`PHONE_AT`], apart
+    /// from the contacts').
+    fn phone_syncs(&mut self, own: &Alice, tx: &Push, id: u64, content: sp::sync_message::Content) {
+        let bytes = self.own_envelope(own, id, content);
+        self.push(tx, id, bytes);
+    }
+
+    /// The envelope of [`Self::phone_syncs`], encrypted now (not pushed).
+    fn own_envelope(
+        &mut self,
+        own: &Alice,
+        id: u64,
+        content: sp::sync_message::Content,
+    ) -> Vec<u8> {
+        let c = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(content),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        self.envelope_from(own, PHONE_AT, &c, T0 + id)
+    }
+
+    /// The ACCOUNT record with `typing` (and `pins`) published as
+    /// `version`, then a `FetchLatest` from `own` (envelope `id`) and the
+    /// debounced sync.
+    fn storage_typing(
+        &mut self,
+        own: &Alice,
+        tx: &Push,
+        id: u64,
+        version: u64,
+        typing: bool,
+        pins: Vec<Pin>,
+    ) {
+        publish(
+            &self.e.world,
+            &MASTER,
+            version,
+            &[Rec::Account { typing, pins }],
+        );
+        self.phone_syncs(own, tx, id, fetch_latest());
+        self.sync();
+    }
+}
+
+#[test]
+fn setting_off_clears_typers_and_sends_one_stopped() {
+    on_big_stack(setting_off_clears_typers_and_sends_one_stopped_run);
+}
+
+fn setting_off_clears_typers_and_sends_one_stopped_run() {
+    let (mut c, mut bob) = Chat::typing_bob_offline(true);
+    c.e.world.storage.on.set(true);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: true,
+            pins: vec![],
+        }],
+    );
+    let (tx, _) = c.typing_connect();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(true));
+    let conv = bob.id.clone();
+    let (a, a_id) = c.alice_typing(&tx, 1);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true)]
+    );
+    // Our STARTED to Bob at 0.
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    // v4 turns it off at 1 000 (and pins Alice, so the sync reports her).
+    c.pass(500);
+    c.storage_typing(&own, &tx, 3, 4, false, vec![Pin::Aci(a.aci)]);
+    assert_eq!(c.typing(), Some(false));
+    let evs = c.take_events();
+    let kinds: Vec<&str> = evs.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["conversationUpdated", "typing"], "{evs:?}");
+    assert_eq!(evs[0]["conversation"]["id"], json!(a_id));
+    assert_eq!(evs[1], typing_json(&a_id, false));
+    // Exactly one STOPPED, at the pause (3 000), and no refresh after.
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(PAUSE_MS - 1_000 - 1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
+    c.pass(REFRESH_MS);
+    assert_eq!(c.sent_to_bob(&mut bob).len(), 2);
+    // While off: composing sends nothing, ever; a STARTED is not shown.
+    c.compose(&conv, true);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(c.sent_to_bob(&mut bob).len(), 2);
+    c.push_from(&tx, &a, 2, 4, &started(T0 + 4), T0 + 4);
+    assert!(typing_events(&c.take_events()).is_empty());
+    // v5 turns it on again.
+    c.storage_typing(&own, &tx, 5, 5, true, vec![Pin::Aci(a.aci)]);
+    assert_eq!(c.typing(), Some(true));
+    c.take_events();
+    c.push_from(&tx, &a, 3, 6, &started(T0 + 6), T0 + 6);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true)]
+    );
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED, STARTED]);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn configuration_sync_off_clears_typers() {
+    on_big_stack(configuration_sync_off_clears_typers_run);
+}
+
+fn configuration_sync_off_clears_typers_run() {
+    let (mut c, tx, mut bob) = Chat::typing_bob(true);
+    let own = c.own_phone();
+    let conv = bob.id.clone();
+    let (_a, a_id) = c.alice_typing(&tx, 1);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true)]
+    );
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1_000);
+    let commits = c.e.backend.flushes.get();
+    c.phone_syncs(&own, &tx, 3, configuration(Some(false)));
+    assert_eq!(c.typing(), Some(false));
+    // `typing off` after that batch's commit.
+    assert_eq!(c.take_events(), vec![typing_json(&a_id, false)]);
+    assert!(c.e.backend.flushes.get() > commits);
+    // The one STOPPED at the pause, nothing after.
+    c.pass(PAUSE_MS - 1_000 - 1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED]);
+    c.compose(&conv, true);
+    c.pass(2 * REFRESH_MS);
+    assert_eq!(c.sent_to_bob(&mut bob).len(), 2);
+    // On again from the phone: composing sends again.
+    c.phone_syncs(&own, &tx, 4, configuration(Some(true)));
+    assert!(c.take_events().is_empty());
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED, STARTED]);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A STARTED earlier in the batch that turns the setting off is not shown.
+#[test]
+fn typing_in_the_batch_that_turns_it_off_is_not_shown() {
+    on_big_stack(typing_in_the_batch_that_turns_it_off_is_not_shown_run);
+}
+
+fn typing_in_the_batch_that_turns_it_off_is_not_shown_run() {
+    let (mut c, tx, _bob) = Chat::typing_bob(true);
+    let own = c.own_phone();
+    let a = c.pool.run_until(Alice::new());
+    c.push_from(&tx, &a, 0, 1, &text("hi", T0 - 1000), T0 - 1000);
+    c.take_events();
+    let typing = c.envelope_from(&a, 1, &started(T0 + 2), T0 + 2);
+    let off = c.own_envelope(&own, 3, configuration(Some(false)));
+    c.push_batch(&tx, vec![(2, typing), (3, off)]);
+    assert_eq!(c.typing(), Some(false));
+    assert!(typing_events(&c.take_events()).is_empty());
+    c.pool.run_until(c.client.lock());
+}
+
+/// No setting stored yet (never read): off, Desktop's default.
+#[test]
+fn no_typing_before_the_setting_is_read() {
+    on_big_stack(no_typing_before_the_setting_is_read_run);
+}
+
+fn no_typing_before_the_setting_is_read_run() {
+    let (mut c, mut bob) = Chat::typing_bob_setting(None, 0);
+    let (tx, _) = c.typing_connect();
+    assert_eq!(c.typing(), None);
+    c.take_events();
+    let _ = c.alice_typing(&tx, 1);
+    assert!(typing_events(&c.take_events()).is_empty());
+    c.compose(&bob.id.clone(), true);
+    c.pass(2 * REFRESH_MS);
+    assert!(c.sent_to_bob(&mut bob).is_empty());
+    c.pool.run_until(c.client.lock());
+}

@@ -32,8 +32,8 @@ pub(crate) async fn load_typing<B: KvBackend + Clone>(
 }
 
 /// Store the setting (buffered: the caller holds the persist lock and
-/// commits). The storage and Configuration syncs call it (plan Task 3).
-#[cfg_attr(not(test), expect(dead_code))]
+/// commits). The storage sync ([`super::sync`]) and the Configuration sync
+/// (`Receiver::on_sync_message`) call it.
 pub(crate) async fn store_typing<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     on: bool,

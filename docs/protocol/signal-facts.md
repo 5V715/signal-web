@@ -3805,10 +3805,11 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   iv(12) ‖ ct ‖ tag(16), at least 29 bytes.
 - **Records read, signal-web choice (DIFFERS: Desktop reads and merges every record type,
   the whole ACCOUNT record included):** CONTACT and GROUPV2 identifiers are read, and the first
-  ACCOUNT identifier (a manifest has one), for the pinned chats only (7.8): of `AccountRecord`
-  the trimmed proto declares only `pinnedConversations` (14), so the profile key, payment
-  entropy, e164 and every other account field are skipped by prost and never become fields in
-  memory.
+  ACCOUNT identifier (a manifest has one), for the pinned chats (7.8) and the typing indicators
+  setting (11.3) only: of `AccountRecord` the trimmed proto declares only `typingIndicators` (8,
+  Desktop `protos/SignalStorage.proto` L280) and `pinnedConversations` (14), so the profile
+  key, payment entropy, e164 and every other account field are skipped by prost and never
+  become fields in memory.
 - **Reading, CONFIRMED** (research §1.5): `PUT /v1/storage/read` takes at most
   2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
   (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
@@ -4086,7 +4087,7 @@ signal-web never pins and never writes to the storage service.
   pins were read (a stored version, no pin record) asks once for the latest manifest; when it is
   not newer than the stored version, only its ACCOUNT record is read, the contact and group
   flags are not re-applied and the version is kept (never lowered). A newer one is a normal
-  sync.
+  sync. The same holds with no typing setting stored (11.3).
 
 UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `refreshList`,
 `texts.ts` `LIST_HEAD_TEXT`, `renderer.css` `.list-head`. Android at
@@ -5033,6 +5034,51 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   until one's pause ends (test `outgoing_tracks_at_most_eight_chats`). `composing` ignores an id
   longer than 66 bytes.
 - **Redaction:** `Outgoing` prints its count only (test `outgoing_debug_is_redacted`).
+
+### 11.3 Setting
+
+- **CONFIRMED: the field.** `AccountRecord.typingIndicators = 8`, a `bool` (Desktop
+  `protos/SignalStorage.proto` L198, L280); signal-web's trimmed proto declares it
+  (`core/proto/SignalStorage.proto`), and `decode_items` keeps it as `Decoded::typing`, `Some`
+  exactly when the batch held the ACCOUNT record and it decoded (test
+  `account_typing_indicators_decoded`).
+- **CONFIRMED: the merge and the default.** Desktop's `mergeAccountRecord` puts
+  `typingIndicators` whenever it is a boolean (`ts/services/storageRecordOps.preload.ts`
+  L1946-1948), which a decoded proto3 record always is: an absent field is `false`. The
+  default is off (`ts/util/Settings.dom.ts` L9-11). signal-web stores it as `client/storage-typing`
+  (a `V1`-tagged `bool`, decoded strictly; absent or undecodable reads as off) in the sync's
+  one commit with the pins and the version, and writes it only when it changed. A manifest
+  without an ACCOUNT record that decodes leaves the stored value (none yet: off is stored, as
+  an empty pin list is) (tests `account_record_typing_setting_is_stored`,
+  `typing_setting_follows_the_phone`, `typing_record_round_trip_and_strict_decode`,
+  `manifest_without_account_keeps_pins`, `no_typing_before_the_setting_is_read`).
+- **CONFIRMED: the Configuration sync.** Desktop's `onConfiguration` stores
+  `typingIndicators` only when it is a boolean (`=== true || === false`, bg L2470-2501,
+  L2494-2496; `SignalService.proto` L652, field 3). signal-web's existing Configuration arm
+  (`Receiver::on_sync_message`, `core/src/receive.rs`, from our own other devices only) stores
+  it in the envelope's commit when present and leaves it when absent; the read receipt setting
+  is handled as before. Both syncs write the same record, Desktop's single `typingIndicators`
+  item, so the last one received wins (tests `configuration_sync_sets_typing`,
+  `configuration_sync_then_storage_last_wins`).
+- **CONFIRMED (owner ruling 2026-12-28, as Desktop): turned off while our STARTED is out.**
+  After the commit that stores "off", our refresh timers and any pending STARTED are dropped;
+  a chat whose STARTED went out gets exactly one STOPPED at its pause (Desktop's pause timeout
+  and `sendTypingMessage` do not check the setting, conv L1344-1349, L1497-1528); nothing else
+  is sent while it is off: `composing` and every STARTED check it (tests
+  `setting_off_clears_typers_and_sends_one_stopped`, `configuration_sync_off_clears_typers`,
+  `setting_off_keeps_one_stopped_at_the_pause`).
+- **DIFFERS: incoming typers are cleared at once when it goes off.** Desktop drops new typing
+  while off (bg L2509-2512) but keeps the typers it shows until their timers end; signal-web
+  sends `typing off` for every typer right after the commit (after a storage sync's
+  `conversationUpdated` events, or after the receive batch's events), so nothing is shown while
+  the setting is off, as the spec says. A STARTED earlier in the same receive batch as the
+  Configuration sync that turns it off is not shown either (test
+  `typing_in_the_batch_that_turns_it_off_is_not_shown`).
+- **INFERRED: the one-time account-only read on upgrade.** The account counts as read when
+  both the pins and the setting are stored. An install that synced before the setting was read
+  asks for the latest manifest once; when that is not newer than the stored version, only its
+  ACCOUNT record is read and the version is kept (as for the pins, 7.8) (test
+  `existing_install_reads_typing_once`).
 
 ---
 

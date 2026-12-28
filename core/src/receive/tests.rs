@@ -13276,3 +13276,69 @@ fn typing_queue_cap_counts_distinct_pairs() {
         assert_eq!(who, vec![a.aci(), b.aci()]);
     });
 }
+
+#[test]
+fn configuration_sync_sets_typing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let config = |typing: Option<bool>, read: Option<bool>| {
+            sync(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Configuration(
+                    sp::sync_message::Configuration {
+                        read_receipts: read,
+                        typing_indicators: typing,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            })
+        };
+        let stored = || async { crate::storage_service::typing::load_typing(&us.store).await };
+        assert!(!rx.take_typing_changed());
+        // From our phone: stored, and the client is told after the commit.
+        let mut ts = T0;
+        for on in [true, false] {
+            ts += 1;
+            let ev = rx
+                .handle(&send(&ph, &us, &config(Some(on), None), ts).await, ts)
+                .await
+                .unwrap();
+            assert!(ev.is_empty(), "{ev:?}");
+            rx.commit().await.unwrap();
+            assert_eq!(stored().await.unwrap(), Some(on));
+            assert!(rx.take_typing_changed());
+            assert!(!rx.take_typing_changed(), "taken once");
+        }
+        // Absent: the setting stays, the read receipts are applied as before.
+        rx.set_typing_enabled(true).await;
+        ts += 1;
+        rx.handle(&send(&ph, &us, &config(None, Some(true)), ts).await, ts)
+            .await
+            .unwrap();
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+        assert!(rx.read_receipts().await.unwrap());
+        // From another account: nothing.
+        ts += 1;
+        rx.handle(&send(&a, &us, &config(Some(false), None), ts).await, ts)
+            .await
+            .unwrap();
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+        // From this very device: nothing.
+        let me = peer_with(us.aci_str(), OUR_DEVICE, us.identity).await;
+        establish(&me, &us, 2).await;
+        ts += 1;
+        // (Dropped either way; whether as an error does not matter here.)
+        let _ = rx
+            .handle(&send(&me, &us, &config(Some(false), None), ts).await, ts)
+            .await;
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+    });
+}

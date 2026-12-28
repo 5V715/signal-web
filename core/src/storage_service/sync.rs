@@ -3,7 +3,8 @@
 //! One read-only storage service sync (research §1.6-§1.8, signal-facts
 //! §7.5, §7.8): [`run_sync`] reads the phone's contact and group flags and
 //! applies them to the acceptance records and the block lists, and stores
-//! the ACCOUNT record's pinned list ([`super::pinned`]). A pinned group
+//! the ACCOUNT record's pinned list ([`super::pinned`]) and typing
+//! indicators setting ([`super::typing`]). A pinned group
 //! known only from its GroupV2Record gets its group record, key only
 //! ([`crate::receive::learn_group`]), so it is listed as Desktop lists it.
 //!
@@ -11,8 +12,8 @@
 //! held. Only then are the commit gate and the persist lock taken (lock
 //! order keep → aci → gate → read-sync → persist), the records applied
 //! ([`crate::accept::apply_remote`]), the block lists, the pins
-//! ([`super::pinned::PinnedRecord`]) and the manifest version
-//! ([`StorageStateRecord`]) staged and committed. A failure after
+//! ([`super::pinned::PinnedRecord`]), the typing setting and the manifest
+//! version ([`StorageStateRecord`]) staged and committed. A failure after
 //! the first staged write ends the session uncommitted
 //! (`SyncEnv::end_uncommitted`). The credentials and the [`StorageKey`]
 //! are dropped (zeroized) when [`run_sync`] returns; neither is stored or
@@ -33,6 +34,7 @@ use super::keys::{StorageKey, effective_master};
 use super::pinned::{K_PINNED, load_pinned, pin_index, store_pinned};
 use super::proto::manifest_record::identifier::Type;
 use super::records::{ItemsError, ManifestError, Remote, decode_items, decode_manifest};
+use super::typing::{K_TYPING, load_typing, store_typing};
 use crate::CoreError;
 use crate::account::Account;
 use crate::chat::Clock;
@@ -194,10 +196,11 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 /// 1. The effective master key; none, or dropped: [`SyncOutcome::NoKey`].
 /// 2. Fresh credentials, then the manifest newer than the stored version
 ///    (204 [`SyncOutcome::Same`], 404 [`SyncOutcome::NoManifest`]). With
-///    no pins stored yet (an install that synced before pins were read),
-///    the latest manifest; when it is not newer than the stored version,
-///    only its ACCOUNT record is read and the version is kept (INFERRED,
-///    signal-facts §7.8).
+///    the account not read yet (no pins or no typing setting stored: an
+///    install that synced before they were read), the latest manifest;
+///    when it is not newer than the stored version, only its ACCOUNT
+///    record is read and the version is kept (INFERRED, signal-facts
+///    §7.8, §11.3).
 /// 3. The CONTACT and GROUPV2 records and the ACCOUNT one, in sequential
 ///    batches of [`MAX_READ_KEYS`]. The connection's end
 ///    (`SyncEnv::ended`) cancels steps 2-3: [`SyncOutcome::Failed`].
@@ -205,9 +208,12 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 ///    gate and the persist lock: each record applied, the block lists,
 ///    the group record of each pinned group not known yet whose
 ///    GroupV2Record the batch holds (key only, as a first group message
-///    stores it; Desktop's `ensureGroup`, signal-facts §7.8), the pins and
-///    the version staged, then committed. Without an ACCOUNT
-///    record that decodes the stored pins stay. Nothing is applied when
+///    stores it; Desktop's `ensureGroup`, signal-facts §7.8), the pins,
+///    the typing setting and the version staged, then committed. Without
+///    an ACCOUNT record that decodes the stored pins and setting stay
+///    (none stored yet: an empty list and off, Desktop's default). The
+///    caller applies the setting after the commit (the client's
+///    `apply_typing_setting`). Nothing is applied when
 ///    the effective key changed meanwhile (a `Keys` sync; its own sync
 ///    follows) or the store was wiped.
 /// 5. After the commit: `ConversationUpdated` for each changed chat
@@ -251,11 +257,13 @@ where
 }
 
 /// What steps 2-3 of [`run_sync`] read: the version to store, the
-/// records and the pinned list (`None`: no ACCOUNT record that decodes).
+/// records, the pinned list and the typing setting (both `None`: no
+/// ACCOUNT record that decodes).
 struct Fetched {
     version: u64,
     remotes: Vec<Remote>,
     pinned: Option<Vec<String>>,
+    typing: Option<bool>,
 }
 
 /// Steps 2-3 of [`run_sync`] with the storage key of `master`; the
@@ -274,12 +282,17 @@ where
     let stored = load_version(s.store)
         .await
         .map_err(|_| SyncOutcome::Failed)?;
-    let pins_read = load_pinned(s.store)
+    let account_read = load_pinned(s.store)
         .await
         .map_err(|_| SyncOutcome::Failed)?
-        .is_some();
-    // No pins read yet: the latest manifest, for its ACCOUNT record.
-    let local = if pins_read { stored } else { 0 };
+        .is_some()
+        && load_typing(s.store)
+            .await
+            .map_err(|_| SyncOutcome::Failed)?
+            .is_some();
+    // The account not read yet: the latest manifest, for its ACCOUNT
+    // record.
+    let local = if account_read { stored } else { 0 };
     let creds = credentials(s.chat).await.map_err(|_| SyncOutcome::Failed)?;
     let answer = match &s.roots {
         Some(r) => fetch_manifest_with(r.clone(), s.factory, s.clock, &creds, local).await,
@@ -297,9 +310,9 @@ where
         Err(ManifestError::Stale | ManifestError::Malformed) => return Err(SyncOutcome::Failed),
     };
     drop(sealed);
-    // Not newer than what was applied: its flags are, only the pins are
-    // new (the version is kept, never lowered).
-    let account_only = !pins_read && stored > 0 && manifest.version <= stored;
+    // Not newer than what was applied: its flags are, only the account's
+    // pins and setting are new (the version is kept, never lowered).
+    let account_only = !account_read && stored > 0 && manifest.version <= stored;
     let ids: Vec<Vec<u8>> = manifest
         .wanted
         .iter()
@@ -308,6 +321,7 @@ where
         .collect();
     let mut remotes = Vec::new();
     let mut pinned = None;
+    let mut typing = None;
     for batch in ids.chunks(MAX_READ_KEYS) {
         let items = read(s, &creds, batch)
             .await
@@ -318,6 +332,9 @@ where
                 // The manifest names one ACCOUNT record: the first wins.
                 if pinned.is_none() {
                     pinned = d.pinned;
+                }
+                if typing.is_none() {
+                    typing = d.typing;
                 }
             }
             Err(ItemsError::Undecryptable) => return Err(SyncOutcome::Undecryptable),
@@ -332,6 +349,7 @@ where
         },
         remotes,
         pinned,
+        typing,
     })
 }
 
@@ -371,6 +389,7 @@ where
         version,
         remotes,
         pinned,
+        typing,
     } = fetched;
     // One round for the reads under the locks, before the gate: a read
     // there would hold off receiving for a round trip each. Nothing is
@@ -398,7 +417,7 @@ where
             Remote::Contact { .. } => None,
         })
         .collect();
-    let mut extra = vec![(crate::client::NS, K_PINNED)];
+    let mut extra = vec![(crate::client::NS, K_PINNED), (crate::client::NS, K_TYPING)];
     for (id, gid) in &learnable {
         extra.push((NS_GROUP, id.as_str()));
         extra.push((NS_GROUPIDX, gid.as_str()));
@@ -424,11 +443,15 @@ where
         let Ok(old_pins) = load_pinned(s.store).await else {
             return None;
         };
-        // No ACCOUNT record that decodes: the stored pins stay.
+        let Ok(old_typing) = load_typing(s.store).await else {
+            return None;
+        };
+        // No ACCOUNT record that decodes: the stored pins and setting stay.
         let new_pins = pinned
             .clone()
             .or_else(|| old_pins.clone())
             .unwrap_or_default();
+        let new_typing = typing.or(old_typing).unwrap_or(false);
         let written = async {
             let mut changed = BTreeSet::new();
             for r in remotes {
@@ -462,6 +485,11 @@ where
                         changed.insert(id.clone());
                     }
                 }
+            }
+            // One item with the Configuration sync's: the last received
+            // wins (signal-facts §11.3).
+            if old_typing != Some(new_typing) {
+                store_typing(s.store, new_typing).await?;
             }
             store_version(s.store, *version).await?;
             Ok::<_, CoreError>(Changed {

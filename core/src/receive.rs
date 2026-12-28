@@ -1759,6 +1759,10 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// ([`Self::take_typing_seen`]), which applies them after the batch's
     /// commit. Memory only, never stored.
     typing_seen: RefCell<Vec<crate::typing::TypingSeen>>,
+    /// A Configuration sync staged the typing setting since the last
+    /// [`Self::take_typing_changed`]; the client applies it after the
+    /// batch's commit.
+    typing_changed: Cell<bool>,
 }
 
 /// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
@@ -1869,6 +1873,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             provisioned_master: None,
             storage_wanted: Cell::new(None),
             typing_seen: RefCell::new(vec![]),
+            typing_changed: Cell::new(false),
         })
     }
 
@@ -2062,6 +2067,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// it after each envelope and applies the batch after its commit.
     pub(crate) fn take_typing_seen(&self) -> Vec<crate::typing::TypingSeen> {
         std::mem::take(&mut *self.typing_seen.borrow_mut())
+    }
+
+    /// Whether a Configuration sync staged the typing setting since the
+    /// last call (cleared). Call after the envelopes' commit: the client
+    /// then applies the setting (`apply_typing_setting`).
+    pub(crate) fn take_typing_changed(&self) -> bool {
+        self.typing_changed.replace(false)
     }
 
     /// The typing indicators setting
@@ -3454,13 +3466,20 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 events.extend(self.on_sent(d, client_ts, sent).await?);
             }
             // Our phone's settings (Desktop `onConfiguration`,
-            // `background.preload.ts` L2470-2482): only the read receipt
-            // setting is kept, and it is always replaced, an absent field
-            // counting as off (`Boolean(readReceipts)`).
+            // `background.preload.ts` L2470-2501): the read receipt
+            // setting, always replaced, an absent field counting as off
+            // (`Boolean(readReceipts)`); and the typing indicators setting
+            // only when present (`typingIndicators === true || === false`,
+            // L2494-2496), the same record the storage sync writes, so the
+            // last one received wins (signal-facts §11.3).
             // (In this envelope's commit; the persist lock is held.)
             Some(sp::sync_message::Content::Configuration(c)) => {
                 self.store_read_receipts(c.read_receipts.unwrap_or(false))
                     .await?;
+                if let Some(on) = c.typing_indicators {
+                    crate::storage_service::typing::store_typing(&self.store, on).await?;
+                    self.typing_changed.set(true);
+                }
             }
             Some(sp::sync_message::Content::Contacts(c)) => {
                 if let Some(blob) = c.blob {

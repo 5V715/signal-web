@@ -367,7 +367,6 @@ impl Outgoing {
     /// follows at the pause (Desktop's pause timeout and
     /// `sendTypingMessage` do not check the setting, conv L1344-1349,
     /// L1497-1528); every other chat is forgotten.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn setting_off(&mut self) {
         self.chats.retain(|_, s| {
             if !s.started_out {
