@@ -10060,3 +10060,139 @@ test("play_cancel_play_recovers_when_the_cancelled_answer_comes", async () => {
     assert.equal(audios[0].plays, 1, "and plays when the bytes come");
   } finally { u.restore(); }
 });
+
+// ---- Pinned chats (facts 7.8): "Pinned" / "Chats" headers and the pinned order ----
+
+const PIN_C3 = { id: "aci:3", kind: "direct", title: "Ola", lastTs: 4, unread: 0, autoKeep: false };
+const PIN_G = { id: "g:" + "cd".repeat(32), kind: "group", title: "Crew", lastTs: 5, unread: 0, autoKeep: false, sendState: "ok" };
+
+/** The chat list's children top-down: "# text" for a header, the row's name otherwise. */
+const listItems = (document) => [...document.querySelector("nav.list").children].map((e) =>
+  e.tagName === "H2" ? "# " + e.textContent : e.classList.contains("conv") ? e.querySelector(".name").textContent : "? " + e.textContent);
+
+function pinRenderer(items) {
+  const r = rendererWithPort();
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items, complete: true });
+  return r;
+}
+
+test("pinned_headers_and_order", () => {
+  const plain = pinRenderer([CONV, CONV2, NTS, PIN_C3]);
+  const before = [...plain.document.querySelectorAll(".conv")].map((b) => b.outerHTML);
+  const { document } = pinRenderer([{ ...CONV, pinned: 1 }, CONV2, { ...NTS, pinned: 0 }, PIN_C3]);
+  assert.deepEqual(listItems(document), ["# Pinned", "Note to Self", "Lena", "# Chats", "Ola", "Max"]);
+  for (const h of document.querySelectorAll("nav.list > h2")) assert.ok(h.className === "list-head");
+  assert.ok(document.querySelector('[data-icon="pin"]') === null, "no pin glyph");
+  // Rows render exactly as without pins (Desktop and Android header mode draw no glyph).
+  const after = [...document.querySelectorAll(".conv")].map((b) => b.outerHTML);
+  assert.deepEqual([...after].sort(), [...before].sort());
+});
+
+test("no_pins_no_headers", () => {
+  const { document } = pinRenderer([CONV, CONV2, NTS, PIN_C3]);
+  assert.ok(document.querySelector(".list-head") === null);
+  assert.deepEqual(listItems(document), ["Ola", "Note to Self", "Max", "Lena"]);
+});
+
+test("all_pinned_no_chats_header", () => {
+  const { document } = pinRenderer([{ ...CONV, pinned: 1 }, { ...CONV2, pinned: 0 }]);
+  assert.deepEqual(listItems(document), ["# Pinned", "Max", "Lena"]);
+});
+
+test("headers_count_only_listed_chats", () => {
+  // Removed (deleted on the phone and unpinned, or a dropped placeholder): no headers.
+  const r = pinRenderer([{ ...CONV, pinned: 0 }, CONV2]);
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(r.document.querySelector(".list-head") === null);
+  assert.deepEqual(listItems(r.document), ["Max"]);
+  // The open chat removed on the phone stays open but leaves the list: no headers either.
+  const o = pinRenderer([{ ...CONV, pinned: 0 }, CONV2]);
+  o.click(rowOf(o.document, "Lena"));
+  o.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(o.document.querySelector(".list-head") === null);
+  assert.deepEqual(listItems(o.document), ["Max"]);
+});
+
+test("search_shows_no_headers", () => {
+  const { document } = pinRenderer([{ ...CONV, pinned: 0 }, CONV2, { ...PIN_C3, title: "Lara" }]);
+  const search = document.querySelector("input.search");
+  search.value = "l";
+  search.dispatchEvent(new document.defaultView.Event("input"));
+  assert.ok(document.querySelector(".list-head") === null);
+  assert.deepEqual(listItems(document), ["Lara", "Lena"]);
+  search.value = "";
+  search.dispatchEvent(new document.defaultView.Event("input"));
+  assert.deepEqual(listItems(document), ["# Pinned", "Lena", "# Chats", "Lara", "Max"]);
+});
+
+test("placeholder_row_is_listed_pinned", () => {
+  const ph = { id: "aci:9", kind: "direct", title: "Pia", lastTs: 0, unread: 0, autoKeep: false, pinned: 0 };
+  const { document, sent, click } = pinRenderer([CONV, ph]);
+  assert.deepEqual(listItems(document), ["# Pinned", "Pia", "# Chats", "Lena"]);
+  const row = rowOf(document, "Pia");
+  assert.ok(row.querySelector(".time").textContent === "", "no time");
+  assert.ok(row.querySelector(".badge") === null, "no badge");
+  click(row);
+  assert.ok(sent.some((a) => a.t === "openConversation" && a.id === ph.id));
+});
+
+test("five_pins_are_all_listed", () => {
+  const items = [4, 2, 0, 3, 1].map((p) => ({ id: "aci:p" + p, kind: "direct", title: "P" + p, lastTs: 10 - p, unread: 0, autoKeep: false, pinned: p }));
+  const { document } = pinRenderer([...items, CONV]);
+  assert.deepEqual(listItems(document), ["# Pinned", "P0", "P1", "P2", "P3", "P4", "# Chats", "Lena"]);
+});
+
+test("unpin_update_removes_the_headers", () => {
+  const r = pinRenderer([{ ...CONV, pinned: 0 }, CONV2, PIN_C3]);
+  assert.deepEqual(listItems(r.document), ["# Pinned", "Lena", "# Chats", "Ola", "Max"]);
+  r.h.apply({ t: "conversations", items: [CONV] });
+  assert.ok(r.document.querySelector(".list-head") === null);
+  assert.deepEqual(listItems(r.document), ["Ola", "Max", "Lena"]);
+});
+
+test("duplicate_pin_index_is_stable", () => {
+  const { document } = pinRenderer([{ ...CONV2, pinned: 0 }, { ...CONV, pinned: 0 }, PIN_C3]);
+  assert.deepEqual(listItems(document), ["# Pinned", "Lena", "Max", "# Chats", "Ola"]);
+});
+
+test("list_head_is_text", async () => {
+  installDom();
+  const X = await import("../build/renderer/texts.js");
+  // Desktop icu:LeftPane--pinned / icu:LeftPane--chats, verbatim (facts 7.8).
+  assert.deepEqual({ ...X.LIST_HEAD_TEXT }, { pinned: "Pinned", chats: "Chats" });
+  assert.ok(Object.isFrozen(X.LIST_HEAD_TEXT));
+  for (const text of [X.LIST_HEAD_TEXT.pinned, "<b>x</b>"]) {
+    const h = R.renderListHead(text, document);
+    assert.ok(h.tagName === "H2" && h.className === "list-head");
+    // One inner span (it carries the ellipsis: a flex container's text cannot) with one text node.
+    assert.ok(h.childNodes.length === 1 && h.firstChild.tagName === "SPAN" && h.firstChild.className === "list-head-text");
+    const span = h.firstChild;
+    assert.ok(span.childNodes.length === 1 && span.firstChild.nodeType === 3, "a single text node");
+    assert.ok(span.attributes.length === 1, "no attribute but the class");
+    assert.ok(h.textContent === text);
+  }
+  const input = [{ ...CONV2, pinned: 1 }, CONV, { ...PIN_G, pinned: 0 }, PIN_C3];
+  const copy = [...input];
+  const { pinned, rest } = R.splitPinned(input);
+  assert.deepEqual(pinned.map((c) => c.id), [PIN_G.id, CONV2.id]);
+  assert.deepEqual(rest.map((c) => c.id), [CONV.id, PIN_C3.id]);
+  assert.ok(input.length === copy.length && input.every((c, i) => c === copy[i]), "input not mutated");
+});
+
+test("split_pinned_takes_only_integer_indexes", () => {
+  // Defence in depth: the boundary admits only 0..31 integers, but a non-integer never pins here.
+  const odd = [null, 1.5, NaN, Infinity, "0", true, {}].map((p, i) => ({ ...CONV, id: "aci:o" + i, pinned: p }));
+  const { pinned, rest } = R.splitPinned([...odd, { ...CONV2, pinned: 3 }]);
+  assert.deepEqual(pinned.map((c) => c.id), [CONV2.id]);
+  assert.deepEqual(rest.map((c) => c.id), odd.map((c) => c.id));
+});
+
+test("pictures_are_asked_pinned_first", () => {
+  // 60 chats; the oldest one pinned: past MAX_PICTURE_IDS by time, but drawn first.
+  const items = Array.from({ length: 60 }, (_, i) => ({ id: "aci:q" + i, kind: "direct", title: "Q" + i, lastTs: i + 1, unread: 0, autoKeep: false }));
+  items[0] = { ...items[0], pinned: 0 };
+  const { sent } = pinRenderer(items);
+  const ids = lastPictures(sent).ids;
+  assert.ok(ids.length === 50 && ids[0] === "aci:q0" && ids[1] === "aci:q59", JSON.stringify(ids.slice(0, 3)));
+});

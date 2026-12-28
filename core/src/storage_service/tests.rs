@@ -258,7 +258,9 @@ fn gcm_open_vector_and_tamper_fails() {
         key: RAW.to_vec(),
         value: sealed.clone(),
     }];
-    let got = decode_items(&key(), &m, &[RAW.to_vec()], items, random_aci()).unwrap();
+    let got = decode_items(&key(), &m, &[RAW.to_vec()], items, random_aci())
+        .unwrap()
+        .remotes;
     assert_eq!(got.len(), 1);
     match &got[0] {
         Remote::Contact {
@@ -295,7 +297,7 @@ fn gcm_open_vector_and_tamper_fails() {
 // Manifest and records
 
 #[test]
-fn manifest_keeps_only_contact_and_groupv2() {
+fn manifest_keeps_contact_groupv2_and_account() {
     let k = key();
     let ids = vec![
         ident(b"c1", Type::Contact),
@@ -327,6 +329,7 @@ fn manifest_keeps_only_contact_and_groupv2() {
         [
             (b"c1".to_vec(), Type::Contact),
             (b"g2".to_vec(), Type::Groupv2),
+            (b"ac".to_vec(), Type::Account),
             (b"c2".to_vec(), Type::Contact),
         ]
     );
@@ -425,7 +428,9 @@ fn contact_decode_ignores_profile_and_identity_keys() {
         value: seal(&k.item_key(b"c", Some(&IKM)), &plain),
     };
     let m = manifest(vec![(b"c".to_vec(), Type::Contact)], Some(&IKM));
-    let got = decode_items(&k, &m, &[b"c".to_vec()], vec![it], random_aci()).unwrap();
+    let got = decode_items(&k, &m, &[b"c".to_vec()], vec![it], random_aci())
+        .unwrap()
+        .remotes;
     assert_eq!(got.len(), 1);
     match &got[0] {
         Remote::Contact {
@@ -547,7 +552,7 @@ fn contact_without_aci_or_ours_is_skipped() {
     let mut requested = requested;
     requested.push(b"o".to_vec());
 
-    let got = decode_items(&k, &m, &requested, items, me).unwrap();
+    let got = decode_items(&k, &m, &requested, items, me).unwrap().remotes;
     assert_eq!(got.len(), 2, "{got:?}");
     assert_eq!(contact_aci(&got[0]), good);
     match &got[1] {
@@ -589,7 +594,9 @@ fn binary_aci_preferred() {
         item(&k, b"1", Some(&IKM), both),
         item(&k, b"2", Some(&IKM), string_only),
     ];
-    let got = decode_items(&k, &m, &[b"1".to_vec(), b"2".to_vec()], items, random_aci()).unwrap();
+    let got = decode_items(&k, &m, &[b"1".to_vec(), b"2".to_vec()], items, random_aci())
+        .unwrap()
+        .remotes;
     assert_eq!(contact_aci(&got[0]), bin);
     assert_eq!(contact_aci(&got[1]), s);
 }
@@ -656,6 +663,7 @@ fn unrequested_or_undecryptable_item_fails_the_batch() {
     assert_eq!(
         decode_items(&k, &m, &two, vec![good.clone()], random_aci())
             .unwrap()
+            .remotes
             .len(),
         1
     );
@@ -694,7 +702,9 @@ fn aci_must_be_a_desktop_valid_uuid() {
         for rec in [by_string, by_binary] {
             let m = manifest(vec![(b"c".to_vec(), Type::Contact)], None);
             let it = item(&k, b"c", None, rec);
-            let got = decode_items(&k, &m, &[b"c".to_vec()], vec![it], me).unwrap();
+            let got = decode_items(&k, &m, &[b"c".to_vec()], vec![it], me)
+                .unwrap()
+                .remotes;
             assert_eq!(got.len(), usize::from(valid), "{s}");
             if valid {
                 assert_eq!(uuid::Uuid::from(contact_aci(&got[0])), u(s));
@@ -1328,4 +1338,431 @@ fn storage_state_record_round_trip_and_strict_decode() {
     assert_eq!(block_on(load_version(&s)).unwrap(), 9);
     block_on(s.put_encoded(crate::client::NS, K_STORAGE_STATE, &[7, 7])).unwrap();
     assert_eq!(block_on(load_version(&s)).unwrap(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Pinned chats (the ACCOUNT record)
+
+use super::pinned::{
+    K_PINNED, MAX_PINNED, PinnedRecord, is_pin_id, load_pinned, pin_index, store_pinned,
+};
+use super::proto::account_record::PinnedConversation;
+use super::proto::account_record::pinned_conversation::{Contact as PinContact, Identifier as Pin};
+
+/// A protobuf varint (shared with the client's storage tests).
+pub(crate) fn varint(mut n: u64) -> Vec<u8> {
+    let mut out = vec![];
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            return out;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// A length-delimited protobuf field `field` holding `payload` (shared
+/// with the client's storage tests).
+pub(crate) fn len_field(field: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = varint(u64::from(field) << 3 | 2);
+    out.extend(varint(payload.len() as u64));
+    out.extend_from_slice(payload);
+    out
+}
+
+/// One `pinnedConversations` (14) entry, hand-encoded, whose identifier
+/// is field `field` holding `payload`: for the identifiers the trimmed
+/// proto does not declare (e164 is field 2 of `Contact`, `legacyGroupId`
+/// 3, `releaseNotes` 5).
+fn raw_pin(field: u32, payload: &[u8]) -> Vec<u8> {
+    len_field(14, &len_field(field, payload))
+}
+
+fn pin_bin(aci: Aci) -> PinnedConversation {
+    PinnedConversation {
+        identifier: Some(Pin::Contact(PinContact {
+            service_id_binary: uuid::Uuid::from(aci).into_bytes().to_vec(),
+            ..Default::default()
+        })),
+    }
+}
+
+fn pin_str(s: &str) -> PinnedConversation {
+    PinnedConversation {
+        identifier: Some(Pin::Contact(PinContact {
+            service_id: s.to_owned(),
+            ..Default::default()
+        })),
+    }
+}
+
+fn pin_group(key: &[u8]) -> PinnedConversation {
+    PinnedConversation {
+        identifier: Some(Pin::GroupMasterKey(key.to_vec())),
+    }
+}
+
+/// The bytes of one entry built with the generated types.
+fn pin_bytes(p: PinnedConversation) -> Vec<u8> {
+    proto::AccountRecord {
+        pinned_conversations: vec![p],
+    }
+    .encode_to_vec()
+}
+
+/// The `AccountRecord` of the concatenated entries (as the phone would
+/// send it: repeated fields concatenate).
+fn account_record(parts: Vec<Vec<u8>>) -> proto::AccountRecord {
+    proto::AccountRecord::decode(&parts.concat()[..]).unwrap()
+}
+
+/// Every decoded group master key is empty or all zero.
+fn keys_wiped(a: &proto::AccountRecord) -> bool {
+    a.pinned_conversations.iter().all(|p| match &p.identifier {
+        Some(Pin::GroupMasterKey(k)) => k.iter().all(|b| *b == 0),
+        _ => true,
+    })
+}
+
+fn gkey(n: u8) -> [u8; 32] {
+    [n; 32]
+}
+
+fn gid(n: u8) -> String {
+    crate::receive::group_conversation_id(&gkey(n))
+}
+
+#[test]
+fn more_than_four_pins_are_kept() {
+    let mut parts = vec![];
+    for n in 1..=6 {
+        parts.push(pin_bytes(pin_group(&gkey(n))));
+        if n == 2 {
+            parts.push(pin_bytes(pin_group(&[7; 31])));
+        }
+        if n == 4 {
+            parts.push(pin_bytes(pin_group(&[8; 33])));
+        }
+    }
+    let mut a = account_record(parts);
+    let got = pinned_ids(&mut a);
+    assert_eq!(got, (1..=6).map(gid).collect::<Vec<_>>());
+    assert_eq!(a.pinned_conversations.len(), 8);
+    assert!(keys_wiped(&a));
+}
+
+#[test]
+fn pins_stop_at_the_safety_bound_and_wipe_every_key() {
+    assert_eq!(MAX_PINNED, 32);
+    let acis: Vec<Aci> = (0..20).map(|_| random_aci()).collect();
+    let mut parts = vec![];
+    let mut want = vec![];
+    for n in 0..40u8 {
+        if n % 2 == 0 {
+            let a = acis[usize::from(n / 2)];
+            parts.push(pin_bytes(pin_bin(a)));
+            want.push(a.service_id_string());
+        } else {
+            parts.push(pin_bytes(pin_group(&gkey(n))));
+            want.push(gid(n));
+        }
+    }
+    let mut a = account_record(parts);
+    let got = pinned_ids(&mut a);
+    assert_eq!(got, want[..32]);
+    // The keys of pins 33 to 40 too.
+    assert!(keys_wiped(&a));
+}
+
+#[test]
+fn duplicate_pins_count_once() {
+    let (a, b) = (random_aci(), random_aci());
+    let mut rec = account_record(vec![
+        pin_bytes(pin_bin(a)),
+        pin_bytes(pin_str(&a.service_id_string().to_uppercase())),
+        pin_bytes(pin_group(&gkey(3))),
+        pin_bytes(pin_group(&gkey(3))),
+        pin_bytes(pin_bin(b)),
+    ]);
+    assert_eq!(
+        pinned_ids(&mut rec),
+        [a.service_id_string(), gid(3), b.service_id_string()]
+    );
+    assert!(keys_wiped(&rec));
+}
+
+#[test]
+fn own_aci_pin_is_kept() {
+    // `pinned_ids` takes no `our_aci`: Note to Self is a chat like any.
+    let me = random_aci();
+    let mut rec = account_record(vec![pin_bytes(pin_bin(me))]);
+    assert_eq!(pinned_ids(&mut rec), [me.service_id_string()]);
+}
+
+#[test]
+fn e164_pni_legacy_and_release_notes_pins_are_skipped() {
+    let good = random_aci();
+    let mut pni17 = vec![0x01];
+    pni17.extend_from_slice(uuid::Uuid::from(random_aci()).as_bytes());
+    let v1 = "8a3c5e4f-1b2d-1c6e-9f80-123456789abc";
+    let parts = vec![
+        // An e164-only contact.
+        raw_pin(1, &len_field(2, b"+4930123456")),
+        // A 17-byte PNI binary.
+        pin_bytes(PinnedConversation {
+            identifier: Some(Pin::Contact(PinContact {
+                service_id_binary: pni17,
+                ..Default::default()
+            })),
+        }),
+        pin_bytes(pin_str(&format!("PNI:{}", uuid::Uuid::from(random_aci())))),
+        pin_bytes(pin_str(v1)),
+        pin_bytes(pin_str("11111111-1111-4111-8111-111111111111")),
+        pin_bytes(pin_str("de1e7ed0-0000-4000-8000-000000000000")),
+        // legacyGroupId, releaseNotes.
+        raw_pin(3, &[0x11; 16]),
+        raw_pin(5, &[]),
+        // An empty identifier.
+        pin_bytes(PinnedConversation::default()),
+        pin_bytes(pin_bin(good)),
+    ];
+    let mut rec = account_record(parts);
+    assert_eq!(pinned_ids(&mut rec), [good.service_id_string()]);
+    // The e164 is not declared: it never reaches a field.
+    let re = rec.encode_to_vec();
+    assert!(!re.windows(11).any(|w| w == b"+4930123456"));
+}
+
+#[test]
+fn pins_keep_unknown_chats() {
+    // A pure function: no store is read, so a chat nobody knows is kept.
+    let c = random_aci();
+    let mut rec = account_record(vec![
+        pin_bytes(pin_bin(c)),
+        pin_bytes(pin_group(&gkey(0x77))),
+    ]);
+    assert_eq!(pinned_ids(&mut rec), [c.service_id_string(), gid(0x77)]);
+}
+
+#[test]
+fn hostile_pin_list_is_linear_and_bounded() {
+    // 20 000 garbage pins, 2 valid ones, then 40 more valid ones: the
+    // first 32 valid ones are kept and every key of all 20 042 is wiped.
+    // The work is one pass over the decoded list, and the dedupe set never
+    // holds more than MAX_PINNED ids (no timing assertion: the counts are
+    // what is bounded).
+    let mut parts = Vec::with_capacity(20_042);
+    for n in 0..20_000u32 {
+        parts.push(match n % 4 {
+            0 => pin_bytes(pin_group(&[n as u8; 31])),
+            1 => pin_bytes(pin_str("not a uuid")),
+            2 => pin_bytes(PinnedConversation::default()),
+            _ => raw_pin(5, &[]),
+        });
+    }
+    let good = random_aci();
+    parts.push(pin_bytes(pin_bin(good)));
+    parts.push(pin_bytes(pin_group(&gkey(0x42))));
+    for n in 100..140u8 {
+        parts.push(pin_bytes(pin_group(&gkey(n))));
+    }
+    let mut rec = account_record(parts);
+    assert_eq!(rec.pinned_conversations.len(), 20_042);
+    let got = pinned_ids(&mut rec);
+    assert_eq!(got.len(), MAX_PINNED);
+    let mut want = vec![good.service_id_string(), gid(0x42)];
+    want.extend((100..130u8).map(gid));
+    assert_eq!(got, want);
+    assert!(keys_wiped(&rec));
+}
+
+#[test]
+fn manifest_keeps_one_account_identifier() {
+    let k = key();
+    let ids = vec![
+        ident(b"c1", Type::Contact),
+        ident(b"", Type::Account),
+        ident(b"a1", Type::Account),
+        ident(b"g1", Type::Groupv2),
+        ident(b"a2", Type::Account),
+    ];
+    let m = sealed_manifest(&k, 9, 9, ids, &IKM);
+    let got = decode_manifest(&k, &m, 4).unwrap();
+    assert_eq!(
+        got.wanted,
+        [
+            (b"c1".to_vec(), Type::Contact),
+            (b"a1".to_vec(), Type::Account),
+            (b"g1".to_vec(), Type::Groupv2),
+        ]
+    );
+}
+
+#[test]
+fn account_record_decodes_to_pinned() {
+    let k = key();
+    let a = random_aci();
+    let rec = || {
+        Record::Account(proto::AccountRecord {
+            pinned_conversations: vec![pin_bin(a), pin_group(&gkey(5))],
+        })
+    };
+    let m = manifest(
+        vec![
+            (b"c".to_vec(), Type::Contact),
+            (b"a".to_vec(), Type::Account),
+        ],
+        Some(&IKM),
+    );
+    let both = [b"c".to_vec(), b"a".to_vec()];
+    // With the ACCOUNT item.
+    let items = vec![
+        item(&k, b"c", Some(&IKM), contact(random_aci())),
+        item(&k, b"a", Some(&IKM), rec()),
+    ];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.remotes.len(), 1);
+    assert_eq!(got.pinned, Some(vec![a.service_id_string(), gid(5)]));
+    // Debug: counts only.
+    let dbg = format!("{got:?}");
+    assert!(
+        !dbg.contains(&a.service_id_string()) && !dbg.contains("g:"),
+        "{dbg}"
+    );
+    // An empty list is still a list read.
+    let items = vec![item(
+        &k,
+        b"a",
+        Some(&IKM),
+        Record::Account(Default::default()),
+    )];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.pinned, Some(vec![]));
+    // Without it.
+    let items = vec![item(&k, b"c", Some(&IKM), contact(random_aci()))];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.remotes.len(), 1);
+    assert_eq!(got.pinned, None);
+    // Its plaintext does not decode: none, and the batch still succeeds.
+    let items = vec![
+        item(&k, b"c", Some(&IKM), contact(random_aci())),
+        proto::StorageItem {
+            key: b"a".to_vec(),
+            value: seal(&k.item_key(b"a", Some(&IKM)), &[0xff, 0xff]),
+        },
+    ];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.remotes.len(), 1);
+    assert_eq!(got.pinned, None);
+    // An ACCOUNT record under a CONTACT identifier: skipped.
+    let items = vec![item(&k, b"c", Some(&IKM), rec())];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert!(got.remotes.is_empty());
+    assert_eq!(got.pinned, None);
+    // A second ACCOUNT record in one batch: the first counts.
+    let m2 = manifest(
+        vec![
+            (b"a".to_vec(), Type::Account),
+            (b"b".to_vec(), Type::Account),
+        ],
+        Some(&IKM),
+    );
+    let other = Record::Account(proto::AccountRecord {
+        pinned_conversations: vec![pin_group(&gkey(6))],
+    });
+    let items = vec![
+        item(&k, b"a", Some(&IKM), rec()),
+        item(&k, b"b", Some(&IKM), other),
+    ];
+    let got = decode_items(
+        &k,
+        &m2,
+        &[b"a".to_vec(), b"b".to_vec()],
+        items,
+        random_aci(),
+    )
+    .unwrap();
+    assert_eq!(got.pinned, Some(vec![a.service_id_string(), gid(5)]));
+}
+
+#[test]
+fn account_record_not_read_has_its_keys_wiped() {
+    // What decode_items does with a mismatched or second ACCOUNT record.
+    let mut a = account_record(vec![
+        pin_bytes(pin_group(&gkey(1))),
+        pin_bytes(pin_bin(random_aci())),
+        pin_bytes(pin_group(&[2; 31])),
+        pin_bytes(pin_group(&gkey(3))),
+    ]);
+    assert!(!keys_wiped(&a));
+    wipe_pinned_keys(&mut a);
+    assert!(keys_wiped(&a));
+    assert_eq!(a.pinned_conversations.len(), 4);
+}
+
+#[test]
+fn pinned_record_round_trip_and_strict_decode() {
+    let (a, b) = (random_aci(), random_aci());
+    let ids = vec![a.service_id_string(), gid(1), b.service_id_string()];
+    for rec in [
+        PinnedRecord::V1 { ids: ids.clone() },
+        PinnedRecord::V1 { ids: vec![] },
+    ] {
+        let bytes = rec.encode().unwrap();
+        assert_eq!(bytes[0], 1, "V1 tag");
+        assert_eq!(PinnedRecord::decode(&bytes).unwrap(), rec);
+    }
+    // Debug: the count only.
+    let dbg = format!("{:?}", PinnedRecord::V1 { ids: ids.clone() });
+    assert!(dbg.contains('3'), "{dbg}");
+    assert!(!dbg.contains(&ids[0]) && !dbg.contains("g:"), "{dbg}");
+
+    let forged = |ids: &[String]| crate::model::encode_tagged("t", 1, &ids).unwrap();
+    let bad = |bytes: &[u8]| matches!(PinnedRecord::decode(bytes), Err(CoreError::Decode(_)));
+    let many: Vec<String> = (0..33).map(gid).collect();
+    assert!(!bad(&forged(&many[..32])));
+    assert!(bad(&forged(&many)));
+    assert!(bad(&forged(&[gid(1), gid(1)])));
+    assert!(bad(&forged(&["g:XYZ".to_owned()])));
+    assert!(bad(&forged(&[a.service_id_string().to_uppercase()])));
+    let ok = PinnedRecord::V1 { ids: ids.clone() }.encode().unwrap();
+    let mut v2 = ok.to_vec();
+    v2[0] = 2;
+    assert!(bad(&v2));
+    let mut trailing = ok.to_vec();
+    trailing.push(0);
+    assert!(bad(&trailing));
+    assert!(PinnedRecord::decode(&[]).is_err());
+    // What decoding refuses is not written either.
+    assert!(PinnedRecord::V1 { ids: many }.encode().is_err());
+
+    // The ids.
+    assert!(is_pin_id(&a.service_id_string()));
+    assert!(is_pin_id(&gid(9)));
+    assert!(!is_pin_id(&a.service_id_string().to_uppercase()));
+    assert!(!is_pin_id(&gid(9).to_uppercase()));
+    assert!(!is_pin_id(&gid(9)[..65]));
+    assert!(!is_pin_id(&format!("PNI:{}", uuid::Uuid::from(a))));
+    assert!(!is_pin_id("8a3c5e4f-1b2d-1c6e-9f80-123456789abc"));
+    // The reserved ids, which pinned_ids never produces.
+    for r in [
+        "11111111-1111-4111-8111-111111111111",
+        "de1e7ed0-0000-4000-8000-000000000000",
+    ] {
+        assert!(!is_pin_id(r), "{r}");
+        assert!(bad(&forged(&[r.to_owned()])), "{r}");
+    }
+    assert!(!is_pin_id(""));
+    assert_eq!(pin_index(&ids, &gid(1)), Some(1));
+    assert_eq!(pin_index(&ids, &gid(2)), None);
+
+    // Stored, absent, unreadable.
+    let s = store();
+    assert_eq!(block_on(load_pinned(&s)).unwrap(), None);
+    block_on(store_pinned(&s, &ids)).unwrap();
+    assert_eq!(block_on(load_pinned(&s)).unwrap(), Some(ids));
+    block_on(s.put_encoded(crate::client::NS, K_PINNED, &[7, 7])).unwrap();
+    assert_eq!(block_on(load_pinned(&s)).unwrap(), None);
 }

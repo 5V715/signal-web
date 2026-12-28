@@ -235,7 +235,7 @@ use crate::names;
 use crate::provision::{ProvisionData, ProvisionStep, Provisioner, SystemRng, proto as sp};
 use crate::receive::{
     Receiver, find_message, get_conversation, get_message, list_messages,
-    list_titled_conversations, put_conversation, titled,
+    list_titled_conversations, put_conversation, titled, titled_or_placeholder,
 };
 use crate::sealed::unauth::{UnauthChat, UnauthConn};
 use crate::send::attachment::Uploader;
@@ -3207,13 +3207,19 @@ where
     /// Conversations, newest first (JSON array of [`crate::model::Conversation`]),
     /// with titles computed from the name records ([`crate::names`]).
     /// Chats deleted on our phone (hidden until their next message;
-    /// signal-facts 7.3) are not listed.
+    /// signal-facts 7.3) are not listed, unless pinned. A pinned chat with
+    /// no stored conversation is listed as an empty placeholder (never
+    /// stored; signal-facts §7.8, [`crate::receive::pinned_placeholders`]).
+    /// The UI groups the pinned rows (`pinned`).
     pub async fn conversations(&self) -> Result<String, CoreError> {
         let store = self.store()?;
         // No session (no account linked): no conversation is ours ("" is
         // no ACI).
         let own = self.inner.own_aci().unwrap_or_default();
         let mut convs = list_titled_conversations(&store, &own).await?;
+        let listed: std::collections::BTreeSet<String> =
+            convs.iter().map(|c| c.id.clone()).collect();
+        convs.extend(crate::receive::pinned_placeholders(&store, &own, &listed).await?);
         convs.retain(|c| c.hidden != Some(true));
         convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
         serde_json::to_string(&convs).map_err(storage)
@@ -6662,8 +6668,9 @@ where
     }
 
     /// Emit [`Event::ConversationUpdated`] (titled) for each conversation an
-    /// import batch touched that exists, then one [`Event::HistoryImported`]
-    /// naming them. Called after the batch's commit. All are read first and
+    /// import batch touched that exists, or that is pinned without one (its
+    /// placeholder, with the batch's names: [`titled_or_placeholder`]), then
+    /// one [`Event::HistoryImported`] naming them. Called after the batch's commit. All are read first and
     /// then emitted back to back (no await in between), so the UI sees the
     /// batch's updates together and can post them as one.
     async fn report_imported(&self, s: &Session<B>, touched: &[String]) {
@@ -6672,6 +6679,11 @@ where
         let Some(sink) = sink else {
             return;
         };
+        // The pins (for the placeholders), asked for before the lock; a
+        // failure only means a slower read.
+        let _ = store
+            .prefetch(&[(NS, crate::storage_service::pinned::K_PINNED)])
+            .await;
         // Held from the first read to the last emit: a live update of one of
         // these conversations (written under this lock) lands before the
         // reads or after the emits, never between, so the last update the UI
@@ -6680,20 +6692,18 @@ where
         let _p = s.receiver.persist_lock().lock().await;
         let mut shown = Vec::with_capacity(touched.len());
         let mut updated = Vec::with_capacity(touched.len());
+        let own = s.receiver.our_aci_str();
         for id in touched {
-            // Missing (a contact without a chat): nothing to show. A record
-            // that cannot be read (the conversation or its name record):
-            // not shown either (never a fallback title), but counted.
-            let c = match get_conversation(store, id).await {
-                Ok(Some(c)) => titled(store, &s.receiver.our_aci_str(), c).await,
-                Ok(None) => continue,
-                Err(e) => Err(e),
-            };
-            match c {
-                Ok(c) => {
+            // Missing and not pinned (a contact without a chat): nothing to
+            // show. A record that cannot be read (the conversation, the pins
+            // or a name record): not shown either (never a fallback title),
+            // but counted.
+            match titled_or_placeholder(store, &own, id).await {
+                Ok(Some(c)) => {
                     updated.push(c);
                     shown.push(id.clone());
                 }
+                Ok(None) => {}
                 Err(_) => self.count_title_failure(),
             }
         }

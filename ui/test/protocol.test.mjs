@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
-  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation,
+  parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation, MAX_PINNED,
 } from "../build/protocol.js";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -209,6 +209,39 @@ test("note_to_self_flag_is_exactly_true_on_a_direct_chat", () => {
   const group = { ...conv, id: "g:" + "ab".repeat(32), kind: "group", sendState: "ok" };
   assert.ok(parseConversation(group));
   assert.equal(parseConversation({ ...group, noteToSelf: true }), null);
+});
+
+test("conversation_pinned_is_an_index_0_to_31", () => {
+  // The pin index the core sets (facts 7.8): an integer below MAX_PINNED, on any kind.
+  assert.equal(MAX_PINNED, 32);
+  const group = { ...conv, id: "g:" + "ab".repeat(32), kind: "group", sendState: "ok" };
+  const mine = { ...conv, title: "Note to Self", noteToSelf: true };
+  for (const c of [conv, group, mine]) {
+    for (const pinned of [0, 3, 31]) {
+      const got = parseConversation({ ...c, pinned });
+      assert.deepEqual(got, { ...c, pinned }, `${c.kind} ${pinned}`);
+      assert.equal(Object.hasOwn(got, "pinned"), true);
+    }
+    // Absent stays absent.
+    assert.equal(Object.hasOwn(parseConversation(c), "pinned"), false);
+    for (const pinned of [-1, 32, 1.5, "0", null, true, Number.NaN, Infinity, -0, undefined, {}, [0]]) {
+      assert.equal(parseConversation({ ...c, pinned }), null, `${c.kind} ${String(pinned)}`);
+    }
+    // Only an own data property.
+    const getter = { ...c };
+    Object.defineProperty(getter, "pinned", { get: () => 0, enumerable: true });
+    assert.equal(parseConversation(getter), null);
+    // An inherited index is not read: the conversation parses as unpinned.
+    const inherited = Object.assign(Object.create({ pinned: 0 }), c);
+    assert.equal(inherited.pinned, 0);
+    assert.deepEqual(parseConversation(inherited), c);
+    // Nor is an inherited bad one: it does not reject the conversation either.
+    assert.deepEqual(parseConversation(Object.assign(Object.create({ pinned: 40 }), c)), c);
+  }
+  // One bad item rejects the whole list.
+  assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [{ ...conv, pinned: 1 }] }),
+    { t: "conversations", items: [{ ...conv, pinned: 1 }] });
+  assert.equal(parseWorkerEvent({ t: "conversations", items: [{ ...conv, pinned: 1 }, { ...group, pinned: 32 }] }), null);
 });
 
 const CODES = ["gone", "network", "damaged", "tooLarge", "notFound", "capReached"];

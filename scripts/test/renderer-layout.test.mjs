@@ -881,3 +881,109 @@ test("note_to_self_unread_badge_lines_up_with_the_others", { skip, timeout: 1200
     srv.close();
   }
 });
+
+// Pinned chats (facts 7.8): "Pinned" over Note to Self, a group and an empty placeholder, then
+// "Chats" over the rest, in every layout. Desktop's 40 px header (Android's 48 dp in phone) with
+// the 16 px gutter, no pin glyph, the badges still under the time, no sideways scroll; the
+// headers go with the last pin. PIN_SHOT=<dir> writes <dir>/pinned-<mode>.png before the unpin.
+test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const nts = { id: "11111111-2222-4333-8444-555555555555", kind: "direct", title: "x", lastTs: 1e12 + 10, unread: 0, autoKeep: false, noteToSelf: true, pinned: 0 };
+  const group = { id: "g:" + "ab".repeat(32), kind: "group", title: "Crew", lastTs: 1e12, unread: 3, autoKeep: false, sendState: "ok", pinned: 1 };
+  const placeholder = { id: "22222222-2222-4333-8444-555555555555", kind: "direct", title: "Pia", lastTs: 0, unread: 0, autoKeep: false, pinned: 2 };
+  const rest = Array.from({ length: 6 }, (_, i) => ({ id: "c" + i, kind: "direct", title: "Chat " + i, lastTs: 1e12 + i, unread: i === 2 ? 12 : 0, autoKeep: false }));
+  const expected = ["# Pinned", "Note to Self", "Crew", "Pia", "# Chats", "Chat 5", "Chat 4", "Chat 3", "Chat 2", "Chat 1", "Chat 0"];
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, mode, touch } of [
+      { width: 1600, mode: "desktop", touch: false }, { width: 1024, mode: "tablet", touch: true }, { width: 380, mode: "phone", touch: true },
+    ]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch && width === 380 }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [...rest, placeholder, group, nts] });
+      for (let i = 0; i < 100 && await b.ev(`document.querySelectorAll(".conv").length`, true) < 9; i++) await sleep(50);
+      await sleep(100);
+      const g = await b.ev(`(() => {
+        const list = document.querySelector("nav.list"), app = document.querySelector(".app");
+        const left = list.getBoundingClientRect().left;
+        const items = [...list.children].map((e) => e.tagName === "H2" ? "# " + e.textContent : e.querySelector(".name")?.textContent ?? "?");
+        const heads = [...list.querySelectorAll(".list-head")].map((h) => {
+          const r = document.createRange();
+          r.selectNodeContents(h);
+          const t = r.getBoundingClientRect();
+          return { height: h.getBoundingClientRect().height, text: t.left - left, clipped: h.scrollWidth > h.clientWidth, weight: getComputedStyle(h).fontWeight };
+        });
+        const badges = [...list.querySelectorAll(".conv")].filter((r) => r.querySelector(".badge")).map((r) => ({
+          name: r.querySelector(".name").textContent, badge: r.querySelector(".badge").getBoundingClientRect().right, time: r.querySelector(".time").getBoundingClientRect().right }));
+        const ph = [...list.querySelectorAll(".conv")].find((r) => r.querySelector(".name").textContent === "Pia");
+        return { items, heads, badges, pins: document.querySelectorAll('[data-icon="pin"]').length, sw: app.scrollWidth, cw: app.clientWidth,
+          phTime: ph?.querySelector(".time").textContent ?? null, phBadge: !!ph?.querySelector(".badge") };
+      })()`, true);
+      assert.deepEqual(g.items, expected, mode);
+      assert.equal(g.heads.length, 2, mode);
+      for (const h of g.heads) {
+        if (mode === "phone") assert.ok(h.height >= 48, `${mode}: ${JSON.stringify(h)}`);
+        else assert.equal(h.height, 40, `${mode}: ${JSON.stringify(h)}`);
+        assert.ok(Math.abs(h.text - 16) <= 0.5, `${mode}: the header text sits 16 px in ${JSON.stringify(h)}`);
+        assert.equal(h.clipped, false, `${mode}: header not clipped`);
+        // Desktop font-body-1-bold 600; Android TitleSmall 500 (INFERRED) in phone.
+        assert.equal(h.weight, mode === "phone" ? "500" : "600", `${mode}: header weight`);
+      }
+      // A header too long for the list ends in an ellipsis inside its gutters (a test-only text
+      // set on a clone; the real copy is fixed).
+      const long = await b.ev(`(() => {
+        const list = document.querySelector("nav.list"), h = list.querySelector(".list-head").cloneNode(true);
+        const t = h.querySelector(".list-head-text") ?? h;
+        t.textContent = "Pinned ".repeat(40);
+        list.appendChild(h);
+        const hr = h.getBoundingClientRect(), tr = t.getBoundingClientRect(), cs = getComputedStyle(t);
+        const out = { overflowing: t.scrollWidth > t.clientWidth, ellipsis: cs.textOverflow, inner: t !== h,
+          right: hr.right - tr.right, headW: hr.width, listW: list.clientWidth };
+        h.remove();
+        return out;
+      })()`, true);
+      assert.deepEqual({ inner: long.inner, overflowing: long.overflowing, ellipsis: long.ellipsis }, { inner: true, overflowing: true, ellipsis: "ellipsis" },
+        `${mode}: ${JSON.stringify(long)}`);
+      assert.ok(long.right >= 15.5 && long.headW <= long.listW, `${mode}: the text stays inside the gutter ${JSON.stringify(long)}`);
+      assert.equal(g.pins, 0, `${mode}: no pin glyph`);
+      assert.equal(g.phTime, "", `${mode}: the placeholder shows no time`);
+      assert.equal(g.phBadge, false, `${mode}: the placeholder has no badge`);
+      assert.equal(g.badges.length, 2, `${mode}: ${JSON.stringify(g.badges)}`);
+      for (const r of g.badges) {
+        assert.ok(Math.abs(r.badge - g.badges[0].badge) <= 0.5, `${mode}: ${JSON.stringify(g.badges)}`);
+        assert.ok(Math.abs(r.badge - r.time) <= 0.5, `${mode}: badge under the time ${JSON.stringify(r)}`);
+      }
+      assert.equal(g.sw, g.cw, `${mode}: no sideways scroll`);
+      if (process.env.PIN_SHOT) {
+        const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+        writeFileSync(join(process.env.PIN_SHOT, `pinned-${mode}.png`), Buffer.from(shot.data, "base64"));
+      }
+      const { pinned: _n, ...ntsUnpinned } = nts;
+      const { pinned: _g, ...groupUnpinned } = group;
+      // Unpinned on the phone: both chats come back without `pinned`; the placeholder is dropped
+      // by the worker (hidden: true -> conversationRemoved, Task 2).
+      await post({ t: "conversations", items: [ntsUnpinned, groupUnpinned] });
+      await post({ t: "conversationRemoved", convId: placeholder.id });
+      for (let i = 0; i < 100 && await b.ev(`document.querySelectorAll(".list-head").length`, true) > 0; i++) await sleep(50);
+      const after = await b.ev(`({ heads: document.querySelectorAll(".list-head").length, rows: document.querySelectorAll(".conv").length })`, true);
+      assert.deepEqual(after, { heads: 0, rows: 8 }, `${mode}: the headers go with the last pin`);
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

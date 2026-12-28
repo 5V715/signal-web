@@ -843,6 +843,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         let written = self
             .store()

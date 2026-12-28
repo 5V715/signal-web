@@ -100,7 +100,8 @@
 //!
 //! The record is written only when they change, and then
 //! [`Event::ConversationUpdated`] goes out for the contact's 1:1
-//! conversation, if one exists (a group's title does not depend on its
+//! conversation, if one exists or the contact is pinned (its placeholder,
+//! signal-facts §7.8; a group's title does not depend on its
 //! members' names). A transient download failure after a 200 answer still
 //! saves the name; the picture stores nothing and is retried. The name
 //! follows the picture's freshness (its record's 24 h and source tag).
@@ -126,7 +127,7 @@ use crate::profile::{
 };
 use crate::receive::{
     Receiver, absent_if_undecodable, get_contact, get_conversation, get_group, list_messages,
-    put_contact, titled,
+    put_contact,
 };
 use crate::store::{EncryptedStore, KvBackend};
 use async_trait::async_trait;
@@ -1485,9 +1486,10 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
     /// Report a committed name change of `id`, under the persist lock
     /// (taken after the commit, never across it), so another update lands
     /// before the reads or after the emits. First `ConversationUpdated` for
-    /// the 1:1 conversation of `id`, if one exists, titled from the
-    /// committed name (a record that cannot be read: no event, never a
-    /// fallback title; group titles do not depend on member names). Then,
+    /// the 1:1 conversation of `id`, if one exists or `id` is pinned (its
+    /// placeholder, signal-facts §7.8), titled from the committed name (a
+    /// record that cannot be read: no event, never a fallback title; group
+    /// titles do not depend on member names). Then,
     /// if the open chat is a group, the displayed name of `id` changed
     /// (`shown_changed`) and `id` may be a sender there
     /// ([`Pictures::may_be_sender`]), `SenderNamesChanged` for it, whether
@@ -1497,12 +1499,11 @@ impl<B: KvBackend + Clone, C: Clock> Worker<'_, B, C> {
         if !(self.alive)() || self.receiver.is_wiped() {
             return;
         }
-        let conversation = match get_conversation(self.store, id).await {
-            Ok(Some(c)) => titled(self.store, &self.receiver.our_aci_str(), c)
+        let conversation =
+            crate::receive::titled_or_placeholder(self.store, &self.receiver.our_aci_str(), id)
                 .await
-                .ok(),
-            _ => None,
-        };
+                .ok()
+                .flatten();
         if let Some(conversation) = conversation {
             (self.emit)(&Event::ConversationUpdated { conversation });
         }

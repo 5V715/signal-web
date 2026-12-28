@@ -8,11 +8,16 @@
 // reader needs. Copied lines, field numbers unchanged:
 //   StorageManifest L20-23, StorageItem L25-28, StorageItems L30-32,
 //   ReadOperation L41-43, ManifestRecord L45-71 (sourceDevice 3 left out),
-//   StorageRecord L73-87 (contact 1 and groupV2 3 only),
-//   ContactRecord L113-155 (aci 1, blocked 9, whitelisted 10, pni 15,
+//   StorageRecord L73-87 (contact 1, groupV2 3 and account 4 (L78) only),
+//   ContactRecord L113-156 (aci 1, blocked 9, whitelisted 10, pni 15,
 //   hidden 20, aciBinary 25, pniBinary 26, blockedAtTimestamp 27 only),
 //   GroupV2Record L167-191 (masterKey 1, blocked 2, whitelisted 3,
-//   blockedAtTimestamp 13 only).
+//   blockedAtTimestamp 13 only),
+//   AccountRecord L198-338: only pinnedConversations 14 (L286) and its
+//   PinnedConversation L212-227 with contact 1 (Contact: serviceId 1 and
+//   serviceIdBinary 3 only; e164 2 left out) and groupMasterKey 4
+//   (legacyGroupId 3 and releaseNotes 5 left out). Every other account
+//   field (profile key, payment entropy, e164, settings) is left out.
 // Every other field (profile and identity keys, names, account data) is not
 // declared: prost skips it while decoding, so it never reaches memory as a
 // field. The package is `signalstorage` (not Desktop's `signalservice`) so its
@@ -70,6 +75,7 @@ message StorageRecord {
   oneof record {
     ContactRecord contact = 1;
     GroupV2Record groupV2 = 3;
+    AccountRecord account = 4;
   }
 }
 
@@ -89,4 +95,20 @@ message GroupV2Record {
   bool blocked = 2;
   bool whitelisted = 3;
   uint64 blockedAtTimestamp = 13; // if `blocked` is true, 0 means unknown block time
+}
+
+message AccountRecord {
+  message PinnedConversation {
+    message Contact {
+      string serviceId = 1;
+      bytes serviceIdBinary = 3; // 16-byte UUID
+    }
+
+    oneof identifier {
+      Contact contact = 1;
+      bytes groupMasterKey = 4;
+    }
+  }
+
+  repeated PinnedConversation pinnedConversations = 14;
 }

@@ -147,6 +147,7 @@ use crate::model::{
 use crate::model::{ConversationRecord, MessageRecord};
 use crate::names;
 use crate::provision::{SystemRng, proto as sp};
+use crate::storage_service::pinned;
 use crate::store::{EncryptedStore, KvBackend};
 use crate::stores::ProtocolStores;
 use async_trait::async_trait;
@@ -164,7 +165,7 @@ use libsignal_protocol::{
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -490,6 +491,43 @@ pub async fn put_group<B: KvBackend + Clone>(
     Ok(())
 }
 
+/// Store the record of a group learned from its master key `key` alone:
+/// the key only (no title, no state), so the group can be fetched
+/// ([`crate::groups::refresh`]) and listed. As a first group message
+/// stores an unknown group ([`Receiver::note_group`]). Callers hold the
+/// persist lock and have checked that no record is stored.
+async fn store_group_key<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &[u8; 32],
+) -> Result<(), CoreError> {
+    put_group(
+        store,
+        &GroupInfo {
+            title: None,
+            master_key: *key,
+            state: None,
+        },
+    )
+    .await
+}
+
+/// [`store_group_key`] of `key` when no record of its group is stored;
+/// `true` when written. A stored record that does not decode is left (as
+/// [`Receiver::note_group`] leaves it). The caller holds the persist lock.
+pub(crate) async fn learn_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &[u8; 32],
+) -> Result<bool, CoreError> {
+    match get_group(store, &group_conversation_id(key)).await {
+        Ok(None) => {
+            store_group_key(store, key).await?;
+            Ok(true)
+        }
+        Ok(Some(_)) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The zkgroup identifier of the group with `master_key` (one
 /// derivation); its hex is the `groupidx` key.
 pub(crate) fn group_identifier(master_key: &[u8; 32]) -> [u8; 32] {
@@ -623,6 +661,25 @@ pub(crate) enum Names {
     Group(Option<GroupInfo>),
 }
 
+/// The kind of conversation `id`: a group for a `g:` id
+/// ([`group_conversation_id`]), else direct.
+pub(crate) fn kind_of(id: &str) -> ConversationKind {
+    if id.starts_with("g:") {
+        ConversationKind::Group
+    } else {
+        ConversationKind::Direct
+    }
+}
+
+/// The namespace of the name record of conversation `id` ([`names_of`]):
+/// [`NS_GROUP`] for a group, else [`NS_CONTACT`] ([`kind_of`]).
+pub(crate) fn names_ns(id: &str) -> &'static str {
+    match kind_of(id) {
+        ConversationKind::Group => NS_GROUP,
+        ConversationKind::Direct => NS_CONTACT,
+    }
+}
+
 /// The name record of conversation `id` of `kind` (`contact/<id>` or
 /// `group/<id>`); an undecodable record counts as absent
 /// ([`absent_if_undecodable`]), a storage error is returned.
@@ -645,15 +702,20 @@ pub(crate) async fn names_of<B: KvBackend + Clone>(
 /// loading), and `hidden` ([`accept::is_hidden`]) as
 /// [`Conversation::hidden`]. Our own conversation (`own`: our ACI, see
 /// [`is_note_to_self`]) is titled [`names::NOTE_TO_SELF`] and flagged
-/// [`Conversation::note_to_self`], whatever its name record says. Every
+/// [`Conversation::note_to_self`], whatever its name record says. `pins`:
+/// the stored pinned chats ([`pinned::load_pinned`]), which give
+/// [`Conversation::pinned`]; a pinned chat is never hidden (Desktop lists
+/// a pinned chat whatever its `activeAt`, signal-facts §7.8). Every
 /// conversation the UI gets passes here.
 pub(crate) fn titled_with(
     mut c: Conversation,
     names: &Names,
     hidden: bool,
     own: &str,
+    pins: &[String],
 ) -> Conversation {
-    c.hidden = hidden.then_some(true);
+    c.pinned = pinned::pin_index(pins, &c.id);
+    c.hidden = (hidden && c.pinned.is_none()).then_some(true);
     c.note_to_self = None;
     match names {
         Names::Contact(contact) => {
@@ -1215,19 +1277,41 @@ async fn quote_view<B: KvBackend + Clone>(
 /// acceptance record hides nothing); a storage error reading either is
 /// returned. `own`: our ACI (Note to Self, [`titled_with`]); required, so
 /// no caller can leave it out (a string that is not an ACI: nobody).
+///
+/// The pins are read too (an undecodable record pins nothing,
+/// [`pinned::load_pinned`]).
 pub(crate) async fn titled<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     own: &str,
     c: Conversation,
 ) -> Result<Conversation, CoreError> {
+    let pins = stored_pins(store).await?;
+    titled_pinned(store, own, &pins, c).await
+}
+
+/// The stored pinned chats; none when none were read yet or the record
+/// does not decode.
+async fn stored_pins<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+) -> Result<Vec<String>, CoreError> {
+    Ok(pinned::load_pinned(store).await?.unwrap_or_default())
+}
+
+/// [`titled`] with the pins already read.
+async fn titled_pinned<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    own: &str,
+    pins: &[String],
+    c: Conversation,
+) -> Result<Conversation, CoreError> {
     let names = names_of(store, c.kind, &c.id).await?;
     let hidden = accept::is_hidden(store, &c.id).await?;
-    Ok(titled_with(c, &names, hidden, own))
+    Ok(titled_with(c, &names, hidden, own, pins))
 }
 
 /// All stored conversations (unordered) with the titles the UI sees
-/// ([`titled`]). Their acceptance records (whether each is hidden) are
-/// asked of the vault in one round first.
+/// ([`titled`]). Their acceptance records (whether each is hidden) and
+/// the pins are asked of the vault in one round first.
 pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     own: &str,
@@ -1236,11 +1320,119 @@ pub(crate) async fn list_titled_conversations<B: KvBackend + Clone>(
     let keys: Vec<(&str, &str)> = convs
         .iter()
         .map(|c| (accept::NS_ACCEPT, c.id.as_str()))
+        .chain([(crate::client::NS, pinned::K_PINNED)])
+        .collect();
+    store.prefetch(&keys).await?;
+    let pins = stored_pins(store).await?;
+    let mut out = vec![];
+    for c in convs {
+        out.push(titled_pinned(store, own, &pins, c).await?);
+    }
+    Ok(out)
+}
+
+/// The conversation listed for pinned chat `id` while it has no stored
+/// one (a **placeholder**, signal-facts §7.8): as
+/// [`Receiver::conversation_for`]'s new conversation, empty (no title of
+/// its own, no message, no timer). An ACI gives a direct conversation, a
+/// `g:` id a group; anything else ([`pinned::is_pin_id`]) none. Display
+/// only: never stored. Its first message stores the conversation as for
+/// any new chat.
+pub(crate) fn placeholder(id: &str) -> Option<Conversation> {
+    if !pinned::is_pin_id(id) {
+        return None;
+    }
+    Some(Conversation {
+        id: id.to_owned(),
+        kind: kind_of(id),
+        title: String::new(),
+        last_ts: 0,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+        hidden: None,
+        note_to_self: None,
+        pinned: None,
+    })
+}
+
+/// The titled [`placeholder`] of `id` (with `pins`, the stored pins), or
+/// `None` when `id` is no conversation id, or a group whose group record
+/// is not stored: Desktop resolves a group pin only to a group it knows
+/// (`ConversationController.get`, storageRecordOps.preload.ts
+/// L2086-2098). Reads only.
+pub(crate) async fn titled_placeholder<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    own: &str,
+    pins: &[String],
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    let Some(c) = placeholder(id) else {
+        return Ok(None);
+    };
+    let names = names_of(store, c.kind, &c.id).await?;
+    if matches!(names, Names::Group(None)) {
+        return Ok(None);
+    }
+    let hidden = accept::is_hidden(store, &c.id).await?;
+    Ok(Some(titled_with(c, &names, hidden, own, pins)))
+}
+
+/// The conversation the UI sees for `id`: the stored one, titled
+/// ([`titled`]), else its titled pinned [`placeholder`] while `id` is
+/// pinned ([`titled_placeholder`]: a group only with its group record),
+/// else `None` (nothing to show). Every `ConversationUpdated` for a chat
+/// that may have no stored conversation goes through here, so a pinned
+/// row follows names, group states and imports as a stored one does
+/// (signal-facts §7.8). Reads only: nothing of a placeholder is stored.
+/// Boxed: kept off the callers' futures (the import and connection paths
+/// run on deep stacks).
+pub(crate) async fn titled_or_placeholder<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    own: &str,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    Box::pin(async {
+        if let Some(c) = get_conversation(store, id).await? {
+            return titled(store, own, c).await.map(Some);
+        }
+        let pins = stored_pins(store).await?;
+        if pinned::pin_index(&pins, id).is_none() {
+            return Ok(None);
+        }
+        titled_placeholder(store, own, &pins, id).await
+    })
+    .await
+}
+
+/// The placeholders of the stored pins not in `listed` (the stored
+/// conversations), in pin order ([`titled_placeholder`]). Reads only:
+/// nothing of them is stored.
+pub(crate) async fn pinned_placeholders<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    own: &str,
+    listed: &BTreeSet<String>,
+) -> Result<Vec<Conversation>, CoreError> {
+    let pins = stored_pins(store).await?;
+    let missing: Vec<&String> = pins.iter().filter(|id| !listed.contains(*id)).collect();
+    // One round for their name and acceptance records.
+    let keys: Vec<(&str, &str)> = missing
+        .iter()
+        .flat_map(|id| {
+            [
+                (names_ns(id), id.as_str()),
+                (accept::NS_ACCEPT, id.as_str()),
+            ]
+        })
         .collect();
     store.prefetch(&keys).await?;
     let mut out = vec![];
-    for c in convs {
-        out.push(titled(store, own, c).await?);
+    for id in missing {
+        if let Some(c) = titled_placeholder(store, own, &pins, id).await? {
+            out.push(c);
+        }
     }
     Ok(out)
 }
@@ -1859,15 +2051,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         let stored_revision = match &stored {
             None => {
-                put_group(
-                    &self.store,
-                    &GroupInfo {
-                        title: None,
-                        master_key: *key,
-                        state: None,
-                    },
-                )
-                .await?;
+                store_group_key(&self.store, key).await?;
                 None
             }
             Some(g) => g.state.as_ref().map(|s| s.revision),
@@ -3513,7 +3697,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         match names {
             Some(n) => {
                 let hidden = accept::is_hidden(&self.store, &conv.id).await?;
-                Ok(titled_with(conv, &n, hidden, &self.our_aci_str()))
+                let pins = stored_pins(&self.store).await?;
+                Ok(titled_with(conv, &n, hidden, &self.our_aci_str(), &pins))
             }
             None => titled(&self.store, &self.our_aci_str(), conv).await,
         }
@@ -3542,6 +3727,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         Ok((c, Some(names)))
     }

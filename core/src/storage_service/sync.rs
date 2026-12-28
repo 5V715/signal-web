@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! One read-only storage service sync (research §1.6-§1.8, signal-facts
-//! §7.5): [`run_sync`] reads the phone's contact and group flags and
-//! applies them to the acceptance records and the block lists.
+//! §7.5, §7.8): [`run_sync`] reads the phone's contact and group flags and
+//! applies them to the acceptance records and the block lists, and stores
+//! the ACCOUNT record's pinned list ([`super::pinned`]). A pinned group
+//! known only from its GroupV2Record gets its group record, key only
+//! ([`crate::receive::learn_group`]), so it is listed as Desktop lists it.
 //!
 //! The network work (credentials, manifest, records) runs with no lock
 //! held. Only then are the commit gate and the persist lock taken (lock
 //! order keep → aci → gate → read-sync → persist), the records applied
-//! ([`crate::accept::apply_remote`]), the block lists and the manifest
-//! version ([`StorageStateRecord`]) staged and committed. A failure after
+//! ([`crate::accept::apply_remote`]), the block lists, the pins
+//! ([`super::pinned::PinnedRecord`]) and the manifest version
+//! ([`StorageStateRecord`]) staged and committed. A failure after
 //! the first staged write ends the session uncommitted
 //! (`SyncEnv::end_uncommitted`). The credentials and the [`StorageKey`]
 //! are dropped (zeroized) when [`run_sync`] returns; neither is stored or
@@ -26,6 +30,8 @@ use super::http::{
     read_items, read_items_with,
 };
 use super::keys::{StorageKey, effective_master};
+use super::pinned::{K_PINNED, load_pinned, pin_index, store_pinned};
+use super::proto::manifest_record::identifier::Type;
 use super::records::{ItemsError, ManifestError, Remote, decode_items, decode_manifest};
 use crate::CoreError;
 use crate::account::Account;
@@ -35,7 +41,10 @@ use crate::model::{
     Event, Layout, V1, encode_tagged, exact, record_err, record_layout, unknown_version,
 };
 use crate::net::tls::Roots;
-use crate::receive::{NS_CONTACT, NS_CONV, NS_GROUP, Receiver, get_conversation, titled};
+use crate::receive::{
+    NS_CONV, NS_GROUP, NS_GROUPIDX, Receiver, get_conversation, group_conversation_id, names_ns,
+    placeholder, titled, titled_or_placeholder,
+};
 use crate::send::Requester;
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -184,17 +193,27 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
 ///
 /// 1. The effective master key; none, or dropped: [`SyncOutcome::NoKey`].
 /// 2. Fresh credentials, then the manifest newer than the stored version
-///    (204 [`SyncOutcome::Same`], 404 [`SyncOutcome::NoManifest`]).
-/// 3. The CONTACT and GROUPV2 records, in sequential batches of
-///    [`MAX_READ_KEYS`]. The connection's end (`SyncEnv::ended`) cancels
-///    steps 2-3: [`SyncOutcome::Failed`].
+///    (204 [`SyncOutcome::Same`], 404 [`SyncOutcome::NoManifest`]). With
+///    no pins stored yet (an install that synced before pins were read),
+///    the latest manifest; when it is not newer than the stored version,
+///    only its ACCOUNT record is read and the version is kept (INFERRED,
+///    signal-facts §7.8).
+/// 3. The CONTACT and GROUPV2 records and the ACCOUNT one, in sequential
+///    batches of [`MAX_READ_KEYS`]. The connection's end
+///    (`SyncEnv::ended`) cancels steps 2-3: [`SyncOutcome::Failed`].
 /// 4. What the apply reads prefetched in one round, then under the commit
-///    gate and the persist lock: each record applied, the
-///    block lists and the version staged, then committed. Nothing is
-///    applied when the effective key changed meanwhile (a `Keys` sync; its
-///    own sync follows) or the store was wiped.
-/// 5. After the commit: `ConversationUpdated` for each changed chat that
-///    has a conversation.
+///    gate and the persist lock: each record applied, the block lists,
+///    the group record of each pinned group not known yet whose
+///    GroupV2Record the batch holds (key only, as a first group message
+///    stores it; Desktop's `ensureGroup`, signal-facts §7.8), the pins and
+///    the version staged, then committed. Without an ACCOUNT
+///    record that decodes the stored pins stay. Nothing is applied when
+///    the effective key changed meanwhile (a `Keys` sync; its own sync
+///    follows) or the store was wiped.
+/// 5. After the commit: `ConversationUpdated` for each changed chat
+///    (changed flags, a changed pin index, or a pinned group just
+///    learned) that has a conversation, or is or was a pinned placeholder
+///    ([`emit_changed`]).
 ///
 /// Only a manifest or record that does not decrypt is
 /// [`SyncOutcome::Undecryptable`]; a stale or malformed manifest and an
@@ -219,23 +238,24 @@ where
         Some(Err(outcome)) => return outcome,
         None => return SyncOutcome::Failed,
     };
-    let changed = apply(s, &master, fetched.version, &fetched.remotes).await;
+    let changed = apply(s, &master, &fetched).await;
     drop(fetched);
     drop(master);
     match changed {
-        Some(ids) => {
-            emit_changed(s, &ids).await;
+        Some(changed) => {
+            emit_changed(s, &changed).await;
             SyncOutcome::Done
         }
         None => SyncOutcome::Failed,
     }
 }
 
-/// What steps 2-3 of [`run_sync`] read: the manifest's version and its
-/// records.
+/// What steps 2-3 of [`run_sync`] read: the version to store, the
+/// records and the pinned list (`None`: no ACCOUNT record that decodes).
 struct Fetched {
     version: u64,
     remotes: Vec<Remote>,
+    pinned: Option<Vec<String>>,
 }
 
 /// Steps 2-3 of [`run_sync`] with the storage key of `master`; the
@@ -251,9 +271,15 @@ where
     R: Requester,
 {
     let key = StorageKey::from_master(master);
-    let local = load_version(s.store)
+    let stored = load_version(s.store)
         .await
         .map_err(|_| SyncOutcome::Failed)?;
+    let pins_read = load_pinned(s.store)
+        .await
+        .map_err(|_| SyncOutcome::Failed)?
+        .is_some();
+    // No pins read yet: the latest manifest, for its ACCOUNT record.
+    let local = if pins_read { stored } else { 0 };
     let creds = credentials(s.chat).await.map_err(|_| SyncOutcome::Failed)?;
     let answer = match &s.roots {
         Some(r) => fetch_manifest_with(r.clone(), s.factory, s.clock, &creds, local).await,
@@ -271,21 +297,41 @@ where
         Err(ManifestError::Stale | ManifestError::Malformed) => return Err(SyncOutcome::Failed),
     };
     drop(sealed);
-    let ids: Vec<Vec<u8>> = manifest.wanted.iter().map(|(raw, _)| raw.clone()).collect();
+    // Not newer than what was applied: its flags are, only the pins are
+    // new (the version is kept, never lowered).
+    let account_only = !pins_read && stored > 0 && manifest.version <= stored;
+    let ids: Vec<Vec<u8>> = manifest
+        .wanted
+        .iter()
+        .filter(|(_, ty)| !account_only || *ty == Type::Account)
+        .map(|(raw, _)| raw.clone())
+        .collect();
     let mut remotes = Vec::new();
+    let mut pinned = None;
     for batch in ids.chunks(MAX_READ_KEYS) {
         let items = read(s, &creds, batch)
             .await
             .map_err(|_| SyncOutcome::Failed)?;
         match decode_items(&key, &manifest, batch, items, s.account.aci) {
-            Ok(r) => remotes.extend(r),
+            Ok(d) => {
+                remotes.extend(d.remotes);
+                // The manifest names one ACCOUNT record: the first wins.
+                if pinned.is_none() {
+                    pinned = d.pinned;
+                }
+            }
             Err(ItemsError::Undecryptable) => return Err(SyncOutcome::Undecryptable),
             Err(ItemsError::Unrequested) => return Err(SyncOutcome::Failed),
         }
     }
     Ok(Fetched {
-        version: manifest.version,
+        version: if account_only {
+            stored
+        } else {
+            manifest.version
+        },
         remotes,
+        pinned,
     })
 }
 
@@ -301,21 +347,63 @@ async fn read<B: KvBackend + Clone, F: TransportFactory, C: Clock, R>(
     }
 }
 
+/// What a committed sync changed: the chats to report.
+struct Changed {
+    /// Chats with changed flags or a changed pin index, and pinned groups
+    /// whose group record was just stored.
+    ids: BTreeSet<String>,
+    /// The pins before the sync: a chat in it without a conversation was
+    /// listed as a placeholder.
+    old_pins: Vec<String>,
+}
+
 /// Step 4 of [`run_sync`]: the changed chats, or `None` when nothing was
 /// committed.
 async fn apply<B, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
     master: &[u8; 32],
-    version: u64,
-    remotes: &[Remote],
-) -> Option<BTreeSet<String>>
+    fetched: &Fetched,
+) -> Option<Changed>
 where
     B: KvBackend + Clone,
 {
+    let Fetched {
+        version,
+        remotes,
+        pinned,
+    } = fetched;
     // One round for the reads under the locks, before the gate: a read
     // there would hold off receiving for a round trip each. Nothing is
-    // staged yet.
-    crate::accept::prefetch_remotes(s.store, remotes)
+    // staged yet. With them, what `learn_group` reads of the pinned groups
+    // this batch has a record of: the pins as they will be, as far as known
+    // here (pins changed meanwhile only mean a slower read under the lock;
+    // a storage error reading them ends the apply, nothing staged, as the
+    // same read under the lock would).
+    let pins_now = match pinned {
+        Some(p) => p.clone(),
+        None => load_pinned(s.store).await.ok()?.unwrap_or_default(),
+    };
+    let learnable: Vec<(String, String)> = remotes
+        .iter()
+        .filter_map(|r| match r {
+            Remote::Group { master_key, .. } => {
+                let id = group_conversation_id(master_key);
+                pin_index(&pins_now, &id).is_some().then(|| {
+                    (
+                        id,
+                        crate::receive::hex(&crate::receive::group_identifier(master_key)),
+                    )
+                })
+            }
+            Remote::Contact { .. } => None,
+        })
+        .collect();
+    let mut extra = vec![(crate::client::NS, K_PINNED)];
+    for (id, gid) in &learnable {
+        extra.push((NS_GROUP, id.as_str()));
+        extra.push((NS_GROUPIDX, gid.as_str()));
+    }
+    crate::accept::prefetch_remotes(s.store, remotes, &extra)
         .await
         .ok()?;
     let gate = s.receiver.commit_gate().lock().await;
@@ -333,6 +421,14 @@ where
             return None;
         };
         let before = blocked.clone();
+        let Ok(old_pins) = load_pinned(s.store).await else {
+            return None;
+        };
+        // No ACCOUNT record that decodes: the stored pins stay.
+        let new_pins = pinned
+            .clone()
+            .or_else(|| old_pins.clone())
+            .unwrap_or_default();
         let written = async {
             let mut changed = BTreeSet::new();
             for r in remotes {
@@ -343,8 +439,35 @@ where
             if blocked != before {
                 crate::accept::store_blocked(s.store, &blocked).await?;
             }
-            store_version(s.store, version).await?;
-            Ok::<_, CoreError>(changed)
+            // A pinned group known only from its GroupV2Record gets its group
+            // record, as Desktop's `mergeGroupV2Record` → `ensureGroup`
+            // (signal-facts §7.8), so it is listed (its placeholder) and
+            // fetched when opened. Only pinned groups: no other is shown.
+            for r in remotes {
+                if let Remote::Group { master_key, .. } = r {
+                    let id = group_conversation_id(master_key);
+                    if pin_index(&new_pins, &id).is_some()
+                        && crate::receive::learn_group(s.store, master_key).await?
+                    {
+                        changed.insert(id);
+                    }
+                }
+            }
+            if old_pins.as_ref() != Some(&new_pins) {
+                store_pinned(s.store, &new_pins).await?;
+                // Each chat whose index changed (pinned, unpinned, moved).
+                let old_pins = old_pins.as_deref().unwrap_or_default();
+                for id in old_pins.iter().chain(&new_pins) {
+                    if pin_index(old_pins, id) != pin_index(&new_pins, id) {
+                        changed.insert(id.clone());
+                    }
+                }
+            }
+            store_version(s.store, *version).await?;
+            Ok::<_, CoreError>(Changed {
+                ids: changed,
+                old_pins: old_pins.unwrap_or_default(),
+            })
         }
         .await;
         match written {
@@ -362,44 +485,66 @@ where
 
 /// Step 5 of [`run_sync`], after the commit: the chats read and emitted
 /// under the persist lock (a live update lands before or after, never in
-/// between). A chat without a conversation, or one that cannot be read,
-/// is skipped.
+/// between). A chat that cannot be read is skipped. A changed chat
+/// without a conversation is reported as its placeholder
+/// ([`crate::receive::titled_or_placeholder`]) while pinned, and, once
+/// unpinned, as that placeholder with `hidden`, so the UI drops its row
+/// (as for a chat deleted on the phone). Nothing of a placeholder is
+/// stored.
 async fn emit_changed<B: KvBackend + Clone, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
-    ids: &BTreeSet<String>,
+    changed: &Changed,
 ) {
+    let Changed { ids, old_pins } = changed;
     // What is read under the lock, asked for before it: each chat's
-    // conversation (one round), then for those that exist their name and
-    // acceptance records (`titled`; one more). Most changed chats of a
-    // first sync have none. A failure only means slower reads.
-    let convs: Vec<(&str, &str)> = ids.iter().map(|id| (NS_CONV, id.as_str())).collect();
+    // conversation and the pins (one round), then for those that exist or
+    // are or were pinned their name and acceptance records (`titled`; one
+    // more). Most changed chats of a first sync have neither. A failure
+    // only means slower reads.
+    let convs: Vec<(&str, &str)> = ids
+        .iter()
+        .map(|id| (NS_CONV, id.as_str()))
+        .chain([(crate::client::NS, K_PINNED)])
+        .collect();
     if s.store.prefetch(&convs).await.is_ok() {
-        let mut known = vec![];
+        let pins = load_pinned(s.store)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut shown = vec![];
         for id in ids {
-            if let Ok(Some(_)) = get_conversation(s.store, id).await {
-                known.push(id.as_str());
+            let pinned_or_was = pin_index(&pins, id).is_some() || old_pins.contains(id);
+            if pinned_or_was || matches!(get_conversation(s.store, id).await, Ok(Some(_))) {
+                shown.push(id.as_str());
             }
         }
-        let names = |id: &str| {
-            if id.starts_with("g:") {
-                NS_GROUP
-            } else {
-                NS_CONTACT
-            }
-        };
-        let keys: Vec<(&str, &str)> = known
+        let keys: Vec<(&str, &str)> = shown
             .iter()
-            .flat_map(|id| [(names(id), *id), (crate::accept::NS_ACCEPT, *id)])
+            .flat_map(|id| [(names_ns(id), *id), (crate::accept::NS_ACCEPT, *id)])
             .collect();
         let _ = s.store.prefetch(&keys).await;
     }
     let _p = s.receiver.persist_lock().lock().await;
+    let own = s.receiver.our_aci_str();
+    // Unreadable pins: no placeholder is reported (a stored chat's
+    // `titled` fails the same way and is skipped).
+    let pins = load_pinned(s.store).await.map(Option::unwrap_or_default);
     for id in ids {
-        let c = match get_conversation(s.store, id).await {
-            Ok(Some(c)) => titled(s.store, &s.receiver.our_aci_str(), c).await,
-            Ok(None) | Err(_) => continue,
+        let c = match (titled_or_placeholder(s.store, &own, id).await, &pins) {
+            (Ok(Some(c)), _) => Ok(Some(c)),
+            (Ok(None), Ok(pins)) if pin_index(pins, id).is_none() && old_pins.contains(id) => {
+                match placeholder(id) {
+                    Some(c) => titled(s.store, &own, c).await.map(|mut c| {
+                        c.hidden = Some(true);
+                        Some(c)
+                    }),
+                    None => Ok(None),
+                }
+            }
+            _ => continue,
         };
-        if let Ok(conversation) = c {
+        if let Ok(Some(conversation)) = c {
             (s.emit)(&Event::ConversationUpdated { conversation });
         }
     }

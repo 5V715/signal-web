@@ -813,15 +813,18 @@ fn pending_key(r: &Remote) -> Option<String> {
 /// reads for `remotes` (the caller then takes its locks): the block lists,
 /// each record's acceptance record (a group's pending one too) and, only
 /// while a number is blocked (`unblock` reads none otherwise), each
-/// contact's stored record.
+/// contact's stored record; and the caller's `extra` keys in the same
+/// round.
 pub(crate) async fn prefetch_remotes<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     remotes: &[Remote],
+    extra: &[(&str, &str)],
 ) -> Result<(), CoreError> {
     let numbers = !load_blocked(store).await?.e164s.is_empty();
     let keys: Vec<String> = remotes.iter().map(remote_key).collect();
     let pending: Vec<Option<String>> = remotes.iter().map(pending_key).collect();
     let mut wanted: Vec<(&str, &str)> = vec![(crate::client::NS, K_BLOCKED)];
+    wanted.extend_from_slice(extra);
     for ((r, k), p) in remotes.iter().zip(&keys).zip(&pending) {
         wanted.push((NS_ACCEPT, k));
         if let Some(p) = p {

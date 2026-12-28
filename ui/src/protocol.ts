@@ -72,7 +72,16 @@ export interface Conversation {
    * "Note to Self" (facts 6.16) with the notepad avatar, never under its id or our name.
    */
   noteToSelf?: true;
+  /**
+   * Any kind, present only for a pinned chat: its index (an integer from 0 to
+   * MAX_PINNED - 1) in the pins the phone set (facts 7.8), for the "Pinned" group. A
+   * pinned chat with no messages yet is listed as an empty placeholder, shaped as any.
+   */
+  pinned?: number;
 }
+
+/** The core's bound on pinned chats (core `MAX_PINNED`): an index is below it. */
+export const MAX_PINNED = 32;
 
 /**
  * Mirrors core/src/model.rs `AttachmentView` (JSON, camelCase): preview metadata
@@ -1699,7 +1708,7 @@ function shapeKeys(o: Rec, keys: readonly string[], optional: readonly string[] 
 
 const CONVERSATION_KEYS = ["id", "kind", "title", "lastTs", "unread", "autoKeep"] as const;
 /** `expireTimerS`: the core's timer (not shown; dropped here). */
-const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState", "noteToSelf"] as const;
+const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState", "noteToSelf", "pinned"] as const;
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
@@ -1956,7 +1965,8 @@ function parseReactions(x: unknown): ReactionsView | null {
 /**
  * Strict: exactly the known keys. A group carries a sendState, a direct chat none;
  * expireTimerS (null or a count) is accepted and dropped. noteToSelf: absent or exactly
- * true, on a direct chat only (facts 6.16).
+ * true, on a direct chat only (facts 6.16). pinned: absent or an own data property
+ * holding an integer from 0 to MAX_PINNED - 1 (not -0), on any kind (facts 7.8).
  */
 export function parseConversation(x: unknown): Conversation | null {
   const o = rec(x);
@@ -1971,14 +1981,28 @@ export function parseConversation(x: unknown): Conversation | null {
   const autoKeep = bool(o, "autoKeep");
   if (id === null || kind === null || title === null || lastTs === null || unread === null ||
     autoKeep === null) return null;
+  const pin = pinnedOf(o);
+  if (pin === null) return null;
+  const pinned = pin === undefined ? {} : { pinned: pin };
   if (kind === "direct") {
     if (keys.includes("sendState")) return null;
-    if (!keys.includes("noteToSelf")) return { id, kind, title, lastTs, unread, autoKeep };
-    return own(o, "noteToSelf") === true ? { id, kind, title, lastTs, unread, autoKeep, noteToSelf: true } : null;
+    if (!keys.includes("noteToSelf")) return { id, kind, title, lastTs, unread, autoKeep, ...pinned };
+    return own(o, "noteToSelf") === true
+      ? { id, kind, title, lastTs, unread, autoKeep, noteToSelf: true, ...pinned }
+      : null;
   }
   if (keys.includes("noteToSelf")) return null;
   const sendState = oneOf(o, "sendState", SEND_STATES);
-  return sendState ? { id, kind, title, lastTs, unread, autoKeep, sendState } : null;
+  return sendState ? { id, kind, title, lastTs, unread, autoKeep, sendState, ...pinned } : null;
+}
+
+/** A conversation's pin index: undefined when absent, null when not a valid index. */
+function pinnedOf(o: Rec): number | null | undefined {
+  if (!Reflect.ownKeys(o).includes("pinned")) return undefined;
+  const v = own(o, "pinned");
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v < MAX_PINNED && !Object.is(v, -0)
+    ? v
+    : null;
 }
 
 /**

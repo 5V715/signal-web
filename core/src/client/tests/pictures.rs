@@ -38,6 +38,11 @@ fn encrypt(plain: &[u8], key: &[u8; 32]) -> Vec<u8> {
 /// [`avatar_path`] `n`, served (encrypted [`jpeg`] `n`) by cdn 0.
 fn contact_with_picture(pool: &mut LocalPool, e: &Env, client: &C, n: u8) -> String {
     let aci = Aci::from_uuid_bytes([n; 16]).service_id_string();
+    picture_of(pool, e, client, aci, n)
+}
+
+/// [`contact_with_picture`] for contact `aci`.
+fn picture_of(pool: &mut LocalPool, e: &Env, client: &C, aci: String, n: u8) -> String {
     let mut c = ContactNames::default();
     c.profile_key = Some(KEY);
     let store = client.store().unwrap();
@@ -524,6 +529,7 @@ fn direct_conversation(id: &str) -> crate::model::Conversation {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     }
 }
 
@@ -839,4 +845,60 @@ fn own_picture_from_an_earlier_build_is_dropped() {
             .is_some()
     );
     assert!(updated(&events).is_empty());
+}
+
+/// A profile name saved for a pinned contact without a chat retitles its
+/// placeholder row (signal-facts §7.8), which stays unstored. A contact
+/// that is neither pinned nor has a chat still gets no event.
+#[test]
+fn name_retitles_a_pinned_placeholder() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    // Valid (v4) ACIs: only those can be pinned.
+    let a = picture_of(&mut pool, &e, &client, random_aci().service_id_string(), 1);
+    let b = picture_of(&mut pool, &e, &client, random_aci().service_id_string(), 2);
+    for (id, n, given) in [(&a, 1, "Alice"), (&b, 2, "Bea")] {
+        e.world.profiles.borrow_mut().insert(
+            id.clone(),
+            (
+                200,
+                json!({ "avatar": avatar_path(n), "name": name_blob(given, &KEY) }),
+            ),
+        );
+    }
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::storage_service::pinned::store_pinned(&store, std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let (_push, events, _done) = connect(&mut pool, &e, &client);
+    get(&mut pool, &client, &[&a, &b]);
+    // The second lookup waits for its pace.
+    e.clock.advance(crate::pictures::PACE_MS);
+    pool.run_until_stalled();
+    let updates: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|v| v["type"] == "conversationUpdated")
+        .map(|v| v["conversation"].clone())
+        .collect();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["id"], a);
+    assert_eq!(updates[0]["title"], "Alice");
+    assert_eq!(updates[0]["pinned"], 0);
+    assert_eq!(updates[0]["lastTs"], 0);
+    for id in [&a, &b] {
+        assert!(
+            pool.run_until(crate::receive::get_conversation(&store, id))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let c = pool
+        .run_until(crate::receive::get_contact(&store, &b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.profile_given.as_deref(), Some("Bea"), "both names saved");
 }

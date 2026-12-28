@@ -50,10 +50,12 @@ mod text_send;
 mod vault;
 pub(crate) mod vaultkit;
 
+/// A random ACI that Desktop's `isAciString` accepts (version 4), so it
+/// can be pinned ([`crate::storage_service::pinned::is_pin_id`]).
 fn random_aci() -> Aci {
     let mut b = [0u8; 16];
     SystemRng.fill_bytes(&mut b);
-    Aci::from_uuid_bytes(b)
+    Aci::from(uuid::Builder::from_random_bytes(b).into_uuid())
 }
 
 /// A request the client made: (verb, path, headers, body).
@@ -929,6 +931,10 @@ impl Phone {
         let mut b = [0u8; 16];
         SystemRng.fill_bytes(&mut a);
         SystemRng.fill_bytes(&mut b);
+        // A version-4 UUID, as real ACIs are (Desktop's `isValidUuid`
+        // rejects others, e.g. as a pin of Note to Self).
+        a[6] = (a[6] & 0x0f) | 0x40;
+        a[8] = (a[8] & 0x3f) | 0x80;
         Self {
             aci: Aci::from_uuid_bytes(a),
             aci_bytes: a,
@@ -2870,6 +2876,7 @@ fn set_auto_keep_updates_conversation_and_enqueue_wakes_the_queue() {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     };
     pool.run_until(crate::receive::put_conversation(&store, &c))
         .unwrap();
@@ -2958,6 +2965,7 @@ fn set_auto_keep_committed_despite_title_outage_skips_only_the_event() {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     };
     pool.run_until(crate::receive::put_conversation(
         &client.store().unwrap(),
@@ -3012,6 +3020,7 @@ fn report_imported_counts_unreadable_titles_without_content() {
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         };
         pool.run_until(crate::receive::put_conversation(&store, &c))
             .unwrap();
@@ -4634,6 +4643,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -4834,6 +4844,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -5358,6 +5369,7 @@ fn put_conv(pool: &mut LocalPool, client: &C, id: &str, unread: u32) {
                 send_state: None,
                 hidden: None,
                 note_to_self: None,
+                pinned: None,
             },
         )
         .await
@@ -5460,6 +5472,7 @@ fn import_batch_updates_reach_the_sink_together_before_history_imported() {
                         send_state: None,
                         hidden: None,
                         note_to_self: None,
+                        pinned: None,
                     },
                 },
             );
@@ -7082,6 +7095,7 @@ async fn put_conversation_for<B: KvBackend + Clone>(store: &EncryptedStore<B>, i
             send_state: None,
             hidden: None,
             note_to_self: None,
+            pinned: None,
         },
     )
     .await
@@ -7807,6 +7821,7 @@ fn group_conv(id: &str) -> Conversation {
         send_state: None,
         hidden: None,
         note_to_self: None,
+        pinned: None,
     }
 }
 
@@ -10806,4 +10821,359 @@ fn taken_back_in_the_same_batch() {
     );
     assert_eq!(n.len(), 2, "{n:?}");
     pool.run_until(Box::pin(client.lock()));
+}
+
+// ---- Pinned chats without a stored conversation (signal-facts §7.8) ----
+
+/// Store `ids` as the pins the phone set.
+fn pin_chats(pool: &mut LocalPool, client: &C, ids: &[String]) {
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::storage_service::pinned::store_pinned(&store, ids)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+}
+
+fn listed(pool: &mut LocalPool, client: &C) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&pool.run_until(client.conversations()).unwrap()).unwrap();
+    v.as_array().unwrap().clone()
+}
+
+/// Whether anything of conversation `id` is stored: its conversation, a
+/// message or an acceptance record.
+fn anything_stored(pool: &mut LocalPool, client: &C, id: &str) -> bool {
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::get_conversation(&store, id)
+            .await
+            .unwrap()
+            .is_some()
+            || !crate::receive::list_messages(&store, id)
+                .await
+                .unwrap()
+                .is_empty()
+            || crate::accept::get_acceptance(&store, id)
+                .await
+                .unwrap()
+                .is_some()
+    })
+}
+
+#[test]
+fn pinned_contact_without_chat_is_a_placeholder() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let c = random_aci().service_id_string();
+    pin_chats(&mut pool, &client, std::slice::from_ref(&c));
+    // No contact record: the fallback title (the shortened id).
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0],
+        json!({
+            "id": c,
+            "kind": "direct",
+            "title": crate::names::display_name(None, &c),
+            "lastTs": 0,
+            "unread": 0,
+            "autoKeep": false,
+            "expireTimerS": null,
+            "pinned": 0,
+        })
+    );
+    // Titled from its contact record.
+    let store = client.store().unwrap();
+    let mut names = crate::model::ContactNames::default();
+    names.system_given = Some("Cleo".into());
+    pool.run_until(async {
+        crate::receive::put_contact(&store, &c, &names)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["title"], "Cleo");
+    assert_eq!(rows[0]["pinned"], 0);
+    assert!(rows[0].get("hidden").is_none(), "{rows:?}");
+}
+
+#[test]
+fn placeholder_is_never_stored() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let c = random_aci().service_id_string();
+    pin_chats(&mut pool, &client, std::slice::from_ref(&c));
+    e.backend.ops.borrow_mut().clear();
+    assert_eq!(listed(&mut pool, &client).len(), 1);
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&c, u64::MAX, 10)).unwrap()).unwrap();
+    assert_eq!(msgs, json!([]));
+    assert_eq!(listed(&mut pool, &client).len(), 1);
+    let ops = e.backend.ops.borrow().clone();
+    assert!(
+        ops.iter().all(|(op, _)| *op != "put" && *op != "delete"),
+        "{ops:?}"
+    );
+    assert!(!anything_stored(&mut pool, &client, &c));
+}
+
+#[test]
+fn unknown_group_pin_has_no_row() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let key = [0x57; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    pin_chats(&mut pool, &client, std::slice::from_ref(&gid));
+    // Desktop resolves a group pin only to a group it knows
+    // (`ConversationController.get`).
+    assert!(listed(&mut pool, &client).is_empty());
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: Some("Book club".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], gid);
+    assert_eq!(rows[0]["kind"], "group");
+    assert_eq!(rows[0]["title"], "Book club");
+    assert_eq!(rows[0]["lastTs"], 0);
+    assert_eq!(rows[0]["pinned"], 0);
+    // As `titled` gives any group with no state yet.
+    assert_eq!(rows[0]["sendState"], "loading");
+    assert!(
+        pool.run_until(crate::receive::get_conversation(&store, &gid))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn first_message_stores_the_pinned_chat() {
+    let (mut pool, e) = env();
+    let (client, phone, tx, events) = send_setup(&mut pool, &e, KEPT_CAP_BYTES);
+    let alice = pool.run_until(Alice::new());
+    let c = alice.aci.service_id_string();
+    pin_chats(&mut pool, &client, std::slice::from_ref(&c));
+    let bytes = pool.run_until(alice.message_to(&e.world, &phone, "first", T0 + 10));
+    tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(bytes),
+        headers: vec![format!("X-Signal-Timestamp:{}", T0 + 20)],
+        id: Some(77),
+    })
+    .unwrap();
+    pool.run_until_stalled();
+    assert!(e.world.acks.borrow().contains(&(77, 200)));
+    let updated: Vec<Value> = events
+        .borrow()
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == c)
+        .cloned()
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(updated[0]["conversation"]["pinned"], 0);
+    let store = client.store().unwrap();
+    let stored = pool
+        .run_until(crate::receive::get_conversation(&store, &c))
+        .unwrap()
+        .expect("stored by its first message");
+    assert_eq!(stored.pinned, None);
+    // Listed once (no placeholder beside it), still pinned.
+    let rows = listed(&mut pool, &client);
+    let mine: Vec<&Value> = rows.iter().filter(|r| r["id"] == c).collect();
+    assert_eq!(mine.len(), 1, "{rows:?}");
+    assert_eq!(mine[0]["pinned"], 0);
+    assert_eq!(mine[0]["lastTs"], T0 + 10);
+    assert_eq!(mine[0]["unread"], 1);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn send_in_placeholder_chat_creates_the_conversation() {
+    let mut c = actions::connected();
+    let bob = c.bob.clone();
+    pin_chats(&mut c.pool, &c.client, std::slice::from_ref(&bob));
+    assert!(!anything_stored(&mut c.pool, &c.client, &bob));
+    let sent: Value = serde_json::from_str(
+        &c.pool
+            .run_until(c.client.send_text(&bob, "hello", None, &[], &[]))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent["message"]["status"], "sent");
+    let store = c.client.store().unwrap();
+    assert!(
+        c.pool
+            .run_until(crate::receive::get_conversation(&store, &bob))
+            .unwrap()
+            .is_some()
+    );
+    let rows = listed(&mut c.pool, &c.client);
+    let mine: Vec<&Value> = rows.iter().filter(|r| r["id"] == bob).collect();
+    assert_eq!(mine.len(), 1, "{rows:?}");
+    assert_eq!(mine[0]["pinned"], 0);
+    assert!(mine[0]["lastTs"].as_u64().unwrap() > 0);
+    c.pool.run_until(c.client.lock());
+}
+
+/// A stored chat deleted on our phone (hidden) is listed while pinned, once:
+/// the placeholder merge skips it, as it is stored.
+#[test]
+fn hidden_pinned_chat_is_listed_once() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = random_aci().service_id_string();
+    let store = client.store().unwrap();
+    let mut conv = group_conv(&a);
+    conv.kind = ConversationKind::Direct;
+    pool.run_until(async {
+        crate::receive::put_conversation(&store, &conv)
+            .await
+            .unwrap();
+        let deleted = crate::accept::Acceptance {
+            cleared: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &a, &deleted)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    assert!(listed(&mut pool, &client).is_empty(), "hidden, unpinned");
+    pin_chats(&mut pool, &client, std::slice::from_ref(&a));
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], a);
+    assert_eq!(rows[0]["pinned"], 0);
+    assert_eq!(rows[0]["lastTs"], 1, "the stored chat, not a placeholder");
+    assert!(rows[0].get("hidden").is_none(), "{rows:?}");
+    pin_chats(&mut pool, &client, &[]);
+    assert!(
+        listed(&mut pool, &client).is_empty(),
+        "unpinned: gone again"
+    );
+}
+
+/// An import batch that merges the contact record of a pinned contact
+/// without a chat, or the group record of a pinned group that came after
+/// the pins, reports their placeholders with the new titles (and names
+/// them in `historyImported`). A touched contact that is not pinned and has
+/// no chat still shows nothing. Nothing of a placeholder is stored.
+#[test]
+fn import_reports_pinned_placeholders() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let (c, other) = (
+        random_aci().service_id_string(),
+        random_aci().service_id_string(),
+    );
+    let key = [0x5a; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    pin_chats(&mut pool, &client, &[c.clone(), gid.clone()]);
+    // What the batch merged: both names and the group.
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for id in [&c, &other] {
+            let mut names = crate::model::ContactNames::default();
+            names.system_given = Some("Cleo".into());
+            crate::receive::put_contact(&store, id, &names)
+                .await
+                .unwrap();
+        }
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: Some("Book club".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    let before = events.borrow().len();
+    let touched = vec![c.clone(), gid.clone(), other.clone()];
+    pool.run_until(
+        client
+            .inner
+            .report_imported(&client.session().unwrap(), &touched),
+    );
+    let ev = events.borrow()[before..].to_vec();
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .map(|e| &e["conversation"])
+        .collect();
+    assert_eq!(updated.len(), 2, "{updated:?}");
+    assert_eq!(updated[0]["id"], c);
+    assert_eq!(updated[0]["title"], "Cleo");
+    assert_eq!(updated[0]["pinned"], 0);
+    assert_eq!(updated[1]["id"], gid);
+    assert_eq!(updated[1]["kind"], "group");
+    assert_eq!(updated[1]["title"], "Book club");
+    assert_eq!(updated[1]["pinned"], 1);
+    for u in &updated {
+        assert!(u.get("hidden").is_none(), "{u}");
+        assert_eq!(u["lastTs"], 0);
+    }
+    let imported = ev.iter().find(|e| e["type"] == "historyImported").unwrap();
+    assert_eq!(imported["convIds"], json!([c, gid]));
+    for id in [&c, &gid, &other] {
+        assert!(!anything_stored(&mut pool, &client, id), "{id}");
+    }
+    pool.run_until(client.lock());
+}
+
+/// A pinned group placeholder opens as any chat: its page is empty, marking
+/// it read works, and nothing of it is stored (the refresh and the send
+/// are covered in `groups::refresh` and `send::group` tests).
+#[test]
+fn group_placeholder_opens_without_storing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let key = [0x5b; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    pin_chats(&mut pool, &client, std::slice::from_ref(&gid));
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    e.backend.ops.borrow_mut().clear();
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&gid, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs, json!([]));
+    pool.run_until(client.mark_conversation_read(&gid)).unwrap();
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], gid);
+    assert_eq!(rows[0]["pinned"], 0);
+    assert!(!anything_stored(&mut pool, &client, &gid));
 }

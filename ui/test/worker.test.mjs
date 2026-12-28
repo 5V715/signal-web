@@ -3272,6 +3272,42 @@ test("note_to_self_flag_passes_from_the_core_to_the_renderer", async () => {
   assert.deepEqual(out.slice(n), [{ t: "conversations", items: [mine] }]);
 });
 
+test("pinned_passes_through_and_unpin_drops_it", async () => {
+  const core = fakeCore();
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  const n = out.length;
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, pinned: 1 } });
+  await Promise.resolve();
+  // Unpinned on the phone: the core's update has no index, nor has the renderer's.
+  core.emit({ type: "conversationUpdated", conversation: conv });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(n), [
+    { t: "conversations", items: [{ ...conv, pinned: 1 }] },
+    { t: "conversations", items: [conv] },
+  ]);
+  assert.equal(Object.hasOwn(out.at(-1).items[0], "pinned"), false);
+  // A placeholder (a pinned contact with no chat), then unpinned: its row goes.
+  const m = out.length;
+  const ph = { ...conv, id: "aci:5", title: "Cleo", lastTs: 0, unread: 0, pinned: 0 };
+  core.emit({ type: "conversationUpdated", conversation: ph });
+  await Promise.resolve();
+  const { pinned: _p, ...unpinned } = ph;
+  core.emit({ type: "conversationUpdated", conversation: { ...unpinned, hidden: true } });
+  await Promise.resolve();
+  assert.deepEqual(out.slice(m), [
+    { t: "conversations", items: [ph] },
+    { t: "conversationRemoved", convId: "aci:5" },
+  ]);
+  // An index out of range is dropped as any malformed conversation.
+  const k = out.length;
+  core.emit({ type: "conversationUpdated", conversation: { ...conv, pinned: 40 } });
+  await Promise.resolve();
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(out.slice(k), []);
+});
+
 test("conversation_removed_only_for_chats_posted_this_session", async () => {
   // Final review M4: a chat the list left out (hidden at load) is not the renderer's; a
   // later hidden update of it posts nothing (no id beyond those it was given).

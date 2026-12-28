@@ -4,20 +4,23 @@
 //! §1.3, §1.5).
 //!
 //! [`decode_manifest`] opens a `StorageManifest` with the manifest key of
-//! its version and keeps the CONTACT and GROUPV2 identifiers only (ACCOUNT
-//! records hold the profile key and payment entropy and are never read).
-//! [`decode_items`] opens the records read for those identifiers and keeps
-//! what acceptance needs ([`Remote`]). Plaintexts are `Zeroizing` and
-//! dropped right after decoding; a group's master key and the manifest's
-//! `recordIkm` are moved into `Zeroizing` buffers and their decoded copies
-//! wiped.
+//! its version and keeps the CONTACT and GROUPV2 identifiers and the first
+//! ACCOUNT one. [`decode_items`] opens the records read for those
+//! identifiers and keeps what acceptance needs ([`Remote`]) and, of the
+//! ACCOUNT record, the pinned list only ([`pinned_ids`]): the trimmed proto
+//! declares no other account field (profile key, payment entropy, e164),
+//! so prost skips them. Plaintexts are `Zeroizing` and dropped right after
+//! decoding; a group's master key and the manifest's `recordIkm` are moved
+//! into `Zeroizing` buffers and their decoded copies wiped, and every
+//! pinned group's master key is wiped once its id is derived.
 //!
 //! Accepted residual, inside prost: decoding a `bytes` field from a slice
 //! (`prost::encoding::bytes::merge`, `copy_to_bytes`) allocates a temporary
 //! `Bytes` holding the field, copied into the `Vec` and freed unwiped. So
-//! one heap copy each of a group's master key and of `recordIkm` is left in
-//! freed memory per decode; prost offers no hook to wipe it. The same holds
-//! for every prost decode in this crate.
+//! one heap copy each of a group's master key (of a group record or of a
+//! pinned group) and of `recordIkm` is left in freed memory per decode;
+//! prost offers no hook to wipe it. The same holds for every prost decode
+//! in this crate.
 
 use libsignal_core::Aci;
 use prost::Message;
@@ -26,7 +29,9 @@ use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::keys::{StorageKey, Undecryptable, open};
+use super::pinned::MAX_PINNED;
 use super::proto;
+use super::proto::account_record::pinned_conversation::Identifier as Pin;
 use super::proto::manifest_record::identifier::Type;
 use super::proto::storage_record::Record;
 
@@ -43,8 +48,9 @@ const RESERVED_ACIS: [uuid::Uuid; 2] = [
 ];
 
 /// A decrypted manifest: its version, the storage ids to read (CONTACT and
-/// GROUPV2 only, each once, in manifest order) and its `recordIkm` (none
-/// when absent or empty). `Debug` prints the version and the count only.
+/// GROUPV2, and the first ACCOUNT one; each once, in manifest order) and
+/// its `recordIkm` (none when absent or empty). `Debug` prints the version
+/// and the count only.
 pub(crate) struct Manifest {
     pub version: u64,
     pub wanted: Vec<(Vec<u8>, Type)>,
@@ -95,13 +101,18 @@ pub(crate) fn decode_manifest(
     }
     let mut seen = BTreeSet::new();
     let mut wanted = Vec::new();
+    let mut account = false;
     for id in record.identifiers {
         // An unknown type number reads as UNKNOWN (skipped).
         let ty = Type::try_from(id.r#type).unwrap_or(Type::Unknown);
-        if matches!(ty, Type::Contact | Type::Groupv2)
-            && !id.raw.is_empty()
-            && seen.insert(id.raw.clone())
-        {
+        let read = match ty {
+            Type::Contact | Type::Groupv2 => true,
+            // A manifest has one; any later one is left out.
+            Type::Account => !account,
+            _ => false,
+        };
+        if read && !id.raw.is_empty() && seen.insert(id.raw.clone()) {
+            account |= ty == Type::Account;
             wanted.push((id.raw, ty));
         }
     }
@@ -125,6 +136,23 @@ pub(crate) enum ItemsError {
 impl From<Undecryptable> for ItemsError {
     fn from(_: Undecryptable) -> Self {
         Self::Undecryptable
+    }
+}
+
+/// What [`decode_items`] keeps of a batch: the records acceptance takes
+/// and, when the batch held the ACCOUNT record and it decoded, its pinned
+/// list (possibly empty). `Debug` prints counts only.
+pub(crate) struct Decoded {
+    pub remotes: Vec<Remote>,
+    pub pinned: Option<Vec<String>>,
+}
+
+impl fmt::Debug for Decoded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoded")
+            .field("remotes", &self.remotes.len())
+            .field("pinned", &self.pinned.as_ref().map(Vec::len))
+            .finish()
     }
 }
 
@@ -182,7 +210,7 @@ impl fmt::Debug for Remote {
 /// Desktop's `isValidUuid` (util/isValidUuid.std.ts L4-19), which
 /// `isAciString` is (util/isAciString.std.ts L7-9): the zero UUID, or
 /// version 4 or 7 with variant 8-b (RFC 4122).
-fn is_valid_uuid(u: uuid::Uuid) -> bool {
+pub(super) fn is_valid_uuid(u: uuid::Uuid) -> bool {
     let b = u.as_bytes();
     u.is_nil() || (matches!(b[6] >> 4, 4 | 7) && (0x8..=0xb).contains(&(b[8] >> 4)))
 }
@@ -193,19 +221,82 @@ fn is_valid_uuid(u: uuid::Uuid) -> bool {
 /// both cases only a UUID Desktop's `isAciString` accepts
 /// (storageRecordOps.preload.ts L1592-1594).
 fn contact_aci(c: &proto::ContactRecord) -> Option<Aci> {
-    let aci = if !c.aci_binary.is_empty() {
-        let bytes: [u8; 16] = c.aci_binary.as_slice().try_into().ok()?;
+    aci_from(&c.aci_binary, &c.aci)
+}
+
+/// [`contact_aci`]'s rule for a `binary` and a `string` spelling: a
+/// non-empty `binary` must be 16 bytes, else `string`; then
+/// [`is_valid_uuid`].
+fn aci_from(binary: &[u8], string: &str) -> Option<Aci> {
+    let aci = if !binary.is_empty() {
+        let bytes: [u8; 16] = binary.try_into().ok()?;
         Aci::from_uuid_bytes(bytes)
-    } else if c.aci.is_empty() {
+    } else if string.is_empty() {
         return None;
     } else {
-        Aci::parse_from_service_id_string(&c.aci)?
+        Aci::parse_from_service_id_string(string)?
     };
     is_valid_uuid(aci.into()).then_some(aci)
 }
 
-fn is_reserved(aci: Aci) -> bool {
+/// One of [`RESERVED_ACIS`].
+pub(super) fn is_reserved(aci: Aci) -> bool {
     RESERVED_ACIS.contains(&uuid::Uuid::from(aci))
+}
+
+/// The conversation ids `account` pins, in its order (Desktop's
+/// `mergeAccountRecord`, storageRecordOps.preload.ts L2025-2136):
+/// - a contact by its ACI, `serviceIdBinary` preferred over `serviceId`,
+///   only one [`is_valid_uuid`] accepts and not a reserved one. Our own
+///   ACI is kept: it pins Note to Self;
+/// - a group by its 32-byte `groupMasterKey`, as
+///   [`crate::receive::group_conversation_id`];
+/// - each id once, the first occurrence counting, and at most
+///   [`MAX_PINNED`] (the rest are ignored).
+///
+/// Skipped: an e164-only contact (the e164 is not declared, so never
+/// decoded), a PNI, `legacyGroupId` and `releaseNotes` (not declared), a
+/// key of another length, an empty identifier. No store is read: a chat
+/// nobody knows is kept.
+///
+/// Every `groupMasterKey` in `account` is zeroized, also the ones skipped
+/// or past the bound.
+pub(crate) fn pinned_ids(account: &mut proto::AccountRecord) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for pin in &mut account.pinned_conversations {
+        let full = out.len() >= MAX_PINNED;
+        let id = match &mut pin.identifier {
+            Some(Pin::Contact(c)) if !full => aci_from(&c.service_id_binary, &c.service_id)
+                .filter(|aci| !is_reserved(*aci))
+                .map(|aci| aci.service_id_string()),
+            Some(Pin::GroupMasterKey(k)) => {
+                let id = (!full && k.len() == 32).then(|| {
+                    let mut master = Zeroizing::new([0u8; 32]);
+                    master.copy_from_slice(k);
+                    crate::receive::group_conversation_id(&master)
+                });
+                k.zeroize();
+                id
+            }
+            _ => None,
+        };
+        if let Some(id) = id
+            && seen.insert(id.clone())
+        {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Wipe every pinned group's master key of an ACCOUNT record not read.
+pub(super) fn wipe_pinned_keys(account: &mut proto::AccountRecord) {
+    for pin in &mut account.pinned_conversations {
+        if let Some(Pin::GroupMasterKey(k)) = &mut pin.identifier {
+            k.zeroize();
+        }
+    }
 }
 
 /// Decrypt and decode the records `items` read for `requested` storage ids
@@ -224,19 +315,22 @@ fn is_reserved(aci: Aci) -> bool {
 /// - a record whose plaintext does not decode (DIFFERS: Desktop fails the
 ///   sync; an authenticated record we cannot parse would fail every sync);
 /// - a record of another kind than its manifest identifier, or of a kind
-///   not read (only CONTACT and GROUPV2);
+///   not read (only CONTACT, GROUPV2 and ACCOUNT);
 /// - a contact without a valid ACI, with ours or a reserved one
 ///   (storageRecordOps.preload.ts L1588-1606; a PNI-only contact has no
 ///   ACI and is skipped: blocks are by ACI, ruling R10);
 /// - a group whose master key is not 32 bytes (storageRecordOps.preload.ts
 ///   L1442-1444).
+///
+/// Of the ACCOUNT record only the pinned list is kept ([`pinned_ids`]);
+/// one that does not decode leaves [`Decoded::pinned`] `None`.
 pub(crate) fn decode_items(
     key: &StorageKey,
     manifest: &Manifest,
     requested: &[Vec<u8>],
     items: Vec<proto::StorageItem>,
     our_aci: Aci,
-) -> Result<Vec<Remote>, ItemsError> {
+) -> Result<Decoded, ItemsError> {
     let kinds: BTreeMap<&[u8], Type> = manifest
         .wanted
         .iter()
@@ -245,6 +339,7 @@ pub(crate) fn decode_items(
     let requested: BTreeSet<&[u8]> = requested.iter().map(Vec::as_slice).collect();
     let ikm = manifest.record_ikm.as_ref().map(|v| v.as_slice());
     let mut out = Vec::new();
+    let mut pinned = None;
     for item in items {
         if item.key.is_empty() || item.value.is_empty() {
             return Err(ItemsError::Undecryptable);
@@ -285,8 +380,15 @@ pub(crate) fn decode_items(
                 });
             }
             (Some(Record::GroupV2(mut g)), _) => g.master_key.zeroize(),
+            (Some(Record::Account(mut a)), Some(Type::Account)) if pinned.is_none() => {
+                pinned = Some(pinned_ids(&mut a));
+            }
+            (Some(Record::Account(mut a)), _) => wipe_pinned_keys(&mut a),
             _ => {}
         }
     }
-    Ok(out)
+    Ok(Decoded {
+        remotes: out,
+        pinned,
+    })
 }
