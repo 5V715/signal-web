@@ -11,6 +11,8 @@
 //! be at least 16, a multiple of 4 past the major brand, and inside the
 //! file. A generic HEIF/ISO major brand (`mif1`, `msf1`, `isom`, ...) is
 //! resolved through the compatible brands (AVIF and HEIC before MP4).
+//! MP3 (`audio/mpeg`, what Desktop sends a voice note as) by a leading
+//! ID3v2 tag or by its MPEG audio Layer III frame headers ([`mp3`]).
 
 /// The sniffed type of `bytes`, or `None` (send as
 /// `application/octet-stream`).
@@ -37,7 +39,64 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if starts(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return webm(bytes);
     }
+    if let Some(t) = mp3(bytes) {
+        return Some(t);
+    }
     ftyp(bytes)
+}
+
+/// MP3: an ID3v2 tag (`ID3`, a major version 2..=4, a revision and a
+/// flags byte, then a four-byte syncsafe size, each byte `< 0x80`), or an
+/// MPEG audio Layer III frame header at 0 ([`mpeg_frame_len`]). When the
+/// file is longer than that frame, a second frame header must follow at
+/// the frame's length.
+fn mp3(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 10
+        && bytes.starts_with(b"ID3")
+        && (2..=4).contains(&bytes[3])
+        && bytes[6..10].iter().all(|b| *b < 0x80)
+    {
+        return Some("audio/mpeg");
+    }
+    let len = mpeg_frame_len(bytes)?;
+    if bytes.len() > len {
+        mpeg_frame_len(&bytes[len..])?;
+    }
+    Some("audio/mpeg")
+}
+
+/// The length in bytes of the MPEG audio Layer III frame whose header
+/// starts `bytes`, or `None` if it starts with none: the 11 sync bits, a
+/// version that is not the reserved `01`, layer bits `01` (Layer III), a
+/// bitrate index `1..=14` (neither "free" nor "bad") and a sample-rate
+/// index that is not the reserved `11`. The length is `144 * bitrate /
+/// rate + padding` for MPEG-1, `72 * bitrate / rate + padding` for MPEG-2
+/// and 2.5 (the standard tables, bitrate in bit/s).
+fn mpeg_frame_len(bytes: &[u8]) -> Option<usize> {
+    const KBPS_V1: [u32; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const KBPS_V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let &[b0, b1, b2, ..] = bytes.get(..4)? else {
+        return None;
+    };
+    let version = (b1 >> 3) & 0b11;
+    let layer = (b1 >> 1) & 0b11;
+    let bitrate = usize::from(b2 >> 4);
+    let rate = usize::from((b2 >> 2) & 0b11);
+    if b0 != 0xFF || b1 & 0xE0 != 0xE0 || version == 0b01 || layer != 0b01 {
+        return None;
+    }
+    if !(1..=14).contains(&bitrate) || rate == 0b11 {
+        return None;
+    }
+    let padding = u32::from((b2 >> 1) & 1);
+    let (kbps, hz, per) = match version {
+        0b11 => (KBPS_V1[bitrate], [44_100, 48_000, 32_000][rate], 144),
+        0b10 => (KBPS_V2[bitrate], [22_050, 24_000, 16_000][rate], 72),
+        _ => (KBPS_V2[bitrate], [11_025, 12_000, 8_000][rate], 72),
+    };
+    usize::try_from(per * kbps * 1000 / hz + padding).ok()
 }
 
 /// WebM: the EBML header's DocType element (`42 82`, a 1-byte size of 4)
@@ -109,7 +168,7 @@ pub fn is_visual_media(content_type: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ftyp_box(major: &[u8; 4], compat: &[&[u8; 4]]) -> Vec<u8> {
@@ -185,6 +244,127 @@ mod tests {
                 b
             },
             b"<html><body>".to_vec(),
+        ];
+        for bytes in none {
+            assert_eq!(sniff(&bytes), None, "{bytes:?}");
+        }
+    }
+
+    /// An MPEG-1 Layer III frame header (no CRC): 64 kbps at 48 kHz, no
+    /// padding, mono (`FF FB 54 C4`): a frame of 144 * 64000 / 48000 = 192
+    /// bytes.
+    const MP3_FRAME: [u8; 4] = [0xFF, 0xFB, 0x54, 0xC4];
+
+    fn mp3_frames(n: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let mut f = vec![0u8; 192];
+            f[..4].copy_from_slice(&MP3_FRAME);
+            v.extend_from_slice(&f);
+        }
+        v
+    }
+
+    /// A voice note as the shell records it: the vendored LAME build
+    /// (`web/vendor/lame`) at the recorder's settings, its LAME tag frame
+    /// over the first frame (`testdata/README.md` says how it is made).
+    pub(crate) const LAME_VOICE_NOTE: &[u8] = include_bytes!("testdata/voice-lame.mp3");
+
+    #[test]
+    fn sniffs_the_vendored_lame_encoders_output() {
+        let mp3 = LAME_VOICE_NOTE;
+        assert!(mp3.len() < 8 * 1024, "small: {}", mp3.len());
+        assert_eq!(sniff(mp3), Some("audio/mpeg"));
+        // No ID3 tag: it is the frame-header rule that accepts it. The LAME
+        // tag frame (Xing "Info" or "Xing", then "LAME") is the first frame.
+        assert!(!mp3.starts_with(b"ID3"));
+        let first = mpeg_frame_len(mp3).expect("a Layer III frame at 0");
+        let tag = &mp3[..first];
+        assert!(
+            tag.windows(4).any(|w| w == b"Info" || w == b"Xing"),
+            "the Xing/Info tag"
+        );
+        assert!(tag.windows(4).any(|w| w == b"LAME"), "the LAME tag");
+        // Every frame header follows the one before at its length, to the end.
+        let mut at = 0;
+        let mut frames = 0;
+        while at < mp3.len() {
+            at += mpeg_frame_len(&mp3[at..]).expect("a frame header");
+            frames += 1;
+        }
+        assert_eq!(at, mp3.len(), "whole frames only");
+        assert!(frames > 3, "{frames} frames");
+    }
+
+    #[test]
+    fn sniffs_mp3_by_id3_or_two_frame_headers() {
+        // An ID3v2.3 tag (syncsafe size 10), then anything.
+        let mut id3 = b"ID3\x03\0\0\0\0\0\x0a".to_vec();
+        id3.extend_from_slice(&[0; 10]);
+        id3.extend_from_slice(&mp3_frames(1));
+        assert_eq!(sniff(&id3), Some("audio/mpeg"));
+        for major in [2, 4] {
+            let mut t = id3.clone();
+            t[3] = major;
+            assert_eq!(sniff(&t), Some("audio/mpeg"), "ID3v2.{major}");
+        }
+        // Two MPEG-1 Layer III frames, the second at the frame length.
+        assert_eq!(sniff(&mp3_frames(2)), Some("audio/mpeg"));
+        // One whole frame is the whole file: nothing to check after it.
+        assert_eq!(sniff(&mp3_frames(1)), Some("audio/mpeg"));
+        // With padding the second frame is a byte later.
+        let mut padded = vec![0u8; 193];
+        padded[..4].copy_from_slice(&[0xFF, 0xFB, 0x56, 0xC4]);
+        padded.extend_from_slice(&mp3_frames(1));
+        assert_eq!(sniff(&padded), Some("audio/mpeg"));
+        // MPEG-2 (24 kHz, 32 kbps): 72 * 32000 / 24000 = 96 bytes.
+        let mut mpeg2 = Vec::new();
+        for _ in 0..2 {
+            let mut f = vec![0u8; 96];
+            f[..4].copy_from_slice(&[0xFF, 0xF3, 0x44, 0xC4]);
+            mpeg2.extend_from_slice(&f);
+        }
+        assert_eq!(sniff(&mpeg2), Some("audio/mpeg"));
+        // MPEG-2.5 (8 kHz, 8 kbps): 72 * 8000 / 8000 = 72 bytes.
+        let mut mpeg25 = Vec::new();
+        for _ in 0..2 {
+            let mut f = vec![0u8; 72];
+            f[..4].copy_from_slice(&[0xFF, 0xE3, 0x18, 0xC4]);
+            mpeg25.extend_from_slice(&f);
+        }
+        assert_eq!(sniff(&mpeg25), Some("audio/mpeg"));
+
+        let none: Vec<Vec<u8>> = vec![
+            // One frame header, then garbage at the frame length.
+            {
+                let mut v = mp3_frames(2);
+                v[192] = 0x00;
+                v
+            },
+            // A second header too short to read.
+            {
+                let mut v = mp3_frames(1);
+                v.extend_from_slice(&[0xFF, 0xFB]);
+                v
+            },
+            // Bitrate index 15 ("bad"), and 0 ("free").
+            vec![0xFF, 0xFB, 0xF4, 0xC4, 0, 0, 0, 0],
+            vec![0xFF, 0xFB, 0x04, 0xC4, 0, 0, 0, 0],
+            // Sample-rate index 3 (reserved).
+            vec![0xFF, 0xFB, 0x5C, 0xC4, 0, 0, 0, 0],
+            // Version bits 01 (reserved).
+            vec![0xFF, 0xEB, 0x54, 0xC4, 0, 0, 0, 0],
+            // Layer I and Layer II: not MP3.
+            vec![0xFF, 0xFF, 0x54, 0xC4, 0, 0, 0, 0],
+            vec![0xFF, 0xFD, 0x54, 0xC4, 0, 0, 0, 0],
+            // Too short for a header.
+            vec![0xFF, 0xFB, 0x54],
+            // ID3: a bad major version, a size byte with its top bit set,
+            // too short.
+            b"ID3\x05\0\0\0\0\0\x0a".to_vec(),
+            b"ID3\x01\0\0\0\0\0\x0a".to_vec(),
+            b"ID3\x03\0\0\0\x80\0\x0a".to_vec(),
+            b"ID3\x03\0\0\0\0\0".to_vec(),
         ];
         for bytes in none {
             assert_eq!(sniff(&bytes), None, "{bytes:?}");

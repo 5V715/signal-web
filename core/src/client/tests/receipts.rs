@@ -1002,6 +1002,7 @@ fn synced_delete_drops_queued_actions() {
         caption: None,
         upload_ts: T0,
         flags: 0,
+        audio: None,
     };
     let pic_id = format!("{bob}.{}", T0 - 1500);
     c.pool.run_until(put_attachment_message(

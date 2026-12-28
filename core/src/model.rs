@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V8`: the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated | `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V9`: the `V8` payload unchanged, then `Vec<Option<`[`AudioMeta`]`>>` with exactly one entry per current attachment, in order (revisions keep none): the waveform (at most [`MAX_WAVEFORM`] bytes) and `Option<u32>` duration in ms (at most [`MAX_AUDIO_DURATION_MS`]). Invariants, an error on write and read, on top of `V8`'s: the list length is the attachment count; each entry within bounds; an entry only on an attachment whose content type is audio (`is_audio`, Desktop's `MIME.isAudio`); a tombstone has none (it has no attachments) | `V8` (no audio metadata): the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated; `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -607,7 +607,49 @@ pub struct AttachmentRef {
     pub upload_ts: u64,
     /// `AttachmentPointer.flags`.
     pub flags: u32,
+    /// The audio waveform and duration the sender gave, only on an
+    /// [`is_audio`] attachment; `None` when it gave neither, and for
+    /// records older than `V9`. Not part of the `V2` attachment layout:
+    /// the `V9` record appends it (current attachments only; revisions
+    /// keep none).
+    #[serde(skip)]
+    pub audio: Option<AudioMeta>,
 }
+
+/// Most waveform bytes kept (`AttachmentPointer.audioWaveform`: "at most
+/// 100 bytes/bars"); a longer one is cut.
+pub const MAX_WAVEFORM: usize = 100;
+
+/// Longest audio duration kept (24 h, in ms); a longer one is dropped.
+pub const MAX_AUDIO_DURATION_MS: u32 = 86_400_000;
+
+/// A received audio attachment's metadata (`audioWaveform`,
+/// `audioDurationSeconds`), within bounds: at most [`MAX_WAVEFORM`] bytes
+/// (0 silence … 255 loudest) and at most [`MAX_AUDIO_DURATION_MS`]; never
+/// empty (no waveform and no duration is no meta).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AudioMeta {
+    pub waveform: Vec<u8>,
+    pub duration_ms: Option<u32>,
+}
+
+impl AudioMeta {
+    /// Within the bounds, and not empty: a meta with no waveform and no
+    /// duration is `None` (one form, as receive gives it).
+    fn in_bounds(&self) -> bool {
+        (!self.waveform.is_empty() || self.duration_ms.is_some())
+            && self.waveform.len() <= MAX_WAVEFORM
+            && self.duration_ms.is_none_or(|d| d <= MAX_AUDIO_DURATION_MS)
+    }
+}
+
+/// Desktop's `MIME.isAudio`: `audio/…`, but not AIFF.
+pub(crate) fn is_audio(content_type: &str) -> bool {
+    content_type.starts_with("audio/") && !content_type.ends_with("aiff")
+}
+
+/// `AttachmentPointer.Flags.VOICE_MESSAGE`.
+pub(crate) const VOICE_MESSAGE_FLAG: u32 = 1;
 
 impl Drop for AttachmentRef {
     fn drop(&mut self) {
@@ -645,6 +687,7 @@ impl fmt::Debug for AttachmentRef {
             .field("caption", &presence(&self.caption))
             .field("upload_ts", &self.upload_ts)
             .field("flags", &self.flags)
+            .field("audio", &self.audio.is_some())
             .finish()
     }
 }
@@ -710,6 +753,9 @@ impl fmt::Debug for AttachmentView {
             .field("blur_hash", &presence(&self.blur_hash))
             .field("caption", &presence(&self.caption))
             .field("kept", &self.kept)
+            .field("voice", &self.voice)
+            .field("waveform", &self.waveform.as_ref().map(Vec::len))
+            .field("duration_ms", &self.duration_ms)
             .finish()
     }
 }
@@ -868,6 +914,19 @@ pub struct AttachmentView {
     /// entry exists, see [`crate::kept`]). [`MessageView::from`] leaves it
     /// false; the views the UI gets set it.
     pub kept: bool,
+    /// A voice message: flagged `VOICE_MESSAGE`, or audio with no (or an
+    /// empty) file name (the legacy rule of [`QuoteAttachmentKind::Voice`]).
+    /// Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub voice: bool,
+    /// The audio waveform ([`AudioMeta::waveform`], at most
+    /// [`MAX_WAVEFORM`] bytes); left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<Vec<u8>>,
+    /// The audio duration ([`AudioMeta::duration_ms`]); left out of the
+    /// JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
 }
 
 /// A [`Message`] as the UI sees it (JSON, camelCase): the M1 fields plus
@@ -1581,7 +1640,7 @@ fn quote_attachment_kind(
         | "image/x-icon"
         | "image/apng"
         | "image/png" => Some(Photo),
-        c if c.starts_with("audio/") && !c.ends_with("aiff") => {
+        c if is_audio(c) => {
             if file_name.is_none_or(str::is_empty) {
                 Some(Voice)
             } else {
@@ -1758,6 +1817,15 @@ impl From<&Message> for MessageView {
                     blur_hash: a.blur_hash.clone(),
                     caption: a.caption.clone(),
                     kept: false,
+                    voice: a.flags & VOICE_MESSAGE_FLAG != 0
+                        || (is_audio(&a.content_type)
+                            && a.file_name.as_deref().is_none_or(str::is_empty)),
+                    waveform: a
+                        .audio
+                        .as_ref()
+                        .filter(|m| !m.waveform.is_empty())
+                        .map(|m| m.waveform.clone()),
+                    duration_ms: a.audio.as_ref().and_then(|m| m.duration_ms),
                 })
                 .collect(),
             not_delivered: u32::try_from(m.not_delivered.len()).unwrap_or(u32::MAX),
@@ -1833,6 +1901,7 @@ pub enum MessageRecord {
     V6(Message),
     V7(Message),
     V8(Message),
+    V9(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -1860,6 +1929,8 @@ const V6: u8 = 6;
 const V7: u8 = 7;
 /// Version tag of `V8` records (postcard discriminant 8).
 const V8: u8 = 8;
+/// Version tag of `V9` records (postcard discriminant 9).
+const V9: u8 = 9;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -2051,6 +2122,22 @@ mod persist {
                 caption: a.caption.as_deref(),
                 upload_ts: a.upload_ts,
                 flags: a.flags,
+            }
+        }
+    }
+
+    /// An [`AudioMeta`](super::AudioMeta) as written in a `V9` record.
+    #[derive(Serialize)]
+    pub struct AudioMetaV9<'a> {
+        waveform: &'a [u8],
+        duration_ms: Option<u32>,
+    }
+
+    impl<'a> From<&'a super::AudioMeta> for AudioMetaV9<'a> {
+        fn from(m: &'a super::AudioMeta) -> Self {
+            Self {
+                waveform: &m.waveform,
+                duration_ms: m.duration_ms,
             }
         }
     }
@@ -2562,6 +2649,7 @@ mod v1 {
                 caption: self.caption.take(),
                 upload_ts: self.upload_ts,
                 flags: self.flags,
+                audio: None,
             }
         }
     }
@@ -2730,9 +2818,27 @@ fn v8_invariants_hold(m: &Message) -> bool {
         && (m.delivered_some.is_none() || m.outgoing)
 }
 
-/// `MessageRecord::V8(m)` as stored bytes (postcard): the `V7` payload
-/// (below), then each revision's body ranges (one list per revision, in
-/// order) and `delete_failed` (`Option<u64>`).
+/// Audio metadata as a `V9` record holds it: within bounds, and only on
+/// an [`is_audio`] attachment. (A tombstone has no attachments, so none.)
+fn audio_meta_valid(a: &AttachmentRef) -> bool {
+    a.audio
+        .as_ref()
+        .is_none_or(|m| m.in_bounds() && is_audio(&a.content_type))
+}
+
+/// The `V9` invariants: `V8`'s, and each current attachment's audio
+/// metadata valid ([`audio_meta_valid`]). Revisions' audio is not stored.
+fn v9_invariants_hold(m: &Message) -> bool {
+    v8_invariants_hold(m) && m.attachments.iter().all(audio_meta_valid)
+}
+
+/// `MessageRecord::V9(m)` as stored bytes (postcard): the `V8` payload
+/// (below), then one `Option<AudioMeta>` per current attachment, in order
+/// (revisions keep none: their attachments' audio is not written).
+///
+/// The `V8` payload: the `V7` payload (below), then each revision's body
+/// ranges (one list per revision, in order), `delete_failed`,
+/// `edit_failed` and `delivered_some`.
 ///
 /// The `V7` payload: the `V2` payload,
 /// then `not_delivered` as 16-byte ACIs, then `not_kept`, then the
@@ -2746,42 +2852,61 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             "message record: too many entries".into(),
         ));
     }
-    if !v8_invariants_hold(m) {
+    if !v9_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
-    let revision_ranges: Vec<Vec<persist::RangeV6<'_>>> = m
-        .revisions
+    let audio: Vec<Option<persist::AudioMetaV9<'_>>> = m
+        .attachments
         .iter()
-        .map(|r| r.ranges.iter().map(Into::into).collect())
+        .map(|a| a.audio.as_ref().map(Into::into))
         .collect();
-    let revisions: Vec<persist::RevisionV5<'_>> = m.revisions.iter().map(Into::into).collect();
-    let quote: Option<persist::QuoteV6<'_>> = m.quote.as_ref().map(Into::into);
-    let ranges: Vec<persist::RangeV6<'_>> = m.ranges.iter().map(Into::into).collect();
-    let reactions: Vec<persist::ReactionV7<'_>> = m.reactions.iter().map(Into::into).collect();
-    let not_delivered: Vec<[u8; 16]> = m
-        .not_delivered
-        .iter()
-        .map(|a| uuid::Uuid::from(*a).into_bytes())
-        .collect();
-    encode_tagged(
-        "message",
-        V8,
-        &(
-            persist::MessageV2::from(m),
-            not_delivered,
-            NotKept::to_byte(m.not_kept),
-            revisions,
-            m.edited_at,
-            m.deleted,
-            &m.index_ts,
-            quote,
-            ranges,
-            reactions,
-            revision_ranges,
-            m.delete_failed,
-            m.edit_failed,
-            m.delivered_some,
-        ),
+    // Postcard has no tuple framing: the nested tuple is the flat `V8`
+    // payload followed by the list (pinned by the V9 test's tail bytes).
+    encode_tagged("message", V9, &(v8_payload(m), audio))
+}
+
+/// The `V8` payload of `m` (unchecked; see [`encode_message`]).
+type V8Out<'a> = (
+    persist::MessageV2<'a>,
+    Vec<[u8; 16]>,
+    u8,
+    Vec<persist::RevisionV5<'a>>,
+    Option<u64>,
+    bool,
+    &'a [u64],
+    Option<persist::QuoteV6<'a>>,
+    Vec<persist::RangeV6<'a>>,
+    Vec<persist::ReactionV7<'a>>,
+    Vec<Vec<persist::RangeV6<'a>>>,
+    Option<u64>,
+    Option<u64>,
+    Option<bool>,
+);
+
+/// `m` as the `V8` payload tuple: shared by the writer and the tests' `V8`
+/// writer, so the head of a `V9` record is the `V8` layout by construction.
+fn v8_payload(m: &Message) -> V8Out<'_> {
+    (
+        persist::MessageV2::from(m),
+        m.not_delivered
+            .iter()
+            .map(|a| uuid::Uuid::from(*a).into_bytes())
+            .collect(),
+        NotKept::to_byte(m.not_kept),
+        m.revisions.iter().map(Into::into).collect(),
+        m.edited_at,
+        m.deleted,
+        &m.index_ts,
+        m.quote.as_ref().map(Into::into),
+        m.ranges.iter().map(Into::into).collect(),
+        m.reactions.iter().map(Into::into).collect(),
+        m.revisions
+            .iter()
+            .map(|r| r.ranges.iter().map(Into::into).collect())
+            .collect(),
+        m.delete_failed,
+        m.edit_failed,
+        m.delivered_some,
     )
 }
 
@@ -2791,16 +2916,16 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V8`; `V7` with no revision ranges
-    /// and no failed delete; `V6` with no reactions; `V5`
-    /// with no quote and no ranges; `V4` with no revisions, not
-    /// edited and not deleted; `V3` with `not_kept` false;
+    /// Decode a stored message record (`V9`; `V8` with no audio metadata;
+    /// `V7` with no revision ranges and no failed delete; `V6` with no
+    /// reactions; `V5` with no quote and no ranges; `V4` with no revisions,
+    /// not edited and not deleted; `V3` with `not_kept` false;
     /// `V2` with no `not_delivered` either; `V1` and M1 converted, as
     /// `V1`). A `V3`/`V4` list over [`MAX_LIST_ENTRIES`] is an error.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
-            Layout::Version(V8) => {
+            Layout::Version(tag @ (V8 | V9)) => {
                 type V8Payload = (
                     Message,
                     V5Tail,
@@ -2812,6 +2937,18 @@ impl MessageRecord {
                     Option<u64>,
                     Option<bool>,
                 );
+                type V9Payload = (
+                    Message,
+                    V5Tail,
+                    Option<Quote>,
+                    Vec<BodyRange>,
+                    Vec<Reaction>,
+                    Vec<Vec<BodyRange>>,
+                    Option<u64>,
+                    Option<u64>,
+                    Option<bool>,
+                    Vec<Option<AudioMeta>>,
+                );
                 let (
                     mut m,
                     v5,
@@ -2822,13 +2959,21 @@ impl MessageRecord {
                     delete_failed,
                     edit_failed,
                     delivered_some,
-                ) = exact::<V8Payload>(WHAT, &bytes[1..])?;
+                    audio,
+                ) = if tag == V9 {
+                    exact::<V9Payload>(WHAT, &bytes[1..])?
+                } else {
+                    let (m, v5, q, r, re, rr, df, ef, ds) = exact::<V8Payload>(WHAT, &bytes[1..])?;
+                    let none = vec![None; m.attachments.len()];
+                    (m, v5, q, r, re, rr, df, ef, ds, none)
+                };
                 // Bounds before anything is built from the lists.
                 if !ranges_in_bounds(&ranges)
                     || !quote.as_ref().is_none_or(quote_in_bounds)
                     || !reactions_in_bounds(&reactions)
                     || revision_ranges.len() != v5.revisions.len()
                     || !revision_ranges.iter().all(|r| ranges_in_bounds(r))
+                    || audio.len() != m.attachments.len()
                 {
                     return Err(record_err(WHAT, "too many entries"));
                 }
@@ -2836,16 +2981,19 @@ impl MessageRecord {
                 for (r, rr) in m.revisions.iter_mut().zip(revision_ranges) {
                     r.ranges = rr;
                 }
+                for (a, meta) in m.attachments.iter_mut().zip(audio) {
+                    a.audio = meta;
+                }
                 m.quote = quote;
                 m.ranges = ranges;
                 m.reactions = reactions;
                 m.delete_failed = delete_failed;
                 m.edit_failed = edit_failed;
                 m.delivered_some = delivered_some;
-                if !v8_invariants_hold(&m) {
+                if !v9_invariants_hold(&m) {
                     return Err(record_err(WHAT, "inconsistent"));
                 }
-                Ok(Self::V8(m))
+                Ok(if tag == V9 { Self::V9(m) } else { Self::V8(m) })
             }
             Layout::Version(V7) => {
                 let (mut m, v5, quote, ranges, reactions) = exact::<(
@@ -2958,7 +3106,8 @@ impl MessageRecord {
             | Self::V5(m)
             | Self::V6(m)
             | Self::V7(m)
-            | Self::V8(m) => m,
+            | Self::V8(m)
+            | Self::V9(m) => m,
         }
     }
 }
@@ -4147,6 +4296,18 @@ mod tests {
         )
     }
 
+    /// The `V8` writer (before `V9`): the record as it was written then,
+    /// with the same checks (audio metadata is not written).
+    fn encode_v8(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !v8_invariants_hold(m)
+            || m.not_delivered.len() > MAX_LIST_ENTRIES
+            || !revisions_in_bounds(&m.revisions)
+        {
+            return Err(CoreError::Storage("message record: inconsistent".into()));
+        }
+        encode_tagged("message", V8, &v8_payload(m))
+    }
+
     use super::*;
     use base64::Engine as _;
     use serde_json::{Value, json};
@@ -4179,6 +4340,7 @@ mod tests {
             caption: Some("look".into()),
             upload_ts: 1_700_000_000_000,
             flags: 4,
+            audio: None,
         }
     }
 
@@ -7000,7 +7162,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 8 {
+            if tag > 9 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -7037,6 +7199,9 @@ mod tests {
                 blur_hash: Some("LEHV6nWB2yk8".into()),
                 caption: Some("look".into()),
                 kept: false,
+                voice: false,
+                waveform: None,
+                duration_ms: None,
             }
         );
         let text = serde_json::to_string(&Event::MessageAdded { message: view }).unwrap();
@@ -7779,7 +7944,7 @@ mod tests {
             }],
         }];
         m.edited_at = Some(m.ts + 1);
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v8(&m).unwrap();
         assert_eq!(bytes[0], 8, "V8 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
@@ -7810,5 +7975,225 @@ mod tests {
         // Drop the last three option bytes and the last list: truncated.
         short.truncate(short.len() - 4);
         assert!(decode_message(&short).is_err());
+    }
+
+    /// The `V8` layout pinned byte for byte, independent of
+    /// [`v8_payload`] (which the `V9` writer shares): a stored `V8` record
+    /// must keep decoding, and the head of `V9` must stay this layout.
+    #[test]
+    fn v8_record_bytes_are_pinned() {
+        let mut m = message(vec![]);
+        m.revisions = vec![Revision {
+            ts: m.ts - 1,
+            body: "h".into(),
+            attachments: vec![],
+            ranges: vec![BodyRange::Style {
+                start: 0,
+                length: 1,
+                style: Style::Bold,
+            }],
+        }];
+        m.edited_at = Some(m.ts + 1);
+        let bytes = encode_v8(&m).unwrap();
+        let str_ = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+        // Postcard varints of 1_700_000_000_000, + 123, - 1, + 1.
+        let ts = [128, 208, 149, 255, 188, 49];
+        let received = [251, 208, 149, 255, 188, 49];
+        let earlier = [255, 207, 149, 255, 188, 49];
+        let later = [129, 208, 149, 255, 188, 49];
+        let want = [
+            &[8][..], // tag V8
+            // The V2 payload: id, conv id, sender, ts, body, outgoing,
+            // status (received), received ts, no attachments, no timers.
+            &str_("11111111-2222-4333-8444-555555555555.1700000000000"),
+            &str_("11111111-2222-4333-8444-555555555555"),
+            &str_("11111111-2222-4333-8444-555555555555"),
+            &ts,
+            &str_("hi"),
+            &[0, 0],
+            &received,
+            &[0, 0, 0],
+            // V4: no not_delivered, not_kept none.
+            &[0, 0],
+            // V5: one revision (ts, body, no attachments), edited_at,
+            // not deleted, no index_ts.
+            &[1],
+            &earlier,
+            &str_("h"),
+            &[0],
+            &[1],
+            &later,
+            &[0, 0],
+            // V6: no quote, no ranges; V7: no reactions.
+            &[0, 0, 0],
+            // V8: one list of revision ranges with one style (variant 1,
+            // start 0, length 1, bold), no delete_failed, no edit_failed,
+            // no delivered_some.
+            &[1, 1, 1, 0, 1, 0],
+            &[0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(&bytes[..], &want[..]);
+        assert_eq!(
+            MessageRecord::decode(&want).unwrap(),
+            MessageRecord::V8(m.clone())
+        );
+        // The V9 head is the V8 layout: tag 9, the same payload, then the
+        // (empty) audio list.
+        let v9 = encode_message(&m).unwrap();
+        assert_eq!(v9[0], 9);
+        assert_eq!(&v9[1..v9.len() - 1], &bytes[1..]);
+        assert_eq!(v9[v9.len() - 1], 0, "no attachments: an empty list");
+    }
+
+    // ------------------------------------------------- V9: audio metadata
+
+    fn audio_attachment(seed: u8, content_type: &str, audio: Option<AudioMeta>) -> AttachmentRef {
+        let mut a = attachment(seed);
+        a.content_type = content_type.into();
+        a.file_name = None;
+        a.audio = audio;
+        a
+    }
+
+    fn meta(waveform: &[u8], duration_ms: Option<u32>) -> Option<AudioMeta> {
+        Some(AudioMeta {
+            waveform: waveform.to_vec(),
+            duration_ms,
+        })
+    }
+
+    #[test]
+    fn v9_roundtrips_audio_meta_and_v8_reads_without_it() {
+        let mut m = full_v7_message();
+        m.attachments = vec![
+            audio_attachment(1, "audio/mpeg", meta(&[0, 128, 255], Some(1500))),
+            attachment(2),
+        ];
+        let bytes = encode_message(&m).unwrap();
+        assert_eq!(bytes[0], 9, "V9 tag");
+        assert_eq!(
+            MessageRecord::decode(&bytes).unwrap(),
+            MessageRecord::V9(m.clone())
+        );
+        // The V8 payload stays the head of V9; the tail is one entry per
+        // attachment: Some(waveform [0, 128, 255], Some(1500)), None.
+        let v8 = encode_v8(&m).unwrap();
+        assert!(bytes[1..].starts_with(&v8[1..]), "V8 payload unchanged");
+        assert_eq!(
+            &bytes[v8.len()..],
+            &[2, 1, 3, 0, 128, 255, 1, 0xdc, 0x0b, 0][..]
+        );
+        // A stored V8 reads with no audio metadata.
+        let old = MessageRecord::decode(&v8).unwrap();
+        let MessageRecord::V8(old) = old else {
+            panic!("V8 expected")
+        };
+        assert!(old.attachments.iter().all(|a| a.audio.is_none()));
+        let mut bare = m.clone();
+        bare.attachments[0].audio = None;
+        assert_eq!(old, bare);
+        // The list must have one entry per attachment.
+        let mut short = v8.to_vec();
+        short[0] = V9;
+        short.extend_from_slice(&[1, 0]);
+        assert!(decode_message(&short).is_err(), "one entry too few");
+        let mut long = v8.to_vec();
+        long[0] = V9;
+        long.extend_from_slice(&[3, 0, 0, 0]);
+        assert!(decode_message(&long).is_err(), "one entry too many");
+        let mut missing = v8.to_vec();
+        missing[0] = V9;
+        assert!(decode_message(&missing).is_err(), "V9 needs its list");
+        // Metadata on a non-audio type is an error on write and read.
+        let mut png = m.clone();
+        png.attachments[1].audio = meta(&[1], None);
+        assert!(encode_message(&png).is_err());
+        let mut forged = v8.to_vec();
+        forged[0] = V9;
+        forged.extend_from_slice(&[2, 0, 1, 1, 1, 0]);
+        assert!(decode_message(&forged).is_err(), "meta on image/jpeg");
+        let mut ok = v8.to_vec();
+        ok[0] = V9;
+        ok.extend_from_slice(&[2, 1, 1, 7, 0, 0]);
+        assert_eq!(
+            decode_message(&ok).unwrap().attachments[0].audio,
+            meta(&[7], None)
+        );
+        // Out of bounds: an error on write and read.
+        for bad in [
+            meta(&[0; MAX_WAVEFORM + 1], None),
+            meta(&[], Some(MAX_AUDIO_DURATION_MS + 1)),
+            // Empty: no waveform and no duration is `None`, not a meta.
+            meta(&[], None),
+        ] {
+            let mut b = m.clone();
+            b.attachments[0].audio = bad.clone();
+            assert!(encode_message(&b).is_err(), "{bad:?}");
+            let mut raw = v8.to_vec();
+            raw[0] = V9;
+            raw.push(2);
+            let a = persist::AudioMetaV9::from(bad.as_ref().unwrap());
+            raw.extend_from_slice(&postcard::to_allocvec(&Some(a)).unwrap());
+            raw.push(0);
+            assert!(decode_message(&raw).is_err(), "{bad:?}");
+        }
+        // The edges are kept.
+        let mut edge = m.clone();
+        edge.attachments[0].audio = meta(&[9; MAX_WAVEFORM], Some(MAX_AUDIO_DURATION_MS));
+        assert_eq!(
+            decode_message(&encode_message(&edge).unwrap()).unwrap(),
+            edge
+        );
+        // Revisions keep none: their attachments' audio is not written.
+        let mut edited = m.clone();
+        edited.revisions = vec![Revision {
+            ts: m.ts,
+            body: "first".into(),
+            attachments: m.attachments.clone(),
+            ranges: vec![],
+        }];
+        edited.edited_at = Some(m.ts + 1);
+        let back = decode_message(&encode_message(&edited).unwrap()).unwrap();
+        assert_eq!(back.attachments, edited.attachments);
+        assert!(
+            back.revisions[0]
+                .attachments
+                .iter()
+                .all(|a| a.audio.is_none())
+        );
+    }
+
+    #[test]
+    fn view_marks_voice_notes_and_carries_their_waveform() {
+        let mut flagged = audio_attachment(1, "audio/mpeg", meta(&[0, 128, 255], Some(1500)));
+        flagged.flags = 1;
+        flagged.file_name = Some("x.mp3".into());
+        let legacy = audio_attachment(2, "audio/aac", None);
+        let mut empty_name = audio_attachment(3, "audio/aac", meta(&[], Some(10)));
+        empty_name.file_name = Some(String::new());
+        let mut song = audio_attachment(4, "audio/mpeg", None);
+        song.flags = 0;
+        song.file_name = Some("song.mp3".into());
+        let aiff = audio_attachment(5, "audio/aiff", None);
+        let m = message(vec![flagged, legacy, empty_name, song, aiff]);
+        let view = MessageView::from(&m);
+        let v = jv(&view);
+        let a = &v["attachments"];
+        assert_eq!(a[0]["voice"], json!(true));
+        assert_eq!(a[0]["waveform"], json!([0, 128, 255]));
+        assert_eq!(a[0]["durationMs"], json!(1500));
+        assert_eq!(a[1]["voice"], json!(true), "audio without a file name");
+        assert!(a[1].get("waveform").is_none());
+        assert!(a[1].get("durationMs").is_none());
+        assert_eq!(a[2]["voice"], json!(true), "an empty file name");
+        assert!(a[2].get("waveform").is_none(), "an empty waveform is none");
+        assert_eq!(a[2]["durationMs"], json!(10));
+        assert!(a[3].get("voice").is_none(), "a named song is no voice note");
+        assert!(a[4].get("voice").is_none(), "AIFF is not audio (Desktop)");
+        assert_eq!(view.attachments[0].waveform, Some(vec![0, 128, 255]));
+        // The JSON reads back.
+        let back: MessageView = serde_json::from_value(v).unwrap();
+        assert_eq!(back, view);
     }
 }

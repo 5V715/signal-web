@@ -77,7 +77,8 @@ const RANK: Readonly<Record<NavLevel, number>> = Object.freeze({ chat: 1, viewer
 /** Calls kept waiting at most; beyond it the oldest renderer call goes (never a shell one). */
 export const NAV_QUEUE_MAX = 8;
 type Entry = { nav: NavState["nav"]; n: number };
-type Op = { op: "push"; level: NavLevel } | { op: "back" } | { op: "pushDialog" } | { op: "closeDialog" } | { op: "collapse" };
+type Op = { op: "push"; level: NavLevel } | { op: "back" } | { op: "pushDialog" } | { op: "closeDialog" } |
+  { op: "keepDialog" } | { op: "collapse" };
 const fromRenderer = (o: Op): boolean => o.op === "push" || o.op === "back";
 
 /** A state this page made: exactly { nav, n } with a known level and an integer counter. */
@@ -112,13 +113,20 @@ function randomBase(): number {
  * then does nothing, or closes two levels. Worse, a user back within milliseconds of a lock
  * (or any collapse) can land first: the relative go(-d) then steps from that lower entry, past
  * the base entry, so the browser leaves the app (or closes the installed one). Nothing leaks
- * and the lock still holds; nothing ever reopens.
+ * and the lock still holds; nothing ever reopens. keepDialog's go(1) can be dropped by the
+ * browser, or raced by another back: the dialog (the voice strip while sending) is then left
+ * without an entry, so the next back closes the chat level under it.
  */
 export class NavHistory {
   private entries: Entry[] = [];
   private expect: number[] = [];
   private queue: Op[] = [];
   private next = randomBase();
+  /**
+   * While a user back's onDialogBack runs: the dialog entry it took, and the entry below it the
+   * browser landed on (keepDialog steps forward to it again).
+   */
+  private taken: { entry: Entry; below: number } | null = null;
 
   constructor(
     private readonly h: HistoryEnv,
@@ -142,6 +150,13 @@ export class NavHistory {
   pushDialog(): void { this.call({ op: "pushDialog" }); }
   /** The shell dialog was closed by its own buttons (or by the shell). */
   closeDialog(): void { this.call({ op: "closeDialog" }); }
+  /**
+   * From onDialogBack: the dialog stays, so the browser steps forward to its own entry again
+   * (go(1)). Never a push: one made from popstate, without user activation, would have Chrome's
+   * back button skip the entry below (history-manipulation intervention, facts 10.6). If the
+   * back went further than the dialog's entry, nothing (the dialog then has no entry).
+   */
+  keepDialog(): void { this.call({ op: "keepDialog" }); }
 
   /**
    * Back to the base entry (lock, desktop, the chats screen left); nobody is told. What was
@@ -254,6 +269,15 @@ export class NavHistory {
       case "pushDialog":
         if (top.nav !== "dialog") this.add("dialog");
         return;
+      case "keepDialog": {
+        const t = this.taken;
+        this.taken = null;
+        if (t === null || top.n !== t.below || !this.onTop() || this.top().n !== t.below) return;
+        this.entries.push(t.entry);
+        this.h.go(1);
+        this.expect.push(t.entry.n);
+        return;
+      }
       case "back":
       case "closeDialog": {
         const want = (t: Entry): boolean => o.op === "back" ? t.nav !== "base" && t.nav !== "dialog" : t.nav === "dialog";
@@ -323,7 +347,14 @@ export class NavHistory {
       this.h.replace(this.state(this.entries[0]!));
       this.told(dropped);
     } else {
-      this.drop(i);
+      // Only the dialog's entry was taken: onDialogBack may keep it (keepDialog).
+      const top = this.top();
+      if (i === this.entries.length - 2 && top.nav === "dialog") this.taken = { entry: top, below: this.entries[i]!.n };
+      try {
+        this.drop(i);
+      } finally {
+        this.taken = null;
+      }
     }
     this.drain();
   }

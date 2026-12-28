@@ -82,6 +82,7 @@ pub(super) fn image(content_type: &str, name: Option<&str>) -> crate::model::Att
         caption: None,
         upload_ts: 1,
         flags: 0,
+        audio: None,
     }
 }
 
@@ -655,6 +656,7 @@ fn attachment_reply_carries_the_quote_and_a_bad_target_uploads_nothing() {
         &[],
         &[],
         None,
+        None,
         |_, _| {},
         &mut |_| {},
     ));
@@ -670,6 +672,7 @@ fn attachment_reply_carries_the_quote_and_a_bad_target_uploads_nothing() {
             Some(&orig.id),
             &[],
             &[],
+            None,
             None,
             |_, _| {},
             &mut |_| {},
@@ -867,6 +870,7 @@ fn a_queued_attachment_reply_to_a_message_deleted_meanwhile_goes_with_a_wiped_qu
             Some(&orig.id),
             &[],
             &[],
+            None,
             None,
             |_, _| {},
             &mut |_| {},
@@ -1116,7 +1120,7 @@ fn bad_styles_send_and_store_nothing() {
     let t = attachment_send_error_text(&CoreError::Protocol(ERR_BAD_RANGE.into()));
     assert_eq!(t, ERR_BAD_RANGE);
     assert!(ATTACHMENT_SEND_ERRORS.contains(&t.as_str()));
-    assert_eq!(ATTACHMENT_SEND_ERRORS.len(), 19);
+    assert_eq!(ATTACHMENT_SEND_ERRORS.len(), 20);
     pool.run_until(client.lock());
 }
 
@@ -1137,6 +1141,7 @@ fn a_caption_carries_its_styles_and_a_bad_one_uploads_nothing() {
             &[],
             &[style_in(0, 4, Style::Bold)],
             None,
+            None,
             |_, _| {},
             &mut |_| {},
         ));
@@ -1153,6 +1158,7 @@ fn a_caption_carries_its_styles_and_a_bad_one_uploads_nothing() {
             None,
             &[],
             &[style_in(0, 3, Style::Italic)],
+            None,
             None,
             |_, _| {},
             &mut |_| {},

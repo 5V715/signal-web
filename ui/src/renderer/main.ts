@@ -14,7 +14,7 @@ import {
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
-  isSendCaption, isSendRefusal, validRanges,
+  isAudioType, isSendCaption, isSendRefusal, validRanges,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, displayTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -26,9 +26,11 @@ import {
   renderActionMenu, renderReactionPicker, renderConfirm, renderReplyBar, renderEditBar, renderMentionList, replyQuoteOf,
   renderEmojiCompletion, renderDraftMirror, measureStyleLook, lookSamples, LookWidths, type StyleLook,
   renderFormatToolbar, STYLE_SHORTCUTS, TOOLBAR_STYLES,
+  renderAudioPlayer, type TileActions,
   type ActionEntry, type ConfirmView, type MessageActionsView,
 } from "./render.js";
 import { Pictures } from "./pictures.js";
+import { AudioPlayers } from "./audio.js";
 import {
   Drafts, Mentions, SendQueue, matchMembers, mentionQuery, type DraftFile, type DraftSpan, type EditMention, type Outgoing,
 } from "./compose.js";
@@ -213,6 +215,8 @@ export interface RendererWindow {
   addEventListener(type: "message", fn: (e: MessageEvent) => void): void;
   /** The frame goes away (removed by the shell, or the tab closes): drafts and the queue are wiped. */
   addEventListener(type: "pagehide", fn: (e: Event) => void): void;
+  /** The frame was resized: the voice slot may move (desktop's narrow window wraps the chat). */
+  addEventListener(type: "resize", fn: (e: Event) => void): void;
   /** Refreshes the "up to N min" countdown while waiting (absent in tests: no countdown). */
   setInterval?(fn: () => void, ms: number): number;
   clearInterval?(id: number): void;
@@ -332,6 +336,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   banner.hidden = true;
   doc.body.insertBefore(banner, root);
 
+  /**
+   * Voice notes: the chat whose slot was last offered (`slotShown`) and what was said
+   * (`slotKey`; syncVoiceSlot posts changes only); `slotQuiet` holds it back while a chat opens.
+   */
+  let slotConv: string | null = null;
+  let slotKey = "";
+  let slotShown = false;
+  let slotQuiet = 0;
   // `transfer`: buffers to move to the shell, not copy (a file to send). True once posted.
   const send = (a: RendererAction, transfer?: Transferable[]): boolean => {
     if (!port) return false;
@@ -448,6 +460,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   // Registered before the message listener (so it is in place before any content arrives).
   win.addEventListener("pagehide", () => wipeSending());
+  // A desktop window narrowed or widened: the chat may wrap under the list (sendSlotFixed).
+  win.addEventListener("resize", () => syncVoiceSlot());
   // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
   // navigates to a dropped file (the pane's own handler, which runs first, accepts drops).
   for (const type of ["dragover", "drop"] as const) {
@@ -510,6 +524,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * navBack per level that closed (the top first), then one navPush per level that opened.
    */
   function reportNav(): void {
+    syncVoiceSlot(); // an overlay opened or closed
     if (navQuiet > 0 || layout.mode === "desktop" || st.screen !== "chats") return;
     const now = navLevels();
     let k = 0;
@@ -578,9 +593,27 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const t = st.tiles.get(key);
     // The viewer shows this URL: it closes before the URL goes.
     if (viewer?.key === key) closeViewer(false);
+    // An audio player stops and lets go of the URL before it is revoked.
+    audio.drop(key);
     if (t?.url) URL.revokeObjectURL(t.url);
     st.tiles.delete(key);
   }
+
+  // ---- audio players -----------------------------------------------------------
+  // The player state machine lives in ./audio.ts; it shares st.tiles (the blob URLs) and goes
+  // with each tile through dropTile.
+  const audio = new AudioPlayers({
+    doc,
+    tiles: st.tiles,
+    shown: (msgId, index) => {
+      const f = shownAttachment(msgId, index);
+      return f !== null && isAudioType(f.a.contentType) ? f.a : null;
+    },
+    node: (key) => tileEls.get(key),
+    refresh: (msgId, index) => refreshTile(msgId, index),
+    dropTile: (key) => dropTile(key),
+    open: (msgId, index) => { send({ t: "openAttachment", msgId, index }); },
+  });
 
   // ---- full-screen viewer ----------------------------------------------------
   // An overlay on top of the renderer (which fills the window), not the Fullscreen
@@ -729,22 +762,26 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       closeReactions("drop");
       closeAction("drop");
       closeEmojiDialog(false);
-      for (const key of [...st.tiles.keys()]) dropTile(key);
+      for (const key of new Set([...st.tiles.keys(), ...audio.keys()])) dropTile(key);
       refocusKey = null;
     });
   }
 
   /** Forget tiles whose message or attachment is no longer in the open conversation. */
   function pruneTiles(): void {
-    for (const key of [...st.tiles.keys()]) {
+    for (const key of new Set([...st.tiles.keys(), ...audio.keys()])) {
       const i = key.indexOf(":");
       const m = st.msgs.get(key.slice(i + 1));
       const index = Number(key.slice(0, i));
       const a = m?.attachments.find((x) => x.index === index);
       const t = st.tiles.get(key);
-      // A shown or loading tile whose attachment is no longer an allowlisted image goes too.
-      const notImage = a !== undefined && imageType(a.contentType) === null && (t?.url != null || t?.loading === true);
-      if (!m || m.convId !== st.current || !a || notImage) dropTile(key);
+      // A shown or loading tile whose attachment is no longer of its kind goes too: an
+      // allowlisted image without a player, or an audio type with one.
+      const shown = t?.url != null || t?.loading === true;
+      const kindOk = a !== undefined && (isAudioType(a.contentType)
+        ? !shown || audio.has(key)
+        : !audio.has(key) && (!shown || imageType(a.contentType) !== null));
+      if (!m || m.convId !== st.current || !a || !kindOk) dropTile(key);
     }
   }
 
@@ -1644,6 +1681,18 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   function openConversationNow(id: string): void {
     if (st.current === id) return;
+    // The new chat's slot is offered only after its openConversation (the shell drops a slot
+    // for a chat it does not know as open).
+    slotQuiet++;
+    try {
+      openConversationInner(id);
+    } finally {
+      slotQuiet--;
+    }
+    syncVoiceSlot();
+  }
+
+  function openConversationInner(id: string): void {
     // The removed chat that stayed open goes for good once it is left.
     if (st.removedOpen !== null) {
       st.convs.delete(st.removedOpen);
@@ -1728,6 +1777,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     forgetCompose();
     st.current = null;
     send({ t: "closeConversation" });
+    syncVoiceSlot();
     refreshList();
     // The list first (data-open goes, the pane is inert), then the pane: while it slides out it
     // keeps the closed chat's nodes (nothing more is drawn into them), then shows the placeholder.
@@ -2225,6 +2275,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       quality: (id, q) => { void drafts.setQuality(id, q); refreshDrafts(); },
     }, doc)));
     strip.hidden = list.length === 0;
+    syncVoiceSlot(); // drafts came or went
     if (focusKey === null) return;
     const again = [...strip.querySelectorAll<HTMLElement>("[data-focus]")].find((e) => e.getAttribute("data-focus") === focusKey);
     if (again) again.focus();
@@ -2274,11 +2325,47 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   // Live tile elements of the rendered messages, by tileKey.
   const tileEls = new Map<string, HTMLElement>();
 
+  /**
+   * The actions every tile has, image or audio: Save, Keep, remove from kept, and Cancel of a
+   * running open or keep. `stopped` runs on Cancel (the player stops waiting for bytes).
+   */
+  function tileActions(key: string, msgId: string, index: number, stopped?: () => void): TileActions {
+    return {
+      save: () => send({ t: "saveAttachment", msgId, index }),
+      keep: () => {
+        if (!shownAttachment(msgId, index)) return;
+        const cur = st.tiles.get(key) ?? { url: null, loading: false, error: null };
+        st.tiles.set(key, { ...cur, keeping: true, error: null });
+        refreshTile(msgId, index);
+        send({ t: "keepAttachment", msgId, index });
+      },
+      unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
+      cancel: () => {
+        // Back to normal at once; the core's "cancelled" answer changes nothing more.
+        const cur = st.tiles.get(key);
+        if (!cur || (!cur.loading && !cur.keeping)) return;
+        stopped?.();
+        st.tiles.set(key, { url: cur.url, loading: false, error: null, keeping: false });
+        refreshTile(msgId, index);
+        send({ t: "cancelAttachment", msgId, index });
+      },
+    };
+  }
+
   function tileFor(m: Message, a: AttachmentView): HTMLElement {
     const key = tileKey(m.id, a.index);
-    const v: TileView = st.tiles.get(key) ?? { url: null, loading: false, error: null };
     const msgId = m.id;
     const index = a.index;
+    // An audio type gets the player in place of the preview (./audio.ts); the first Play opens it.
+    if (isAudioType(a.contentType)) {
+      const node = renderAudioPlayer(a, audio.view(key, a), {
+        ...audio.controls(key, msgId, index),
+        ...tileActions(key, msgId, index, () => audio.stopWaiting(key)),
+      }, doc);
+      tileEls.set(key, node);
+      return node;
+    }
+    const v: TileView = st.tiles.get(key) ?? { url: null, loading: false, error: null };
     const node = renderAttachmentTile(a, v, {
       show: () => {
         if (!shownAttachment(msgId, index)) return;
@@ -2295,23 +2382,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       },
       broken: (url) => brokenImage(key, msgId, index, url),
       full: () => openViewer(key, msgId, index),
-      save: () => send({ t: "saveAttachment", msgId, index }),
-      keep: () => {
-        if (!shownAttachment(msgId, index)) return;
-        const cur = st.tiles.get(key) ?? { url: null, loading: false, error: null };
-        st.tiles.set(key, { ...cur, keeping: true, error: null });
-        refreshTile(msgId, index);
-        send({ t: "keepAttachment", msgId, index });
-      },
-      unkeep: () => send({ t: "unkeepAttachment", msgId, index }),
-      cancel: () => {
-        // Back to normal at once; the core's "cancelled" answer changes nothing more.
-        const cur = st.tiles.get(key);
-        if (!cur || (!cur.loading && !cur.keeping)) return;
-        st.tiles.set(key, { url: cur.url, loading: false, error: null, keeping: false });
-        refreshTile(msgId, index);
-        send({ t: "cancelAttachment", msgId, index });
-      },
+      ...tileActions(key, msgId, index),
     }, doc);
     tileEls.set(key, node);
     return node;
@@ -2323,7 +2394,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const old = tileEls.get(key);
     const found = shownAttachment(msgId, index);
     if (!old || !found || !old.parentNode) return;
-    old.parentNode.replaceChild(tileFor(found.m, found.a), old);
+    // A player's control that had focus keeps it in the new tile.
+    const active = doc.activeElement;
+    const kept = active && old.contains(active)
+      ? [".audio-play", ".audio-seek", ".audio-rate"].find((c) => (active as Element).matches?.(c)) : undefined;
+    const node = tileFor(found.m, found.a);
+    old.parentNode.replaceChild(node, old);
+    if (kept) node.querySelector<HTMLElement>(kept)?.focus?.();
   }
 
   /** The not-delivered status handlers of message `m` of `convId` (open state, Retry). */
@@ -3440,6 +3517,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     bar.hidden = bar.childNodes.length === 0;
     ui.sendBtn?.setAttribute("aria-label", editing !== null ? ACTION_TEXT.sendEdited : ACTION_TEXT.send);
     if (ui.attachBtn) ui.attachBtn.disabled = editing !== null;
+    syncVoiceSlot(); // a reply or an edit began or ended
   }
 
   function startReply(msgId: string): void {
@@ -3455,6 +3533,43 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function stopReply(): void {
     replyTo = null;
     refreshBars();
+  }
+
+  // ---- voice notes: the Send slot the shell's mic covers (R3) -------------------------------
+  // The renderer never records: it only says whether its Send slot is free (the composer empty,
+  // no drafts, no edit, no overlay, a chat that may send), with the reply a voice note would
+  // quote. While it offers the slot, its Send button keeps its box but is not shown (.slot), so
+  // the composer's layout does not move under the shell's button.
+  /**
+   * Is the Send button where the shell's constants put the mic? Not in desktop's narrow window,
+   * where the chat wraps under the list and the chats screen scrolls: no slot is offered there
+   * (the Send button stays as it was).
+   */
+  function sendSlotFixed(): boolean {
+    const side = ui.side;
+    const pane = ui.pane;
+    if (layout.mode !== "desktop" || !side || !pane || typeof pane.getBoundingClientRect !== "function") return true;
+    return pane.getBoundingClientRect().top <= side.getBoundingClientRect().top;
+  }
+
+  function syncVoiceSlot(): void {
+    if (slotQuiet > 0) return;
+    const convId = st.screen === "chats" ? st.current : null;
+    const ta = ui.composerText;
+    const show = convId !== null && ta !== undefined && ui.sendBtn !== undefined && ta.value === "" &&
+      drafts.list(convId).length === 0 && editing === null && sendStateOf(st.convs.get(convId)) === "ok" && !busy() &&
+      sendSlotFixed();
+    const reply = show && replyTo !== null && st.msgs.get(replyTo)?.deleted !== true ? replyTo : null;
+    ui.sendBtn?.classList.toggle("slot", show);
+    // Nothing offered is the shell's default: a chat's slot is posted when offered, and taken
+    // back (show: false) only once it was.
+    const key = convId === null || !show ? "" : JSON.stringify([convId, reply]);
+    if (key === slotKey) return;
+    if (slotShown && slotConv !== null && (!show || slotConv !== convId)) send({ t: "voiceSlot", convId: slotConv, show: false });
+    slotConv = convId;
+    slotKey = key;
+    slotShown = show;
+    if (convId !== null && show) send(reply === null ? { t: "voiceSlot", convId, show } : { t: "voiceSlot", convId, show, replyTo: reply });
   }
 
   /**
@@ -3825,6 +3940,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const look = mirrorLook(mirror, value, spans);
     mirror.replaceChildren(...renderDraftMirror(value, spans, same ? mentions.mentionSpans() : [], look, doc));
     matchMirror(ta, mirror);
+    syncVoiceSlot(); // the text changed (typed, sent, cleared)
   }
 
   /**
@@ -4353,6 +4469,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function apply(u: ViewUpdate): void {
+    applyNow(u);
+    // Whatever it changed (the screen, the chat, its send state, a reply, an overlay), the
+    // shell learns whether the Send slot is free for its mic.
+    syncVoiceSlot();
+  }
+
+  function applyNow(u: ViewUpdate): void {
     switch (u.t) {
       case "coreFailed":
         // The worker raised an error mid-session (shell-issued): Desktop's general error, once,
@@ -4364,7 +4487,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         doc.body.insertBefore(coreNote, root);
         return;
       case "wipe":
-        // The shell removes this frame in a later task: zero-fill first. Nothing stays loading.
+        // The shell removes this frame in a later task (lock, stop, unlink): zero-fill first,
+        // stop any audio and revoke every blob URL. Nothing stays loading.
+        revokeAll();
         reported = [];
         startup.remove();
         st.listLoaded = true;
@@ -4583,9 +4708,21 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         const found = shownAttachment(u.msgId, u.index);
         const key = tileKey(u.msgId, u.index);
         const t = st.tiles.get(key);
+        if (isAudioType(u.contentType) || (found && isAudioType(found.a.contentType))) {
+          // Audio, or bytes for a player: only a waiting player takes them (audio.receive);
+          // anything else is zero-filled, as the picture path does.
+          if (!audio.receive(key, u.msgId, u.index, u.contentType, u.bytes)) new Uint8Array(u.bytes).fill(0);
+          return;
+        }
         const type = imageType(u.contentType);
-        if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) return;
+        if (!found || !t || !t.loading || t.url !== null || type === null || imageType(found.a.contentType) === null) {
+          new Uint8Array(u.bytes).fill(0); // unclaimed: zero-filled, as the audio path does
+          return;
+        }
+        // new Blob() copies the bytes at once: the transferred buffer is zero-filled after it
+        // (the Blob's own copy is the browser's: it goes with the revoked URL, facts 10.4).
         const url = URL.createObjectURL(new Blob([u.bytes], { type }));
+        new Uint8Array(u.bytes).fill(0);
         st.tiles.set(key, { url, loading: false, error: null });
         refreshTile(u.msgId, u.index);
         return;
@@ -4603,6 +4740,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // whether it came from the history import, so an imported failed one reads the same
         // (DIFFERS, facts 6.15).
         const code = u.code === "unavailable" && found.m.outgoing && found.m.status === "failed" ? "gone" : u.code;
+        audio.stopWaiting(key);
         st.tiles.set(key, { url: t?.url ?? null, loading: false, error: code, keeping: false });
         refreshTile(u.msgId, u.index);
         return;
@@ -4617,6 +4755,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "navLevel":
         followNavLevel(u.level);
+        return;
+      case "voiceState":
+        // The shell's strip closed after a voice note went: the reply it quoted is done (as a send).
+        if (u.state === "idle" && u.sent && st.screen === "chats" && replyTo !== null) {
+          stopReply();
+          ui.composerText?.focus?.();
+        }
         return;
       case "layout": {
         // Only the attributes: renderer.css switches on them (no inline style).

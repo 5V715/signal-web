@@ -10,7 +10,13 @@
 //! 2. **Type and name**: the content type is sniffed from the bytes
 //!    ([`crate::sniff`]), never taken from the caller. Images and videos are
 //!    sent without a file name (as Desktop does, signal-facts §2.7.7); for
-//!    other files the name is cleaned ([`clean_file_name`]).
+//!    other files the name is cleaned ([`clean_file_name`]). A voice note
+//!    ([`OutgoingAttachment::voice`]) must sniff as `audio/mpeg` and comes
+//!    with no file name, no caption and no body ranges, and its metadata
+//!    must be in bounds ([`voice_in_bounds`]), else
+//!    [`ERR_BAD_VOICE`]; it goes as Desktop sends one: flag
+//!    `VOICE_MESSAGE`, `audioWaveform` (when not empty) and
+//!    `audioDurationSeconds` (signal-facts 10).
 //! 3. **Encrypt** with a fresh 64-byte key and IV from the CSPRNG.
 //! 4. **Upload form** over the authenticated chat, then the **upload**
 //!    ([`Uploader`]), both with no lock held (never under the commit gate
@@ -60,7 +66,10 @@
 //! be `Failed` (1:1, or a group upload that failed): the bytes are
 //! encrypted and uploaded again with a fresh key, and the send reuses the
 //! message's id and timestamp and replaces its record. Anything else is
-//! `nothing to retry`.
+//! `nothing to retry`. A retry of a voice note (its stored attachment
+//! flagged `VOICE_MESSAGE`) resends the stored waveform and duration, and
+//! is checked as a voice note; the caller's [`OutgoingAttachment::voice`]
+//! is not used then.
 //!
 //! **Started** ([`UploadCtx::started`]): called exactly once with the
 //! stored message's id, with no lock held, once the send has passed its
@@ -77,8 +86,12 @@ use super::compose::Compose;
 use super::{MAX_BODY_BYTES, Requester, SendFailure, SendOutcome, Sender, perr};
 use crate::CoreError;
 use crate::attachment::{MAX_UPLOAD_CIPHERTEXT_BYTES, encrypt_attachment, fits_upload};
+use crate::client::{ERR_BAD_VOICE, MAX_VOICE_MS};
 use crate::expiry;
-use crate::model::{AttachmentRef, Event, Integrity, Message, MessageStatus};
+use crate::model::{
+    AttachmentRef, AudioMeta, Event, Integrity, MAX_WAVEFORM, Message, MessageStatus,
+    VOICE_MESSAGE_FLAG,
+};
 use crate::provision::{SystemRng, proto as sp};
 use crate::receive::APPLICATION_OCTET_STREAM;
 use crate::sniff::{is_visual_media, sniff};
@@ -97,8 +110,8 @@ pub const MAX_FILE_NAME_BYTES: usize = 255;
 /// the dot).
 const MAX_KEPT_EXTENSION_BYTES: usize = 16;
 
-/// A file to send. `Debug` shows only sizes and whether a name is set;
-/// the bytes are wiped on drop, the name too.
+/// A file to send. `Debug` shows only sizes and whether a name and voice
+/// metadata are set; the bytes are wiped on drop, the name too.
 pub struct OutgoingAttachment {
     pub bytes: Zeroizing<Vec<u8>>,
     /// The caller's file name (cleaned, or dropped for images and videos).
@@ -106,6 +119,10 @@ pub struct OutgoingAttachment {
     /// Pixel size (images and videos; 0: unknown).
     pub width: u32,
     pub height: u32,
+    /// A voice note (Desktop's format, see the module docs) with this
+    /// waveform and duration; `None`: an ordinary file. Not used by a
+    /// retry (the stored record decides).
+    pub voice: Option<AudioMeta>,
 }
 
 impl Drop for OutgoingAttachment {
@@ -130,6 +147,7 @@ impl std::fmt::Debug for OutgoingAttachment {
             )
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("voice", &self.voice.is_some())
             .finish()
     }
 }
@@ -251,8 +269,34 @@ pub(crate) fn pointer_of(r: &AttachmentRef) -> sp::AttachmentPointer {
         blur_hash: r.blur_hash.clone(),
         upload_timestamp: (r.upload_ts > 0).then_some(r.upload_ts),
         flags: nonzero(r.flags),
+        audio_waveform: audio_waveform(r.audio.as_ref()),
+        audio_duration_seconds: audio_duration_seconds(r.audio.as_ref()),
         ..Default::default()
     }
+}
+
+/// Whether a voice note's metadata may be sent: at most [`MAX_WAVEFORM`]
+/// waveform bytes and a duration of 1 ms ..= [`MAX_VOICE_MS`] (what
+/// [`crate::client::parse_voice`] lets through; checked again here for the
+/// Rust callers of the send).
+fn voice_in_bounds(a: &AudioMeta) -> bool {
+    a.waveform.len() <= MAX_WAVEFORM
+        && a.duration_ms
+            .is_some_and(|d| (1..=MAX_VOICE_MS).contains(&d))
+}
+
+/// `AttachmentPointer.audioWaveform` of `audio`: left out when empty.
+fn audio_waveform(audio: Option<&AudioMeta>) -> Option<Vec<u8>> {
+    audio
+        .filter(|a| !a.waveform.is_empty())
+        .map(|a| a.waveform.clone())
+}
+
+/// `AttachmentPointer.audioDurationSeconds` of `audio`.
+fn audio_duration_seconds(audio: Option<&AudioMeta>) -> Option<f32> {
+    audio
+        .and_then(|a| a.duration_ms)
+        .map(|ms| ms as f32 / 1000.0)
 }
 
 /// Wipe the key, digest and CDN key of a pointer.
@@ -307,8 +351,10 @@ impl Drop for RetryGuard<'_> {
     }
 }
 
-/// What a failed attachment message shows: type, size, name, pixel size;
-/// no CDN locator (it opens as unavailable, never downloads) and no key.
+/// What a failed attachment message shows: type, size, name, pixel size,
+/// the voice note flag and its audio metadata (so it already shows the
+/// player, and a retry resends them); no CDN locator (it opens as
+/// unavailable, never downloads) and no key.
 fn placeholder(meta: &Meta) -> AttachmentRef {
     AttachmentRef {
         cdn_number: 0,
@@ -324,7 +370,8 @@ fn placeholder(meta: &Meta) -> AttachmentRef {
         blur_hash: None,
         caption: None,
         upload_ts: 0,
-        flags: 0,
+        flags: meta.flags,
+        audio: meta.audio.clone(),
     }
 }
 
@@ -388,6 +435,10 @@ struct Meta {
     file_name: Option<String>,
     width: u32,
     height: u32,
+    /// `VOICE_MESSAGE` for a voice note, else 0.
+    flags: u32,
+    /// A voice note's waveform and duration.
+    audio: Option<AudioMeta>,
 }
 
 impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
@@ -433,6 +484,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         retry_of: Option<&str>,
         up: &UploadCtx<'_>,
     ) -> Result<AttachmentSend, SendFailure> {
+        // A voice note takes no caption, not even an empty one.
+        let has_caption = caption.is_some();
         let caption = caption.unwrap_or_default();
         if caption.len() > MAX_BODY_BYTES {
             return Err(perr("message body too long").into());
@@ -484,12 +537,40 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         }
         let content_type = sniff(&att.bytes).unwrap_or(APPLICATION_OCTET_STREAM);
         let visual = is_visual_media(content_type);
+        // A voice note (with its metadata): the caller's, or for a retry
+        // the stored one's (its ranges are the stored ones then).
+        let voice: Option<Option<AudioMeta>> = match &retry {
+            Some(r) => {
+                let a = &r.attachments[0];
+                (a.flags & VOICE_MESSAGE_FLAG != 0).then(|| a.audio.clone())
+            }
+            None => att.voice.clone().map(Some),
+        };
+        let ranges = match &retry {
+            Some(r) => &r.ranges,
+            None => &compose.ranges,
+        };
+        if let Some(meta) = &voice
+            && (!meta.as_ref().is_some_and(voice_in_bounds)
+                || content_type != "audio/mpeg"
+                || att.file_name.is_some()
+                || has_caption
+                || !ranges.is_empty())
+        {
+            return Err(perr(ERR_BAD_VOICE).into());
+        }
         let meta = Meta {
             size,
             content_type,
             file_name: clean_file_name(att.file_name.as_deref(), content_type),
             width: if visual { att.width } else { 0 },
             height: if visual { att.height } else { 0 },
+            flags: if voice.is_some() {
+                VOICE_MESSAGE_FLAG
+            } else {
+                0
+            },
+            audio: voice.flatten(),
         };
 
         // C1: the message is "Not sent" in the vault before a byte goes
@@ -540,6 +621,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             height: (meta.height > 0).then_some(meta.height),
             // Signal server time only; unknown: left out.
             upload_timestamp: self.server_time.fresh_now_ms(now_ms),
+            flags: (meta.flags > 0).then_some(meta.flags),
+            audio_waveform: audio_waveform(meta.audio.as_ref()),
+            audio_duration_seconds: audio_duration_seconds(meta.audio.as_ref()),
             ..Default::default()
         };
         drop(form);

@@ -1148,7 +1148,7 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V6 (M1 fields kept,
+        // Rewritten as the current MessageRecord::V9 (M1 fields kept,
         // received_ts = ts, no timers).
         let raw = us
             .store
@@ -1156,10 +1156,10 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 8, "V8 tag");
-        let crate::model::MessageRecord::V8(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 9, "V9 tag");
+        let crate::model::MessageRecord::V9(m) = crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V8");
+            panic!("rewritten as V9");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1335,6 +1335,7 @@ fn stored_ref(seed: u8) -> AttachmentRef {
         caption: Some("cap".into()),
         upload_ts: T0 - 1000 + u64::from(seed),
         flags: 8,
+        audio: None,
     }
 }
 
@@ -10247,9 +10248,9 @@ fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
             }],
             "the original's ranges stay with it"
         );
-        // And they survive the record (V8).
+        // And they survive the record (V9).
         let bytes = crate::model::encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 8, "V8 tag");
+        assert_eq!(bytes[0], 9, "V9 tag");
         assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
     });
 }
@@ -12243,5 +12244,132 @@ fn added_end_to_end() {
         assert!(rx.held_adders().is_empty());
         assert!(group_accepted(&us).await);
         assert_eq!(notification_text(&us, &g).await, "hello");
+    });
+}
+
+// --- Audio metadata (voice notes Task 1) ---
+
+#[test]
+fn hostile_audio_metadata_is_bounded_or_dropped() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        let audio =
+            |seed: u8, waveform: Option<Vec<u8>>, secs: Option<f32>| sp::AttachmentPointer {
+                content_type: Some("audio/mpeg".into()),
+                audio_waveform: waveform,
+                audio_duration_seconds: secs,
+                ..pointer(seed)
+            };
+        let c = data(
+            None,
+            T0,
+            vec![
+                audio(1, Some(vec![7; 1000]), Some(1.5)),
+                audio(2, Some(vec![1]), Some(f32::NAN)),
+                audio(3, Some(vec![1]), Some(-1.0)),
+                audio(4, Some(vec![1]), Some(f32::INFINITY)),
+                audio(5, Some(vec![1]), Some(1e12)),
+                sp::AttachmentPointer {
+                    content_type: Some("image/png".into()),
+                    audio_waveform: Some(vec![1, 2, 3]),
+                    audio_duration_seconds: Some(2.0),
+                    ..pointer(6)
+                },
+                audio(7, Some(vec![]), None),
+                audio(8, None, Some(86_400.0)),
+                audio(9, None, Some(0.0)),
+                sp::AttachmentPointer {
+                    content_type: Some("audio/x-aiff".into()),
+                    ..audio(10, Some(vec![1]), Some(1.0))
+                },
+            ],
+        );
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let s = &us.messages(&a.aci()).await[0].attachments;
+        assert_eq!(s.len(), 10);
+        let meta = |w: &[u8], d: Option<u32>| {
+            Some(AudioMeta {
+                waveform: w.to_vec(),
+                duration_ms: d,
+            })
+        };
+        assert_eq!(
+            s[0].audio,
+            meta(&[7; MAX_WAVEFORM], Some(1500)),
+            "cut to 100"
+        );
+        for (i, att) in s[1..5].iter().enumerate() {
+            assert_eq!(att.audio, meta(&[1], None), "duration {i} dropped");
+        }
+        assert_eq!(s[5].audio, None, "not audio: ignored");
+        assert_eq!(s[6].audio, None, "nothing left");
+        assert_eq!(
+            s[7].audio,
+            meta(&[], Some(MAX_AUDIO_DURATION_MS)),
+            "the edge"
+        );
+        assert_eq!(s[8].audio, meta(&[], Some(0)));
+        assert_eq!(s[9].audio, None, "AIFF is not audio (Desktop)");
+        // The view carries only the bounded values.
+        let v = MessageView::from(&us.messages(&a.aci()).await[0]);
+        assert_eq!(
+            v.attachments[0].waveform.as_ref().map(Vec::len),
+            Some(MAX_WAVEFORM)
+        );
+        assert_eq!(v.attachments[1].duration_ms, None);
+    });
+}
+
+#[test]
+fn an_edit_of_received_audio_keeps_its_meta_on_the_message_only() {
+    use super::edit::Outcome;
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        // Plain audio (flags 0): an edit of a flagged voice note is dropped
+        // (Desktop's rule), so this is the audio an edit can reach.
+        let song = sp::AttachmentPointer {
+            content_type: Some("audio/mpeg".into()),
+            file_name: Some("song.mp3".into()),
+            flags: Some(0),
+            audio_waveform: Some(vec![0, 128, 255]),
+            audio_duration_seconds: Some(1.5),
+            ..pointer(1)
+        };
+        let c = data(Some("one"), T0, vec![song]);
+        rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
+        let edit = sp::EditMessage {
+            target_sent_timestamp: Some(T0),
+            data_message: Some(sp::DataMessage {
+                body: Some("two".into()),
+                timestamp: Some(T0 + 1),
+                ..Default::default()
+            }),
+        };
+        let e = Receiver::<MemoryBackend>::held_edit(&a.aci(), &a.aci(), &edit, T0 + 1).unwrap();
+        let Outcome::Applied(m) = rx.try_apply(&e).await.unwrap() else {
+            panic!("the edit applies");
+        };
+        let meta = Some(AudioMeta {
+            waveform: vec![0, 128, 255],
+            duration_ms: Some(1500),
+        });
+        assert_eq!(m.body, "two");
+        assert_eq!(
+            m.attachments[0].audio, meta,
+            "the current attachment keeps it"
+        );
+        assert_eq!(
+            m.revisions[0].attachments[0].audio, None,
+            "the revision has none"
+        );
+        // What is stored is exactly the message in memory.
+        let stored = us.messages(&a.aci()).await.remove(0);
+        assert_eq!(stored, *m);
     });
 }
