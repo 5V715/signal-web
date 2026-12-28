@@ -21,7 +21,8 @@ export function findChrome() {
 /**
  * Headless Chrome over CDP on a fresh profile, one page target (`sessionId`); a frame that runs
  * out of process (the sandboxed renderer iframe) is auto-attached (`hasChild`, `ev(…, true)`).
- * `extraArgs`: more Chrome switches (voice-record: the fake microphone).
+ * `extraArgs`: more Chrome switches (voice-record: the fake microphone; sparkle:
+ * --force-prefers-reduced-motion, which reaches every frame).
  */
 export async function browser(chrome, prefix = "chrome-e2e-", extraArgs = []) {
   const prof = mkdtempSync(join(tmpdir(), prefix));

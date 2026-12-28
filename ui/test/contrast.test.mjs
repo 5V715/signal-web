@@ -274,11 +274,21 @@ const RICH_PAIRS = [
   [".mention", "color", "primary-soft-text", "primary-soft", 4.5],
   [".msg.out .mention", "background", "primary-hover", null, null],
   [".msg.out .mention", "color", "on-primary", "primary-hover", 4.5],
-  // The cover is a UI component (3:1 against what it sits on).
-  [".spoiler", "background", "muted", "surface", 3],
-  [".spoiler", "background", "muted", "subtle", 3],
-  [".msg.out .spoiler", "background", "on-primary-muted", "primary", 3],
-  [".msg.out .spoiler", "background", "on-primary-muted", "primary-hover", 3],
+  // The cover's sparkle dots (no fill under them): the bright ones in the bubble's text colour
+  // (4.5:1), the dim ones in its muted colour (a UI component, 3:1), on the bubble and in the
+  // quote box on it; an outgoing failed bubble is --danger-solid. These ratios are of the colour
+  // tokens, not of the rendered dots: a dot is about 2 px across with an anti-aliased edge, so
+  // its rendered pixels blend towards the bubble. The tokens keep the dot colours from fading.
+  [".spoiler", "--sp-dot", "text", "surface", 4.5],
+  [".spoiler", "--sp-dot", "text", "subtle", 4.5],
+  [".spoiler", "--sp-dot-2", "muted", "surface", 3],
+  [".spoiler", "--sp-dot-2", "muted", "subtle", 3],
+  [".msg.out .spoiler", "--sp-dot", "on-primary", "primary", 4.5],
+  [".msg.out .spoiler", "--sp-dot", "on-primary", "primary-hover", 4.5],
+  [".msg.out .spoiler", "--sp-dot", "on-primary", "danger-solid", 4.5],
+  [".msg.out .spoiler", "--sp-dot-2", "on-primary-muted", "primary", 3],
+  [".msg.out .spoiler", "--sp-dot-2", "on-primary-muted", "primary-hover", 3],
+  [".msg.out .spoiler", "--sp-dot-2", "on-primary-muted", "danger-solid", 3],
   [".spoiler[role=\"button\"]:focus-visible", "outline", "accent", "surface", 3],
   [".msg.out .spoiler[role=\"button\"]:focus-visible", "outline-color", "on-primary", "primary", 3],
   ["button.quote:focus-visible", "outline", "accent", "surface", 3],
@@ -343,12 +353,18 @@ for (const [name, sel] of PALETTES) {
   });
 }
 
-test("hidden spoilers are solid: no opacity, blur or see-through text that would change the measured pairs", () => {
-  for (const rule of [".spoiler", ".msg.out .spoiler"]) {
+test("hidden spoilers draw only the measured dot colours: no opacity, blur or see-through colour", () => {
+  for (const rule of [".spoiler", ".msg.out .spoiler", ".spoiler::before, .spoiler::after"]) {
     const body = cssRule(rule);
-    assert.ok(!/opacity|filter|blur|transparent|rgba/.test(body), `${rule}: ${body}`);
+    assert.ok(!/opacity|filter|blur|rgba|hsla|#[0-9a-f]{3}|mix-blend/i.test(body), `${rule}: ${body}`);
+    // The only colours are the two measured dot colours; the gaps between dots are transparent.
+    const colours = body.replace(/var\(--sp-r\d\)/g, "").match(/var\(--[a-z0-9-]+\)|transparent/g) ?? [];
+    for (const c of colours) assert.ok(["var(--sp-dot)", "var(--sp-dot-2)", "transparent", "var(--text)", "var(--muted)", "var(--on-primary)", "var(--on-primary-muted)"].includes(c), `${rule}: ${c}`);
   }
   assert.ok(!/\.spoiler[^{]*\{[^}]*(opacity|filter)/.test(RCSS), "no other spoiler rule fades it");
+  // The one opacity: the second dot layer blinks fully on or off (sp-blink, steps(1)), never half.
+  const blink = /@keyframes sp-blink \{([\s\S]*?\})\s*\}/.exec(RCSS)?.[1] ?? "";
+  assert.deepEqual([...blink.matchAll(/opacity: ([^;]+);/g)].map((m) => m[1]).filter((v) => v !== "0" && v !== "1"), []);
   // The quote's mentions are plain text in the quote colour (Desktop: a plain @name).
   assert.match(cssRule(".quote .mention"), /background:\s*none/);
   assert.match(cssRule(".quote .mention"), /color:\s*inherit/);

@@ -752,3 +752,88 @@ test("the_shell_mic_slot_covers_the_renderers_send_button", { skip, timeout: 240
   }
   assert.deepEqual(failures, []);
 });
+
+// Hidden spoilers sparkle (renderer.css): in real Chrome the dot layers (::before drifting,
+// ::after drifting and blinking) animate, a revealed spoiler has no dot layer and no cover, and
+// with reduced motion (a second Chrome launched with --force-prefers-reduced-motion, which
+// reaches the sandboxed frame; Emulation.setEmulatedMedia on the top page does not) the dots
+// stand still but are still drawn.
+const SPOILER_MSGS = [false, true].map((outgoing, i) => ({
+  id: "s" + i, convId: "c29", sender: outgoing ? "me" : "a", ts: 1e12 + i * 1000, outgoing, status: "read", attachments: [],
+  body: "The ending: the butler did it", ranges: [{ start: 12, length: 17, kind: "spoiler" }],
+}));
+const SPOILER_STATE = `(async () => {
+  const s = document.querySelector(".msg.out .spoiler");
+  const pe = (p) => getComputedStyle(s, p);
+  const t0 = [pe("::before").transform, pe("::after").transform];
+  await new Promise((r) => setTimeout(r, 400));
+  const out = {
+    n: document.querySelectorAll(".spoiler").length, reduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
+    names: [pe("::before").animationName, pe("::after").animationName],
+    moved: t0[0] !== pe("::before").transform || t0[1] !== pe("::after").transform,
+    running: document.getAnimations().filter((a) => a.playState === "running" && /^sp-/.test(a.animationName)).length,
+    dots: [pe("::before").backgroundImage.split("radial-gradient(").length - 1, pe("::after").backgroundImage.split("radial-gradient(").length - 1],
+    content: pe("::before").content, overflow: getComputedStyle(s).overflow,
+  };
+  s.click();
+  await new Promise((r) => setTimeout(r, 100));
+  const v = document.querySelector(".msg.out .spoiler.revealed");
+  out.revealed = v && { text: v.textContent, before: getComputedStyle(v, "::before").content, after: getComputedStyle(v, "::after").content,
+    bg: getComputedStyle(v).backgroundImage, anim: getComputedStyle(v).animationName };
+  return out;
+})()`;
+
+test("hidden_spoilers_sparkle_reveal_without_dots_and_stand_still_with_reduced_motion", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    for (const reduce of [false, true]) {
+      // One Chrome at a time: the second starts after the first is closed.
+      const b = await browser(chrome, "layout-e2e-", reduce ? ["--force-prefers-reduced-motion"] : []);
+      try {
+        await b.send("Emulation.setDeviceMetricsOverride", { width: 800, height: 775, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+        b.resetChild();
+        await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+        for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+        assert.ok(b.hasChild(), "renderer frame not attached");
+        const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+        await post({ t: "layout", mode: "desktop", touch: false });
+        await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+        await post({ t: "screen", screen: "chats" });
+        await post({ t: "conversations", items: CONVS, complete: true });
+        for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+        await b.ev(`document.querySelector(".conv").click()`, true);
+        await post({ t: "messages", convId: "c29", items: SPOILER_MSGS, append: true, first: true });
+        for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".msg.out .spoiler")`, true); i++) await sleep(50);
+        const st = await b.ev(SPOILER_STATE, true);
+        trace("spoiler", reduce, JSON.stringify(st));
+        assert.equal(st.n, 2);
+        assert.equal(st.reduce, reduce);
+        assert.equal(st.content, '""', "a dot layer is drawn");
+        assert.equal(st.overflow, "hidden", "clipped to the spoiler");
+        assert.ok(st.dots[0] >= 10 && st.dots[1] >= 10, `dots on both layers: ${st.dots}`);
+        if (reduce) {
+          assert.deepEqual(st.names, ["none", "none"], "reduced motion: no animation");
+          assert.equal(st.moved, false, "reduced motion: the dots stand still");
+          assert.equal(st.running, 0);
+        } else {
+          assert.match(st.names[0], /^sp-drift-/);
+          assert.match(st.names[1], /sp-drift-.*sp-blink|sp-blink.*sp-drift-/);
+          assert.equal(st.moved, true, "the dots drift");
+          assert.ok(st.running >= 6, `the dot layers animate: ${st.running}`);
+        }
+        assert.ok(st.revealed, "the click reveals the spoiler");
+        assert.equal(st.revealed.text, "the butler did it");
+        assert.deepEqual([st.revealed.before, st.revealed.after, st.revealed.bg, st.revealed.anim], ["none", "none", "none", "none"], "no dots once revealed");
+      } finally {
+        await b.close();
+      }
+    }
+  } finally {
+    srv.close();
+  }
+});
