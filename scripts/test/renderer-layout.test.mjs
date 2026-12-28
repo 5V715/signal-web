@@ -672,16 +672,16 @@ const SPOILER_MSGS = [false, true].map((outgoing, i) => ({
 }));
 const SPOILER_STATE = `(async () => {
   const s = document.querySelector(".msg.out .spoiler");
-  const pe = (n, p) => getComputedStyle(s, p);
-  const t0 = [pe(s, "::before").transform, pe(s, "::after").transform];
+  const pe = (p) => getComputedStyle(s, p);
+  const t0 = [pe("::before").transform, pe("::after").transform];
   await new Promise((r) => setTimeout(r, 400));
   const out = {
     n: document.querySelectorAll(".spoiler").length, reduce: matchMedia("(prefers-reduced-motion: reduce)").matches,
-    names: [pe(s, "::before").animationName, pe(s, "::after").animationName],
-    moved: t0[0] !== pe(s, "::before").transform || t0[1] !== pe(s, "::after").transform,
+    names: [pe("::before").animationName, pe("::after").animationName],
+    moved: t0[0] !== pe("::before").transform || t0[1] !== pe("::after").transform,
     running: document.getAnimations().filter((a) => a.playState === "running" && /^sp-/.test(a.animationName)).length,
-    dots: [pe(s, "::before").backgroundImage.split("radial-gradient(").length - 1, pe(s, "::after").backgroundImage.split("radial-gradient(").length - 1],
-    content: pe(s, "::before").content, overflow: getComputedStyle(s).overflow,
+    dots: [pe("::before").backgroundImage.split("radial-gradient(").length - 1, pe("::after").backgroundImage.split("radial-gradient(").length - 1],
+    content: pe("::before").content, overflow: getComputedStyle(s).overflow,
   };
   s.click();
   await new Promise((r) => setTimeout(r, 100));

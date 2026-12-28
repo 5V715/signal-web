@@ -360,6 +360,14 @@ test("hidden_spoiler_dots_drift_on_the_compositor", () => {
     assert.match(size, /^\d+px \d+px$/, `${sel}: one tile for all its dots`);
     tiles[pe] = size.split(" ").map((x) => parseInt(x));
   }
+  // Density stays nearly constant while the blinking layer is off: the always-on ::before holds
+  // most dots, on a tile no spoiler shows twice across (16ch) and taller than a line, so it
+  // never visibly repeats; ::after (which blinks) holds a minority.
+  const count = (pe) => (own(".spoiler" + pe, "background-image") ?? "").split("radial-gradient(").length - 1;
+  const dens = (pe) => count(pe) / (tiles[pe][0] * tiles[pe][1]);
+  assert.ok(tiles["::before"][0] >= 128 && tiles["::before"][1] >= 32, `the always-on tile is large: ${tiles["::before"]}`);
+  assert.ok(dens("::before") >= 2 * dens("::after"), `the blinking layer is a minority: ${dens("::before")} vs ${dens("::after")}`);
+  assert.ok(dens("::before") >= 0.02, `the always-on layer alone is dense: ${dens("::before")}`);
   const both = own(".spoiler::before", "inset") ?? own(".spoiler::after", "inset");
   const [iy, ix] = (both ?? "").split(" ").map((x) => -parseInt(x));
   const kf = (n) => new RegExp(`@keyframes ${n} \\{([\\s\\S]*?\\})\\s*\\}`).exec(CSS)?.[1] ?? "";

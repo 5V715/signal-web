@@ -1597,8 +1597,9 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   16 dp/s times a per-axis direction of 0.1-1 (L59, L145-152) and each respawning at a random
   spot after 350-1100 ms (L128), redrawn at most every 48 ms (L87-91). One shared shader, so
   every spoiler on screen sparkles in step. iOS: not checked. signal-web (INFERRED as close as
-  pure CSS allows, `renderer.css`): no fill; 48 dots of 1.8 px (soft edge to 2.7 px) on two
-  tiles (64x16 and 56x20 px, about 0.045 dots per square px), painted once on two
+  pure CSS allows, `renderer.css`): no fill; dots of 1.8 px (soft edge to 2.7 px): 128 always on
+  per 128x32 px tile and 12 blinking per 56x20 px tile (about 0.031 + 0.011 dots per square
+  px, so about 3/4 stay while the blinking layer is off), painted once on two
   pseudo-elements clipped by the spoiler; each layer drifts as a whole by `transform` (one
   tile per loop: 13.3 and 3.3 px/s, and 11.2 and 4 px/s, on the two axes) and the second
   blinks fully on/off by `opacity` (off for 0.33 s of every 1.1 s) instead of single dots
