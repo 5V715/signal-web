@@ -22,14 +22,15 @@ export function findChrome() {
  * Headless Chrome over CDP on a fresh profile, one page target (`sessionId`); a frame that runs
  * out of process (the sandboxed renderer iframe) is auto-attached (`hasChild`, `ev(…, true)`).
  */
-export async function browser(chrome, prefix = "chrome-e2e-") {
+/** `extra`: more launch flags (e.g. --force-prefers-reduced-motion, which reaches every frame). */
+export async function browser(chrome, prefix = "chrome-e2e-", extra = []) {
   const prof = mkdtempSync(join(tmpdir(), prefix));
   // --no-sandbox: CI runners (and root) may not allow Chrome's user-namespace sandbox; the
   // browser only ever loads this repo's own build from 127.0.0.1. No network beyond that: no
   // component updater, sync, first-run or reporting traffic from the fresh profile.
   const args = ["--headless=new", "--no-sandbox", "--disable-background-networking", "--disable-component-update",
     "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-domain-reliability",
-    "--metrics-recording-only", "--remote-debugging-port=0", "--user-data-dir=" + prof, "about:blank"];
+    "--metrics-recording-only", "--remote-debugging-port=0", "--user-data-dir=" + prof, ...extra, "about:blank"];
   const proc = spawn(chrome, args, { stdio: ["ignore", "ignore", "pipe"] });
   const kill = () => {
     proc.kill("SIGKILL");

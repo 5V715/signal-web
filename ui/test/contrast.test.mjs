@@ -276,7 +276,9 @@ const RICH_PAIRS = [
   [".msg.out .mention", "color", "on-primary", "primary-hover", 4.5],
   // The cover's sparkle dots (no fill under them): the bright ones in the bubble's text colour
   // (4.5:1), the dim ones in its muted colour (a UI component, 3:1), on the bubble and in the
-  // quote box on it; an outgoing failed bubble is --danger-solid.
+  // quote box on it; an outgoing failed bubble is --danger-solid. These ratios are of the colour
+  // tokens, not of the rendered dots: a dot is about 2 px across with an anti-aliased edge, so
+  // its rendered pixels blend towards the bubble. The tokens keep the dot colours from fading.
   [".spoiler", "--sp-dot", "text", "surface", 4.5],
   [".spoiler", "--sp-dot", "text", "subtle", 4.5],
   [".spoiler", "--sp-dot-2", "muted", "surface", 3],
@@ -352,7 +354,7 @@ for (const [name, sel] of PALETTES) {
 }
 
 test("hidden spoilers draw only the measured dot colours: no opacity, blur or see-through colour", () => {
-  for (const rule of [".spoiler", ".msg.out .spoiler"]) {
+  for (const rule of [".spoiler", ".msg.out .spoiler", ".spoiler::before, .spoiler::after"]) {
     const body = cssRule(rule);
     assert.ok(!/opacity|filter|blur|rgba|hsla|#[0-9a-f]{3}|mix-blend/i.test(body), `${rule}: ${body}`);
     // The only colours are the two measured dot colours; the gaps between dots are transparent.
@@ -360,6 +362,9 @@ test("hidden spoilers draw only the measured dot colours: no opacity, blur or se
     for (const c of colours) assert.ok(["var(--sp-dot)", "var(--sp-dot-2)", "transparent", "var(--text)", "var(--muted)", "var(--on-primary)", "var(--on-primary-muted)"].includes(c), `${rule}: ${c}`);
   }
   assert.ok(!/\.spoiler[^{]*\{[^}]*(opacity|filter)/.test(RCSS), "no other spoiler rule fades it");
+  // The one opacity: the second dot layer blinks fully on or off (sp-blink, steps(1)), never half.
+  const blink = /@keyframes sp-blink \{([\s\S]*?\})\s*\}/.exec(RCSS)?.[1] ?? "";
+  assert.deepEqual([...blink.matchAll(/opacity: ([^;]+);/g)].map((m) => m[1]).filter((v) => v !== "0" && v !== "1"), []);
   // The quote's mentions are plain text in the quote colour (Desktop: a plain @name).
   assert.match(cssRule(".quote .mention"), /background:\s*none/);
   assert.match(cssRule(".quote .mention"), /color:\s*inherit/);

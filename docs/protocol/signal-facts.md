@@ -1597,13 +1597,16 @@ a message is still inferred (4.3). Line numbers are as in these files. Status la
   16 dp/s times a per-axis direction of 0.1-1 (L59, L145-152) and each respawning at a random
   spot after 350-1100 ms (L128), redrawn at most every 48 ms (L87-91). One shared shader, so
   every spoiler on screen sparkles in step. iOS: not checked. signal-web (INFERRED as close as
-  pure CSS allows, `renderer.css`): no fill, nine radial-gradient dot layers on three tile
-  sizes (about 0.056 dots per square px), dots of 1.8 px (soft edge to 2.7 px), drifting 4-14 px/s per axis in 50 ms
-  steps and twinkling by their radius (0.9-1.3 s, out of phase) instead of respawning; no
-  alpha: bright dots in the bubble's text colour, dim ones in its muted colour (both measured
-  in `ui/test/contrast.test.mjs`); still dots under `prefers-reduced-motion: reduce`; a
-  revealed spoiler shows none. signal-web keeps the hidden text out of the accessible name
-  as below.
+  pure CSS allows, `renderer.css`): no fill; 48 dots of 1.8 px (soft edge to 2.7 px) on two
+  tiles (64x16 and 56x20 px, about 0.045 dots per square px), painted once on two
+  pseudo-elements clipped by the spoiler; each layer drifts as a whole by `transform` (one
+  tile per loop: 13.3 and 3.3 px/s, and 11.2 and 4 px/s, on the two axes) and the second
+  blinks fully on/off by `opacity` (off for 0.33 s of every 1.1 s) instead of single dots
+  respawning; compositor-only animations (no style recalc per frame). No alpha: bright dots
+  in the bubble's text colour, dim ones in its muted colour (the tokens measured in
+  `ui/test/contrast.test.mjs`); still dots under `prefers-reduced-motion: reduce`; a revealed
+  spoiler has no dot layer. signal-web keeps the hidden text out of the accessible name as
+  below.
 - **Quotes, CONFIRMED:** spoilers in a quote are never revealable
   (`isSpoilerExpanded` always empty and `disableLinks`, `Quote.dom.tsx` L389-397, so the
   spoiler is non-interactive, `MessageTextRenderer.dom.tsx` L213, L224-226).

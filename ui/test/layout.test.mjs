@@ -316,60 +316,76 @@ test("mirror_matches_the_textarea_box", () => {
 test("every_spoiler_cover_is_lifted_when_revealed", () => {
   // A hidden spoiler is a cover of sparkle dots; once revealed its text must sit on the bubble
   // itself. Every rule that paints a cover on a spoiler (a background, its colour or its dot
-  // layers, or the dots' colours) needs a `.revealed` rule at least as specific that lifts it
-  // (an outgoing bubble's cover once outranked `.spoiler.revealed`: white text on a light cover).
+  // layers, the dots' colours, or a ::before/::after dot layer) needs a `.revealed` rule at least
+  // as specific that lifts it (an outgoing bubble's cover once outranked `.spoiler.revealed`:
+  // white text on a light cover).
   const rules = rulesOf(CSS);
-  const PAINT = ["background", "background-color", "background-image", "--sp-dot", "--sp-dot-2"];
+  const PAINT = ["background", "background-color", "background-image", "--sp-dot", "--sp-dot-2", "content"];
   const covers = [];
   for (const [sels, decls] of rules) {
-    if (!PAINT.some((p) => decls.has(p))) continue;
+    if (!PAINT.some((p) => decls.has(p) && decls.get(p) !== "none")) continue;
     for (const s of sels) if (/\.spoiler\b/.test(s) && !s.includes(".revealed")) covers.push(s);
   }
-  assert.ok(covers.includes(".spoiler"), "the dot layers are checked");
-  assert.ok(covers.includes(".msg.out .spoiler"), "the outgoing cover is checked");
+  for (const s of [".spoiler::before", ".spoiler::after", ".msg.out .spoiler"]) assert.ok(covers.includes(s), `${s} is checked`);
   for (const s of covers) {
     const revealed = s.replace(/\.spoiler\b/, ".spoiler.revealed");
-    assert.equal(valIn(rules, revealed, "background"), "none", `${revealed} lifts the cover (every layer)`);
+    if (/::(before|after)$/.test(s)) assert.equal(valIn(rules, revealed, "content"), "none", `${revealed} removes the dot layer`);
+    else assert.equal(valIn(rules, revealed, "background"), "none", `${revealed} lifts the cover`);
   }
-  assert.equal(valIn(rules, ".spoiler.revealed", "animation"), "none", "a revealed spoiler stops sparkling");
 });
 
-// Hidden spoilers sparkle like Signal's apps (Android SpoilerPaint.kt: three layers of 1.5 dp
-// round dots in the text colour, drifting at up to 16 dp/s and respawning every 0.35-1.1 s, about
-// 20 frames a second). Pure CSS: radial-gradient dot layers whose positions drift and whose dot
-// radius (a registered custom property) twinkles; no canvas, no script per spoiler.
-test("hidden_spoiler_is_a_cover_of_animated_dot_layers", () => {
+// Hidden spoilers sparkle like Signal-Android (SpoilerPaint.kt: layers of 1.5 dp round dots in the
+// text colour, drifting at up to 16 dp/s and respawning every 0.35-1.1 s). Compositor only: the
+// dots are painted once on two oversized pseudo-elements, clipped by the spoiler, which drift by
+// `transform` (a whole tile per loop) while the second blinks by `opacity` 0/1; no animation of
+// the spoiler itself, of a background or of a custom property (those recalc style every frame).
+test("hidden_spoiler_dots_drift_on_the_compositor", () => {
   const rules = rulesOf(CSS);
-  const img = valIn(rules, ".spoiler", "background-image") ?? "";
-  const layers = img.match(/radial-gradient\(/g) ?? [];
-  assert.ok(layers.length >= 6, `six dot layers or more: ${layers.length}`);
-  for (const g of img.split(/(?=radial-gradient\()/).filter((x) => x.trim())) {
-    assert.match(g, /var\(--sp-dot(-2)?\) var\(--sp-r[123]\), transparent calc\(var\(--sp-r[123]\) \* 1\.5\)/, `a dot in a dot colour: ${g}`);
+  const own = (sel, p) => rules.find(([s, d]) => s.includes(sel) && d.has(p) && !s.some((x) => x.includes("revealed")))?.[1].get(p);
+  assert.equal(own(".spoiler", "position"), "relative");
+  assert.equal(own(".spoiler", "overflow"), "hidden", "the spoiler clips its dot layers");
+  assert.equal(own(".spoiler", "background-image"), undefined, "no dots painted on the spoiler itself");
+  assert.equal(own(".spoiler", "animation"), undefined, "the spoiler itself does not animate");
+  assert.ok(!/@property/.test(CSS), "no registered (main-thread animated) properties");
+  const tiles = {};
+  for (const pe of ["::before", "::after"]) {
+    const sel = ".spoiler" + pe;
+    assert.equal(own(sel, "content"), '""');
+    assert.equal(own(sel, "position"), "absolute");
+    const img = own(sel, "background-image") ?? "";
+    const dots = img.split(/(?=radial-gradient\()/).filter((x) => x.trim());
+    assert.ok(dots.length >= 10, `${sel}: ten dots or more per tile: ${dots.length}`);
+    for (const g of dots) assert.match(g, /^radial-gradient\(circle at \d+px \d+px, var\(--sp-dot(-2)?\) 0\.9px, transparent 1\.35px\),?\s*$/, `${sel}: a dot in a dot colour: ${g}`);
+    const size = own(sel, "background-size") ?? "";
+    assert.match(size, /^\d+px \d+px$/, `${sel}: one tile for all its dots`);
+    tiles[pe] = size.split(" ").map((x) => parseInt(x));
   }
-  const size = valIn(rules, ".spoiler", "background-size") ?? "";
-  assert.equal(size.split(",").length, layers.length, "a tile size per layer");
-  assert.equal(valIn(rules, ".spoiler", "background-repeat"), "repeat");
-  // The cover's own rule (the reduced-motion one further down also sets `animation`).
-  const anim = rules.find(([sels, d]) => sels.includes(".spoiler") && d.has("background-image"))?.[1].get("animation") ?? "";
-  const names = [...anim.matchAll(/(?:^|,\s*)(sp-[a-z0-9-]+)/g)].map((m) => m[1]);
-  assert.deepEqual(names.sort(), ["sp-drift", "sp-tw1", "sp-tw2", "sp-tw3"], anim);
-  assert.ok(anim.split(",").every((a) => /infinite/.test(a)), "every animation loops");
+  const both = own(".spoiler::before", "inset") ?? own(".spoiler::after", "inset");
+  const [iy, ix] = (both ?? "").split(" ").map((x) => -parseInt(x));
   const kf = (n) => new RegExp(`@keyframes ${n} \\{([\\s\\S]*?\\})\\s*\\}`).exec(CSS)?.[1] ?? "";
-  const drift = kf("sp-drift");
-  assert.match(drift, /background-position:/, "the dots drift");
-  assert.equal(drift.match(/background-position:([^;]*)/)[1].split(",").length, layers.length, "each layer drifts");
-  for (const i of [1, 2, 3]) {
-    assert.match(kf(`sp-tw${i}`), new RegExp(`--sp-r${i}: 0px`), `layer group ${i} twinkles out`);
-    assert.match(CSS, new RegExp(`@property --sp-r${i} \\{ syntax: "<length>"; inherits: false; initial-value: [0-9.]+px; \\}`), `--sp-r${i} is registered (animatable)`);
+  const anims = {};
+  for (const pe of ["::before", "::after"]) {
+    const a = own(".spoiler" + pe, "animation") ?? "";
+    anims[pe] = a;
+    const drift = /(sp-drift-[a-z])\b/.exec(a)?.[1];
+    assert.ok(drift, `.spoiler${pe} drifts: ${a}`);
+    const m = /transform: translate\((-?\d+)px, (-?\d+)px\)/.exec(kf(drift));
+    assert.ok(m, `${drift} moves by transform only`);
+    assert.ok(!/background|--|width|height|left|top/.test(kf(drift)), `${drift} animates nothing but transform`);
+    const [dx, dy] = [Math.abs(+m[1]), Math.abs(+m[2])];
+    assert.equal(dx, tiles[pe][0], `${drift}: a whole tile across (seamless)`);
+    assert.equal(dy, tiles[pe][1], `${drift}: a whole tile down (seamless)`);
+    assert.ok(ix >= dx && iy >= dy, `the layer is oversized by at least its drift (${ix}x${iy} >= ${dx}x${dy})`);
   }
-  for (const n of ["sp-drift", "sp-tw1", "sp-tw2", "sp-tw3"]) {
-    assert.ok(!/opacity|color|filter/.test(kf(n)), `${n} never fades the measured dot colours`);
-  }
+  const blink = /(sp-blink)\b/.exec(anims["::after"])?.[1];
+  assert.ok(blink, "the second layer blinks");
+  const ops = [...kf("sp-blink").matchAll(/opacity: ([^;]+);/g)].map((m) => m[1]);
+  assert.ok(ops.length >= 1 && ops.every((v) => v === "0" || v === "1"), `blink is on/off only: ${ops}`);
+  assert.match(anims["::after"], /sp-blink [0-9.]+s steps\(1(, end)?\)/, "jumps, never a half-faded dot");
+  assert.ok(!/opacity|color|filter|--/.test(kf("sp-blink").replace(/opacity: [01];/g, "")), "blink touches nothing else");
 });
 
 test("reduced_motion_keeps_spoiler_dots_still", () => {
   const plain = CSS.replace(/\/\*[\s\S]*?\*\//g, "");
-  assert.match(plain, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spoiler \{ animation: none; \}\s*\}/);
-  // Still dots, not none: the registered radii's initial values draw them.
-  for (const i of [1, 2, 3]) assert.ok(!/initial-value: 0px/.test(new RegExp(`@property --sp-r${i} \\{[^}]*\\}`).exec(plain)?.[0] ?? "x"));
+  assert.match(plain, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spoiler::before, \.spoiler::after \{ animation: none; \}\s*\}/);
 });
