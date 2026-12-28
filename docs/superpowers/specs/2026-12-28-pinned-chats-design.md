@@ -14,10 +14,17 @@ same order, and follow pin and unpin changes made on the phone. Signal Desktop d
   then a "Chats" header and the rest (sorted as today). With no pins there are no headers, and the
   list looks as it does today.
 - A pin on our own ACI is Note to Self. Group pins are matched by master key; contact pins by ACI
-  (an e164-only pin with no known ACI is skipped). At most 4, as Desktop and the phones enforce;
-  extras are ignored.
+  (an e164-only pin with no known ACI is skipped). No 4-pin cap on what the phone sends: Desktop's
+  merge has none (its 4 applies only when pinning locally). A safety bound of 32 pins guards
+  against hostile records (owner, 2026-12-28: "like Desktop").
+- A pinned contact with no chat yet still gets its row in the Pinned section, empty and titled
+  like any direct chat, as Desktop's `lookupOrCreate` does. No stored conversation or history is
+  created for it (owner, 2026-12-28).
+- A pinned chat that was deleted (hidden) on the phone still shows while it is pinned, as in
+  Desktop (owner, 2026-12-28).
 - The list changes when the phone pins or unpins (the next storage sync), with no reload.
-- Pinned rows show the pin as Desktop does: a pin glyph in the row (our own drawing).
+- No pin glyph on the rows: Desktop draws none, and neither does Android in its header layout;
+  the headers carry it (owner, 2026-12-28).
 
 ## Non-goals
 - Pinning or unpinning from signal-web: it would mean writing the AccountRecord back to the storage
@@ -26,8 +33,9 @@ same order, and follow pin and unpin changes made on the phone. Signal Desktop d
 
 ## Anti-goals
 - No pin data stored outside the vault; no account fields beyond the pinned list decoded or kept.
-- No new trust given to the renderer: it gets a pinned order (an index per conversation id it
-  already has), nothing else from the account record.
+- No new trust given to the renderer: it gets a pinned order (an index per conversation) and, for
+  a pinned contact without a chat, a placeholder conversation shaped like any direct chat; nothing
+  else from the account record.
 
 ## Constraints
 - Owner rules: maximum security, persistent data only in the encrypted vault, mirror Signal Desktop
