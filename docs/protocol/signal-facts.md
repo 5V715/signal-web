@@ -4374,7 +4374,12 @@ The trusted shell records and encodes (`ui/src/voice.ts` `VoiceRecorder`, the Au
     shapes and ranges (levels and waveform bytes are integers 0..255, at most 100 waveform
     bytes, a finite duration >= 0), ends the attempt: everything is released and zero-filled. During
     `start` it resolves "error" (also when it happens while the permission prompt is open);
-    once recording it calls `onError`, and `stop()` gives null.
+    once recording it calls `onError`, and `stop()` gives null. While stopping, the node's
+    port drains for a moment so a "complete" in flight is zero-filled.
+  - **signal-web only: bounded stop.** `stop()` waits at most 3 s (`STOP_WAIT_MS`) for the
+    worklet's "complete" (a hung worklet, or a suspended context after the hour timer), then
+    ends as a failure: null, everything zero-filled and closed. `stop()` during `start` (the
+    permission prompt) is `cancel()`: no recording starts and the late stream is stopped.
 - **Output sample rate, CONFIRMED by running Desktop's build:** `wrapper.c` sets no output rate,
   so LAME picks it: at VBR quality 7 an input of 32 kHz or more (a 44.1 or 48 kHz context) gives
   **32 kHz** mono MPEG-1 Layer III frames (observed up to 96 kbps on white noise: MPEG-1 has

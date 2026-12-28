@@ -125,6 +125,8 @@ type State = "idle" | "starting" | "recording" | "stopping";
 
 /** A "complete" from a cancelled recording that may still arrive: zero-filled, for this long. */
 const DRAIN_MS = 1000;
+/** How long `stop()` waits for the worklet's "complete" before it gives up (null). */
+export const STOP_WAIT_MS = 3000;
 
 const isBytes = (v: unknown): v is Uint8Array => v instanceof Uint8Array;
 const isLevel = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
@@ -140,7 +142,8 @@ function wipeMessage(m: unknown): void {
 
 /**
  * One voice recording at a time: `start` → `stop` (or `cancel`), then again. Calls out of
- * order change nothing (`start` then resolves "error", `stop` the last result or null).
+ * order change nothing (`start` then resolves "error", `stop` the last result or null), except
+ * `stop` during `start`, which is `cancel`.
  * Messages from the worklet are checked (Desktop's shapes and ranges); anything else is a
  * failure, as is the worklet's `processorerror`.
  */
@@ -160,6 +163,7 @@ export class VoiceRecorder {
   #startedAt = 0;
   #elapsed = 0;
   #limitTimer: unknown = null;
+  #stopTimer: unknown = null;
   #result: Promise<VoiceResult | null> | null = null;
   #resolve: ((r: VoiceResult | null) => void) | null = null;
   #last: VoiceResult | null = null;
@@ -295,15 +299,26 @@ export class VoiceRecorder {
 
   /**
    * Stops the microphone at once and resolves with the recording once the encoder has
-   * flushed (null if there is none). While stopping, and afterwards until the next start or
-   * cancel, it gives the same result.
+   * flushed (null if there is none, or if the worklet does not answer within STOP_WAIT_MS).
+   * While stopping, and afterwards until the next start or cancel, it gives the same result.
+   * During `start` (the permission prompt) it is `cancel()`: no recording starts.
    */
   stop(): Promise<VoiceResult | null> {
+    if (this.#state === "starting") {
+      this.cancel();
+      return Promise.resolve(null);
+    }
     if (this.#state !== "recording") return this.#result ?? Promise.resolve(null);
+    const gen = this.#gen;
     this.#state = "stopping";
     this.#elapsed = this.#env.now() - this.#startedAt;
     this.#clearLimit();
     this.#result = new Promise((res) => { this.#resolve = res; });
+    // A worklet that never answers (hung, or its context suspended) ends as a failure.
+    this.#stopTimer = this.#env.setTimer(() => {
+      this.#stopTimer = null;
+      if (gen === this.#gen && this.#state === "stopping") this.#fail();
+    }, STOP_WAIT_MS);
     this.#node?.port.postMessage({ type: "stop" });
     if (this.#stream) stopTracks(this.#stream);
     this.#source?.disconnect();
@@ -331,13 +346,17 @@ export class VoiceRecorder {
     return this.#state === "recording" ? this.#env.now() - this.#startedAt : this.#elapsed;
   }
 
-  /** Something failed: nothing is kept, nothing runs; a started recording reports it. */
+  /**
+   * Something failed: nothing is kept, nothing runs; a started recording reports it. While
+   * stopping, the port drains (a "complete" in flight is zero-filled) and `stop()` gives null.
+   */
   #fail(): void {
     const wasRecording = this.#state === "recording";
+    const drain = this.#state === "stopping";
     this.#gen++;
     for (const c of this.#chunks) wipe(c);
     this.#chunks = [];
-    this.#release();
+    this.#release(drain);
     this.#settle(null);
     this.#result = null;
     this.#elapsed = 0;
@@ -349,12 +368,18 @@ export class VoiceRecorder {
     this.#limitTimer = null;
   }
 
+  #clearStopWait(): void {
+    if (this.#stopTimer !== null) this.#env.clearTimer(this.#stopTimer);
+    this.#stopTimer = null;
+  }
+
   /**
    * Releases the microphone, the worklet and the context; the state is idle afterwards.
    * `drain`: the node's port stays open a moment to zero-fill a "complete" in flight.
    */
   #release(drain = false): void {
     this.#clearLimit();
+    this.#clearStopWait();
     if (this.#stream) stopTracks(this.#stream);
     this.#stream = null;
     this.#source?.disconnect();

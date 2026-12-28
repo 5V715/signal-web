@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  toPeak, WaveformBuilder, VoiceRecorder, browserVoiceEnv, VOICE_MAX_MS, PEAK_EVERY_S, MAX_PEAKS, MAX_WAVEFORM,
+  toPeak, WaveformBuilder, VoiceRecorder, browserVoiceEnv, STOP_WAIT_MS, VOICE_MAX_MS, PEAK_EVERY_S, MAX_PEAKS, MAX_WAVEFORM,
   LAME_Q, LAME_MAX_KBPS, WORKLET_NAME,
 } from "../build/voice.js";
 
@@ -430,10 +430,99 @@ test("the_hour_limit_holds_without_worklet_messages", async () => {
   const r3 = new VoiceRecorder(env3, () => {}, () => { throw new Error("no limit"); });
   assert.equal(await r3.start(), "recording");
   r3.stop();
-  assert.equal(env3.live(), 0);
+  assert.equal(env3.live(), 1, "only stop's own wait is left");
   r3.cancel();
   env3.advance(2 * VOICE_MAX_MS);
-  assert.equal(r.elapsedMs(), VOICE_MAX_MS);
+  assert.equal(r3.elapsedMs(), 0);
+  assert.equal(env3.live(), 0);
+});
+
+test("stop_gives_up_on_a_worklet_that_never_answers", async () => {
+  assert.equal(STOP_WAIT_MS, 3000);
+  for (const how of ["stop", "limit"]) {
+    const env = fakeEnv();
+    let errors = 0, limits = 0;
+    const r = new VoiceRecorder(env, () => {}, () => limits++, () => errors++);
+    assert.equal(await r.start(), "recording");
+    const [node] = env.nodes;
+    const chunk = new Uint8Array([4, 4]);
+    emit(node, { type: "chunk", chunk });
+    let done;
+    if (how === "stop") done = r.stop();
+    else { env.advance(VOICE_MAX_MS); assert.equal(limits, 1); done = r.stop(); }
+    assert.deepEqual(node.port.sent, [{ type: "stop" }]);
+    let settled = false;
+    done.then(() => { settled = true; });
+    env.advance(STOP_WAIT_MS - 1);
+    await tick();
+    assert.equal(settled, false, `${how}: still waiting`);
+    assert.equal(env.contexts[0].closed, 0);
+    env.advance(1);
+    assert.equal(await done, null, how);
+    assert.ok(chunk.every((x) => x === 0), `${how}: zero-filled`);
+    assert.equal(env.contexts[0].closed, 1, `${how}: context closed`);
+    assert.ok(env.streams[0].tracks.every((t) => t.stopped));
+    assert.equal(errors, 0, "stop's null reports it");
+    // The port drains: a very late "complete" is zero-filled, then the port closes.
+    const tag = new Uint8Array([1]);
+    emit(node, { type: "complete", lametagFrame: tag, finalFrame: new Uint8Array([2]), waveform: [], durationS: 1 });
+    assert.ok(tag.every((x) => x === 0));
+    assert.equal(node.port.closed, true);
+    assert.equal(env.live(), 0, `${how}: no timer left`);
+    assert.equal(await r.stop(), null);
+    assert.equal(await r.start(), "recording", "it records again");
+    r.cancel();
+  }
+  // An answer in time clears the wait.
+  const env = fakeEnv();
+  const r = new VoiceRecorder(env, () => {}, () => {});
+  assert.equal(await r.start(), "recording");
+  const done = r.stop();
+  emit(env.nodes[0], { type: "complete", lametagFrame: new Uint8Array([1]), finalFrame: new Uint8Array([2]), waveform: [], durationS: 1 });
+  assert.ok(await done);
+  assert.equal(env.live(), 0);
+});
+
+test("stop_during_the_permission_prompt_cancels", async () => {
+  const env = fakeEnv();
+  const r = new VoiceRecorder(env, () => {}, () => {});
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  const base = env.getUserMedia;
+  env.getUserMedia = async () => { await gate; return base(); };
+  const starting = r.start();
+  await tick();
+  assert.equal(await r.stop(), null);
+  assert.equal(env.contexts[0].closed, 1);
+  assert.equal(env.nodes[0].port.closed, true);
+  release();
+  assert.equal(await starting, "error", "the recording never starts");
+  assert.ok(env.streams[0].tracks.every((t) => t.stopped), "the late stream is stopped");
+  assert.deepEqual(env.contexts[0].sources, []);
+  assert.equal(env.live(), 0);
+  env.getUserMedia = base;
+  assert.equal(await r.start(), "recording");
+  r.cancel();
+});
+
+test("a_failure_while_stopping_drains_the_port", async () => {
+  for (const how of ["processorerror", "malformed"]) {
+    const env = fakeEnv();
+    const r = new VoiceRecorder(env, () => {}, () => {});
+    assert.equal(await r.start(), "recording");
+    const [node] = env.nodes;
+    const done = r.stop();
+    if (how === "processorerror") node.onprocessorerror(); else emit(node, { type: "bogus" });
+    assert.equal(await done, null, how);
+    assert.equal(env.contexts[0].closed, 1);
+    assert.equal(node.port.closed, false, `${how}: the port drains`);
+    const tag = new Uint8Array([9]);
+    const last = new Uint8Array([8, 8]);
+    emit(node, { type: "complete", lametagFrame: tag, finalFrame: last, waveform: [1], durationS: 1 });
+    assert.ok(tag.every((x) => x === 0) && last.every((x) => x === 0), `${how}: zero-filled`);
+    assert.equal(node.port.closed, true);
+    assert.equal(env.live(), 0);
+  }
 });
 
 test("browser_voice_env_asks_desktops_constraints", async () => {
