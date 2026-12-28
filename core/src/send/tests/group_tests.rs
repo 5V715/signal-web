@@ -3053,3 +3053,43 @@ mod actions {
         });
     }
 }
+
+/// Sending in a pinned group that has no conversation yet (its
+/// placeholder, signal-facts §7.8) works as for any known group: the send
+/// stores the conversation, which is reported still pinned.
+#[test]
+fn send_in_pinned_group_placeholder_stores_it_pinned() {
+    block_on(async {
+        let w = world(2, &[1]).await;
+        assert!(
+            crate::receive::get_conversation(&w.us.store, &w.conv)
+                .await
+                .unwrap()
+                .is_none(),
+            "a placeholder: no conversation yet"
+        );
+        crate::storage_service::pinned::store_pinned(&w.us.store, std::slice::from_ref(&w.conv))
+            .await
+            .unwrap();
+        let out = w.send("hello group", T0).await.unwrap();
+        assert!(out.not_delivered.is_empty());
+        let convs: Vec<&crate::model::Conversation> = out
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ConversationUpdated { conversation } => Some(conversation),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(convs.len(), 1, "{convs:?}");
+        assert_eq!(convs[0].id, w.conv);
+        assert_eq!(convs[0].pinned, Some(0));
+        assert_eq!(convs[0].hidden, None);
+        let stored = crate::receive::get_conversation(&w.us.store, &w.conv)
+            .await
+            .unwrap()
+            .expect("stored by the send");
+        assert_eq!(stored.pinned, None, "the pin is never stored");
+        assert_eq!(w.read(0, 1).await, vec!["hello group".to_owned()]);
+    });
+}

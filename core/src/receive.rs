@@ -491,6 +491,43 @@ pub async fn put_group<B: KvBackend + Clone>(
     Ok(())
 }
 
+/// Store the record of a group learned from its master key `key` alone:
+/// the key only (no title, no state), so the group can be fetched
+/// ([`crate::groups::refresh`]) and listed. As a first group message
+/// stores an unknown group ([`Receiver::note_group`]). Callers hold the
+/// persist lock and have checked that no record is stored.
+async fn store_group_key<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &[u8; 32],
+) -> Result<(), CoreError> {
+    put_group(
+        store,
+        &GroupInfo {
+            title: None,
+            master_key: *key,
+            state: None,
+        },
+    )
+    .await
+}
+
+/// [`store_group_key`] of `key` when no record of its group is stored;
+/// `true` when written. A stored record that does not decode is left (as
+/// [`Receiver::note_group`] leaves it). The caller holds the persist lock.
+pub(crate) async fn learn_group<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    key: &[u8; 32],
+) -> Result<bool, CoreError> {
+    match get_group(store, &group_conversation_id(key)).await {
+        Ok(None) => {
+            store_group_key(store, key).await?;
+            Ok(true)
+        }
+        Ok(Some(_)) | Err(CoreError::Decode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The zkgroup identifier of the group with `master_key` (one
 /// derivation); its hex is the `groupidx` key.
 pub(crate) fn group_identifier(master_key: &[u8; 32]) -> [u8; 32] {
@@ -1343,6 +1380,33 @@ pub(crate) async fn titled_placeholder<B: KvBackend + Clone>(
     Ok(Some(titled_with(c, &names, hidden, own, pins)))
 }
 
+/// The conversation the UI sees for `id`: the stored one, titled
+/// ([`titled`]), else its titled pinned [`placeholder`] while `id` is
+/// pinned ([`titled_placeholder`]: a group only with its group record),
+/// else `None` (nothing to show). Every `ConversationUpdated` for a chat
+/// that may have no stored conversation goes through here, so a pinned
+/// row follows names, group states and imports as a stored one does
+/// (signal-facts §7.8). Reads only: nothing of a placeholder is stored.
+/// Boxed: kept off the callers' futures (the import and connection paths
+/// run on deep stacks).
+pub(crate) async fn titled_or_placeholder<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    own: &str,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    Box::pin(async {
+        if let Some(c) = get_conversation(store, id).await? {
+            return titled(store, own, c).await.map(Some);
+        }
+        let pins = stored_pins(store).await?;
+        if pinned::pin_index(&pins, id).is_none() {
+            return Ok(None);
+        }
+        titled_placeholder(store, own, &pins, id).await
+    })
+    .await
+}
+
 /// The placeholders of the stored pins not in `listed` (the stored
 /// conversations), in pin order ([`titled_placeholder`]). Reads only:
 /// nothing of them is stored.
@@ -1987,15 +2051,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         let stored_revision = match &stored {
             None => {
-                put_group(
-                    &self.store,
-                    &GroupInfo {
-                        title: None,
-                        master_key: *key,
-                        state: None,
-                    },
-                )
-                .await?;
+                store_group_key(&self.store, key).await?;
                 None
             }
             Some(g) => g.state.as_ref().map(|s| s.revision),

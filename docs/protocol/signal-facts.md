@@ -3857,7 +3857,8 @@ the client's storage worker.
   removal stage yet → `justNotification`, profile sharing off, response UNKNOWN
   (`removeContact` L1131-1189); clear → no stage (`restoreContact` L1191-1222). signal-web
   marks every record it writes `live` (R8). A chat not known yet keeps its flags under its id
-  (ACI, or the group's `g:` conversation id), used when it appears.
+  (ACI, or the group's `g:` conversation id), used when it appears. A GroupV2Record stores a
+  group record only for a pinned group not known yet (7.8).
 - **INFERRED: a record the reader skipped is no information.** Only the records decoded are
   applied; no chat's flags are reset because its record is missing or skipped.
 - **The manifest version, CONFIRMED** (`manifestVersion`, storage.preload.ts L2940-2953): kept in
@@ -4020,8 +4021,11 @@ signal-web never pins and never writes to the storage service.
   preferred (`fromServiceIdBinaryOrString`, `ts/util/ServiceId.node.ts` L46-58), so a pinned
   contact without a chat gets an empty one; `releaseNotes` is the Signal chat (L2086-2087),
   `legacyGroupId` a GV1 group (L2088-2090), `groupMasterKey` → `deriveGroupFields(...).id`
-  (L2091-2095), a group resolving only when Desktop knows it (`ConversationController.get`).
-  An unresolved pin is skipped (L2100-2103). Chats no longer in the list are unpinned, the
+  (L2091-2095), a group resolving only to a group Desktop has (`ConversationController.get`).
+  Desktop has every group the account's storage holds: `mergeGroupV2Record` calls
+  `getGroupV2Conversation` (L1433, L1447), which `ensureGroup`s a group it does not have yet
+  (L1386-1431, no `active_at`), and then fetches it in the background (`waitThenMaybeUpdateGroup`,
+  L1533-1547). An unresolved pin is skipped (L2100-2103). Chats no longer in the list are unpinned, the
   others pinned (and unarchived) (L2113-2130), and `pinnedConversationIds` is replaced by the
   new list (L2132-2135). There is no count cap and no dedupe here.
   signal-web: the pins become conversation ids in the record's order: a contact's ACI
@@ -4054,9 +4058,26 @@ signal-web never pins and never writes to the storage service.
 - **Stored:** `client/storage-pinned` (`PinnedRecord::V1`: postcard discriminant 1, the ids),
   next to `client/storage-state`, staged in the same commit as the records and the version.
   Decoding is strict (at most 32 ids, each a canonical, valid, not reserved ACI string or `g:`
-  + 64 lowercase hex, none twice, no trailing bytes); one that does not decode counts as none. Each chat whose pin
-  index changed (pinned, unpinned, moved) gets a `ConversationUpdated` when it has a
-  conversation.
+  + 64 lowercase hex, none twice, no trailing bytes); one that does not decode counts as none.
+  Each chat whose pin index changed (pinned, unpinned, moved) gets a `ConversationUpdated`: a
+  stored chat as itself; one without a conversation as its placeholder while pinned (below), and,
+  once unpinned, as that placeholder with `hidden: true`, so the UI drops its row. A placeholder
+  also follows every other change the UI is told of for a chat without a conversation
+  (`receive::titled_or_placeholder`): a fetched group state (an opened pinned group leaves
+  "Loading group…"), a history import batch that merges its contact or group record, and a saved
+  profile name. Nothing of a placeholder is stored.
+- **A pinned group known only from storage, CONFIRMED as Desktop with two INFERRED limits.**
+  When a sync's GroupV2Record matches a pinned `g:` id with no group record, signal-web stores
+  the group record with the key only (no title, no state), as a first group message stores an
+  unknown group (`receive::learn_group`, used by `Receiver::note_group`), in the same commit; the
+  group is then listed as its placeholder ("Loading group…") and reported. Only the GroupV2Record
+  supplies the key; the pin's own key is never kept (Global Constraints: nothing but the ids is
+  kept of the ACCOUNT record). **DIFFERS:** (a) only pinned groups get a record (no other group
+  is shown, so no other is stored); (b) the state is fetched when the chat is opened (the
+  existing `Opened` refresh), not in the background as `waitThenMaybeUpdateGroup`; (c) an
+  install that read its group records before pins were read gets no record from the one-time
+  ACCOUNT-only read (below): such a pinned group shows once its GroupV2Record changes, the
+  history import or a first group message stores it.
 - **INFERRED: an undecodable or missing ACCOUNT record keeps the stored pins.** Without a list
   read there is no information, as for a skipped contact record (7.5); the first applied
   manifest stores an empty list when it has none.
@@ -4109,6 +4130,11 @@ UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `re
   shows an empty row. **INFERRED equivalence:** signal-web lists an unstored placeholder
   conversation instead (`lastTs` 0, no unread): the row shows no time (Desktop's empty
   conversation has none) and opens like any chat.
+- **A blocked pinned chat is listed, CONFIRMED** (`conversations.dom.ts` `_getLeftPaneLists`
+  L448-514: no `isBlocked` filter, a pinned chat is listed whatever its state;
+  `ts/models/conversations.preload.ts` `block` L1012-1081 does not unpin, only archiving does,
+  `setArchived` L4919-4934). signal-web the same: blocking hides nothing, so a blocked pinned
+  contact (with a chat or a placeholder) or group is listed under "Pinned".
 
 ## 8. Phone layout and installed app
 

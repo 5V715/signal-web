@@ -11067,3 +11067,113 @@ fn hidden_pinned_chat_is_listed_once() {
         "unpinned: gone again"
     );
 }
+
+/// An import batch that merges the contact record of a pinned contact
+/// without a chat, or the group record of a pinned group that came after
+/// the pins, reports their placeholders with the new titles (and names
+/// them in `historyImported`). A touched contact that is not pinned and has
+/// no chat still shows nothing. Nothing of a placeholder is stored.
+#[test]
+fn import_reports_pinned_placeholders() {
+    let (mut pool, e) = env();
+    let (client, _ids, push, events) = auto_keep_setup(&mut pool, &e, KEPT_CAP_BYTES, &[]);
+    queue_empty(&push, 1);
+    pool.run_until_stalled();
+    let (c, other) = (
+        random_aci().service_id_string(),
+        random_aci().service_id_string(),
+    );
+    let key = [0x5a; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    pin_chats(&mut pool, &client, &[c.clone(), gid.clone()]);
+    // What the batch merged: both names and the group.
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        for id in [&c, &other] {
+            let mut names = crate::model::ContactNames::default();
+            names.system_given = Some("Cleo".into());
+            crate::receive::put_contact(&store, id, &names)
+                .await
+                .unwrap();
+        }
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: Some("Book club".into()),
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    let before = events.borrow().len();
+    let touched = vec![c.clone(), gid.clone(), other.clone()];
+    pool.run_until(
+        client
+            .inner
+            .report_imported(&client.session().unwrap(), &touched),
+    );
+    let ev = events.borrow()[before..].to_vec();
+    let updated: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["type"] == "conversationUpdated")
+        .map(|e| &e["conversation"])
+        .collect();
+    assert_eq!(updated.len(), 2, "{updated:?}");
+    assert_eq!(updated[0]["id"], c);
+    assert_eq!(updated[0]["title"], "Cleo");
+    assert_eq!(updated[0]["pinned"], 0);
+    assert_eq!(updated[1]["id"], gid);
+    assert_eq!(updated[1]["kind"], "group");
+    assert_eq!(updated[1]["title"], "Book club");
+    assert_eq!(updated[1]["pinned"], 1);
+    for u in &updated {
+        assert!(u.get("hidden").is_none(), "{u}");
+        assert_eq!(u["lastTs"], 0);
+    }
+    let imported = ev.iter().find(|e| e["type"] == "historyImported").unwrap();
+    assert_eq!(imported["convIds"], json!([c, gid]));
+    for id in [&c, &gid, &other] {
+        assert!(!anything_stored(&mut pool, &client, id), "{id}");
+    }
+    pool.run_until(client.lock());
+}
+
+/// A pinned group placeholder opens as any chat: its page is empty, marking
+/// it read works, and nothing of it is stored (the refresh and the send
+/// are covered in `groups::refresh` and `send::group` tests).
+#[test]
+fn group_placeholder_opens_without_storing() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let key = [0x5b; 32];
+    let gid = crate::receive::group_conversation_id(&key);
+    pin_chats(&mut pool, &client, std::slice::from_ref(&gid));
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: key,
+                state: None,
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    e.backend.ops.borrow_mut().clear();
+    let msgs: Value =
+        serde_json::from_str(&pool.run_until(client.messages(&gid, u64::MAX, 10)).unwrap())
+            .unwrap();
+    assert_eq!(msgs, json!([]));
+    pool.run_until(client.mark_conversation_read(&gid)).unwrap();
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], gid);
+    assert_eq!(rows[0]["pinned"], 0);
+    assert!(!anything_stored(&mut pool, &client, &gid));
+}

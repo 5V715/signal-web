@@ -8,7 +8,7 @@ use crate::groups::auth::{K_GROUP_AUTH, NS_GROUP_AUTH};
 use crate::groups::state::{Endorsements, GroupMember};
 use crate::model::{Conversation, ConversationKind};
 use crate::receive::{
-    NS_GROUP, group_conversation_id, list_titled_conversations, put_conversation,
+    NS_GROUP, get_conversation, group_conversation_id, list_titled_conversations, put_conversation,
 };
 use crate::store::{MemoryBackend, crypto::TEST_PARAMS};
 use crate::stores::{IdentityScope, ProtocolStores};
@@ -1663,5 +1663,67 @@ fn not_member_drops_held_adders() {
         f.answer(Ok(GroupState::default()));
         f.refresh(RefreshReason::Opened).await.unwrap();
         assert_eq!(f.rx.held_adders(), [("g:other".to_owned(), alice, 8)]);
+    });
+}
+
+/// The `ConversationUpdated` events so far.
+fn updated_convs<B: KvBackend + Clone + 'static>(f: &Fixture<B>) -> Vec<Conversation> {
+    f.env
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            Event::ConversationUpdated { conversation } => Some(conversation.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A pinned group with no conversation (its placeholder, signal-facts
+/// §7.8) is opened: the fetched state is reported as the placeholder,
+/// pinned and no longer loading, so its row and composer go live. Nothing
+/// of the conversation is stored. Unpinned, such a group has no row and
+/// gets no event.
+#[test]
+fn opened_group_placeholder_is_reported_pinned() {
+    block_on(async {
+        for pinned in [true, false] {
+            let f = fixture(None).await;
+            f.store
+                .delete(crate::receive::NS_CONV, &f.gid)
+                .await
+                .unwrap();
+            if pinned {
+                crate::storage_service::pinned::store_pinned(
+                    &f.store,
+                    std::slice::from_ref(&f.gid),
+                )
+                .await
+                .unwrap();
+            }
+            f.at(FETCHED);
+            f.answer(Ok(fetched(3, Some(60))));
+            assert_eq!(
+                f.refresh(RefreshReason::Opened).await.unwrap(),
+                RefreshOutcome::Fetched
+            );
+            let convs = updated_convs(&f);
+            assert!(
+                get_conversation(&f.store, &f.gid).await.unwrap().is_none(),
+                "never stored"
+            );
+            if !pinned {
+                assert!(convs.is_empty(), "{convs:?}");
+                continue;
+            }
+            assert_eq!(convs.len(), 1, "{convs:?}");
+            let c = &convs[0];
+            assert_eq!(c.id, f.gid);
+            assert_eq!(c.kind, ConversationKind::Group);
+            assert_eq!(c.pinned, Some(0));
+            assert_eq!(c.send_state, Some(crate::model::SendState::Ok));
+            assert_eq!(c.last_ts, 0);
+            assert_eq!(c.hidden, None);
+        }
     });
 }

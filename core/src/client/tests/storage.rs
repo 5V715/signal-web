@@ -2003,3 +2003,153 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
     drop(store);
     c.pool.run_until(c.client.lock());
 }
+
+#[test]
+fn pinned_group_known_only_from_storage_gets_a_row() {
+    on_big_stack(pinned_group_known_only_from_storage_gets_a_row_run);
+}
+
+/// Desktop stores every GroupV2Record's group (`mergeGroupV2Record` →
+/// `getGroupV2Conversation` → `ensureGroup`, storageRecordOps.preload.ts
+/// L1386-1431), so a group pinned on the phone always has a row. Here a
+/// pinned group whose GroupV2Record the sync read gets its group record
+/// (key only, as a first group message stores it) and a placeholder row,
+/// in the same sync or in a later one that brings the record. An unpinned
+/// group's record is not stored. No conversation is stored.
+fn pinned_group_known_only_from_storage_gets_a_row_run() {
+    let mut c = storage_chat();
+    let (g, h, late) = ([0x61; 32], [0x62; 32], [0x63; 32]);
+    let group = |k: [u8; 32]| Rec::Group {
+        master_key: k,
+        blocked: false,
+        whitelisted: true,
+    };
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            group(g),
+            group(h),
+            Rec::Account {
+                pins: vec![Pin::Group(g), Pin::Group(late)],
+            },
+        ],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    let from = c.events.borrow().len();
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    let store = c.client.store().unwrap();
+    let group_of = |c: &mut Chat, k: &[u8; 32]| {
+        c.pool
+            .run_until(crate::receive::get_group(&store, &group_id(k)))
+            .unwrap()
+    };
+    let stored = group_of(&mut c, &g).expect("the pinned group is stored");
+    assert_eq!(stored.master_key, g);
+    assert_eq!(stored.title, None);
+    assert!(stored.state.is_none(), "fetched when opened");
+    assert!(group_of(&mut c, &h).is_none(), "not pinned: not stored");
+    assert!(group_of(&mut c, &late).is_none(), "no record yet");
+    let row = c.update_since(from, &group_id(&g));
+    assert_eq!(row["kind"], "group");
+    assert_eq!(row["pinned"], 0);
+    assert_eq!(row["sendState"], "loading");
+    assert_eq!(row["lastTs"], 0);
+    assert!(
+        !c.updated_since(from).contains(&group_id(&late)),
+        "no group record: no row"
+    );
+    let rows: Vec<Value> =
+        serde_json::from_str(&c.pool.run_until(c.client.conversations()).unwrap()).unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![group_id(&g).as_str()]);
+    // v4 brings the late group's record; its pin is unchanged.
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[
+            group(g),
+            group(h),
+            group(late),
+            Rec::Account {
+                pins: vec![Pin::Group(g), Pin::Group(late)],
+            },
+        ],
+    );
+    let from = c.events.borrow().len();
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert!(group_of(&mut c, &late).is_some());
+    assert_eq!(c.update_since(from, &group_id(&late))["pinned"], 1);
+    for k in [g, h, late] {
+        assert!(
+            c.pool
+                .run_until(crate::receive::get_conversation(&store, &group_id(&k)))
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn blocked_pinned_chats_are_listed() {
+    on_big_stack(blocked_pinned_chats_are_listed_run);
+}
+
+/// Desktop's left pane lists a pinned chat whatever its state, blocked
+/// included (`_getLeftPaneLists`, conversations.dom.ts L448-514, filters
+/// nothing on `isBlocked`; blocking does not unpin,
+/// models/conversations.preload.ts `block` L1012): a blocked pinned
+/// contact, with a chat or without one, and a blocked pinned group are
+/// listed pinned and not hidden.
+fn blocked_pinned_chats_are_listed_run() {
+    let mut c = storage_chat();
+    let (a, p) = (v4_aci(), v4_aci());
+    let g = [0x64; 32];
+    put_direct_chat(&mut c, a);
+    put_group_chat(&mut c, &g);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, true, false, false),
+            contact(p, true, false, false),
+            Rec::Group {
+                master_key: g,
+                blocked: true,
+                whitelisted: false,
+            },
+            Rec::Account {
+                pins: vec![Pin::Aci(a), Pin::Aci(p), Pin::Group(g)],
+            },
+        ],
+    );
+    let _tx = c.connect_pushing();
+    let from = c.events.borrow().len();
+    c.sync();
+    let blocked = c.blocked();
+    assert!(blocked.sender_blocked(&a, None));
+    assert!(blocked.sender_blocked(&p, None));
+    let ids = [a.service_id_string(), p.service_id_string(), group_id(&g)];
+    for (i, id) in ids.iter().enumerate() {
+        let u = c.update_since(from, id);
+        assert_eq!(u["pinned"], i, "{u}");
+        assert!(u.get("hidden").is_none(), "{u}");
+    }
+    let rows: Vec<Value> =
+        serde_json::from_str(&c.pool.run_until(c.client.conversations()).unwrap()).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let row = rows.iter().find(|r| r["id"] == *id).expect("listed");
+        assert_eq!(row["pinned"], i, "{row}");
+        assert!(row.get("hidden").is_none(), "{row}");
+    }
+    c.pool.run_until(c.client.lock());
+}

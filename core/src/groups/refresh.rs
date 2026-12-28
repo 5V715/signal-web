@@ -75,8 +75,9 @@
 //! one, unless we were a member in the stored state and joined after it (a
 //! new membership: none). One commit under the gate makes all of it
 //! durable; after it the conversation is reported as
-//! `ConversationUpdated` (title, timer), and `PictureUpdated` if a picture
-//! was deleted.
+//! `ConversationUpdated` (title, timer; a pinned group without a
+//! conversation as its placeholder, signal-facts §7.8), and
+//! `PictureUpdated` if a picture was deleted.
 //!
 //! A failed credential or fetch stores nothing: the previous state stays.
 //! A `NotMember` answer (403) is stored like any state (no members, no
@@ -101,8 +102,8 @@ use crate::CoreError;
 use crate::groups::state::{GroupState, MembershipStatus};
 use crate::model::{Event, GroupInfo, StoredGroupState};
 use crate::receive::{
-    Receiver, absent_if_undecodable, apply_group_timer, get_conversation, get_group, put_group,
-    titled, wiped_err,
+    Receiver, absent_if_undecodable, apply_group_timer, get_group, put_group,
+    titled_or_placeholder, wiped_err,
 };
 use crate::store::{EncryptedStore, KvBackend};
 
@@ -549,13 +550,10 @@ impl<B: KvBackend + Clone + 'static> Inner<B> {
         }
 
         // Display only: a failed read skips the event (counted), not the
-        // refresh.
-        let conv = match get_conversation(&self.store, conv_id).await {
-            Ok(Some(conv)) => titled(&self.store, &self.aci.service_id_string(), conv)
-                .await
-                .map(Some),
-            other => other,
-        };
+        // refresh. A pinned group without a conversation is reported as its
+        // placeholder (signal-facts §7.8), so an opened pinned row leaves
+        // "Loading group…".
+        let conv = titled_or_placeholder(&self.store, &self.aci.service_id_string(), conv_id).await;
         match conv {
             Ok(Some(conversation)) => self.env.emit(&Event::ConversationUpdated { conversation }),
             Ok(None) => {}
