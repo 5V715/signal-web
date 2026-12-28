@@ -4297,7 +4297,8 @@ The renderer's player (`renderAudioPlayer`, `ui/src/renderer/render.ts`) follows
   "1", "1.5", "2", ".5" with a CSS "×". signal-web: `PLAYBACK_RATES`, `nextRate`.
 - **Rate button only while playing, CONFIRMED** (`MessageAudio.dom.tsx` L368-377): it is
   shown while the player plays and acts only on a loaded player (`if (active)`); Desktop scales
-  it to 0 in place. signal-web hides it in place (`visibility: hidden`), so its slot stays.
+  it to 0 in place. signal-web does the same (`transform: scale(0)`): it stays focusable, so
+  focus on it is kept when a note ends, and its slot stays.
 - **Time, CONFIRMED** (`MessageAudio.dom.tsx` L341-348, `ts/util/durationToPlaybackText.std.ts`
   L9-27): the file size until the bytes are downloaded, or when the duration is under 1 s or not
   valid; otherwise the countdown (duration − current time), as `m:ss` or `h:mm:ss`. signal-web:

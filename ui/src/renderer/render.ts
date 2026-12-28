@@ -1847,7 +1847,8 @@ export function updateAudioPlayer(node: HTMLElement, a: AttachmentView, v: Audio
   const rate = node.querySelector<HTMLButtonElement>(".audio-rate");
   if (rate) {
     rate.textContent = rateText(v.rate);
-    // Only while playing (MessageAudio L368-377); hidden in place, so its slot stays.
+    // Only while playing (MessageAudio L368-377); scaled to 0 in place as Desktop's, so it
+    // stays focusable (focus never drops to <body>) and its slot stays.
     rate.classList.toggle("shown", v.playing);
   }
 }

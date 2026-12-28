@@ -426,10 +426,12 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   display: flex; align-items: center; justify-content: center;
 }
 .audio-rate::after { content: "×"; }
-/* Shown only while playing (Desktop scales it to 0 in place): the slot keeps its size. */
-.audio-rate:not(.shown) { visibility: hidden; }
+/* Shown only while playing. Desktop scales it to 0 in place (PlaybackRateButton's spring): it stays
+   in the DOM and focusable, so focus on it never drops to <body>, and the slot keeps its size. */
+.audio-rate { transition: transform 150ms ease-out; }
+.audio-rate:not(.shown) { transform: scale(0); }
 @media (prefers-reduced-motion: reduce) {
-  .audio-bars .bar { transition: none; }
+  .audio-bars .bar, .audio-rate { transition: none; }
 }
 .toggle {
   margin-left: auto; flex: none; height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--border-strong);

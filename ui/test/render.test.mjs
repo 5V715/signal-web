@@ -9687,3 +9687,36 @@ test("wipe_stops_audio_and_revokes_the_url", async () => {
     assert.ok(u.revoked.includes(u.made[0].url));
   } finally { u.restore(); }
 });
+
+test("a_hidden_rate_button_keeps_its_focus_as_desktops_scaled_button", async () => {
+  // Desktop scales PlaybackRateButton to 0 in place (PlaybackRateButton.dom.tsx useSpring
+  // `scale: visible ? 1 : 0`): still in the DOM and focusable, so focus on it never drops to
+  // <body> when a note ends or play() is refused.
+  const style = B.RENDERER_SRCDOC.match(/<style>([\s\S]*)<\/style>/)[1];
+  const rule = style.match(/\.audio-rate:not\(\.shown\)\s*\{([^}]*)\}/);
+  assert.ok(rule, "a rule for the hidden rate button");
+  assert.match(rule[1], /transform:\s*scale\(0\)/);
+  assert.doesNotMatch(rule[1], /visibility|display|pointer-events/);
+  const u = trackUrls();
+  try {
+    const { h, document, sent, click } = chatWith([voiceAtt()]);
+    const audios = fakeAudio(document);
+    // Before the load it does nothing (MessageAudio `if (active)`).
+    const before = sent.length;
+    click(document.querySelector(".audio-rate"));
+    assert.equal(sent.length, before);
+    assert.equal(audios.length, 0);
+    click(playBtn(document));
+    h.apply(audioBytes());
+    await settle();
+    const rate = document.querySelector(".audio-rate");
+    assert.ok(rate.classList.contains("shown"));
+    audios[0].paused = true;
+    audios[0].fire("ended");
+    // Hidden in place: the same node, still focusable and in the tab order.
+    assert.equal(document.querySelector(".audio-rate"), rate);
+    assert.ok(!rate.classList.contains("shown"));
+    assert.ok(!rate.hidden && !rate.disabled && rate.getAttribute("tabindex") !== "-1");
+    assert.ok(document.body.contains(rate));
+  } finally { u.restore(); }
+});
