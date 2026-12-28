@@ -231,8 +231,12 @@ test("conversation_pinned_is_an_index_0_to_31", () => {
     const getter = { ...c };
     Object.defineProperty(getter, "pinned", { get: () => 0, enumerable: true });
     assert.equal(parseConversation(getter), null);
+    // An inherited index is not read: the conversation parses as unpinned.
     const inherited = Object.assign(Object.create({ pinned: 0 }), c);
-    assert.equal(Object.hasOwn(parseConversation(inherited) ?? {}, "pinned"), false);
+    assert.equal(inherited.pinned, 0);
+    assert.deepEqual(parseConversation(inherited), c);
+    // Nor is an inherited bad one: it does not reject the conversation either.
+    assert.deepEqual(parseConversation(Object.assign(Object.create({ pinned: 40 }), c)), c);
   }
   // One bad item rejects the whole list.
   assert.deepEqual(parseWorkerEvent({ t: "conversations", items: [{ ...conv, pinned: 1 }] }),

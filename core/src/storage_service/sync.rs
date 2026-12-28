@@ -40,8 +40,7 @@ use crate::model::{
 };
 use crate::net::tls::Roots;
 use crate::receive::{
-    NS_CONTACT, NS_CONV, NS_GROUP, Receiver, get_conversation, placeholder, titled,
-    titled_placeholder,
+    NS_CONV, Receiver, get_conversation, names_ns, placeholder, titled, titled_placeholder,
 };
 use crate::send::Requester;
 use crate::store::{EncryptedStore, KvBackend};
@@ -470,16 +469,9 @@ async fn emit_changed<B: KvBackend + Clone, F, C, R>(
                 shown.push(id.as_str());
             }
         }
-        let names = |id: &str| {
-            if id.starts_with("g:") {
-                NS_GROUP
-            } else {
-                NS_CONTACT
-            }
-        };
         let keys: Vec<(&str, &str)> = shown
             .iter()
-            .flat_map(|id| [(names(id), *id), (crate::accept::NS_ACCEPT, *id)])
+            .flat_map(|id| [(names_ns(id), *id), (crate::accept::NS_ACCEPT, *id)])
             .collect();
         let _ = s.store.prefetch(&keys).await;
     }

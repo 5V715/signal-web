@@ -11029,3 +11029,41 @@ fn send_in_placeholder_chat_creates_the_conversation() {
     assert!(mine[0]["lastTs"].as_u64().unwrap() > 0);
     c.pool.run_until(c.client.lock());
 }
+
+/// A stored chat deleted on our phone (hidden) is listed while pinned, once:
+/// the placeholder merge skips it, as it is stored.
+#[test]
+fn hidden_pinned_chat_is_listed_once() {
+    let (mut pool, e) = env();
+    let (client, _phone) = pool.run_until(link(&e));
+    let a = random_aci().service_id_string();
+    let store = client.store().unwrap();
+    let mut conv = group_conv(&a);
+    conv.kind = ConversationKind::Direct;
+    pool.run_until(async {
+        crate::receive::put_conversation(&store, &conv)
+            .await
+            .unwrap();
+        let deleted = crate::accept::Acceptance {
+            cleared: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &a, &deleted)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    assert!(listed(&mut pool, &client).is_empty(), "hidden, unpinned");
+    pin_chats(&mut pool, &client, std::slice::from_ref(&a));
+    let rows = listed(&mut pool, &client);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], a);
+    assert_eq!(rows[0]["pinned"], 0);
+    assert_eq!(rows[0]["lastTs"], 1, "the stored chat, not a placeholder");
+    assert!(rows[0].get("hidden").is_none(), "{rows:?}");
+    pin_chats(&mut pool, &client, &[]);
+    assert!(
+        listed(&mut pool, &client).is_empty(),
+        "unpinned: gone again"
+    );
+}

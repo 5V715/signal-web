@@ -624,6 +624,25 @@ pub(crate) enum Names {
     Group(Option<GroupInfo>),
 }
 
+/// The kind of conversation `id`: a group for a `g:` id
+/// ([`group_conversation_id`]), else direct.
+pub(crate) fn kind_of(id: &str) -> ConversationKind {
+    if id.starts_with("g:") {
+        ConversationKind::Group
+    } else {
+        ConversationKind::Direct
+    }
+}
+
+/// The namespace of the name record of conversation `id` ([`names_of`]):
+/// [`NS_GROUP`] for a group, else [`NS_CONTACT`] ([`kind_of`]).
+pub(crate) fn names_ns(id: &str) -> &'static str {
+    match kind_of(id) {
+        ConversationKind::Group => NS_GROUP,
+        ConversationKind::Direct => NS_CONTACT,
+    }
+}
+
 /// The name record of conversation `id` of `kind` (`contact/<id>` or
 /// `group/<id>`); an undecodable record counts as absent
 /// ([`absent_if_undecodable`]), a storage error is returned.
@@ -1286,14 +1305,9 @@ pub(crate) fn placeholder(id: &str) -> Option<Conversation> {
     if !pinned::is_pin_id(id) {
         return None;
     }
-    let kind = if id.starts_with("g:") {
-        ConversationKind::Group
-    } else {
-        ConversationKind::Direct
-    };
     Some(Conversation {
         id: id.to_owned(),
-        kind,
+        kind: kind_of(id),
         title: String::new(),
         last_ts: 0,
         unread: 0,
@@ -1343,12 +1357,10 @@ pub(crate) async fn pinned_placeholders<B: KvBackend + Clone>(
     let keys: Vec<(&str, &str)> = missing
         .iter()
         .flat_map(|id| {
-            let ns = if id.starts_with("g:") {
-                NS_GROUP
-            } else {
-                NS_CONTACT
-            };
-            [(ns, id.as_str()), (accept::NS_ACCEPT, id.as_str())]
+            [
+                (names_ns(id), id.as_str()),
+                (accept::NS_ACCEPT, id.as_str()),
+            ]
         })
         .collect();
     store.prefetch(&keys).await?;

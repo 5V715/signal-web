@@ -1719,9 +1719,16 @@ fn unpinned_placeholder_is_removed() {
 
 fn unpinned_placeholder_is_removed_run() {
     let mut c = storage_chat();
-    let (cc, a) = (v4_aci(), v4_aci());
+    let (cc, a, d) = (v4_aci(), v4_aci(), v4_aci());
     let g = [0x4c; 32];
     put_direct_chat(&mut c, a);
+    // D: a stored chat deleted on our phone (hidden while not pinned).
+    put_direct_chat(&mut c, d);
+    let d_id = d.service_id_string();
+    let deleted = Acceptance {
+        cleared: true,
+        ..Default::default()
+    };
     // A known group with no conversation.
     let store = c.client.store().unwrap();
     c.pool.run_until(async {
@@ -1735,6 +1742,9 @@ fn unpinned_placeholder_is_removed_run() {
         )
         .await
         .unwrap();
+        crate::accept::put_acceptance(&store, &d_id, &deleted)
+            .await
+            .unwrap();
         store.flush().await.unwrap();
     });
     publish(
@@ -1742,7 +1752,7 @@ fn unpinned_placeholder_is_removed_run() {
         &MASTER,
         3,
         &[Rec::Account {
-            pins: vec![Pin::Aci(cc), Pin::Group(g), Pin::Aci(a)],
+            pins: vec![Pin::Aci(cc), Pin::Group(g), Pin::Aci(a), Pin::Aci(d)],
         }],
     );
     let tx = c.connect_pushing();
@@ -1754,6 +1764,10 @@ fn unpinned_placeholder_is_removed_run() {
     assert_eq!(pinned["pinned"], 0);
     assert!(pinned.get("hidden").is_none(), "{pinned}");
     assert_eq!(c.update_since(from, &group_id(&g))["pinned"], 1);
+    // Pinned, the hidden chat is listed.
+    let d_pinned = c.update_since(from, &d_id);
+    assert_eq!(d_pinned["pinned"], 3);
+    assert!(d_pinned.get("hidden").is_none(), "{d_pinned}");
     publish(&c.e.world, &MASTER, 4, &[Rec::Account { pins: vec![] }]);
     let from = c.events.borrow().len();
     c.phone_sends(&own, &tx, 1, fetch_latest());
@@ -1768,6 +1782,17 @@ fn unpinned_placeholder_is_removed_run() {
     let a_upd = c.update_since(from, &a.service_id_string());
     assert!(a_upd.get("hidden").is_none(), "{a_upd}");
     assert!(a_upd.get("pinned").is_none(), "{a_upd}");
+    // Unpinned, the chat deleted on the phone leaves the list again; it
+    // stays stored.
+    let d_gone = c.update_since(from, &d_id);
+    assert_eq!(d_gone["hidden"], true, "{d_gone}");
+    assert!(d_gone.get("pinned").is_none(), "{d_gone}");
+    assert!(
+        c.pool
+            .run_until(crate::receive::get_conversation(&store, &d_id))
+            .unwrap()
+            .is_some()
+    );
     // Nothing of them was ever stored.
     for id in [cc_id, group_id(&g)] {
         assert!(

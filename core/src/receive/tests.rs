@@ -12706,3 +12706,17 @@ fn hidden_pinned_chat_is_listed() {
         );
     });
 }
+
+#[test]
+fn conversation_kind_and_names_namespace_follow_the_id() {
+    let g = group_conversation_id(&[0x31; 32]);
+    let a = random_aci().service_id_string();
+    assert_eq!(kind_of(&g), ConversationKind::Group);
+    assert_eq!(kind_of(&a), ConversationKind::Direct);
+    assert_eq!(names_ns(&g), NS_GROUP);
+    assert_eq!(names_ns(&a), NS_CONTACT);
+    assert_eq!(placeholder(&g).unwrap().kind, ConversationKind::Group);
+    assert_eq!(placeholder(&a).unwrap().kind, ConversationKind::Direct);
+    assert!(placeholder("g:00").is_none());
+    assert!(placeholder("PNI:x").is_none());
+}
