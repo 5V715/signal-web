@@ -6,6 +6,7 @@ import {
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
   parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation, MAX_PINNED,
   parseCoreTyping, COMPOSING_MS, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
+  parseMessage, parseCoreCallRinging, parseCoreCallRingEnded, MAX_RINGS,
 } from "../build/protocol.js";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
@@ -2411,5 +2412,127 @@ test("xss_corpus_in_typing_fields_is_rejected", () => {
     assert.equal(parseCoreTyping(coreTyping({ sender: p })), null, p);
     assert.equal(parseViewUpdate({ t: "typing", convId: "g:abc", sender: p, on: true }), null, p);
     assert.equal(parseWorkerEvent({ t: "typing", convId: "g:abc", sender: p, on: true }), null, p);
+  }
+});
+
+// ---- call notices (Task 6) ---------------------------------------------------------------------
+
+const callLine = (call, over = {}) => ({
+  id: "p.5", convId: "aci:1", sender: "p", ts: 5, body: "", outgoing: false, status: "read", attachments: [], call, ...over,
+});
+const groupLine = (call, over = {}) => callLine(call, { convId: "g:abc", senderName: "Ann", ...over });
+const audioRing = { convId: "aci:1", kind: "audio" };
+const groupRing = { convId: "g:abc", kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 };
+
+test("call_views_and_rings_are_exact", () => {
+  // Lines: every valid status of each kind; creatorName only on an incoming group line.
+  for (const status of ["pending", "accepted", "missed", "declined"]) {
+    for (const incoming of [true, false]) {
+      const call = { group: false, video: true, incoming, status };
+      assert.deepEqual(parseMessage(callLine(call)).call, call, status);
+    }
+  }
+  for (const status of ["accepted", "missed", "declined", "ringing", "started", "joined"]) {
+    const call = { group: true, video: true, incoming: true, status, creatorName: "Bo" };
+    assert.deepEqual(parseMessage(groupLine(call)).call, call, status);
+  }
+  const direct = { group: false, video: false, incoming: true, status: "missed" };
+  for (const [label, bad] of [
+    ["a body", callLine(direct, { body: "hi" })],
+    ["an attachment", callLine(direct, { attachments: [att] })],
+    ["ours", callLine(direct, { outgoing: true })],
+    ["not read", callLine(direct, { status: "received" })],
+    ["deleted", callLine(direct, { deleted: true })],
+    ["edited", callLine(direct, { edited: true })],
+    ["reactions", callLine(direct, { reactions })],
+    ["a quote", callLine(direct, { quote })],
+    ["ranges", callLine(direct, { body: "abc", ranges: [{ start: 0, length: 3, kind: "spoiler" }] })],
+    ["canReact", callLine(direct, { canReact: true })],
+    ["status busy", callLine({ ...direct, status: "busy" })],
+    ["a direct line ringing", callLine({ ...direct, status: "ringing" })],
+    ["a group line pending", groupLine({ group: true, video: true, incoming: true, status: "pending" })],
+    ["a group line in a direct chat", callLine({ group: true, video: true, incoming: true, status: "missed" })],
+    ["a direct line in a group", groupLine(direct)],
+    ["a call id", callLine({ ...direct, callId: "42" })],
+    ["a creator on a direct line", callLine({ ...direct, creatorName: "Bo" })],
+    ["a creator on an outgoing group line", groupLine({ group: true, video: true, incoming: false, status: "started", creatorName: "Bo" })],
+    ["an empty creator", groupLine({ group: true, video: true, incoming: true, status: "started", creatorName: "" })],
+    ["a long creator", groupLine({ group: true, video: true, incoming: true, status: "started", creatorName: "x".repeat(LIMITS.memberName + 1) })],
+    ["incoming not a boolean", callLine({ ...direct, incoming: 1 })],
+    ["video missing", callLine({ group: false, incoming: true, status: "missed" })],
+    ["call null", callLine(null)],
+  ]) assert.equal(parseMessage(bad), null, label);
+  // Each of those parts is valid on a message without `call`: the line is what refuses it.
+  for (const over of [{ reactions }, { quote }, { body: "abc", ranges: [{ start: 0, length: 3, kind: "spoiler" }] }]) {
+    assert.ok(parseMessage({ ...msg, ...over }) !== null, Object.keys(over).join());
+  }
+  // A message without `call` is unchanged.
+  assert.equal(parseMessage(msg).call, undefined);
+
+  // The ringing list: the full list, at most MAX_RINGS, one per chat; group fields on group rings only.
+  assert.equal(MAX_RINGS, 16);
+  const ringing = (calls) => parseViewUpdate({ t: "ringing", calls });
+  assert.deepEqual(ringing([audioRing, groupRing]), { t: "ringing", calls: [audioRing, groupRing] });
+  assert.deepEqual(ringing([]), { t: "ringing", calls: [] });
+  assert.deepEqual(parseWorkerEvent({ t: "ringing", calls: [groupRing] }), { t: "ringing", calls: [groupRing] });
+  const many = Array.from({ length: 17 }, (_, i) => ({ convId: "c" + i, kind: "video" }));
+  assert.equal(ringing(many.slice(0, 16)).calls.length, 16);
+  for (const [label, bad] of [
+    ["17 calls", many],
+    ["a duplicate chat", [audioRing, { ...audioRing, kind: "video" }]],
+    ["others of 3", [{ ...groupRing, others: ["Bo", "Cy", "Di"] }]],
+    ["too few others", [{ ...groupRing, others: ["Bo"] }]],
+    ["ringerName on an audio ring", [{ ...audioRing, ringerName: "Ann" }]],
+    ["others on a video ring", [{ convId: "c", kind: "video", others: [] }]],
+    ["a group ring without its ringer", [{ convId: "g:abc", kind: "group", others: [], othersCount: 0 }]],
+    ["a negative count", [{ ...groupRing, others: [], othersCount: -1 }]],
+    ["a fractional count", [{ ...groupRing, othersCount: 2.5 }]],
+    ["an empty name", [{ ...groupRing, others: ["", "Cy"] }]],
+    ["a long name", [{ ...groupRing, ringerName: "x".repeat(LIMITS.memberName + 1) }]],
+    ["kind busy", [{ convId: "c", kind: "busy" }]],
+    ["a call id", [{ ...audioRing, callId: "1" }]],
+    ["not a list", { 0: audioRing }],
+  ]) assert.equal(ringing(bad), null, label);
+  assert.equal(parseViewUpdate({ t: "ringing", calls: [], extra: 1 }), null);
+
+  // declineCall: exactly t and convId, renderer to shell and shell to worker.
+  assert.deepEqual(parseRendererAction({ t: "declineCall", convId: "aci:1" }), { t: "declineCall", convId: "aci:1" });
+  assert.deepEqual(parseShellCommand({ t: "declineCall", convId: "aci:1" }), { t: "declineCall", convId: "aci:1" });
+  for (const bad of [{ t: "declineCall", convId: "aci:1", extra: 1 }, { t: "declineCall", convId: "" }, { t: "declineCall" },
+    { t: "declineCall", convId: "aci:1", callId: "7" }]) {
+    assert.equal(parseRendererAction(bad), null);
+    assert.equal(parseShellCommand(bad), null);
+  }
+  // declineFailed: one of the core's three fixed codes.
+  for (const code of ["no call", "locked", "send failed"]) {
+    assert.deepEqual(parseWorkerEvent({ t: "declineFailed", convId: "aci:1", code }), { t: "declineFailed", convId: "aci:1", code });
+    assert.deepEqual(parseViewUpdate({ t: "declineFailed", convId: "aci:1", code }), { t: "declineFailed", convId: "aci:1", code });
+  }
+  assert.equal(parseWorkerEvent({ t: "declineFailed", convId: "aci:1", code: "busy" }), null);
+  assert.equal(parseWorkerEvent({ t: "declineFailed", convId: "aci:1", code: "locked", why: "x" }), null);
+
+  // The core's events, as the worker reads them.
+  const coreRing = (convId, ring, over = {}) => ({ type: "callRinging", convId, ring, ...over });
+  const none = { ringerName: null, others: [], othersCount: 0 };
+  assert.deepEqual(parseCoreCallRinging(coreRing("aci:1", { kind: "audio", ...none })), audioRing);
+  assert.deepEqual(parseCoreCallRinging(coreRing("aci:1", { kind: "video", ...none })), { convId: "aci:1", kind: "video" });
+  assert.deepEqual(parseCoreCallRinging(coreRing("g:abc", { kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 })), groupRing);
+  for (const [label, bad] of [
+    ["a callId key", coreRing("aci:1", { kind: "audio", ...none }, { callId: "42" })],
+    ["a ringId in the ring", coreRing("aci:1", { kind: "audio", ...none, ringId: "1" })],
+    ["a name on a direct ring", coreRing("aci:1", { kind: "audio", ...none, ringerName: "Ann" })],
+    ["others on a direct ring", coreRing("aci:1", { kind: "video", ...none, others: ["Bo"], othersCount: 1 })],
+    ["no ringer on a group ring", coreRing("g:abc", { kind: "group", ...none })],
+    ["three others", coreRing("g:abc", { kind: "group", ringerName: "Ann", others: ["Bo", "Cy", "Di"], othersCount: 3 })],
+    ["a missing key", coreRing("aci:1", { kind: "audio", ringerName: null, others: [] })],
+    ["another type", coreRing("aci:1", { kind: "audio", ...none }, { type: "callRingingx" })],
+    ["an empty chat", coreRing("", { kind: "audio", ...none })],
+  ]) assert.equal(parseCoreCallRinging(bad), null, label);
+  assert.equal(parseCoreCallRingEnded({ type: "callRingEnded", convId: "aci:1" }), "aci:1");
+  assert.equal(parseCoreCallRingEnded({ type: "callRingEnded", convId: "aci:1", callId: "1" }), null);
+  assert.equal(parseCoreCallRingEnded({ type: "callRingEnded" }), null);
+  // Names are data: any text passes as text (the renderer draws text nodes only).
+  for (const p of XSS_PAYLOADS) {
+    assert.deepEqual(ringing([{ ...groupRing, ringerName: p }]).calls[0].ringerName, p);
   }
 });

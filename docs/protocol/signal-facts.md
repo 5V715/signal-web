@@ -5823,6 +5823,81 @@ write `Receiver::ring_declined` (`core/src/receive/call.rs`); wasm `declineCall`
   `addPniSignatureMessageToProto`, `SendMessage.preload.ts` L2625-2629), as for every 1:1 send
   here.
 
+### 12.8 The UI: bar, marker, notification and lines
+
+The worker's ring list (`ui/src/worker-logic.ts`), the shell's forwarding and Decline gate
+(`ui/src/shell-app.ts`), the call notification (`ui/src/notifier.ts`), the renderer's bar,
+marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Messages:
+`ui/src/protocol.ts` (`CallView`, `RingView`, `ringing`, `declineCall`, `declineFailed`). Tests:
+`ui/test/{protocol,worker,notifier,shell,render,layout}.test.mjs` (the call notices sections).
+
+- **What crosses, signal-web's own.** The core's `callRinging`/`callRingEnded` become one
+  `ringing` list: the full list each time, in ring order, at most 16, one per chat; `[]` after a
+  lock. A ring carries the chat and its kind; a group ring also the ringer's name, the first two
+  other members' names and how many others there are. Never a call id, ring id or ACI (every
+  parser is exact, both sides). The shell forwards only known chats, on the chats screen, and
+  passes a renderer's `declineCall` only for a chat of the list it last forwarded; the worker
+  answers a failure with `declineFailed` and one of the core's three codes.
+- **One bar for the whole app, CONFIRMED as Desktop with R14** (D `IncomingCallBar.dom.tsx`
+  L311-374; `stylesheets/components/IncomingCallBar.scss` L7-184; `ts/state/ducks/callingHelpers.std.ts`
+  `getRingingCall` L30-95): the bar is drawn at the renderer's top level, outside the list and the
+  pane, whatever chat is open. It shows the first ringing direct call, else the first group ring.
+  Desktop look on desktop and tablet: fixed 22 px from the top, centred, at most 600 px wide,
+  70 px high, 8 px corners, `#3b3b3b`; a 48 px avatar, the chat's title (bold, white) over the
+  call text; a 40 px round `#f44336` Decline with the phone-down glyph and the tooltip
+  "Decline"; a 0.2 s slide-in, off under reduced motion; Ctrl/Alt+Shift+D declines, also in the
+  composer (L295-308). Tablet: 48 px touch targets.
+  - **DIFFERS: no accept buttons.** Desktop's are replaced by the muted hint "Answer on your
+    phone" (signal-web cannot take calls).
+  - **DIFFERS: a group ring shows at once.** Desktop shows it only once a peek finds someone else
+    in the call (`isAnybodyElseInGroupCall`, L93); signal-web does not peek (R3).
+  - **Phone, INFERRED geometry:** Android rings with a heads-up `CallStyle.forIncomingCall`
+    notification (avatar and name, the call text, a red Decline action; Android
+    `webrtc/CallNotificationBuilder.java` L113-131), which the system draws. signal-web draws it
+    as a card at the top, 8 px inset, full width, with the avatar, the title, the call text, the
+    hint and a red Decline button labelled "Decline". It adds no back level (§8.2).
+  - The bar takes no focus and plays no sound; the Decline is disabled once pressed, until the
+    next list or its failure (the error toast, `icu:Toast--error`, in the open chat).
+- **Row marker, signal-web's own:** every ringing chat's row leads its second line with a
+  handset named "Incoming call", before the typing dots or the kind; never in Note to Self.
+- **Call notification, CONFIRMED with R11** (§12.4): only while notifications are on, the
+  permission is granted and the page is hidden (Desktop: none while its window is active;
+  focus is not tracked, as for messages). Exactly title "Signal", body "Incoming call", at
+  every content level, silent, under its own tag `signal-web-call`, so it neither replaces nor
+  is replaced by a message notification and is never held by the message window. It is raised
+  for a ring new since the last list, closed when no ring is left (a lock closes it too), and its
+  click opens the newest ringing chat.
+- **Lines never notify, CONFIRMED** (CD `saveCallHistory` L1218-1408): a call line arrives as
+  `messageAdded` but the worker posts no `incoming` for it at any content level (at "count" it
+  would not ask the core).
+- **Line texts, CONFIRMED** (D `ts/util/callingNotification.std.ts`
+  `getDirectCallNotificationText` L36-99, `getGroupCallNotificationText` L101-145, with R3;
+  `_locales/en/messages.json`):
+
+  | Line | Text (icu key) |
+  |---|---|
+  | direct, incoming, pending or accepted | "Incoming voice call" / "Incoming video call" (`icu:incomingAudioCall` L5165, `icu:acceptedIncomingAudioCall` L5125; video L5169, L5129) |
+  | direct, outgoing, pending or accepted | "Outgoing voice call" / "Outgoing video call" (`icu:outgoingAudioCall` L5173, `icu:acceptedOutgoingAudioCall` L5141; video L5177, L5145) |
+  | direct, incoming, declined | "Declined voice call" / "Declined video call" (`icu:declinedIncomingAudioCall` L5117 / L5121) |
+  | direct, incoming, missed | "Missed voice call" / "Missed video call" (`icu:missedIncomingAudioCall` L5133 / L5137) |
+  | direct, outgoing, missed or declined | "Unanswered voice call" / "Unanswered video call" (`icu:missedOrDeclinedOutgoingAudioCall` L5149 / L5153) |
+  | group, ringing, started or joined | "You started a video call" (outgoing, `…started-by-you` L5361); "{name} started a video call" (a known creator, `icu:calling__call-notification__started` L5365); else "A video call was started" (`…started-by-someone` L5357) |
+  | group, missed / declined | "Missed video call" (`icu:CallHistory__DescriptionVideoCall--Missed` L12014) / "Declined video call" (`…--Declined` L12022) |
+  | group, accepted | "Incoming video call" / "Outgoing video call" (`icu:acceptedIncomingVideoCall` / `icu:acceptedOutgoingVideoCall`) |
+
+  The direction is the line's `incoming`, never its sender (a synced incoming group line has our
+  ACI as its sender). R1: Desktop has no "Group call started"; its strings are used. DIFFERS
+  (R3): no "The video call has ended" (it needs a peek).
+- **Bar texts, CONFIRMED** (D `IncomingCallBar.dom.tsx` `GroupCallMessage` L105-200): "Incoming
+  voice call" / "Incoming video call" for a direct ring; for a group ring by the other members
+  it rings: "{ringer} is calling you" (`icu:incomingGroupCall__ringing-you` L5181), "… you and
+  {otherMember}" (L5185), "… you, {first}, and {second}" (L5189), "… you, {first}, {second}, and
+  1 other" (L5193), "… you, {first}, {second}, and {remaining} others" (L5197, remaining = others
+  − 2). "Decline" is `icu:declineCall` (L5113).
+- **No actions on lines (R4):** the renderer offers none itself (no "…" menu, long-press sheet,
+  swipe reply, reaction or quote), though it offers a reaction on every other incoming live
+  message; the core refuses each too.
+
 ---
 
 ## Design deltas

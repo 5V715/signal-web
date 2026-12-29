@@ -3,7 +3,8 @@
 // (compose.ts), so the pure ones need no DOM code. Every text here is static English.
 
 import {
-  MAX_SEND_ATTACHMENT_BYTES, type ActionError, type ActionKind, type AttachmentSendError, type NotKept, type SendState,
+  MAX_SEND_ATTACHMENT_BYTES, type ActionError, type ActionKind, type AttachmentSendError, type CallView, type NotKept, type RingView,
+  type SendState,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { CONNECTING_TEXT, LOADING_TEXT } from "../loading.js";
@@ -418,3 +419,73 @@ export const TYPING_TEXT = Object.freeze({
   overflow: (n: number): string => (n === 1 ? `${n} other is typing.` : `${n} others are typing.`),
   plus: (n: number): string => `+${n}`,
 });
+
+/**
+ * Calls (facts 12.8): the incoming call bar and the row marker. Desktop's `icu:incomingAudioCall`
+ * "Incoming voice call" (_locales/en/messages.json L5165), `icu:incomingVideoCall` (L5169) and
+ * `icu:declineCall` "Decline" (L5113); signal-web's own "Answer on your phone" (it cannot take
+ * calls: in place of Desktop's accept buttons) and "Incoming call" (the marker's name, the
+ * notification's body).
+ */
+export const CALL_TEXT_UI = Object.freeze({
+  incomingVoice: "Incoming voice call",
+  incomingVideo: "Incoming video call",
+  decline: "Decline",
+  answerOnPhone: "Answer on your phone",
+  marker: "Incoming call",
+});
+
+/**
+ * A call line's text: Desktop's `getDirectCallNotificationText` (ts/util/callingNotification.std.ts
+ * L36-99) for a direct line; for a group line its `getGroupCallNotificationText` (L101-145)
+ * without the peek (plan R3: the "started" text for ringing, started and joined; the ended texts
+ * for missed, declined and accepted).
+ */
+export function callLineText(v: CallView): string {
+  const kind = v.video ? "video" : "voice";
+  if (v.group) {
+    switch (v.status) {
+      case "missed": return "Missed video call"; // icu:CallHistory__DescriptionVideoCall--Missed (L12014)
+      case "declined": return "Declined video call"; // icu:CallHistory__DescriptionVideoCall--Declined (L12022)
+      // icu:acceptedIncomingVideoCall (L5129) / icu:acceptedOutgoingVideoCall (L5145)
+      case "accepted": return v.incoming ? "Incoming video call" : "Outgoing video call";
+      default:
+        if (!v.incoming) return "You started a video call"; // icu:calling__call-notification__started-by-you (L5361)
+        // icu:calling__call-notification__started (L5365) / …__started-by-someone (L5357)
+        return v.creatorName !== undefined ? `${v.creatorName} started a video call` : "A video call was started";
+    }
+  }
+  switch (v.status) {
+    // icu:incomingAudioCall / icu:acceptedIncomingAudioCall (L5125) and their video ones;
+    // icu:outgoingAudioCall (L5173) / icu:acceptedOutgoingAudioCall (L5141) and their video ones
+    case "pending":
+    case "accepted":
+      return v.incoming ? `Incoming ${kind} call` : `Outgoing ${kind} call`;
+    // icu:declinedIncomingAudioCall (L5117) / icu:missedOrDeclinedOutgoingAudioCall (L5149) and video
+    case "declined":
+      return v.incoming ? `Declined ${kind} call` : `Unanswered ${kind} call`;
+    // icu:missedIncomingAudioCall (L5133) / icu:missedOrDeclinedOutgoingAudioCall and video
+    default:
+      return v.incoming ? `Missed ${kind} call` : `Unanswered ${kind} call`;
+  }
+}
+
+/**
+ * A group ring's bar text: Desktop's `GroupCallMessage` (IncomingCallBar.dom.tsx L105-200), the
+ * `icu:incomingGroupCall__ringing-*` strings (L5181-5197) by how many other members it rings:
+ * none, 1, 2, 3, more ("and {remaining, plural, one {# other} other {# others}}", remaining =
+ * othersCount − 2). Names are data: the caller shows the result as text only.
+ */
+export function groupRingText(r: RingView): string {
+  // A valid group ring names everyone it counts (protocol parseRingView); the fallbacks are signal-web's names::UNKNOWN_MEMBER.
+  const unknown = ACTION_TEXT.unknownMember;
+  const ringer = r.ringerName ?? unknown;
+  const count = r.othersCount ?? 0;
+  const [first = unknown, second = unknown] = r.others ?? [];
+  if (count <= 0) return `${ringer} is calling you`;
+  if (count === 1) return `${ringer} is calling you and ${first}`;
+  if (count === 2) return `${ringer} is calling you, ${first}, and ${second}`;
+  if (count === 3) return `${ringer} is calling you, ${first}, ${second}, and 1 other`;
+  // Past 3 the remaining count is at least 2: ICU's `other` form.
+  return `${ringer} is calling you, ${first}, ${second}, and ${count - 2} others`;
+}

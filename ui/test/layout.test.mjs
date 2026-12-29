@@ -397,3 +397,43 @@ test("reduced_motion_keeps_spoiler_dots_still", () => {
   const plain = CSS.replace(/\/\*[\s\S]*?\*\//g, "");
   assert.match(plain, /@media \(prefers-reduced-motion: reduce\) \{\s*\.spoiler::before, \.spoiler::after \{ animation: none; \}\s*\}/);
 });
+
+test("call_bar_uses_desktops_geometry_and_androids_card_on_phone", () => {
+  // Desktop's IncomingCallBar (IncomingCallBar.scss L7-184, plan R14).
+  assert.equal(prop(".call-bar", "position"), "fixed");
+  assert.equal(prop(".call-bar", "top"), "22px");
+  assert.equal(prop(".call-bar", "justify-content"), "center", "centred");
+  assert.equal(prop(".call-bar-inner", "max-width"), "600px");
+  assert.equal(prop(".call-bar-inner", "height"), "70px");
+  assert.equal(prop(".call-bar-inner", "border-radius"), "8px");
+  assert.equal(prop(".call-bar-inner", "background"), "#3b3b3b");
+  assert.equal(prop(".call-bar-inner", "color"), "#fff");
+  const anims = RULES.filter(([sels, d]) => sels.includes(".call-bar-inner") && d.has("animation")).map(([, d]) => d.get("animation"));
+  assert.match(anims[0] ?? "", /^call-bar-in \.2s /, "the 0.2 s slide-in");
+  assert.deepEqual(anims.slice(1), ["none"], "none under reduced motion (the only other rule)");
+  assert.equal(prop(".call-bar .call-av", "width"), "48px");
+  assert.equal(prop(".call-bar .call-av", "height"), "48px");
+  assert.equal(prop(".call-title", "font-weight"), "700");
+  assert.equal(prop(".call-decline", "width"), "40px");
+  assert.equal(prop(".call-decline", "height"), "40px");
+  assert.equal(prop(".call-decline", "border-radius"), "50%");
+  assert.equal(prop(".call-decline", "background"), "#f44336");
+  assert.equal(prop(".call-decline-label", "display"), "none", "desktop: the icon alone");
+  // No slide under reduced motion.
+  const reduced = [...CSS.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([^{}]*\{[^{}]*\})+\s*\}/g)].map((m) => m[0]).join("\n");
+  assert.match(reduced, /\.call-bar-inner \{ animation: none; \}/);
+  // Tablet: the same look with 48 px touch targets.
+  assert.equal(prop(':root[data-layout="tablet"] .call-decline', "width"), "48px");
+  assert.equal(prop(':root[data-layout="tablet"] .call-decline', "height"), "48px");
+  // Phone: Android's heads-up card, 8 px inset, full width, the Decline labelled.
+  assert.equal(prop(':root[data-layout="phone"] .call-bar', "top"), "8px");
+  assert.equal(prop(':root[data-layout="phone"] .call-bar', "padding"), "0 8px");
+  assert.equal(prop(':root[data-layout="phone"] .call-bar-inner', "max-width"), "none");
+  assert.equal(prop(':root[data-layout="phone"] .call-bar-inner', "width"), "100%");
+  assert.equal(prop(':root[data-layout="phone"] .call-decline-label', "display"), "inline");
+  assert.equal(prop(':root[data-layout="phone"] .call-decline', "height"), "48px");
+  // Nothing of the bar is sized by the viewport (renderer_sizes_nothing_by_the_viewport covers vh).
+  const viewport = RULES.filter(([sels]) => sels.some((s) => /call-/.test(s)))
+    .filter(([, d]) => [...d.values()].some((v) => /\d(\.\d+)?[sld]?v(h|w|min|max)\b/.test(v)));
+  assert.deepEqual(viewport, []);
+});

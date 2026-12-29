@@ -6,7 +6,8 @@
 import {
   DEFAULT_REACTIONS, LIMITS, validRanges,
   type AttachmentCode, type AttachmentView, type Conversation, type HistoryProgress, type MediaDay, type MediaLoadProgress,
-  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type SendState, type StyleKind,
+  type MemberView, type Message, type MessageStatus, type QuoteView, type RangeView, type ReactionsView, type RingView, type SendState,
+  type StyleKind,
 } from "../protocol.js";
 import { formatSize } from "../bytes.js";
 import { playbackText } from "../playback.js";
@@ -14,7 +15,7 @@ import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, AUDIO_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  EMOJI_TEXT, FORMAT_TEXT, NOTE_TO_SELF_TEXT, REACTION_TEXT, SPOILER_LABEL, TYPING_TEXT,
+  EMOJI_TEXT, FORMAT_TEXT, NOTE_TO_SELF_TEXT, REACTION_TEXT, SPOILER_LABEL, TYPING_TEXT, CALL_TEXT_UI, callLineText, groupRingText,
 } from "./texts.js";
 import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -1562,7 +1563,7 @@ export function renderListHead(text: string, doc: Document = document): HTMLHead
  */
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,
-  picture: string | null = null, onBroken: (url: string) => void = () => {}, typing = false,
+  picture: string | null = null, onBroken: (url: string) => void = () => {}, typing = false, ringing = false,
 ): HTMLButtonElement {
   const b = el("button", selected ? "conv sel" : "conv", "", doc);
   b.setAttribute("type", "button");
@@ -1587,6 +1588,8 @@ export function renderConversationRow(
   // empty chat has none (`messageText || isUnread`, facts 6.16): only the unread badge, if any.
   if (!nts || badge) {
     const bottom = el("span", "row", "", doc);
+    // A call rings in this chat (facts 12.8): the marker leads the line, before the dots or the kind.
+    if (!nts && ringing) bottom.appendChild(renderCallMarker(doc));
     if (!nts && typing && c.sendState !== "pending") bottom.appendChild(renderTypingAnimation("row", doc));
     else if (!nts) bottom.appendChild(el("span", "kind", conversationKind(c), doc));
     if (badge) bottom.appendChild(el("span", "badge", String(Math.min(c.unread, 999)), doc));
@@ -1595,6 +1598,113 @@ export function renderConversationRow(
   b.append(av, col);
   b.addEventListener("click", () => onPick(c.id));
   return b;
+}
+
+// ---- calls (facts 12.8) ----------------------------------------------------------------------
+
+/** The call glyphs: a handset, a handset hung up (the Decline), a camera; our own drawings. */
+export type CallGlyph = "phone" | "phone-down" | "video";
+const HANDSET = "M6.6 3.2l3 3.4-1.9 2.2a12.5 12.5 0 0 0 7.5 7.5l2.2-1.9 3.4 3-1.5 2.3c-.4.6-1.1.9-1.8.8C10.4 19.7 4.3 13.6 3.5 6.5c-.1-.7.2-1.4.8-1.8z";
+
+/**
+ * A decorative 20 px call glyph in currentColor (its control or text carries the name).
+ * `missed`: the missed variant, the glyph struck through. Built element by element.
+ */
+export function callIcon(kind: CallGlyph, doc: Document = document, missed = false): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "20", height: "20", fill: "none", stroke: "currentColor",
+    "stroke-width": "1.8", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": missed ? kind + "-missed" : kind,
+  }, doc);
+  if (kind === "video") {
+    svg.appendChild(svgEl("rect", { x: "2.5", y: "6.5", width: "13", height: "11", rx: "2.5" }, doc));
+    svg.appendChild(svgEl("path", { d: "M15.5 10.5l6-3.5v10l-6-3.5z" }, doc));
+  } else if (kind === "phone-down") {
+    svg.appendChild(svgEl("path", { d: HANDSET, fill: "currentColor", transform: "rotate(135 12 12)" }, doc));
+  } else {
+    // Struck through, the handset is drawn as an outline so the stroke shows across it.
+    svg.appendChild(svgEl("path", { d: HANDSET, fill: missed ? "none" : "currentColor" }, doc));
+  }
+  if (missed) svg.appendChild(svgEl("path", { d: "M3.5 3.5l17 17" }, doc));
+  return svg;
+}
+
+/** The chat list's marker of a ringing chat: a handset named "Incoming call" (role img: it has no text). */
+export function renderCallMarker(doc: Document = document): HTMLSpanElement {
+  const m = el("span", "call-marker", "", doc);
+  m.setAttribute("role", "img");
+  m.setAttribute("aria-label", CALL_TEXT_UI.marker);
+  m.setAttribute("title", CALL_TEXT_UI.marker);
+  m.appendChild(callIcon("phone", doc));
+  return m;
+}
+
+/** The ring the bar shows: the first direct one, else the first group one (Desktop `getRingingCall`). */
+export function pickRing(calls: readonly RingView[]): RingView | null {
+  return calls.find((r) => r.kind !== "group") ?? calls[0] ?? null;
+}
+
+/** The bar's call text: Desktop's "Incoming voice/video call", or its group ring text. */
+export function ringText(r: RingView): string {
+  if (r.kind === "group") return groupRingText(r);
+  return r.kind === "video" ? CALL_TEXT_UI.incomingVideo : CALL_TEXT_UI.incomingVoice;
+}
+
+/**
+ * The app-wide incoming call bar (plan R14; Desktop `IncomingCallBar.dom.tsx` L311-374): the
+ * ringing chat's 48 px avatar, its title over the call text, the muted hint "Answer on your phone"
+ * in place of Desktop's accept buttons, and the round red Decline (a phone-down glyph, named and
+ * titled "Decline"; on phone its label shows too: the CSS decides, the DOM is the same). Text
+ * nodes only; no sound or media element. A polite status region: it takes no focus.
+ */
+export function renderCallBar(
+  r: RingView, c: Conversation, picture: string | null, onDecline: () => void, doc: Document = document,
+  onBroken: (url: string) => void = () => {},
+): HTMLDivElement {
+  const bar = el("div", "call-bar", "", doc);
+  bar.setAttribute("role", "status");
+  const inner = el("div", "call-bar-inner", "", doc);
+  const title = conversationTitle(c);
+  const av = renderAvatar(c.id, title, picture, onBroken, doc, c.noteToSelf === true);
+  av.classList.add("call-av");
+  const body = el("div", "call-body", "", doc);
+  const name = safeText(title, doc);
+  name.className = "call-title";
+  name.setAttribute("dir", "auto");
+  const text = safeText(ringText(r), doc);
+  text.className = "call-text";
+  text.setAttribute("dir", "auto");
+  body.append(name, text);
+  const hint = el("span", "call-hint", CALL_TEXT_UI.answerOnPhone, doc);
+  const decline = el("button", "call-decline", "", doc);
+  decline.setAttribute("type", "button");
+  decline.setAttribute("aria-label", CALL_TEXT_UI.decline);
+  decline.setAttribute("title", CALL_TEXT_UI.decline);
+  const label = el("span", "call-decline-label", CALL_TEXT_UI.decline, doc);
+  label.setAttribute("aria-hidden", "true");
+  decline.append(callIcon("phone-down", doc), label);
+  decline.addEventListener("click", () => onDecline());
+  inner.append(av, body, hint, decline);
+  bar.appendChild(inner);
+  return bar;
+}
+
+/**
+ * A call-history line in the timeline (facts 12.8): its glyph (video or handset; struck through
+ * when missed or declined), Desktop's text (callLineText) and the time. Text nodes only; it
+ * takes no action (no menu, reactions, reply or quote).
+ */
+export function renderCallLine(m: Message, now: number = Date.now(), doc: Document = document): HTMLDivElement {
+  const v = m.call;
+  const missed = v !== undefined && (v.status === "missed" || v.status === "declined");
+  const line = el("div", missed ? "call-line missed" : "call-line", "", doc);
+  const icon = el("span", "call-icon", "", doc);
+  icon.appendChild(callIcon(v?.video === true || v?.group === true ? "video" : "phone", doc, missed));
+  const text = safeText(v ? callLineText(v) : "", doc);
+  text.className = "call-line-text";
+  text.setAttribute("dir", "auto");
+  line.append(icon, text, el("span", "time", formatTime(m.ts, now), doc));
+  return line;
 }
 
 /**

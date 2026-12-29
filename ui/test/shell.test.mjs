@@ -5778,3 +5778,95 @@ test("shell_forwards_typing_for_known_chats_only", async () => {
   // It never reaches the notifier as an incoming message would, and the worker gets nothing back.
   assert.deepEqual(w.sent, []);
 });
+
+// ---- call notices (Task 6) ---------------------------------------------------------------------
+
+const ringA = { convId: "a", kind: "audio" };
+const ringB = { convId: "b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 };
+const ringingOf = (r) => r.got.filter((u) => u.t === "ringing");
+
+test("decline_passes_only_for_a_ringing_known_chat", async () => {
+  // Review Focus 2: a Decline reaches the worker only for a chat of the last ringing list.
+  const { notify, w, r } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  const declines = () => w.sent.filter((c) => c.t === "declineCall");
+  // Nothing rings: refused (a message request's Missed line never rings either).
+  r.act({ t: "declineCall", convId: "a" });
+  assert.deepEqual(declines(), []);
+  // An unknown chat's ring is never forwarded, so its Decline is refused too.
+  w.emit({ t: "ringing", calls: [ringA, { convId: "stranger", kind: "audio" }] });
+  assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [ringA] });
+  r.act({ t: "declineCall", convId: "stranger" });
+  r.act({ t: "declineCall", convId: "b" }); // known, not ringing
+  r.act({ t: "declineCall", convId: "a", callId: "7" }); // malformed
+  assert.deepEqual(declines(), []);
+  r.act({ t: "declineCall", convId: "a" });
+  assert.deepEqual(declines(), [{ t: "declineCall", convId: "a" }]);
+  // Its ring ended: refused again.
+  w.emit({ t: "ringing", calls: [] });
+  r.act({ t: "declineCall", convId: "a" });
+  assert.equal(declines().length, 1);
+  // A fixed failure code for a known chat goes to the renderer; one for an unknown chat does not.
+  w.emit({ t: "declineFailed", convId: "a", code: "send failed" });
+  w.emit({ t: "declineFailed", convId: "stranger", code: "no call" });
+  assert.deepEqual(r.got.filter((u) => u.t === "declineFailed"), [{ t: "declineFailed", convId: "a", code: "send failed" }]);
+  // The notifier got the known ids only, and nothing about the ring reached a message path.
+  assert.deepEqual(notify.shown.map((x) => x.text), [{ title: "Signal", body: "Incoming call" }]);
+  // A ring for a chat the list did not have yet shows once the chat is known.
+  w.emit({ t: "ringing", calls: [{ convId: "late", kind: "video" }] });
+  assert.deepEqual(ringingOf(r).at(-1).calls, []);
+  w.emit(convs("a", "b", "late"));
+  assert.deepEqual(ringingOf(r).at(-1).calls, [{ convId: "late", kind: "video" }]);
+  r.act({ t: "declineCall", convId: "late" });
+  assert.deepEqual(declines().at(-1), { t: "declineCall", convId: "late" });
+});
+
+test("lock_while_ringing_clears_the_bar_and_the_notification", async () => {
+  // Review Focus 5: a lock while ringing leaves no bar, marker or notification and sends nothing.
+  for (const end of ["locking", "pair", "unlinked"]) {
+    const { notify, w, r, env } = await notifyChats("granted");
+    w.emit({ t: "notifySetting", on: true });
+    w.emit({ t: "ringing", calls: [ringA, ringB] });
+    assert.deepEqual(ringingOf(r), [{ t: "ringing", calls: [ringA, ringB] }]);
+    assert.equal(notify.shown.length, 1);
+    if (end === "locking") w.emit({ t: "locking" });
+    else if (end === "pair") w.emit({ t: "state", state: "pair" });
+    else w.emit({ t: "unlinked" });
+    assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [] }, end);
+    assert.ok(notify.shown[0].closed, end + ": the notification closed");
+    // Nothing went to the worker for the ring, and a Decline of the old session is refused.
+    r.act({ t: "declineCall", convId: "a" });
+    env.renderers.at(-1).act({ t: "declineCall", convId: "a" });
+    assert.deepEqual(w.sent.filter((c) => c.t === "declineCall"), [], end);
+    // The next session starts with nothing ringing.
+    w.emit({ t: "state", state: "chats" });
+    w.emit(convs("a", "b"));
+    const fresh = env.renderers.at(-1);
+    fresh.act({ t: "declineCall", convId: "a" });
+    assert.deepEqual(w.sent.filter((c) => c.t === "declineCall"), [], end);
+    assert.deepEqual(ringingOf(fresh).filter((u) => u.calls.length > 0), [], end);
+  }
+});
+
+test("rings_reach_the_renderer_on_the_chats_screen_only", async () => {
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "link" });
+  w.emit({ t: "ringing", calls: [ringA] });
+  assert.deepEqual(ringingOf(r), [], "not on the link screen");
+  // The same session's chats screen shows it once its chat is known.
+  w.emit({ t: "state", state: "chats" });
+  assert.deepEqual(ringingOf(r), []);
+  w.emit(convs("a", "b"));
+  assert.deepEqual(ringingOf(r), [{ t: "ringing", calls: [ringA] }]);
+  // Malformed lists are dropped; the same list is not repeated.
+  w.emit({ t: "ringing", calls: [ringB, ringB] });
+  w.emit({ t: "ringing", calls: [{ ...ringB, callId: "1" }] });
+  w.emit({ t: "ringing", calls: [ringA] });
+  w.emit(convs("a", "b"));
+  assert.deepEqual(ringingOf(r), [{ t: "ringing", calls: [ringA] }]);
+  w.emit({ t: "ringing", calls: [ringB] });
+  assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [ringB] });
+});

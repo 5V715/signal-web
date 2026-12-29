@@ -1000,6 +1000,55 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   20% { opacity: 1; transform: scale(1); }
   40%, 100% { opacity: .4; transform: scale(.75); }
 }
+/* ---- calls (facts 12.8) ---- */
+/* The incoming call bar (plan R14): Desktop's IncomingCallBar (stylesheets/components/
+   IncomingCallBar.scss L7-184): fixed 22 px from the top, centred, at most 600 px wide, 70 px
+   high, 8 px corners, #3b3b3b with white text; a 48 px avatar, the title over the call text, the
+   muted hint in place of the accept buttons, a 40 px round #f44336 Decline; a 0.2 s slide-in.
+   It covers the top of the content without moving it (sized in px and %, never the viewport). */
+.call-slot:empty { display: none; }
+.call-bar {
+  position: fixed; top: 22px; left: 0; right: 0; z-index: 101; display: flex; justify-content: center;
+  padding: 0 16px; box-sizing: border-box; pointer-events: none;
+}
+.call-bar-inner {
+  pointer-events: auto; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 600px; height: 70px;
+  box-sizing: border-box; padding: 0 16px; border-radius: 8px; background: #3b3b3b; color: #fff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .35); animation: call-bar-in .2s ease-out;
+}
+.call-bar .call-av { width: 48px; height: 48px; font-size: 18px; }
+.call-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.call-title { font-weight: 700; font-size: 14px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-text { font-size: 13px; color: #e9e9e9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-hint { flex: none; font-size: 12px; color: #c6c6c6; }
+.call-decline {
+  flex: none; display: flex; align-items: center; justify-content: center; gap: 8px; width: 40px; height: 40px; padding: 0;
+  border: 0; border-radius: 50%; background: #f44336; color: #fff; cursor: pointer;
+}
+.call-decline:disabled { opacity: .5; cursor: default; }
+.call-decline:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.call-decline-label { display: none; }
+@keyframes call-bar-in {
+  from { transform: translateY(-100%); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .call-bar-inner { animation: none; }
+}
+/* The ringing row's marker leads its second line (the badge stays at the end). */
+.conv .row:has(> .call-marker) { justify-content: flex-start; }
+.call-marker { flex: none; display: inline-flex; align-items: center; color: var(--accent); }
+.call-marker > svg { width: 16px; height: 16px; }
+/* A call-history line: centred in the timeline, the glyph, the text and the time (Desktop's
+   CallingNotification); missed and declined calls draw the struck glyph in the error colour. */
+.call-line {
+  align-self: center; display: flex; align-items: center; gap: 8px; max-width: 100%; box-sizing: border-box;
+  margin: 8px auto; padding: 6px 12px; border-radius: 16px; background: var(--subtle); color: var(--text); font-size: 13px;
+}
+.call-line .call-icon { flex: none; display: inline-flex; color: var(--text-2); }
+.call-line.missed .call-icon { color: var(--danger); }
+.call-line .call-line-text { min-width: 0; overflow-wrap: anywhere; }
+.call-line .time { flex: none; font-size: 12px; color: var(--muted); }
 /* ---- phone and tablet ---- */
 /* Only for the layouts the shell reports (renderer main.ts "layout"): every rule here starts with
    :root[data-layout] or :root[data-touch], so a rule without that prefix is a desktop rule. */
@@ -1143,3 +1192,18 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   :root[data-layout="phone"] .typing-anim .dot,
   :root[data-layout="phone"] .typing-anim.bare .dot { animation: none; }
 }
+/* The incoming call bar on tablet: Desktop's look, with 48 px touch targets. */
+:root[data-layout="tablet"] .call-decline { width: 48px; height: 48px; }
+/* On phone, Android's heads-up incoming-call card (CallStyle.forIncomingCall): a card at the top,
+   8 px inset, full width; the avatar, the title and the call text, then the hint and a red
+   "Decline" button with its label. Signal-web's own geometry (the system draws Android's). */
+:root[data-layout="phone"] .call-bar { top: 8px; padding: 0 8px; }
+:root[data-layout="phone"] .call-bar-inner {
+  display: grid; grid-template-columns: 48px minmax(0, 1fr) auto; grid-template-areas: "av body body" "hint hint decline";
+  gap: 12px; max-width: none; width: 100%; height: auto; padding: 16px; border-radius: 16px;
+}
+:root[data-layout="phone"] .call-bar .call-av { grid-area: av; }
+:root[data-layout="phone"] .call-body { grid-area: body; align-self: center; }
+:root[data-layout="phone"] .call-hint { grid-area: hint; align-self: center; }
+:root[data-layout="phone"] .call-decline { grid-area: decline; width: auto; height: 48px; padding: 0 20px; border-radius: 24px; }
+:root[data-layout="phone"] .call-decline-label { display: inline; font-size: 14px; font-weight: 600; }
