@@ -458,6 +458,10 @@ const ACTION_PAIRS = [
   [".action-item", "background", "surface", null, null],
   [".action-item", "color", "text", "surface", 4.5],
   [".action-item:focus-visible", "outline", "accent", "surface", 3],
+  // The chat header's menu button (desktop "More Info" ⋯, a ghost on --surface) and its dialog.
+  [".pane-head .overflow", "color", "text-2", "surface", 4.5],
+  [".pane-head .overflow:focus-visible", "outline", "accent", "surface", 3],
+  [".overflow-menu", "background", "overlay", null, null],
   [".react-picker", "background", "overlay", null, null],
   [".react-box", "background", "surface", null, null],
   [".react-box", "border", "border", null, null],

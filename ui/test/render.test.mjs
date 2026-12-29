@@ -1737,14 +1737,17 @@ test("desktop_chats_screen_is_unchanged_by_the_layout_code", () => {
     assert.equal(d.querySelector(".side-head h1").textContent, "Chats", tag);
     const overflows = [...d.querySelectorAll(".overflow")];
     assert.equal(overflows.length, 2, `${tag}: both ⋮ are in the DOM`);
-    assert.ok(overflows.every((b) => b.hidden === true), `${tag}: every ⋮ is hidden`);
+    assert.ok(listOverflow(d).hidden === true, `${tag}: the list's ⋮ is hidden`);
+    // The chat's menu (Pin chat) is Desktop's "More Info" ⋯ (pin from web Task 5).
+    assert.ok(chatOverflow(d).hidden === false, `${tag}: the chat's menu button is shown`);
+    assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info", tag);
     const shown = [...d.querySelector(".side-actions").children].filter((e) => e.tagName === "BUTTON" && !e.hidden);
     assert.deepEqual(shown.map((b) => b.className), ["ghost theme-toggle", "ghost notify-toggle", "ghost media-entry", "ghost reset-entry", "ghost"], tag);
     assert.deepEqual(shown.slice(2).map((b) => b.textContent), [R.MEDIA_TEXT.entry, "Reset", "Lock"], tag);
     const keep = button(d, "Keep media automatically");
     assert.ok(keep && !keep.hidden, `${tag}: the header toggle stays`);
     assert.equal(keep.parentElement.className, "pane-head");
-    // The ⋮ of the header comes after the toggle (shown only in phone and tablet).
+    // The header's menu button comes after the toggle.
     assert.ok(keep.nextElementSibling === chatOverflow(d), tag);
   }
 });
@@ -1824,7 +1827,7 @@ test("conversation_overflow_toggles_keep_media", () => {
   assert.equal(more.getAttribute("aria-haspopup"), "menu");
   r.click(more);
   const items = [...overflowMenu(d).querySelectorAll("button")];
-  assert.equal(items.length, 1);
+  assert.equal(items.length, 2, "Keep media, then Pin chat");
   assert.equal(items[0].textContent, "Keep media automatically");
   assert.equal(items[0].getAttribute("role"), "menuitemcheckbox");
   assert.equal(items[0].getAttribute("aria-checked"), "false");
@@ -1836,12 +1839,13 @@ test("conversation_overflow_toggles_keep_media", () => {
   assert.equal(overflowMenu(d).querySelector("button").getAttribute("aria-checked"), "true");
   r.click(overflowMenu(d).querySelector("button"));
   assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
-  // Back to desktop: the ⋮ hide, the title is "Chats" again, nothing else changes.
+  // Back to desktop: the list's ⋮ hides, the chat's becomes "More Info", the title is "Chats" again.
   r.h.apply({ t: "layout", mode: "desktop", touch: false });
   assert.equal(d.documentElement.hasAttribute("data-layout"), false);
   assert.equal(d.documentElement.hasAttribute("data-touch"), false);
   assert.equal(d.querySelector(".side-head h1").textContent, "Chats");
-  assert.ok([...d.querySelectorAll(".overflow")].every((b) => b.hidden));
+  assert.ok(listOverflow(d).hidden);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
   assert.equal([...button(d, "Lock").querySelectorAll("span")].at(-1).className, "", "the Lock text is shown again");
   // A touch-less phone layout (a narrow desktop window) keeps the ⋮ menus.
   r.h.apply({ t: "layout", mode: "phone", touch: false });
@@ -1893,6 +1897,228 @@ test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
   assert.ok(d.querySelector(".media-dialog"));
   r.click(listOverflow(d));
   assert.ok(overflowMenu(d) === null);
+});
+
+// ---- pin from signal-web: the header menu (Pin chat / Unpin chat), limit and error toasts ----
+
+const pinsSent = (r) => r.sent.filter((a) => a.t === "pinChat" || a.t === "unpinChat");
+const callStatusOf = (document) => document.querySelector(".chats > .call-status");
+/** Four pinned chats besides CONV and CONV2 (the limit, Desktop's 4). */
+const FOUR_PINNED = [0, 1, 2, 3].map((p) => ({ id: "aci:p" + p, kind: "direct", title: "P" + p, lastTs: 10 + p, unread: 0, autoKeep: false, pinned: p }));
+
+test("desktop_header_menu_pins_and_unpins", () => {
+  const r = phoneChat({ layout: "desktop", focus: true });
+  const d = r.document;
+  try {
+    const more = chatOverflow(d);
+    assert.ok(more.hidden === false, "shown on desktop");
+    assert.equal(more.getAttribute("aria-label"), "More Info");
+    assert.equal(more.textContent, "\u22EF");
+    assert.equal(more.getAttribute("aria-haspopup"), "menu");
+    assert.ok(button(d, "Keep media automatically").nextElementSibling === more, "after the Keep media button");
+    // The list's ⋮ stays hidden on desktop (its buttons are shown).
+    assert.ok(listOverflow(d).hidden === true);
+    r.click(more);
+    assert.ok(overflowMenu(d), "the menu opens");
+    assert.deepEqual(menuLabels(d), ["Pin chat"]);
+    assert.equal(overflowMenu(d).querySelector("[role=menu]").getAttribute("aria-label"), "More Info");
+    assert.equal(more.getAttribute("aria-expanded"), "true");
+    r.click(menuItem(d, "Pin chat"));
+    assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV.id }]);
+    assert.ok(overflowMenu(d) === null, "the menu closes");
+    assert.equal(more.getAttribute("aria-expanded"), "false");
+    assert.ok(r.f.last === more, "focus back on the button");
+    // Pinned once the core says so (pin-after-save): then the entry unpins.
+    r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+    r.click(chatOverflow(d));
+    assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+    r.click(menuItem(d, "Unpin chat"));
+    assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  } finally { r.f.restore(); }
+});
+
+test("tablet_header_menu_has_keep_media_then_pin", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  const more = chatOverflow(d);
+  assert.equal(more.getAttribute("aria-label"), "More options");
+  assert.equal(more.textContent, "\u22EE");
+  r.click(more);
+  assert.deepEqual(menuLabels(d), ["Keep media automatically", "Pin chat"]);
+  assert.equal(overflowMenu(d).querySelector("[role=menu]").getAttribute("aria-label"), "More options");
+  const keep = menuItem(d, "Keep media automatically");
+  assert.equal(keep.getAttribute("role"), "menuitemcheckbox");
+  assert.equal(keep.getAttribute("aria-checked"), "false");
+  assert.equal(menuItem(d, "Pin chat").getAttribute("role"), "menuitem");
+  // aria-checked follows autoKeep while the menu is open.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, autoKeep: true }] });
+  assert.equal(menuItem(d, "Keep media automatically").getAttribute("aria-checked"), "true");
+  assert.equal(menuItem(d, "Pin chat").hasAttribute("aria-checked"), false, "only Keep media is a checkbox");
+  r.click(menuItem(d, "Keep media automatically"));
+  assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
+  assert.ok(overflowMenu(d) === null);
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Keep media automatically").getAttribute("aria-checked"), "true");
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV.id }]);
+});
+
+test("phone_header_menu_has_no_pin", () => {
+  const r = phoneChat({ layout: "phone" });
+  const d = r.document;
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More options");
+  assert.equal(chatOverflow(d).textContent, "\u22EE");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically"]);
+  assert.deepEqual(pinsSent(r), []);
+});
+
+test("header_menu_follows_the_layout", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically", "Pin chat"]);
+  // To desktop: the open menu (its entries are the tablet's) goes; the button becomes "More Info".
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.ok(overflowMenu(d) === null);
+  assert.equal(d.querySelector(".app").inert, false);
+  assert.ok(chatOverflow(d).hidden === false);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
+  assert.equal(chatOverflow(d).textContent, "\u22EF");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Pin chat"]);
+  // Back to phone: closed again, ⋮ and "More options".
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.ok(overflowMenu(d) === null);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More options");
+  assert.equal(chatOverflow(d).textContent, "\u22EE");
+  // A header drawn again keeps the layout's button.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  r.h.apply({ t: "identityChanged", convId: CONV.id });
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
+  assert.ok(chatOverflow(d).hidden === false);
+});
+
+test("pin_limit_toast_sends_nothing", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.h.apply({ t: "conversations", items: FOUR_PINNED });
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r), [], "nothing sent");
+  assert.ok(callStatusOf(d).textContent === "", "said on the next tick");
+  r.run(0);
+  assert.ok(callStatusOf(d).textContent === "You can only pin up to 4 chats");
+  // Unpinning one of the four always works.
+  r.click(r.row("P2"));
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.deepEqual(pinsSent(r), [{ t: "unpinChat", convId: "aci:p2" }]);
+  // Three pinned: a fourth may be pinned.
+  const { pinned: _p, ...unpinned } = FOUR_PINNED[2];
+  r.h.apply({ t: "conversations", items: [unpinned] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "pinChat", convId: CONV.id });
+});
+
+test("pin_failed_shows_a_toast", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "full" });
+  r.run(0);
+  assert.ok(callStatusOf(d).textContent === "You can only pin up to 4 chats");
+  for (const code of ["failed", "unavailable", "locked"]) {
+    r.h.apply({ t: "pinFailed", convId: CONV2.id, pinned: false, code });
+    assert.ok(callStatusOf(d).textContent === "", code + ": emptied, then said");
+    r.run(0);
+    assert.ok(callStatusOf(d).textContent === "An error has occurred", code);
+  }
+  // An unknown chat: nothing is said (no tick queued, the region unchanged).
+  r.h.apply({ t: "pinFailed", convId: "aci:9", pinned: true, code: "failed" });
+  assert.equal(r.live(0), 0);
+  assert.ok(callStatusOf(d).textContent === "An error has occurred");
+});
+
+test("pin_toggle_waits_for_the_answer", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 1);
+  // In flight (the worker would drop a second request): the entry is disabled and sends nothing.
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 1, "nothing more sent");
+  // The failure answers it: the entry works again (updated in the open menu).
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "failed" });
+  assert.equal(menuItem(d, "Pin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 2);
+  // Another chat is not blocked by this one.
+  r.click(r.row("Max"));
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "pinChat", convId: CONV2.id });
+  // The core's update answers it; an open menu shows the new state.
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  // A screen change (a lock) answers nothing: it clears what was in flight.
+  r.h.apply({ t: "screen", screen: "otherTab" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }, CONV2] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.equal(pinsSent(r).filter((a) => a.t === "unpinChat").length, 2);
+});
+
+test("pin_menu_is_built_without_sinks", () => {
+  for (const layout of ["desktop", "tablet"]) {
+    const r = phoneChat({ layout });
+    const d = r.document;
+    r.click(chatOverflow(d));
+    const items = [...overflowMenu(d).querySelectorAll("button")];
+    assert.ok(items.length > 0);
+    for (const b of items) {
+      assert.equal(b.childNodes.length, 1, layout);
+      assert.equal(b.childNodes[0].nodeType, 3, layout + ": the label is a text node");
+    }
+    assert.equal(chatOverflow(d).childNodes.length, 1);
+    assert.equal(chatOverflow(d).childNodes[0].nodeType, 3);
+  }
+});
+
+test("action_entry_icon_is_drawn_before_the_label", () => {
+  const { document } = installDom();
+  const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const box = R.renderActionMenu([{ label: "Pin chat", icon, act() {} }, { label: "Plain", act() {} }], document);
+  const [a, b] = [...box.querySelectorAll("button")];
+  assert.equal(a.childNodes.length, 2);
+  assert.equal(a.childNodes[0].nodeName.toLowerCase(), "svg");
+  assert.equal(a.childNodes[1].nodeType, 3);
+  assert.equal(a.textContent, "Pin chat");
+  assert.equal(b.childNodes.length, 1);
+  assert.equal(b.childNodes[0].nodeType, 3);
+});
+
+test("pin_texts_are_desktops_and_androids", async () => {
+  const X = await import("../build/renderer/texts.js");
+  assert.deepEqual({ ...X.PIN_TEXT }, {
+    pin: "Pin chat", unpin: "Unpin chat", phonePin: "Pin", phoneUnpin: "Unpin",
+    full: "You can only pin up to 4 chats", moreInfo: "More Info",
+  });
+  assert.ok(Object.isFrozen(X.PIN_TEXT));
 });
 
 // ---- phone single pane, tablet two panes, closing a chat ----

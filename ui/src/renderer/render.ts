@@ -1041,8 +1041,8 @@ export interface MessageActionsView {
   deleteFailed?: (button: HTMLElement) => void;
 }
 
-/** A menu entry: its fixed label and what it does. */
-export interface ActionEntry { label: string; act(): void }
+/** A menu entry: its fixed label, what it does and an optional icon drawn before the label. */
+export interface ActionEntry { label: string; act(): void; icon?: () => SVGElement }
 
 /** The per-message "More actions" button (icu:messageContextMenuButton), a 44 px target. */
 export function renderActionsButton(onOpen: (button: HTMLElement) => void, doc: Document = document): HTMLButtonElement {
@@ -1078,6 +1078,11 @@ export function renderActionMenu(entries: readonly ActionEntry[], doc: Document 
     const b = el("button", "action-item", e.label, doc);
     b.setAttribute("type", "button");
     b.setAttribute("role", "menuitem");
+    if (e.icon) {
+      const icon = e.icon();
+      icon.setAttribute("aria-hidden", "true"); // the label names the entry
+      b.prepend(icon);
+    }
     b.addEventListener("click", (ev) => {
       ev.stopPropagation();
       e.act();

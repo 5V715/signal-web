@@ -100,9 +100,12 @@ test("phone_and_tablet_rules_are_scoped_to_the_layout_attributes", () => {
   assert.ok(after.length > 0, "the section has rules");
   const loose = after.flat().filter((s) => !s.startsWith(":root[data-layout") && !s.startsWith(":root[data-touch"));
   assert.deepEqual(loose, [], "a rule of the section without the layout prefix would apply on desktop");
-  const before = selectorsOf(raw.slice(0, at)).flat()
-    .filter((s) => /data-layout|data-touch|\.overflow\b/.test(s));
-  assert.deepEqual(before, [], "desktop rules never mention the layout");
+  const before = selectorsOf(raw.slice(0, at)).flat();
+  assert.deepEqual(before.filter((s) => /data-layout|data-touch/.test(s)), [], "desktop rules never mention the layout");
+  // Desktop has only the chat header's menu ("More Info", pin from web Task 5); the list's ⋮
+  // stays hidden there and unstyled.
+  assert.deepEqual(before.filter((s) => /\.overflow\b/.test(s)),
+    [".pane-head .overflow", ".pane-head .overflow:focus-visible", ".overflow-menu"], "desktop styles only the header's menu");
 });
 
 test("phone_and_tablet_top_bars_are_one_56px_line_without_the_moved_buttons", () => {

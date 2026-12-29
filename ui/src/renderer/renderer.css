@@ -215,6 +215,16 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .pane-head .col { display: flex; flex-direction: column; min-width: 0; }
 /* The phone's ← (shown only in the phone layout, below). */
 .nav-back { display: none; }
+/* The header's menu button: Desktop's "More Info" ⋯, icon only (the name is its aria-label).
+   Its menu is a dialog like the message menu (phone and tablet: a bottom sheet, below). */
+.pane-head .overflow {
+  flex: none; width: 44px; padding: 0; justify-content: center; font-size: 20px; line-height: 1; color: var(--text-2);
+}
+.pane-head .overflow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.overflow-menu {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
+}
 .pane-head .title { font-weight: 600; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .banner {
   margin: 16px 24px 0; padding: 12px 16px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-text);

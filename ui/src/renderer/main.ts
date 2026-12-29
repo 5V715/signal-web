@@ -15,6 +15,7 @@ import {
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
   isAudioType, isSendCaption, isSendRefusal, validRanges, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS, type RingView,
+  PIN_LIMIT,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, conversationKind, conversationTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -38,6 +39,7 @@ import {
 import { browserCodec, type Codec } from "./clean.js";
 import {
   ACTION_TEXT, ACTION_TOAST, DRAFT_TEXT, EMOJI_TEXT, LAYOUT_TEXT, LIST_HEAD_TEXT, LOAD_TEXT, NOTIFY_STATE_TEXT, NOTIFY_TEXT, QUOTE_TEXT, REACTION_TEXT, SAVE_ACTION_TEXT, SEND_STATE_TEXT,
+  PIN_TEXT,
   actionErrorText,
   sendErrorText,
 } from "./texts.js";
@@ -504,14 +506,28 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     callStatus?: HTMLElement;
     /** The list's search field and the open chat's ← (phone only). */
     search?: HTMLInputElement; navBack?: HTMLButtonElement;
-    /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
+    /**
+     * The ⋮ of the list's top bar (hidden on desktop) and the open chat's header menu button
+     * (every layout: "More Info" ⋯ on desktop, "More options" ⋮ on phone and tablet).
+     */
     listOverflow?: HTMLButtonElement; chatOverflow?: HTMLButtonElement;
   } = {};
 
   /** The layout the shell last reported (desktop until it does: today's layout). */
   let layout: { mode: Layout; touch: boolean } = { mode: "desktop", touch: false };
-  /** The open ⋮ menu (phone and tablet), or null. */
-  let overflow: { kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement } | null = null;
+  /**
+   * The open ⋮ menu (the list's: phone and tablet; the chat's: every layout), or null. `mode`:
+   * the layout it was drawn for (its entries differ by layout); `pin`: the chat menu's Pin entry.
+   */
+  let overflow: {
+    kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement; mode: Layout; pin: HTMLElement | null;
+  } | null = null;
+  /**
+   * The chats whose pin or unpin is in flight: the worker drops a second request for them, so
+   * the toggle waits for the core's conversation update or the pinFailed answer. A lock or a
+   * screen change answers nothing, so it clears this (memory only).
+   */
+  const pinsPending = new Set<string>();
 
   // ---- the back chain (phone and tablet) --------------------------------------------------
   // The shell owns the history; this renderer only says which levels it has open (navPush,
@@ -2152,9 +2168,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     });
     ui.autoKeep = autoKeep;
     refreshAutoKeep();
-    // Phone and tablet: the toggle moves into this ⋮ menu (hidden on desktop).
+    // The chat's menu: Pin chat / Unpin chat, and on phone and tablet the toggle too.
     const chatOverflow = overflowButton(() => openOverflow("chat", chatOverflow));
-    chatOverflow.hidden = layout.mode === "desktop";
+    drawChatMenuButton(chatOverflow);
     ui.chatOverflow = chatOverflow;
     // Its menu is open (the header was drawn again for the same chat): the new ⋮ owns it.
     if (overflow?.kind === "chat") {
@@ -2600,8 +2616,49 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     ui.autoKeep.setAttribute("aria-pressed", on ? "true" : "false");
     ui.autoKeep.className = on ? "toggle on" : "toggle";
     if (overflow?.kind === "chat") {
-      overflow.node.querySelector("[role=menuitemcheckbox]")?.setAttribute("aria-checked", on ? "true" : "false");
+      chatMenuItem(overflow.node, LAYOUT_TEXT.keepMedia)?.setAttribute("aria-checked", on ? "true" : "false");
     }
+    refreshPinEntry();
+  }
+
+  /** The open chat menu's entry labelled `label` (found by its label, not its place). */
+  function chatMenuItem(node: HTMLElement, label: string): HTMLElement | undefined {
+    return [...node.querySelectorAll<HTMLElement>(".action-item")].find((i) => i.textContent === label);
+  }
+
+  /** Whether `convId` is pinned (the core's word: `pinned` an integer index). */
+  function isPinned(convId: string): boolean {
+    return Number.isInteger(st.convs.get(convId)?.pinned);
+  }
+
+  /** The open chat menu's Pin entry follows the chat's pin and whether a request is in flight. */
+  function refreshPinEntry(): void {
+    const item = overflow?.kind === "chat" ? overflow.pin : null;
+    const convId = st.current;
+    if (!item || convId === null) return;
+    item.textContent = isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin;
+    if (pinsPending.has(convId)) item.setAttribute("aria-disabled", "true");
+    else item.removeAttribute("aria-disabled");
+  }
+
+  /**
+   * Pin or unpin `convId` (Desktop's setPinned): unpin when it is pinned; pin unless PIN_LIMIT
+   * listed chats are pinned already (Desktop's PinnedConversationsFull toast, nothing sent).
+   * Shown pinned only once the core's update comes (pin-after-save). One request per chat at a time.
+   */
+  function requestPin(convId: string): void {
+    if (pinsPending.has(convId)) return;
+    if (isPinned(convId)) {
+      pinsPending.add(convId);
+      send({ t: "unpinChat", convId });
+      return;
+    }
+    if (splitPinned([...st.convs.values()]).pinned.length >= PIN_LIMIT) {
+      setCallStatus(PIN_TEXT.full);
+      return;
+    }
+    pinsPending.add(convId);
+    send({ t: "pinChat", convId });
   }
 
   function refreshCapNotice(): void {
@@ -3279,13 +3336,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null || overflow !== null;
   }
 
-  // ---- phone and tablet top bars: the ⋮ menus ----------------------------------------
-  // Signal Android's overflow menu: the list's holds the theme, Media and Reset, the chat's
-  // "Keep media automatically" (their desktop buttons are not shown in phone and tablet).
-  // One overlay like the message menu, at the sheet level; closed on lock, screen and chat
-  // change (revokeAll) and when the layout becomes desktop.
+  // ---- the top bars' menus: the list's ⋮ and the chat header's menu ------------------
+  // Signal Android's overflow menu: the list's (phone and tablet) holds the theme, Media and
+  // Reset, the chat's "Keep media automatically" (their desktop buttons are not shown in phone
+  // and tablet), then on tablet "Pin chat". On desktop the chat's is Desktop's "More Info" ⋯
+  // with "Pin chat" only. One overlay like the message menu, at the sheet level; closed on
+  // lock, screen and chat change (revokeAll) and when the layout changes.
 
-  /** A ⋮ button (hidden until refreshLayout shows it in phone and tablet). */
+  /** A ⋮ button (hidden until refreshLayout or drawChatMenuButton shows it). */
   function overflowButton(onOpen: () => void): HTMLButtonElement {
     const b = el("button", "ghost overflow", "\u22EE", doc);
     b.setAttribute("type", "button");
@@ -3306,17 +3364,29 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (ui.listTitle) ui.listTitle.textContent = desktop ? LAYOUT_TEXT.desktopTitle : LAYOUT_TEXT.appTitle;
     ui.lockLabel?.classList.toggle("vh", !desktop);
     if (ui.listOverflow) ui.listOverflow.hidden = desktop;
-    if (ui.chatOverflow) ui.chatOverflow.hidden = desktop;
-    // Desktop has no ⋮: a menu that is open goes (its buttons are shown again).
-    if (desktop) closeOverflow(false);
+    if (ui.chatOverflow) drawChatMenuButton(ui.chatOverflow);
+    // A menu drawn for another layout goes: its entries are that layout's (desktop has no list
+    // ⋮ and keeps Keep media a header button).
+    if (overflow !== null && overflow.mode !== layout.mode) closeOverflow(false);
     refreshPanes();
     // A closed chat sliding out stays usable outside phone (no inert pane): drawn away at once.
     if (paneTeardown !== null && layout.mode !== "phone") refreshPane();
   }
 
-  /** Open the ⋮ menu of the list's top bar or of the open chat's header. */
+  /**
+   * The chat header's menu button for the layout: Desktop's "More Info" ⋯ (ConversationHeader
+   * L402-411, symbol "more") on desktop, Android's "More options" ⋮ on phone and tablet.
+   */
+  function drawChatMenuButton(b: HTMLButtonElement): void {
+    const desktop = layout.mode === "desktop";
+    b.textContent = desktop ? "\u22EF" : "\u22EE";
+    b.setAttribute("aria-label", desktop ? PIN_TEXT.moreInfo : LAYOUT_TEXT.moreOptions);
+    b.hidden = false;
+  }
+
+  /** Open the ⋮ menu of the list's top bar (phone and tablet) or of the open chat's header. */
   function openOverflow(kind: "list" | "chat", opener: HTMLElement): void {
-    if (st.screen !== "chats" || layout.mode === "desktop" || busy()) return;
+    if (st.screen !== "chats" || (kind === "list" && layout.mode === "desktop") || busy()) return;
     let entries: ActionEntry[];
     if (kind === "list") {
       // Named for the theme it switches to; not optimistic, as the toggle.
@@ -3333,23 +3403,37 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     } else {
       const convId = st.current;
       if (convId === null) return;
-      entries = [{ label: LAYOUT_TEXT.keepMedia, act: () => {
-        closeOverflow(true);
-        const cur = st.convs.get(convId);
-        if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
-      } }];
+      entries = [];
+      // Desktop keeps it a header button; Android's conversation menu has no pin (phone).
+      if (layout.mode !== "desktop") {
+        entries.push({ label: LAYOUT_TEXT.keepMedia, act: () => {
+          closeOverflow(true);
+          const cur = st.convs.get(convId);
+          if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
+        } });
+      }
+      // Desktop's header menu (ConversationHeader L906-917), every listed chat (facts 7.9 DIFFERS).
+      if (layout.mode !== "phone") {
+        entries.push({ label: isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin, act: () => {
+          if (pinsPending.has(convId)) return; // disabled until its answer comes
+          closeOverflow(true);
+          if (st.current === convId) requestPin(convId);
+        } });
+      }
     }
     const box = renderActionMenu(entries, doc);
-    box.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    box.setAttribute("aria-label", kind === "chat" && layout.mode === "desktop" ? PIN_TEXT.moreInfo : LAYOUT_TEXT.moreOptions);
     // The list's Reset names what it resets, as the desktop button does.
     if (kind === "list") {
       [...box.querySelectorAll<HTMLElement>("[role=menuitem]")].find((i) => i.textContent === "Reset")
         ?.setAttribute("aria-label", "Reset signal-web data");
     }
+    let pin: HTMLElement | null = null;
     if (kind === "chat") {
-      const item = box.querySelector<HTMLElement>("[role=menuitem]");
+      const item = chatMenuItem(box, LAYOUT_TEXT.keepMedia);
       item?.setAttribute("role", "menuitemcheckbox");
       item?.setAttribute("aria-checked", st.convs.get(st.current ?? "")?.autoKeep === true ? "true" : "false");
+      pin = chatMenuItem(box, PIN_TEXT.pin) ?? chatMenuItem(box, PIN_TEXT.unpin) ?? null;
     }
     const overlay = el("div", "overflow-menu", "", doc);
     overlay.addEventListener("click", (e) => { if (e.target === overlay) closeOverflow(true); });
@@ -3357,7 +3441,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overlay.appendChild(box);
     doc.body.appendChild(overlay);
     root.inert = true;
-    overflow = { kind, node: overlay, opener };
+    overflow = { kind, node: overlay, opener, mode: layout.mode, pin };
+    refreshPinEntry();
     opener.setAttribute("aria-expanded", "true");
     box.querySelector<HTMLElement>("button")?.focus?.();
     reportNav();
@@ -4820,6 +4905,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // The shell removes this frame in a later task (lock, stop, unlink): zero-fill first,
         // stop any audio and revoke every blob URL. Nothing stays loading.
         revokeAll();
+        pinsPending.clear(); // no pin answer comes after a lock
         reported = [];
         startup.remove();
         st.listLoaded = true;
@@ -4843,6 +4929,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           declined = null;
           dismissed.clear();
           setCallStatus("");
+          // No pin answer comes after a lock or off the chats screen.
+          pinsPending.clear();
         }
         navQuiet++;
         try {
@@ -4902,6 +4990,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "conversations":
         for (const c of u.items) {
+          // The core's conversationUpdated answers a pin or unpin in flight.
+          pinsPending.delete(c.id);
           if (c.id === st.removedOpen) st.removedOpen = null; // a new message brought it back
           const prev = st.convs.get(c.id);
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);
@@ -4995,6 +5085,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // "no call": the caller hung up first; the call is over, so nothing is said (final
         // review M4; Desktop shows nothing).
         if (u.code !== "no call") setCallStatus(ACTION_TOAST.error);
+        return;
+      case "pinFailed":
+        // Answered: the toggle works again. Said in the chats screen's status region (Desktop's
+        // toasts: PinnedConversationsFull for the limit, Toast--error for anything else).
+        pinsPending.delete(u.convId);
+        if (st.screen !== "chats" || !st.convs.has(u.convId)) return;
+        refreshPinEntry();
+        setCallStatus(u.code === "full" ? PIN_TEXT.full : ACTION_TOAST.error);
         return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);

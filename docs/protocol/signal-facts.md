@@ -4286,6 +4286,34 @@ worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
   `failed` (`PIN_ERRORS`, `pin_error_text`); none carries anything of the record, the manifest,
   the credentials or the keys.
 
+The header menu (renderer `main.ts` `openOverflow`, `requestPin`, `PIN_TEXT`):
+
+- **Desktop's header menu, CONFIRMED** (`ts/components/conversation/ConversationHeader.dom.tsx`
+  L402-411, L906-917): the trigger is `AxoIconButton symbol="more"` labelled `icu:moreInfo`
+  "More Info" (`_locales/en/messages.json` L1597-1600); its menu holds "Pin chat"
+  (`icu:pinConversation`, L706-709) or "Unpin chat" (`icu:unpinConversation`, L710-713).
+  signal-web: on desktop the header's "⋯" button "More Info" opens a menu with exactly that
+  entry (Keep media stays a header button); on tablet the ⋮ "More options" menu holds Keep media
+  automatically, then the entry; on the phone it holds only Keep media (Android's
+  `ConversationOptionsMenu.kt` has no pin at `c05596c6`). **DIFFERS:** Desktop's menu is a
+  dropdown at the button; signal-web's is the message menu's dialog (desktop) or bottom sheet
+  (tablet).
+- **DIFFERS: the header offers pin for every listed chat.** Desktop shows it only in the
+  `acceptedMessageRequest` branch (ConversationHeader L793, L827). signal-web's UI has no
+  acceptance flag and no message-request UI, so the header offers it as the chat list does
+  (Note to Self and groups included).
+- **The limit toast, CONFIRMED** (`ts/state/ducks/conversations.preload.ts` L1831-1861;
+  `ToastManager.dom.tsx` L847-857): a pin with `PIN_LIMIT` listed pins says "You can only pin up
+  to 4 chats" (`icu:pinnedConversations--max`, L714-717) and sends nothing; an unpin always
+  runs. signal-web counts the renderer's listed pins and says it in the chats screen's status
+  region; the core checks again (`full`, same text).
+- **After it's saved** (the owner's choice): the menu sends the request and the chat shows
+  pinned only when the core's conversation update comes. While a request of a chat is in flight
+  its entry is disabled (the worker drops a second one); its update or `pinFailed` ends that,
+  and a lock or a screen change clears it (no answer comes after a lock). `pinFailed` says the
+  limit text for `full` and "An error has occurred" (`icu:Toast--error`, L3415-3418) for
+  `failed`, `unavailable` and `locked`.
+
 ## 8. Phone layout and installed app
 
 Spec: `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md`; plan rulings R4-R6.

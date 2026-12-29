@@ -368,6 +368,28 @@ export const LAYOUT_TEXT = Object.freeze({
 });
 
 /**
+ * Pinning a chat (facts 7.9): Desktop's strings (_locales/en/messages.json at 2ad75a9d) on
+ * desktop and tablet, Android's (res/values/strings.xml at c05596c6) on the phone layout.
+ */
+export const PIN_TEXT = Object.freeze({
+  /** icu:pinConversation (L706-709): the header menu's and the list row menu's entry. */
+  pin: "Pin chat",
+  /** icu:unpinConversation (L710-713). */
+  unpin: "Unpin chat",
+  /** Android ConversationListFragment_pin (L762): the phone's row menu. */
+  phonePin: "Pin",
+  /** Android ConversationListFragment_unpin (L763). */
+  phoneUnpin: "Unpin",
+  /**
+   * icu:pinnedConversations--max (L714-717); Android's conversation_list__you_can_only_pin_up_to_d_chats
+   * (L4074) says the same with PIN_LIMIT 4.
+   */
+  full: "You can only pin up to 4 chats",
+  /** icu:moreInfo (L1597-1600): the desktop header's "⋯" menu button (ConversationHeader L402-411). */
+  moreInfo: "More Info",
+});
+
+/**
  * The composer's formatting toolbar and shortcuts (Desktop's FormatMenu,
  * `_locales/en/messages.json` @ 2ad75a9d; facts 9.2).
  */
