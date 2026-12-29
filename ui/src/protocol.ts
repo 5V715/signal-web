@@ -507,12 +507,13 @@ export type RendererAction =
   | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
   /**
    * Typing indicators: the open chat's draft changed and has text (`hasText`; whitespace only
-   * counts as empty), or became empty (once). `fp`: the draft's fingerprint (a uint32, salted per
-   * renderer; never the text), so the shell can tell an unchanged settled draft (Desktop's
-   * saveDraft check). Only a report: the shell debounces and bounds it, the core decides what is
-   * sent.
+   * counts as empty), or became empty (once). `rev`: the renderer's draft revision, a counter it
+   * raises only when the trimmed draft changed (compared in the renderer), so the shell can tell
+   * an unchanged settled draft (Desktop's saveDraft check). Nothing derived from the text: the
+   * shell learns only how often the draft changed. Shell memory only, never forwarded, stored or
+   * logged. Only a report: the shell debounces and bounds it, the core decides what is sent.
    */
-  | { t: "composing"; convId: string; hasText: boolean; fp: number }
+  | { t: "composing"; convId: string; hasText: boolean; rev: number }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -2418,16 +2419,16 @@ function typingOf(o: Rec): { convId: string; sender: string; on: boolean } | nul
 }
 
 /**
- * The renderer's `composing`: exactly "t", `convId` (1..LIMITS.id), `hasText` (a boolean) and `fp`
- * (an integer 0..2^32-1), own data properties only.
+ * The renderer's `composing`: exactly "t", `convId` (1..LIMITS.id), `hasText` (a boolean) and `rev`
+ * (a safe non-negative integer), own data properties only.
  */
-function composingActionOf(o: Rec): { t: "composing"; convId: string; hasText: boolean; fp: number } | null {
-  if (!exactKeys(o, ["convId", "hasText", "fp"])) return null;
+function composingActionOf(o: Rec): { t: "composing"; convId: string; hasText: boolean; rev: number } | null {
+  if (!exactKeys(o, ["convId", "hasText", "rev"])) return null;
   const convId = str(o, "convId", LIMITS.id);
   const hasText = bool(o, "hasText");
-  const fp = own(o, "fp");
-  if (typeof fp !== "number" || !Number.isInteger(fp) || fp < 0 || fp > 0xffffffff) return null;
-  return convId !== null && hasText !== null ? { t: "composing", convId, hasText, fp } : null;
+  const rev = own(o, "rev");
+  if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 0) return null;
+  return convId !== null && hasText !== null ? { t: "composing", convId, hasText, rev } : null;
 }
 
 /** The shell's `composing` to the worker: exactly "t", `convId` (1..LIMITS.id) and `hasText`. */

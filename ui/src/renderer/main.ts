@@ -1832,15 +1832,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * chats screen (a lock) and with a removed chat. `typingEl`: the open chat's bubble, if drawn.
    */
   const typing = new Map<string, string[]>();
-  // The draft fingerprint's salt, new for each renderer: a fingerprint says nothing across
-  // sessions and gives the shell no fixed table to look a short draft up in.
-  const draftSalt = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
-  /** A salted 32-bit FNV-1a of `text` (UTF-16 code units): equal texts, equal fingerprints. */
-  const draftFingerprint = (text: string): number => {
-    let h = (0x811c9dc5 ^ draftSalt) >>> 0;
-    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
-    return h;
-  };
+  // The draft revision (Desktop's saveDraft check, facts 11.2): raised only when an open chat's
+  // trimmed draft changed, compared here; the shell bumps when a settled revision differs from
+  // the last one. One counter for all chats, so a revision never repeats. Nothing of the text
+  // leaves the renderer: the shell learns only how often it changed.
+  let draftRev = 0;
   let typingEl: HTMLElement | null = null;
   const typersOf = (convId: string): readonly string[] =>
     st.convs.get(convId)?.noteToSelf === true ? [] : typing.get(convId) ?? [];
@@ -2192,19 +2188,25 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // A send clears the textarea without an input event, so it reports no "empty": on purpose,
     // the core clears its timers on a send (Desktop sends no STOPPED for it).
     // Whitespace only counts as empty (Desktop's saveDraft, composer.preload L1697-1705). Each
-    // report carries the draft's fingerprint (draftFingerprint), never its text, so the shell can
-    // skip a settled draft that did not change (L1707-1722).
+    // report carries the draft revision (draftRev, raised when the trimmed draft changed), never
+    // anything of the text, so the shell can skip a settled draft that did not change
+    // (L1707-1722).
     let composingText = false;
+    let composingLastText = "";
     const reportComposing = (): void => {
       const cur = st.convs.get(convId);
       if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
-      const fp = draftFingerprint(ta.value);
-      if (ta.value.trim() !== "") {
+      const trimmed = ta.value.trim();
+      if (trimmed !== composingLastText) {
+        composingLastText = trimmed;
+        draftRev++;
+      }
+      if (trimmed !== "") {
         composingText = true;
-        send({ t: "composing", convId, hasText: true, fp });
+        send({ t: "composing", convId, hasText: true, rev: draftRev });
       } else if (composingText) {
         composingText = false;
-        send({ t: "composing", convId, hasText: false, fp });
+        send({ t: "composing", convId, hasText: false, rev: draftRev });
       }
     };
     ta.addEventListener("input", (e) => {

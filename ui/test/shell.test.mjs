@@ -5663,9 +5663,9 @@ test("shell_forwards_composing_after_desktops_draft_debounce_and_throttle", asyn
   w.sent.length = 0;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pass = (ms) => { env.clock += ms; t.mock.timers.tick(ms); };
-  // Each report a new draft (its fingerprint), unless the test says otherwise.
-  let fp = 0;
-  const report = (hasText, convId = "a") => r.act({ t: "composing", convId, hasText, fp: ++fp });
+  // Each report a new draft revision, unless the test says otherwise.
+  let rev = 0;
+  const report = (hasText, convId = "a") => r.act({ t: "composing", convId, hasText, rev: ++rev });
   const comps = () => w.sent.filter((c) => c.t === "composing");
   const has = { t: "composing", convId: "a", hasText: true };
   env.clock = 1000;
@@ -5703,10 +5703,11 @@ test("shell_forwards_composing_after_desktops_draft_debounce_and_throttle", asyn
   pass(1000);
   report(true, "b");
   report(true, "attacker-aci");
-  r.act({ t: "composing", convId: "a", hasText: "yes", fp: 1 });
-  r.act({ t: "composing", convId: "a", hasText: true, fp: 1, sender: TYPER });
-  r.act({ t: "composing", convId: "a", hasText: true, fp: -1 });
-  r.act({ t: "composing", convId: "a", hasText: true, text: "hi", fp: 7 });
+  r.act({ t: "composing", convId: "a", hasText: "yes", rev: 1001 });
+  r.act({ t: "composing", convId: "a", hasText: true, rev: 1002, sender: TYPER });
+  r.act({ t: "composing", convId: "a", hasText: true, rev: -1 });
+  r.act({ t: "composing", convId: "a", hasText: true, text: "hi", rev: 1003 });
+  r.act({ t: "composing", convId: "a", hasText: true, fp: 1004 });
   pass(1000);
   assert.equal(comps().length, 4);
   // The chat closes before the debounce ends: nothing (only the open chat is forwarded).
@@ -5735,7 +5736,7 @@ test("shell_bounds_composing_to_one_has_text_per_300ms", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const times = [];
   for (let ms = 0; ms < 4000; ms += 10) {
-    if (ms < 3000 && ms % 150 === 0) r.act({ t: "composing", convId: "a", hasText: true, fp: ms });
+    if (ms < 3000 && ms % 150 === 0) r.act({ t: "composing", convId: "a", hasText: true, rev: ms });
     env.clock += 10;
     t.mock.timers.tick(10);
     const n = w.sent.filter((c) => c.t === "composing").length;
@@ -5748,24 +5749,22 @@ test("shell_bounds_composing_to_one_has_text_per_300ms", async (t) => {
 
 test("shell_bumps_only_for_a_changed_settled_draft", async (t) => {
   // Final re-review, Desktop's saveDraft (composer.preload L1697-1722): a settled draft bumps only
-  // when it differs from the chat's last settled one (by the renderer's fingerprint; the shell
-  // never sees the text); an empty one (the renderer counts whitespace as empty) clears it, and
-  // so does a send (Desktop clears the draft).
+  // when it differs from the chat's last settled one, by the renderer's draft revision `rev` (the
+  // shell never sees the text or anything derived from it); an empty one (the renderer counts
+  // whitespace as empty) clears it, and so does a send (Desktop clears the draft).
   const { env, w, r } = await chatsWith("a", "b");
   r.act({ t: "openConversation", id: "a" });
   w.sent.length = 0;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pass = (ms) => { env.clock += ms; t.mock.timers.tick(ms); };
-  const settle = (hasText, fp, convId = "a") => { r.act({ t: "composing", convId, hasText, fp }); pass(1000); };
+  const settle = (hasText, rev, convId = "a") => { r.act({ t: "composing", convId, hasText, rev }); pass(1000); };
   const comps = () => w.sent.filter((c) => c.t === "composing");
   const has = { t: "composing", convId: "a", hasText: true };
   const empty = { t: "composing", convId: "a", hasText: false };
   env.clock = 1000;
   settle(true, 11);
   assert.deepEqual(comps(), [has]);
-  // A burst that ends on the same draft (typed a letter and took it back): no bump.
-  r.act({ t: "composing", convId: "a", hasText: true, fp: 12 });
-  pass(10);
+  // A settled report of the same revision (nothing changed since): no bump.
   settle(true, 11);
   assert.equal(comps().length, 1, "the settled draft did not change");
   settle(true, 12);
@@ -5802,7 +5801,7 @@ test("shell_forwards_composing_only_where_a_composer_may_send", async (t) => {
   for (const id of ["g:pending", "g:ended", "g:ok"]) {
     r.act({ t: "openConversation", id });
     env.clock += 1000;
-    r.act({ t: "composing", convId: id, hasText: true, fp: 1 });
+    r.act({ t: "composing", convId: id, hasText: true, rev: 1 });
     t.mock.timers.tick(1000);
   }
   assert.deepEqual(w.sent.filter((c) => c.t === "composing"), [{ t: "composing", convId: "g:ok", hasText: true }]);

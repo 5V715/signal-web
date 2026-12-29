@@ -218,10 +218,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // with the session.
   let composingAt = Number.NEGATIVE_INFINITY;
   const composingText = new Set<string>();
-  let composingDraft: { convId: string; hasText: boolean; fp: number } | null = null;
-  // Each chat's last settled non-empty draft, by the renderer's fingerprint (Desktop's saved
-  // draft, composer.preload L1707-1722): a settled draft equal to it bumps nothing. Known chats
-  // only; cleared by an empty draft or a send, and with the session.
+  let composingDraft: { convId: string; hasText: boolean; rev: number } | null = null;
+  // Each chat's last settled non-empty draft revision (the renderer's `rev`; Desktop's saved
+  // draft check, composer.preload L1707-1722): a settled draft of the same revision bumps
+  // nothing. Only known chats that were open when their draft settled; cleared by an empty draft
+  // or a send, and with the session. Memory only: never forwarded, stored or logged.
   const composingLast = new Map<string, number>();
   let composingTimer: ReturnType<typeof setTimeout> | null = null;
   let composingTrailing: ReturnType<typeof setTimeout> | null = null;
@@ -1448,7 +1449,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // path (facts 11.2): each report restarts the debounce; see composingSettled. The core
         // owns every timer and send: this only bounds what a renderer can make the worker do.
         if (!composingOpen(a.convId)) return;
-        composingDraft = { convId: a.convId, hasText: a.hasText, fp: a.fp };
+        composingDraft = { convId: a.convId, hasText: a.hasText, rev: a.rev };
         if (composingTimer !== null) clearTimeout(composingTimer);
         composingTimer = setTimeout(composingSettled, COMPOSING_DEBOUNCE_MS);
         return;
@@ -1550,7 +1551,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   /**
    * The draft settled (Desktop's `debounce(saveDraft, 100)`, composer.preload L1331, L1682): no
    * report for COMPOSING_DEBOUNCE_MS. A non-empty draft that differs from the chat's last settled
-   * one (`composingLast`, by fingerprint) bumps (L1707-1722) through the
+   * one (`composingLast`, by revision) bumps (L1707-1722) through the
    * COMPOSING_MS throttle (`throttle(bumpTyping, 300)`, conv L555, lodash's: leading and
    * trailing); an empty one goes once after a forwarded "has text" (the core does nothing for it).
    * Only while its chat is still the open one: a draft of a chat just left is dropped.
@@ -1566,8 +1567,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       return;
     }
     // Unchanged since the last settled draft: no bump (Desktop bumps only for a changed one).
-    if (composingLast.get(d.convId) === d.fp) return;
-    composingLast.set(d.convId, d.fp);
+    if (composingLast.get(d.convId) === d.rev) return;
+    composingLast.set(d.convId, d.rev);
     const wait = composingAt + COMPOSING_MS - now();
     if (wait <= 0) {
       composingForward(d.convId);

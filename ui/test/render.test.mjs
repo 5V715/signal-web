@@ -10453,8 +10453,8 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   const INVITE = { id: "g:inv", kind: "group", title: "Invite", lastTs: 0, unread: 0, autoKeep: false, sendState: "pending" };
   const SELF = { id: "aci:self", kind: "direct", title: "x", lastTs: 0, unread: 0, autoKeep: false, noteToSelf: true };
   const r = typingRenderer([ANA, CREW, INVITE, SELF], "Ana");
-  // The draft's fingerprint is checked in composer_fingerprints_the_draft_never_its_text.
-  const comp = () => r.sent.filter((a) => a.t === "composing").map(({ fp: _fp, ...a }) => a);
+  // The draft revision is checked in composer_reports_a_revision_never_the_text.
+  const comp = () => r.sent.filter((a) => a.t === "composing").map(({ rev: _rev, ...a }) => a);
   const type = (text) => typeIn(r.document, text);
   const has = { t: "composing", convId: ANA.id, hasText: true };
   const empty = { t: "composing", convId: ANA.id, hasText: false };
@@ -10488,35 +10488,49 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   assert.equal(comp().length, m, "nothing for Note to Self");
 });
 
-test("composer_fingerprints_the_draft_never_its_text", () => {
-  // Final re-review (Desktop's draft check, composer.preload L1697-1722): each report carries a
-  // fingerprint of the draft (a uint32, salted per renderer) so the shell can tell an unchanged
-  // settled draft; whitespace-only counts as empty. The text itself never leaves the renderer.
+test("composer_reports_a_revision_never_the_text", () => {
+  // Final re-review 2 (Desktop's draft check, composer.preload L1697-1722): each report carries
+  // `rev`, a counter the renderer raises only when its trimmed draft changed; the shell bumps when
+  // the settled revision changed. Whitespace only counts as empty.
   const r = typingRenderer([ANA, CREW], "Ana");
   const comp = () => r.sent.filter((a) => a.t === "composing");
   typeIn(r.document, "  ");
   assert.equal(comp().length, 0, "whitespace only: no text, nothing reported");
   typeIn(r.document, "hi");
+  typeIn(r.document, "hi ");
   typeIn(r.document, "hi!");
-  typeIn(r.document, "hi");
   const [a, b, c] = comp();
   for (const x of [a, b, c]) {
-    assert.deepEqual(Object.keys(x).sort(), ["convId", "fp", "hasText", "t"]);
-    assert.ok(Number.isInteger(x.fp) && x.fp >= 0 && x.fp <= 0xffffffff, String(x.fp));
+    assert.deepEqual(Object.keys(x).sort(), ["convId", "hasText", "rev", "t"]);
+    assert.ok(Number.isSafeInteger(x.rev) && x.rev >= 0, String(x.rev));
     assert.equal(x.hasText, true);
   }
-  assert.notEqual(a.fp, b.fp, "another text, another fingerprint");
-  assert.equal(a.fp, c.fp, "the same text, the same fingerprint");
-  assert.ok(!JSON.stringify(comp()).includes("hi"), "never the text");
+  assert.equal(b.rev, a.rev, "a trailing space: the trimmed draft did not change");
+  assert.ok(c.rev > b.rev, "changed: a new revision");
   typeIn(r.document, " \n\t ");
-  assert.deepEqual({ ...comp()[3], fp: 0 }, { t: "composing", convId: ANA.id, hasText: false, fp: 0 }, "whitespace only is empty");
+  const e = comp()[3];
+  assert.equal(e.hasText, false, "whitespace only is empty");
+  assert.ok(e.rev > c.rev, "emptied: changed");
   typeIn(r.document, "   ");
   assert.equal(comp().length, 4, "empty once");
-  // Another renderer salts differently: the fingerprint says nothing across sessions.
-  const r2 = typingRenderer([ANA, CREW], "Ana");
-  typeIn(r2.document, "hi");
-  const d = r2.sent.filter((x) => x.t === "composing")[0];
-  assert.ok(Number.isInteger(d.fp));
+});
+
+test("composing_reports_carry_nothing_derived_from_the_text", () => {
+  // Regression (final re-review 2: a hash of the draft let the shell recover it): the reports
+  // depend only on how often the trimmed draft changed, never on what it says. The same text in
+  // two renderers, and two different texts with the same edits, give identical reports.
+  const run = (texts) => {
+    const r = typingRenderer([ANA, CREW], "Ana");
+    for (const t of texts) typeIn(r.document, t);
+    return r.sent.filter((a) => a.t === "composing");
+  };
+  const one = run(["h", "he", "hel", "hell", "hello", ""]);
+  const two = run(["h", "he", "hel", "hell", "hello", ""]);
+  const other = run(["x", "xy", "xyz", "q", "qwert", " "]);
+  assert.ok(one.length === 6, JSON.stringify(one));
+  assert.deepEqual(two, one, "the same text in another renderer: the same reports");
+  assert.deepEqual(other, one, "other texts with the same edits: the same reports");
+  for (const w of ["hel", "hello"]) assert.ok(!JSON.stringify(one).includes(w), "no text: " + w);
 });
 
 test("typing_redraw_keeps_a_focused_row_focused", () => {
