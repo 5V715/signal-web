@@ -64,6 +64,7 @@ fn message(ts: u64, status: MessageStatus, expires: Option<(u64, Option<u64>)>) 
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }

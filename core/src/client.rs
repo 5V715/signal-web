@@ -988,7 +988,9 @@ async fn reply_target<B: KvBackend + Clone>(
     // Its timer ran out by Signal server time (the sweep's clock): gone,
     // even before the sweep removes it.
     let gone = orig.deleted || crate::send::compose::expired(&orig, server_now);
+    // A call-history line is no message: never quoted (plan R4).
     if orig.conv_id != conv
+        || orig.call.is_some()
         || (orig.outgoing
             && orig.status == MessageStatus::Failed
             && orig.delivered_some != Some(true))
@@ -3730,7 +3732,8 @@ where
     /// keeps arrival order: a `sent_ts` is the reactor's own claim); else
     /// for the incoming message itself. [`NotifyOutcome::Fixed`]: the
     /// setting is "No name or content" (or unreadable);
-    /// [`NotifyOutcome::Nothing`]: the message is missing, deleted or not
+    /// [`NotifyOutcome::Nothing`]: the message is a call-history line (at
+    /// every setting), or it is missing, deleted or not
     /// incoming (for a reaction, not ours, or no reaction from someone else
     /// is left). Reads only (no lock, no write). Fails when locked.
     ///
@@ -3750,7 +3753,19 @@ where
             .await
             .unwrap_or(NotifyContent::NoNameOrMessage);
         if content == NotifyContent::NoNameOrMessage {
-            return Ok(NotifyOutcome::Fixed);
+            // A call-history line has no notification of its own at any
+            // level (plan R11: the call's is the fixed "Incoming call").
+            // Anything else, an unreadable record too, is the fixed text.
+            let call = crate::receive::get_message(&store, conv_id, msg_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.call.is_some());
+            return Ok(if call {
+                NotifyOutcome::Nothing
+            } else {
+                NotifyOutcome::Fixed
+            });
         }
         let Some(conv) = crate::receive::get_conversation(&store, conv_id).await? else {
             return Ok(NotifyOutcome::Nothing);
@@ -3758,7 +3773,7 @@ where
         let Some(m) = crate::receive::get_message(&store, conv_id, msg_id).await? else {
             return Ok(NotifyOutcome::Nothing);
         };
-        if m.deleted || m.conv_id != conv.id || m.outgoing != reaction {
+        if m.deleted || m.call.is_some() || m.conv_id != conv.id || m.outgoing != reaction {
             return Ok(NotifyOutcome::Nothing);
         }
         let me = self.inner.own_aci();

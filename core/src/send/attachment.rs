@@ -817,6 +817,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             delete_failed: None,
             // Not sent yet: nobody has it.
             delivered_some: Some(false),
+            call: None,
             edit_failed: None,
         };
         if let Some(at) = self.server_time.fresh_now_ms(now_ms) {

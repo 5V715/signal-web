@@ -289,8 +289,11 @@ pub(crate) fn call_id_from_ring(ring_id: i64) -> u64 {
 /// `MissedNotificationProfile` (never made locally) and `Unknown` (backup
 /// only). `Pending` is direct only; `Ringing`, `GenericGroupCall`,
 /// `OutgoingRing` and `Joined` are group only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CallStatus {
+///
+/// Stored in `MessageRecord::V10` by declaration order (postcard variant
+/// index): new statuses go at the end, never between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CallStatus {
     Pending,
     Accepted,
     Missed,

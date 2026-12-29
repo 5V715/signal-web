@@ -934,6 +934,15 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
     if !m.outgoing && m.conv_id.starts_with("g:") {
         v.sender_name = Some(names.name(store, &m.sender).await);
     }
+    // An incoming group call line's creator, by name ("Unknown member" for
+    // one that does not parse; no lookup then).
+    if let Some(creator) = m.call.as_ref().and_then(|c| c.creator.as_deref()) {
+        // Boxed: kept off the stack of the (large) receive futures.
+        let name = Box::pin(quote_author_name(store, creator, names)).await;
+        if let Some(c) = v.call.as_mut() {
+            c.creator_name = Some(name);
+        }
+    }
     if !m.deleted {
         let (body, quote) = (&m.body, m.quote.as_ref());
         v.ranges = named_ranges(store, body, &m.ranges, names).await;
@@ -3416,6 +3425,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         let held_for = (message.sender.clone(), message.conv_id.clone(), message.ts);
@@ -3807,6 +3817,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         let version = dm.expire_timer_version.unwrap_or(0);

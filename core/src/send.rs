@@ -753,6 +753,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
 

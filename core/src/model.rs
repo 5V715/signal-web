@@ -27,7 +27,7 @@
 //!
 //! | record | written | still decoded |
 //! |---|---|---|
-//! | [`MessageRecord`] (`msg/<conv id>`) | `V9`: the `V8` payload unchanged, then `Vec<Option<`[`AudioMeta`]`>>` with exactly one entry per current attachment, in order (revisions keep none): the waveform (at most [`MAX_WAVEFORM`] bytes) and `Option<u32>` duration in ms (at most [`MAX_AUDIO_DURATION_MS`]). Invariants, an error on write and read, on top of `V8`'s: the list length is the attachment count; each entry within bounds; an entry only on an attachment whose content type is audio (`is_audio`, Desktop's `MIME.isAudio`); a tombstone has none (it has no attachments) | `V8` (no audio metadata): the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated; `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
+//! | [`MessageRecord`] (`msg/<conv id>`) | `V10`: the `V9` payload unchanged, then `Option<`[`CallLine`]`>` (a call-history line, signal-facts §12: call id `u64`, `group`, `video`, `incoming` (strict bools), [`CallStatus`] by declaration order, `creator` (`Option<String>`, 1..=[`MAX_CALL_CREATOR_BYTES`] bytes)). Invariants, an error on write and read, on top of `V9`'s: a call line has an empty body and no attachments (so no audio metadata), revisions, `edited_at`, `index_ts`, quote, ranges, reactions, `not_delivered` or `not_kept`; it is not deleted, not outgoing and `Read`; its status fits the kind (direct: `Pending`, `Accepted`, `Missed`, `Declined`; group: any but `Pending`); a creator only on an incoming group line | `V9` (no call line): the `V8` payload unchanged, then `Vec<Option<`[`AudioMeta`]`>>` with exactly one entry per current attachment, in order (revisions keep none): the waveform (at most [`MAX_WAVEFORM`] bytes) and `Option<u32>` duration in ms (at most [`MAX_AUDIO_DURATION_MS`]). Invariants, an error on write and read, on top of `V8`'s: the list length is the attachment count; each entry within bounds; an entry only on an attachment whose content type is audio (`is_audio`, Desktop's `MIME.isAudio`); a tombstone has none (it has no attachments) | `V8` (no audio metadata): the `V7` payload unchanged, then each revision's body ranges (one list per revision, in order, each within the [`MAX_RANGES`] bounds; they belong to that version, as Desktop's `editHistory[].bodyRanges`) `delete_failed` (`Option<u64>`: our delete for everyone of this tombstone gave up, naming that timestamp; only on our own tombstones), `edit_failed` (`Option<u64>`: our edit of that timestamp gave up; only on our own edited, live messages) and `delivered_some` (`Option<bool>`: whether our send reached anybody; only outgoing). Invariants on top of `V7`'s: one list per revision, within bounds; the three flags only where stated; `V7` (no revision ranges, no failed delete): the `V6` payload unchanged, then `reactions` (the reactions to the message, one per reactor, in arrival order: each the reactor's ACI as a canonical service id string (parsed and compared with its canonical form on write and read), the emoji (1..=[`MAX_EMOJI_BYTES`] bytes; not checked against Desktop's table) and the reaction's sent ts; list position is the arrival order; at most [`MAX_REACTIONS`], one reaction per reactor). Invariants, an error on write and read, on top of `V6`'s: reactions within these bounds; a deleted record has no reactions. Strict: no tail (not even an empty list), or bytes after it, is an error; `V6` (no reactions): the `V5` payload unchanged, then `quote` (`Option<`[`Quote`]`>`: sent ts of the quoted message or of one of its edits, the author's ACI string (1..=64 bytes), text of at most [`MAX_QUOTE_TEXT`] bytes, its own [`BodyRange`]s, at most [`MAX_QUOTED_ATTACHMENTS`] attachment summaries (content type, optional file name, each at most 256 bytes; no thumbnail), a [`QuoteKind`] byte (0 normal, 1 gift badge, 2 removed: the original was deleted or removed and the quote holds no text, ranges or attachment and is flagged), `group_id` (`Option<[u8; 32]>`, a private reply's zkgroup group identifier) and `referenced_not_found` (a strict bool)) and `ranges` (the body's [`BodyRange`]s: a mention (`start`, `length`, ACI string of at most 64 bytes) or a style (`start`, `length`, [`Style`]); UTF-16 offsets, not validated when stored; at most [`MAX_RANGES`] of each kind). Invariants, an error on write and read, on top of `V5`'s: quote and ranges within these bounds; a deleted record has no quote and no ranges. Enum variants are stored by declaration order, `V5`: the `V4` payload + `revisions` (earlier versions of an edited message, oldest first, at most [`MAX_REVISIONS`]; each: sent ts, body of at most [`MAX_BODY_BYTES`](crate::receive), at most [`MAX_ATTACHMENTS_PER_MESSAGE`] attachments in the `V2` attachment layout) + `edited_at` (`Option<u64>`: sent ts of the newest edit) + `deleted` (a strict bool: the message was deleted for everyone) + `index_ts` (sent timestamps of edits indexed in `editidx` but not kept as revisions or `edited_at`: revisions + `edited_at` + `index_ts` at most [`MAX_EDIT_INDEX`](crate::receive) in all, no duplicates, none equal to the message's own timestamp, a revision's or `edited_at`). Invariants: `edited_at` is set exactly when there are revisions; `index_ts` is within its bounds; a deleted record has an empty body, no attachments, no revisions, no `edited_at`, no `index_ts` and no `not_kept` (`not_delivered` is kept). Inner strings of attachments, revisions included, are bounded only by the record size limit, as in `V2`-`V4`; no quote, no ranges), `V4` (the `V2` payload + `not_delivered` (16-byte ACIs, at most [`MAX_LIST_ENTRIES`]) + `not_kept` (reason byte: 0 none, 1 storage full, 2 no local copy; anything else is an error); no revisions, not edited, not deleted), `V3` (`not_kept` none), `V2` (+ `expires_in_ms`, `expires_at`; attachments carry an [`Integrity`]; `not_delivered` empty), `V1` (timers `None`, attachment digest = [`Integrity::EncryptedDigest`]), M1 |
 //! | [`ConversationRecord`] (`conv`) | `V3`: + `expire_timer_version` | `V2` (version 0), `V1` (timer `None`, version 0), M1 |
 //! | [`ContactNames`] (namespace `contact`, key = ACI) | `V1` | legacy plain string (M1/M2a), read as `system_given` |
 //! | [`GroupInfo`] (namespace `group`, key = conversation id `g:<hex>`) | `V3`: the `V2` layout with the state extended by `avatar_path` (the group avatar's CDN path; a path not in the server's format is not written, and reads as none) | `V2` (+ `state`, [`StoredGroupState`], the fetched group state, or none; read with `avatar_path: None`), `V1` (`state: None`: a group without fetched state) |
@@ -38,6 +38,7 @@
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | `BlockedRecord` (`client/blocked`, `accept` module) | `V1` (ACI, number and group block entries with their times, `live`) | none |
 //! | `KeysRecord` (`client/account-keys`, `storage_service::keys`) | `V1` (`Option<[u8; 32]>` master key, `Option<String>` account entropy pool of exactly 64 `[0-9a-z]`; the keys of the latest `Keys` sync) | none (unknown versions, an invalid pool and trailing bytes are errors) |
+//! | [`CallIndexRecord`] (namespace `callidx`, key `<conv id>/<call id decimal>`) | `V1` (`Option<String>` line id (1..=[`MAX_CALL_LINE_ID`] bytes), `u64` call-history timestamp, `deleted` (a strict bool: a tombstone)) | none (no M1 layout; unknown versions and trailing bytes are errors) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
@@ -57,6 +58,7 @@
 //! (tag + 8 `Option` tags). A later contact version must keep that property.
 
 use crate::CoreError;
+pub use crate::calls::CallStatus;
 use crate::groups::state::{Endorsements, MAX_LIST_ENTRIES, MembershipStatus};
 use libsignal_core::Aci;
 use serde::{Deserialize, Serialize, Serializer};
@@ -755,6 +757,7 @@ impl fmt::Debug for Message {
             .field("delete_failed", &self.delete_failed.is_some())
             .field("edit_failed", &self.edit_failed.is_some())
             .field("delivered_some", &self.delivered_some)
+            .field("call", &self.call)
             .finish()
     }
 }
@@ -811,6 +814,7 @@ impl fmt::Debug for MessageView {
             .field("ranges", &self.ranges)
             .field("quote", &self.quote)
             .field("reactions", &self.reactions)
+            .field("call", &self.call)
             .finish()
     }
 }
@@ -912,6 +916,117 @@ pub struct Message {
     /// messages.
     #[serde(skip)]
     pub delivered_some: Option<bool>,
+    /// A call-history line ([`CallLine`]): a timeline item that is no
+    /// message (signal-facts §12). `None` for every other message and for
+    /// records older than `V10`. A line has no content and takes no reply,
+    /// reaction, edit or delete (see [`call_line_valid`]).
+    #[serde(skip)]
+    pub call: Option<CallLine>,
+}
+
+/// Longest group call creator a [`CallLine`] holds (an ACI service id
+/// string is 36 bytes).
+pub const MAX_CALL_CREATOR_BYTES: usize = 64;
+
+/// A call-history line, as Desktop's call history keeps it (signal-facts
+/// §12): the call's id (a 1:1 call id, or a group ring's or era's call
+/// id), whether it is a group call, a video call (a group call always
+/// is) and incoming, its status ([`CallStatus`], Desktop's transitions)
+/// and, for an incoming group call, the ACI string of the member who
+/// started it (at most [`MAX_CALL_CREATOR_BYTES`] bytes), if known.
+/// `Debug` redacts the call id and the creator. Stored only in a `V10`
+/// message record ([`encode_message`]).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct CallLine {
+    pub call_id: u64,
+    pub group: bool,
+    pub video: bool,
+    pub incoming: bool,
+    pub status: CallStatus,
+    pub creator: Option<String>,
+}
+
+impl fmt::Debug for CallLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallLine")
+            .field("call_id", &"<redacted>")
+            .field("group", &self.group)
+            .field("video", &self.video)
+            .field("incoming", &self.incoming)
+            .field("status", &self.status)
+            .field("creator", &presence(&self.creator))
+            .finish()
+    }
+}
+
+/// What the UI sees of a call line ([`MessageView::call`], JSON
+/// camelCase): fixed fields only, never the call id or an ACI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallView {
+    pub group: bool,
+    pub video: bool,
+    pub incoming: bool,
+    pub status: CallViewStatus,
+    /// An incoming group line's creator, by display name
+    /// ([`crate::names::member_name`]: "Unknown member" without a name;
+    /// never an id). [`MessageView::from`] leaves it `None`; the views the
+    /// UI gets fill it ([`crate::receive::with_member_names`]). Left out of
+    /// the JSON when `None`. `Debug` redacts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_name: Option<String>,
+}
+
+impl fmt::Debug for CallView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallView")
+            .field("group", &self.group)
+            .field("video", &self.video)
+            .field("incoming", &self.incoming)
+            .field("status", &self.status)
+            .field("creator_name", &presence(&self.creator_name))
+            .finish()
+    }
+}
+
+/// A [`CallStatus`] as the UI sees it: Desktop's `GenericGroupCall` and
+/// `OutgoingRing` are both `"started"` (plan R3: the "started" text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallViewStatus {
+    Pending,
+    Accepted,
+    Missed,
+    Declined,
+    Ringing,
+    Started,
+    Joined,
+}
+
+impl From<CallStatus> for CallViewStatus {
+    fn from(s: CallStatus) -> Self {
+        match s {
+            CallStatus::Pending => Self::Pending,
+            CallStatus::Accepted => Self::Accepted,
+            CallStatus::Missed => Self::Missed,
+            CallStatus::Declined => Self::Declined,
+            CallStatus::Ringing => Self::Ringing,
+            CallStatus::GenericGroupCall | CallStatus::OutgoingRing => Self::Started,
+            CallStatus::Joined => Self::Joined,
+        }
+    }
+}
+
+impl From<&CallLine> for CallView {
+    fn from(c: &CallLine) -> Self {
+        Self {
+            group: c.group,
+            video: c.video,
+            incoming: c.incoming,
+            status: c.status.into(),
+            creator_name: None,
+        }
+    }
 }
 
 /// What the UI sees of an attachment: preview metadata, no key, digest or
@@ -1058,6 +1173,11 @@ pub struct MessageView {
     /// ([`crate::receive::with_member_names`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<ReactionsView>,
+    /// A call-history line ([`Message::call`] as a [`CallView`]); left out
+    /// of the JSON for every other message. A line has an empty body, no
+    /// attachments and `can_react`, `can_edit` and `can_delete` false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<CallView>,
 }
 
 /// One emoji chip under a message (Desktop's `module-message__reactions`,
@@ -1803,6 +1923,8 @@ fn reached_nobody(m: &Message) -> bool {
 
 impl From<&Message> for MessageView {
     fn from(m: &Message) -> Self {
+        // Our own message, live and no call line: the actions' common rule.
+        let ours_live = m.outgoing && !m.deleted && m.call.is_none();
         // A tombstone shows no content, whatever the record still holds.
         let attachments = if m.deleted {
             &[][..]
@@ -1857,18 +1979,18 @@ impl From<&Message> for MessageView {
                 && m.edit_failed == m.edited_at
                 && m.outgoing
                 && !m.deleted,
-            can_react: m.outgoing && !m.deleted && !reached_nobody(m),
-            can_edit: m.outgoing
-                && !m.deleted
+            // A call line is never outgoing (`call_line_valid`); checked
+            // here too, so no view ever offers an action on one.
+            can_react: ours_live && !reached_nobody(m),
+            can_edit: ours_live
                 && !m.body.is_empty()
                 && m.revisions.len() < MAX_REVISIONS
                 && !reached_nobody(m)
                 && edit_starts_ok(m),
             // Note to Self: the conversation is our own ACI, the sender of
             // our own messages (`client::actions`: `conv_id == me`).
-            can_delete: m.outgoing && !m.deleted && m.conv_id != m.sender && !reached_nobody(m),
-            edit_any_time: m.outgoing
-                && !m.deleted
+            can_delete: ours_live && m.conv_id != m.sender && !reached_nobody(m),
+            edit_any_time: ours_live
                 && !m.body.is_empty()
                 && m.revisions.len() < MAX_REVISIONS
                 && !reached_nobody(m)
@@ -1901,6 +2023,7 @@ impl From<&Message> for MessageView {
                     |_| crate::names::UNKNOWN_MEMBER.to_owned(),
                 )
             },
+            call: m.call.as_ref().map(CallView::from),
         }
     }
 }
@@ -1920,6 +2043,7 @@ pub enum MessageRecord {
     V7(Message),
     V8(Message),
     V9(Message),
+    V10(Message),
 }
 
 /// A decoded [`Conversation`] record (`conv` namespace); `V1` and M1
@@ -1949,6 +2073,8 @@ const V7: u8 = 7;
 const V8: u8 = 8;
 /// Version tag of `V9` records (postcard discriminant 9).
 const V9: u8 = 9;
+/// Version tag of `V10` records (postcard discriminant 10).
+const V10: u8 = 10;
 /// First bytes reserved for version tags. M1 records start with their id's
 /// length varint, which is >= 36.
 const VERSION_TAGS: std::ops::RangeInclusive<u8> = 1..=31;
@@ -2158,6 +2284,31 @@ mod persist {
             Self {
                 waveform: &m.waveform,
                 duration_ms: m.duration_ms,
+            }
+        }
+    }
+
+    /// A [`CallLine`](super::CallLine) as written in a `V10` record (the
+    /// field order of its `Deserialize`).
+    #[derive(Serialize)]
+    pub struct CallLineV10<'a> {
+        call_id: u64,
+        group: bool,
+        video: bool,
+        incoming: bool,
+        status: super::CallStatus,
+        creator: Option<&'a str>,
+    }
+
+    impl<'a> From<&'a super::CallLine> for CallLineV10<'a> {
+        fn from(c: &'a super::CallLine) -> Self {
+            Self {
+                call_id: c.call_id,
+                group: c.group,
+                video: c.video,
+                incoming: c.incoming,
+                status: c.status,
+                creator: c.creator.as_deref(),
             }
         }
     }
@@ -2705,6 +2856,7 @@ mod v1 {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             }
         }
@@ -2854,7 +3006,54 @@ fn v9_invariants_hold(m: &Message) -> bool {
     v8_invariants_hold(m) && m.attachments.iter().all(audio_meta_valid)
 }
 
-/// `MessageRecord::V9(m)` as stored bytes (postcard): the `V8` payload
+/// A call line ([`Message::call`]) as a `V10` record holds it: `m` has no
+/// content (an empty body; no attachments, so no audio metadata; no
+/// revisions, `edited_at`, `index_ts`, quote, ranges or reactions), is not
+/// deleted, not outgoing (the line's own direction is
+/// [`CallLine::incoming`]), has no `not_delivered` or `not_kept`, and is
+/// `Read` (plan R2: never unread, never in a read receipt or sync). The
+/// status fits the kind (direct: `Pending`, `Accepted`, `Missed` or
+/// `Declined`; group: any but `Pending`), and a creator (1..=
+/// [`MAX_CALL_CREATOR_BYTES`] bytes) is only on an incoming group line.
+pub(crate) fn call_line_valid(m: &Message, c: &CallLine) -> bool {
+    let status_fits = if c.group {
+        c.status != CallStatus::Pending
+    } else {
+        matches!(
+            c.status,
+            CallStatus::Pending | CallStatus::Accepted | CallStatus::Missed | CallStatus::Declined
+        )
+    };
+    m.body.is_empty()
+        && m.attachments.is_empty()
+        && m.revisions.is_empty()
+        && m.edited_at.is_none()
+        && m.index_ts.is_empty()
+        && m.quote.is_none()
+        && m.ranges.is_empty()
+        && m.reactions.is_empty()
+        && !m.deleted
+        && !m.outgoing
+        && m.not_delivered.is_empty()
+        && m.not_kept.is_none()
+        && m.status == MessageStatus::Read
+        && status_fits
+        && c.creator.as_ref().is_none_or(|a| {
+            c.group && c.incoming && (1..=MAX_CALL_CREATOR_BYTES).contains(&a.len())
+        })
+}
+
+/// The `V10` invariants: `V9`'s, and a call line valid
+/// ([`call_line_valid`]).
+fn v10_invariants_hold(m: &Message) -> bool {
+    v9_invariants_hold(m) && m.call.as_ref().is_none_or(|c| call_line_valid(m, c))
+}
+
+/// `MessageRecord::V10(m)` as stored bytes (postcard): the `V9` payload
+/// (below), then the call line (`Option<`[`CallLine`]`>`: call id, group,
+/// video, incoming, status by declaration order, creator).
+///
+/// The `V9` payload: the `V8` payload
 /// (below), then one `Option<AudioMeta>` per current attachment, in order
 /// (revisions keep none: their attachments' audio is not written).
 ///
@@ -2874,17 +3073,26 @@ pub fn encode_message(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
             "message record: too many entries".into(),
         ));
     }
-    if !v9_invariants_hold(m) {
+    if !v10_invariants_hold(m) {
         return Err(CoreError::Storage("message record: inconsistent".into()));
     }
-    let audio: Vec<Option<persist::AudioMetaV9<'_>>> = m
+    let call: Option<persist::CallLineV10<'_>> = m.call.as_ref().map(Into::into);
+    // Postcard has no tuple framing: the nested tuple is the flat `V9`
+    // payload followed by the call line (pinned by the V10 test's bytes).
+    encode_tagged("message", V10, &(v9_payload(m), call))
+}
+
+/// The `V9` payload of `m` (unchecked; see [`encode_message`]): the `V8`
+/// payload, then the audio list. Shared by the writer and the tests' `V9`
+/// writer, so the head of a `V10` record is the `V9` layout by
+/// construction.
+fn v9_payload(m: &Message) -> (V8Out<'_>, Vec<Option<persist::AudioMetaV9<'_>>>) {
+    let audio = m
         .attachments
         .iter()
         .map(|a| a.audio.as_ref().map(Into::into))
         .collect();
-    // Postcard has no tuple framing: the nested tuple is the flat `V8`
-    // payload followed by the list (pinned by the V9 test's tail bytes).
-    encode_tagged("message", V9, &(v8_payload(m), audio))
+    (v8_payload(m), audio)
 }
 
 /// The `V8` payload of `m` (unchecked; see [`encode_message`]).
@@ -2938,7 +3146,8 @@ pub fn encode_conversation(c: &Conversation) -> Result<Zeroizing<Vec<u8>>, CoreE
 }
 
 impl MessageRecord {
-    /// Decode a stored message record (`V9`; `V8` with no audio metadata;
+    /// Decode a stored message record (`V10`; `V9` with no call line; `V8`
+    /// with no audio metadata;
     /// `V7` with no revision ranges and no failed delete; `V6` with no
     /// reactions; `V5` with no quote and no ranges; `V4` with no revisions,
     /// not edited and not deleted; `V3` with `not_kept` false;
@@ -2947,7 +3156,7 @@ impl MessageRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
         const WHAT: &str = "message";
         match record_layout(bytes) {
-            Layout::Version(tag @ (V8 | V9)) => {
+            Layout::Version(tag @ (V8 | V9 | V10)) => {
                 type V8Payload = (
                     Message,
                     V5Tail,
@@ -2971,6 +3180,19 @@ impl MessageRecord {
                     Option<bool>,
                     Vec<Option<AudioMeta>>,
                 );
+                type V10Payload = (
+                    Message,
+                    V5Tail,
+                    Option<Quote>,
+                    Vec<BodyRange>,
+                    Vec<Reaction>,
+                    Vec<Vec<BodyRange>>,
+                    Option<u64>,
+                    Option<u64>,
+                    Option<bool>,
+                    Vec<Option<AudioMeta>>,
+                    Option<CallLine>,
+                );
                 let (
                     mut m,
                     v5,
@@ -2982,12 +3204,20 @@ impl MessageRecord {
                     edit_failed,
                     delivered_some,
                     audio,
-                ) = if tag == V9 {
-                    exact::<V9Payload>(WHAT, &bytes[1..])?
-                } else {
-                    let (m, v5, q, r, re, rr, df, ef, ds) = exact::<V8Payload>(WHAT, &bytes[1..])?;
-                    let none = vec![None; m.attachments.len()];
-                    (m, v5, q, r, re, rr, df, ef, ds, none)
+                    call,
+                ) = match tag {
+                    V10 => exact::<V10Payload>(WHAT, &bytes[1..])?,
+                    V9 => {
+                        let (m, v5, q, r, re, rr, df, ef, ds, au) =
+                            exact::<V9Payload>(WHAT, &bytes[1..])?;
+                        (m, v5, q, r, re, rr, df, ef, ds, au, None)
+                    }
+                    _ => {
+                        let (m, v5, q, r, re, rr, df, ef, ds) =
+                            exact::<V8Payload>(WHAT, &bytes[1..])?;
+                        let none = vec![None; m.attachments.len()];
+                        (m, v5, q, r, re, rr, df, ef, ds, none, None)
+                    }
                 };
                 // Bounds before anything is built from the lists.
                 if !ranges_in_bounds(&ranges)
@@ -3012,10 +3242,15 @@ impl MessageRecord {
                 m.delete_failed = delete_failed;
                 m.edit_failed = edit_failed;
                 m.delivered_some = delivered_some;
-                if !v9_invariants_hold(&m) {
+                m.call = call;
+                if !v10_invariants_hold(&m) {
                     return Err(record_err(WHAT, "inconsistent"));
                 }
-                Ok(if tag == V9 { Self::V9(m) } else { Self::V8(m) })
+                Ok(match tag {
+                    V10 => Self::V10(m),
+                    V9 => Self::V9(m),
+                    _ => Self::V8(m),
+                })
             }
             Layout::Version(V7) => {
                 let (mut m, v5, quote, ranges, reactions) = exact::<(
@@ -3112,6 +3347,7 @@ impl MessageRecord {
                     deleted: false,
                     delete_failed: None,
                     delivered_some: None,
+                    call: None,
                     edit_failed: None,
                 })
             }),
@@ -3129,7 +3365,8 @@ impl MessageRecord {
             | Self::V6(m)
             | Self::V7(m)
             | Self::V8(m)
-            | Self::V9(m) => m,
+            | Self::V9(m)
+            | Self::V10(m) => m,
         }
     }
 }
@@ -3924,6 +4161,103 @@ impl SenderCertRecord {
     }
 }
 
+/// The call index (plan R7): key [`call_index_key`] (conversation id,
+/// call id), value a [`CallIndexRecord`].
+// The receiver writes and reads it from call notices Task 3 on.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) const NS_CALLIDX: &str = "callidx";
+
+/// Longest line id a [`CallIndexRecord`] names (ours are `<aci>.<ts>`, as
+/// a reply may name, `client::MAX_REPLY_ID`).
+pub const MAX_CALL_LINE_ID: usize = 128;
+
+/// The [`NS_CALLIDX`] key of call `call_id` in conversation `conv_id`:
+/// `<conv id>/<call id in decimal>`.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn call_index_key(conv_id: &str, call_id: u64) -> String {
+    format!("{conv_id}/{call_id}")
+}
+
+/// One call of a conversation in the call index (namespace
+/// [`NS_CALLIDX`], key [`call_index_key`]): the id of its call-history
+/// line (a [`Message`] with [`Message::call`], 1..=[`MAX_CALL_LINE_ID`]
+/// bytes), the call-history timestamp (ms; it can move earlier, while the
+/// line's own `ts` and id never change: plan R7) and whether the call was
+/// deleted (a tombstone: no later event recreates it, plan R4).
+///
+/// `V1` is postcard discriminant 1 followed by `(Option<line id>, ts,
+/// deleted (bool byte 0/1))`. There is no M1 layout: any other first byte,
+/// an unknown version, trailing bytes and a line id out of bounds are
+/// errors. `Debug` redacts the line id (it names an ACI).
+#[derive(Clone, PartialEq, Eq)]
+pub enum CallIndexRecord {
+    V1 {
+        line_id: Option<String>,
+        ts: u64,
+        deleted: bool,
+    },
+}
+
+impl fmt::Debug for CallIndexRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V1 {
+                line_id,
+                ts,
+                deleted,
+            } => f
+                .debug_struct("CallIndexRecord::V1")
+                .field("line_id", &presence(line_id))
+                .field("ts", ts)
+                .field("deleted", deleted)
+                .finish(),
+        }
+    }
+}
+
+impl CallIndexRecord {
+    const WHAT: &str = "call index";
+
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !self.in_bounds() {
+            return Err(CoreError::Storage(format!(
+                "{} record: out of bounds",
+                Self::WHAT
+            )));
+        }
+        let Self::V1 {
+            line_id,
+            ts,
+            deleted,
+        } = self;
+        encode_tagged(Self::WHAT, V1, &(line_id.as_deref(), *ts, *deleted))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
+        let (line_id, ts, deleted): (Option<String>, u64, bool) = match record_layout(bytes) {
+            Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
+            Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
+            Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
+        };
+        let r = Self::V1 {
+            line_id,
+            ts,
+            deleted,
+        };
+        if !r.in_bounds() {
+            return Err(record_err(Self::WHAT, "out of bounds"));
+        }
+        Ok(r)
+    }
+
+    fn in_bounds(&self) -> bool {
+        let Self::V1 { line_id, .. } = self;
+        line_id
+            .as_ref()
+            .is_none_or(|id| (1..=MAX_CALL_LINE_ID).contains(&id.len()))
+    }
+}
+
 /// Most devices per member a [`GroupSenderKeyRecord`] lists as holders.
 pub const MAX_SENDER_KEY_DEVICES: usize = 128;
 /// Highest valid device id (libsignal `DeviceId`: 1..=127).
@@ -4355,6 +4689,28 @@ mod tests {
         encode_tagged("message", V8, &v8_payload(m))
     }
 
+    /// The `V9` writer (before `V10`): the record as it was written then,
+    /// with the same checks (a call line is not written).
+    fn encode_v9(m: &Message) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+        if !v9_invariants_hold(m)
+            || m.call.is_some()
+            || m.not_delivered.len() > MAX_LIST_ENTRIES
+            || !revisions_in_bounds(&m.revisions)
+        {
+            return Err(CoreError::Storage("message record: inconsistent".into()));
+        }
+        encode_tagged("message", V9, &v9_payload(m))
+    }
+
+    /// A `V10` record of `m` with no checks at all: forged bytes for the
+    /// read-side checks.
+    fn encode_v10_unchecked(m: &Message) -> Vec<u8> {
+        let call: Option<persist::CallLineV10<'_>> = m.call.as_ref().map(Into::into);
+        encode_tagged("message", V10, &(v9_payload(m), call))
+            .unwrap()
+            .to_vec()
+    }
+
     use super::*;
     use base64::Engine as _;
     use serde_json::{Value, json};
@@ -4415,6 +4771,7 @@ mod tests {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         }
     }
@@ -4525,6 +4882,7 @@ mod tests {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         let mut v = MessageView::from(&m);
@@ -4595,6 +4953,7 @@ mod tests {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         let mut v = MessageView::from(&m);
@@ -4645,6 +5004,7 @@ mod tests {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(
@@ -6950,6 +7310,7 @@ mod tests {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             }
         );
@@ -7221,7 +7582,7 @@ mod tests {
         })
         .unwrap();
         for tag in 2..=31u8 {
-            if tag > 9 {
+            if tag > 10 {
                 let mut b = m.to_vec();
                 b[0] = tag;
                 let e = decode_message(&b).unwrap_err().to_string();
@@ -8101,10 +8462,25 @@ mod tests {
         );
         // The V9 head is the V8 layout: tag 9, the same payload, then the
         // (empty) audio list.
-        let v9 = encode_message(&m).unwrap();
+        let v9 = encode_v9(&m).unwrap();
         assert_eq!(v9[0], 9);
         assert_eq!(&v9[1..v9.len() - 1], &bytes[1..]);
         assert_eq!(v9[v9.len() - 1], 0, "no attachments: an empty list");
+        // Stored V9 and V10 records of these literal bytes keep decoding:
+        // V9 = tag 9, the V8 payload, an empty audio list; V10 = tag 10,
+        // the V9 payload, no call line.
+        let lit_v9 = [&[9][..], &want[1..], &[0]].concat();
+        assert_eq!(
+            MessageRecord::decode(&lit_v9).unwrap(),
+            MessageRecord::V9(m.clone())
+        );
+        let lit_v10 = [&[10][..], &want[1..], &[0, 0]].concat();
+        assert_eq!(
+            MessageRecord::decode(&lit_v10).unwrap(),
+            MessageRecord::V10(m.clone())
+        );
+        // The writer writes V10, byte for byte those.
+        assert_eq!(&encode_message(&m).unwrap()[..], &lit_v10[..]);
     }
 
     // ------------------------------------------------- V9: audio metadata
@@ -8131,12 +8507,16 @@ mod tests {
             audio_attachment(1, "audio/mpeg", meta(&[0, 128, 255], Some(1500))),
             attachment(2),
         ];
-        let bytes = encode_message(&m).unwrap();
+        let bytes = encode_v9(&m).unwrap();
         assert_eq!(bytes[0], 9, "V9 tag");
         assert_eq!(
             MessageRecord::decode(&bytes).unwrap(),
             MessageRecord::V9(m.clone())
         );
+        // The writer (V10) keeps the V9 payload as its head.
+        let v10 = encode_message(&m).unwrap();
+        assert_eq!(v10[0], 10, "V10 tag");
+        assert_eq!(&v10[1..], &[&bytes[1..], &[0]].concat()[..]);
         // The V8 payload stays the head of V9; the tail is one entry per
         // attachment: Some(waveform [0, 128, 255], Some(1500)), None.
         let v8 = encode_v8(&m).unwrap();
@@ -8256,5 +8636,321 @@ mod tests {
         // The JSON reads back.
         let back: MessageView = serde_json::from_value(v).unwrap();
         assert_eq!(back, view);
+    }
+
+    // ------------------------------------------------- V10: call lines
+
+    /// An incoming call line of `status` (call id 1234; a group line in a
+    /// `g:` chat), with `creator`.
+    fn call_line(group: bool, status: CallStatus, creator: Option<&str>) -> Message {
+        let mut m = message(vec![]);
+        m.body = String::new();
+        m.status = MessageStatus::Read;
+        if group {
+            m.conv_id = format!("g:{}", "ab".repeat(32));
+        }
+        m.call = Some(CallLine {
+            call_id: 1234,
+            group,
+            video: true,
+            incoming: true,
+            status,
+            creator: creator.map(Into::into),
+        });
+        m
+    }
+
+    #[test]
+    fn v10_roundtrips_call_lines_and_v9_reads_without_them() {
+        let direct = call_line(false, CallStatus::Missed, None);
+        let mut group = call_line(true, CallStatus::GenericGroupCall, Some(ACI_A));
+        group.call.as_mut().unwrap().call_id = u64::MAX;
+        group.expires_in_ms = Some(60_000);
+        group.expires_at = Some(1_700_000_060_000);
+        for m in [&direct, &group] {
+            let bytes = encode_message(m).unwrap();
+            assert_eq!(bytes[0], 10, "V10 tag");
+            assert_eq!(
+                MessageRecord::decode(&bytes).unwrap(),
+                MessageRecord::V10(m.clone())
+            );
+            // The V10 head is the V9 layout: the line's message without
+            // its call, as V9 wrote it, then the call line.
+            let mut bare = m.clone();
+            bare.call = None;
+            let v9 = encode_v9(&bare).unwrap();
+            assert!(bytes[1..].starts_with(&v9[1..]), "V9 payload unchanged");
+            // A V9 record reads with no call line.
+            assert_eq!(MessageRecord::decode(&v9).unwrap(), MessageRecord::V9(bare));
+        }
+        // The tails, byte for byte: Some, call id varint, group, video,
+        // incoming, status by declaration order, creator.
+        let bytes = encode_message(&direct).unwrap();
+        let mut bare = direct.clone();
+        bare.call = None;
+        let v9 = encode_v9(&bare).unwrap();
+        assert_eq!(&bytes[v9.len()..], &[1, 0xd2, 0x09, 0, 1, 1, 2, 0][..]);
+        let bytes = encode_message(&group).unwrap();
+        let tail = [
+            &[1][..],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+            &[1, 1, 1, 5, 1, ACI_A.len() as u8],
+            ACI_A.as_bytes(),
+        ]
+        .concat();
+        assert!(bytes.ends_with(&tail), "group tail");
+        // Every status roundtrips in a kind it fits.
+        for (group, status) in [
+            (false, CallStatus::Pending),
+            (false, CallStatus::Accepted),
+            (false, CallStatus::Declined),
+            (true, CallStatus::Accepted),
+            (true, CallStatus::Missed),
+            (true, CallStatus::Declined),
+            (true, CallStatus::Ringing),
+            (true, CallStatus::OutgoingRing),
+            (true, CallStatus::Joined),
+        ] {
+            let mut m = call_line(group, status, None);
+            m.call.as_mut().unwrap().incoming = status != CallStatus::OutgoingRing;
+            m.call.as_mut().unwrap().video = group;
+            assert_eq!(
+                decode_message(&encode_message(&m).unwrap()).unwrap(),
+                m,
+                "{status:?}"
+            );
+        }
+        // A call line with content, ours, unread, deleted, a status of the
+        // other kind or a creator where none goes: an error on write and
+        // read.
+        let mut bad: Vec<(&str, Message)> = vec![];
+        let mut b = direct.clone();
+        b.body = "x".into();
+        bad.push(("a body", b));
+        let mut b = direct.clone();
+        b.attachments = vec![attachment(1)];
+        bad.push(("an attachment", b));
+        let mut b = direct.clone();
+        b.outgoing = true;
+        bad.push(("outgoing", b));
+        let mut b = direct.clone();
+        b.status = MessageStatus::Received;
+        bad.push(("not read", b));
+        let mut b = direct.clone();
+        b.deleted = true;
+        bad.push(("deleted", b));
+        let mut b = direct.clone();
+        b.revisions = vec![Revision {
+            ts: b.ts - 1,
+            body: String::new(),
+            attachments: vec![],
+            ranges: vec![],
+        }];
+        b.edited_at = Some(b.ts + 1);
+        bad.push(("revisions", b));
+        let mut b = direct.clone();
+        b.index_ts = vec![b.ts + 5];
+        bad.push(("index ts", b));
+        let mut b = direct.clone();
+        b.reactions = vec![reaction(ACI_A, "\u{1F44D}", 5)];
+        bad.push(("a reaction", b));
+        let mut b = direct.clone();
+        b.ranges = vec![BodyRange::Style {
+            start: 0,
+            length: 0,
+            style: Style::Bold,
+        }];
+        bad.push(("ranges", b));
+        let mut b = direct.clone();
+        b.quote = full_v6_message().quote;
+        assert!(b.quote.is_some());
+        bad.push(("a quote", b));
+        bad.push(("pending group", call_line(true, CallStatus::Pending, None)));
+        for status in [
+            CallStatus::Ringing,
+            CallStatus::GenericGroupCall,
+            CallStatus::OutgoingRing,
+            CallStatus::Joined,
+        ] {
+            bad.push(("group status on direct", call_line(false, status, None)));
+        }
+        bad.push((
+            "creator on direct",
+            call_line(false, CallStatus::Missed, Some(ACI_A)),
+        ));
+        let mut b = call_line(true, CallStatus::GenericGroupCall, Some(ACI_A));
+        b.call.as_mut().unwrap().incoming = false;
+        bad.push(("creator on outgoing group", b));
+        bad.push((
+            "empty creator",
+            call_line(true, CallStatus::GenericGroupCall, Some("")),
+        ));
+        let long = "a".repeat(MAX_CALL_CREATOR_BYTES + 1);
+        bad.push((
+            "long creator",
+            call_line(true, CallStatus::GenericGroupCall, Some(&long)),
+        ));
+        for (what, m) in &bad {
+            assert!(encode_message(m).is_err(), "write: {what}");
+            assert!(
+                decode_message(&encode_v10_unchecked(m)).is_err(),
+                "read: {what}"
+            );
+        }
+        // The edges are kept.
+        let edge = "a".repeat(MAX_CALL_CREATOR_BYTES);
+        let m = call_line(true, CallStatus::Ringing, Some(&edge));
+        assert_eq!(decode_message(&encode_message(&m).unwrap()).unwrap(), m);
+        // An unknown status, a non-bool flag or a missing tail: errors.
+        let ok = encode_message(&direct).unwrap().to_vec();
+        let n = ok.len();
+        let mut status = ok.clone();
+        status[n - 2] = 8;
+        assert!(decode_message(&status).is_err(), "unknown status");
+        let mut flag = ok.clone();
+        flag[n - 5] = 2;
+        assert!(decode_message(&flag).is_err(), "group flag 2");
+        assert!(decode_message(&ok[..n - 1]).is_err(), "truncated");
+        assert!(decode_message(&v9[..]).is_ok());
+        let mut missing = v9.to_vec();
+        missing[0] = V10;
+        assert!(decode_message(&missing).is_err(), "V10 needs its call");
+        let mut trailing = ok.clone();
+        trailing.push(0);
+        assert!(decode_message(&trailing).is_err(), "trailing byte");
+        // `Debug` shows neither the call id nor the creator.
+        let dbg = format!("{:?}", group);
+        assert!(!dbg.contains(ACI_A) && !dbg.contains(&u64::MAX.to_string()));
+        let dbg = format!("{:?}", direct.call.unwrap());
+        assert!(!dbg.contains("1234"), "{dbg}");
+    }
+
+    #[test]
+    fn call_index_record_is_strict() {
+        for r in [
+            CallIndexRecord::V1 {
+                line_id: Some("a.7".into()),
+                ts: 300,
+                deleted: false,
+            },
+            CallIndexRecord::V1 {
+                line_id: None,
+                ts: 5,
+                deleted: true,
+            },
+        ] {
+            let b = r.encode().unwrap();
+            assert_eq!(CallIndexRecord::decode(&b).unwrap(), r);
+        }
+        let r = CallIndexRecord::V1 {
+            line_id: Some("a.7".into()),
+            ts: 300,
+            deleted: false,
+        };
+        let b = r.encode().unwrap();
+        // Tag 1, Some, "a.7", ts varint 300, not deleted.
+        assert_eq!(&b[..], &[1, 1, 3, b'a', b'.', b'7', 0xac, 0x02, 0][..]);
+        let mut unknown = b.to_vec();
+        unknown[0] = 2;
+        assert!(CallIndexRecord::decode(&unknown).is_err(), "unknown tag");
+        let mut trailing = b.to_vec();
+        trailing.push(0);
+        assert!(CallIndexRecord::decode(&trailing).is_err(), "trailing");
+        assert!(CallIndexRecord::decode(&b[..b.len() - 1]).is_err(), "short");
+        assert!(CallIndexRecord::decode(&[]).is_err(), "empty");
+        let mut flag = b.to_vec();
+        *flag.last_mut().unwrap() = 2;
+        assert!(CallIndexRecord::decode(&flag).is_err(), "deleted 2");
+        // No M1 layout: a first byte >= 32 is no record.
+        let mut m1 = vec![40u8];
+        m1.extend_from_slice(&b[1..]);
+        assert!(CallIndexRecord::decode(&m1).is_err(), "M1 bytes");
+        // The line id is bounded on write and read.
+        for id in [String::new(), "a".repeat(MAX_CALL_LINE_ID + 1)] {
+            let r = CallIndexRecord::V1 {
+                line_id: Some(id.clone()),
+                ts: 1,
+                deleted: false,
+            };
+            assert!(r.encode().is_err(), "{}", id.len());
+            let raw = encode_tagged("call index", V1, &(Some(id.as_str()), 1u64, false)).unwrap();
+            assert!(CallIndexRecord::decode(&raw).is_err(), "{}", id.len());
+        }
+        let edge = CallIndexRecord::V1 {
+            line_id: Some("a".repeat(MAX_CALL_LINE_ID)),
+            ts: u64::MAX,
+            deleted: true,
+        };
+        assert_eq!(
+            CallIndexRecord::decode(&edge.encode().unwrap()).unwrap(),
+            edge
+        );
+        // `Debug` redacts the line id.
+        assert!(!format!("{r:?}").contains("a.7"));
+        assert_eq!(NS_CALLIDX, "callidx");
+        assert_eq!(call_index_key("g:ab", 1234), "g:ab/1234");
+    }
+
+    #[test]
+    fn call_line_view_carries_only_fixed_fields() {
+        let mut group = call_line(true, CallStatus::GenericGroupCall, Some(ACI_A));
+        group.call.as_mut().unwrap().call_id = 987_654_321;
+        let view = MessageView::from(&group);
+        let v = jv(&view);
+        let call = v["call"].as_object().unwrap();
+        let keys: Vec<&str> = call.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["group", "incoming", "status", "video"]);
+        assert_eq!(
+            v["call"],
+            json!({"group": true, "video": true, "incoming": true, "status": "started"})
+        );
+        // No call id, no creator ACI anywhere in the JSON.
+        let text = v.to_string();
+        assert!(
+            !text.contains("987654321") && !text.contains(ACI_A),
+            "{text}"
+        );
+        assert!(!text.to_lowercase().contains("callid"), "{text}");
+        for k in ["canReact", "canEdit", "canDelete", "editAnyTime"] {
+            assert!(v.get(k).is_none(), "{k}");
+        }
+        assert!(!view.can_react && !view.can_edit && !view.can_delete);
+        assert_eq!(v["body"], json!(""));
+        assert_eq!(v["attachments"], json!([]));
+        // A filled creator name is the only other key.
+        let mut named = view.clone();
+        named.call.as_mut().unwrap().creator_name = Some("Alice".into());
+        let v = jv(&named);
+        assert_eq!(v["call"]["creatorName"], json!("Alice"));
+        assert_eq!(v["call"].as_object().unwrap().len(), 5);
+        let back: MessageView = serde_json::from_value(v).unwrap();
+        assert_eq!(back, named);
+        assert!(!format!("{named:?}").contains("Alice"));
+        // Each status as the UI sees it.
+        for (status, want) in [
+            (CallStatus::Pending, "pending"),
+            (CallStatus::Accepted, "accepted"),
+            (CallStatus::Missed, "missed"),
+            (CallStatus::Declined, "declined"),
+            (CallStatus::Ringing, "ringing"),
+            (CallStatus::GenericGroupCall, "started"),
+            (CallStatus::OutgoingRing, "started"),
+            (CallStatus::Joined, "joined"),
+        ] {
+            assert_eq!(jv(&CallViewStatus::from(status)), json!(want));
+        }
+        // Even a forged view source that is ours offers no action.
+        let mut ours = call_line(false, CallStatus::Accepted, None);
+        ours.outgoing = true;
+        ours.status = MessageStatus::Sent;
+        ours.body = "x".into();
+        let view = MessageView::from(&ours);
+        assert!(!view.can_react && !view.can_edit && !view.can_delete && !view.edit_any_time);
+        // Every other message has no `call` key.
+        assert!(
+            jv(&MessageView::from(&message(vec![])))
+                .get("call")
+                .is_none()
+        );
     }
 }

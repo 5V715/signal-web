@@ -1940,6 +1940,7 @@ async fn put_attachment_message<B: KvBackend + Clone + 'static, K: Clock + Clone
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     store.put("msgidx", id, &conv.to_owned()).await.unwrap();
@@ -4627,6 +4628,7 @@ fn put_timed(pool: &mut LocalPool, client: &C, ts: u64, expires_at: u64) -> (Str
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     pool.run_until(async {
@@ -4802,6 +4804,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         })
         .collect();
@@ -4828,6 +4831,7 @@ fn put_unread(pool: &mut LocalPool, client: &C, unread: u32) -> (String, Vec<Str
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     });
     pool.run_until(async {
@@ -6006,6 +6010,7 @@ fn import_reports_wiped_and_refreshed_messages_to_the_screen() {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             };
             store.put("msgidx", id, &bob).await.unwrap();
@@ -7972,6 +7977,7 @@ fn messages_show_not_delivered_names_never_ids() {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     pool.run_until(async {
@@ -8046,6 +8052,7 @@ fn group_page_carries_sender_names() {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     pool.run_until(async {
@@ -8484,6 +8491,7 @@ fn group_retry_without_own_copy_is_marked_not_kept() {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     pool.run_until(async {
@@ -9752,6 +9760,7 @@ fn remove_refuses_sent_incoming_and_missing() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         store
@@ -9889,6 +9898,7 @@ fn failed_group_message(pool: &mut LocalPool, client: &C, me: &str) -> String {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     pool.run_until(async {
@@ -10332,6 +10342,7 @@ fn old_vault_groups_are_indexed_at_unlock_and_private_replies_resolve() {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             };
             store.put("msgidx", &orig.id, &group_conv).await.unwrap();
@@ -10441,6 +10452,7 @@ fn a_page_of_replies_resolves_quotes_without_a_read_per_reply() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         for n in 0..50u64 {

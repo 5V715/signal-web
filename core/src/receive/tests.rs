@@ -357,6 +357,7 @@ fn text_message_creates_conversation_and_message() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -498,6 +499,7 @@ fn sync_sent_is_stored_outgoing() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1131,18 +1133,19 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V9 (M1 fields kept,
-        // received_ts = ts, no timers).
+        // Rewritten as the current MessageRecord::V10 (M1 fields kept,
+        // received_ts = ts, no timers, no call line).
         let raw = us
             .store
             .get_with(&format!("msg/{}", b.aci()), &id, |v| Ok(v.to_vec()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 9, "V9 tag");
-        let crate::model::MessageRecord::V9(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 10, "V10 tag");
+        let crate::model::MessageRecord::V10(m) =
+            crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V9");
+            panic!("rewritten as V10");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1219,6 +1222,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1380,6 +1384,7 @@ fn attachment_only_message_is_stored() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1623,6 +1628,7 @@ fn sent_sync_keeps_attachments() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -4160,6 +4166,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }
@@ -10325,9 +10332,9 @@ fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
             }],
             "the original's ranges stay with it"
         );
-        // And they survive the record (V9).
+        // And they survive the record (V10).
         let bytes = crate::model::encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 9, "V9 tag");
+        assert_eq!(bytes[0], 10, "V10 tag");
         assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
     });
 }
@@ -10501,6 +10508,7 @@ async fn our_reply<B: KvBackend + Clone>(
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     put_message(store, &m).await.unwrap();

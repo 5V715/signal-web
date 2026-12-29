@@ -1096,6 +1096,7 @@ impl<'a, V: ImportVault> Importer<'a, V> {
             reactions,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         let ts = self.last_ts.entry(conv_id).or_insert(0);

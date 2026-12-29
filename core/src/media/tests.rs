@@ -61,6 +61,7 @@ fn message(conv: &str, ts: u64, attachments: Vec<AttachmentRef>) -> Message {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }

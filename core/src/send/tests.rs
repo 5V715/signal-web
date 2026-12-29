@@ -2313,6 +2313,7 @@ pub(super) fn original(conv: &str, sender: &str, ts: u64) -> crate::model::Messa
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }
