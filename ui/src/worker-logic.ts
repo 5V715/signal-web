@@ -781,6 +781,13 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /** Chat `id` is in the current generation's list: posted to the renderer and not removed since. */
   const listed = (id: string): boolean => postedOf(generation).has(id) && !removedOf(generation).has(id);
   let flushQueued = false;
+  /**
+   * List loads awaiting the core's list, each with the chats posted (`updated`, as shown) or
+   * hidden (`removed`) meanwhile: newer than the list's copies, which never undo them (a pin
+   * from the sync, a deletion on the phone). Bounded by the conversations the core has, and
+   * each dropped when its load ends.
+   */
+  const listLoads = new Set<{ gen: number; updated: Map<string, Conversation>; removed: Set<string> }>();
 
   /**
    * Group chats as last posted (generation `groupsGen`), and those whose last refresh
@@ -829,6 +836,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   };
 
   const queueConversation = (gen: number, c: Conversation): void => {
+    for (const load of listLoads) {
+      if (load.gen !== gen) continue;
+      load.removed.delete(c.id);
+      load.updated.set(c.id, c);
+    }
     if (pendingGen !== gen) pendingConvs = new Map();
     pendingGen = gen;
     pendingConvs.set(c.id, c);
@@ -848,6 +860,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    * wipe took them; never brought back by the send's answer).
    */
   const removeConversation = (gen: number, id: string): void => {
+    for (const load of listLoads) {
+      if (load.gen !== gen) continue;
+      load.updated.delete(id);
+      load.removed.add(id);
+    }
     const removed = removedOf(gen);
     if (removed.has(id)) return; // posted already, not listed since
     removed.add(id);
@@ -1152,10 +1169,21 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   }
 
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
-    const raw = parseJson(await c.conversations());
+    const load = { gen, updated: new Map<string, Conversation>(), removed: new Set<string>() };
+    listLoads.add(load);
+    let raw: unknown;
+    try {
+      raw = parseJson(await c.conversations());
+    } finally {
+      listLoads.delete(load);
+    }
     if (gen !== generation) return;
-    // Not a list (never, from the core): an empty one, so the load still ends.
-    const items = (Array.isArray(raw) ? raw : []).map(toConversation).filter((x): x is Conversation => x !== null).map((c) => shown(gen, c));
+    // Not a list (never, from the core): an empty one, so the load still ends. A chat hidden
+    // meanwhile stays out (not listed, so not pinnable); one posted meanwhile keeps that copy.
+    // One posted meanwhile that the list lacks is left to that post.
+    const items = (Array.isArray(raw) ? raw : []).map(toConversation)
+      .filter((x): x is Conversation => x !== null && !load.removed.has(x.id))
+      .map((c) => load.updated.get(c.id) ?? shown(gen, c));
     for (const c of items) { removedOf(gen).delete(c.id); postedOf(gen).add(c.id); } // listed
     // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
     for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {

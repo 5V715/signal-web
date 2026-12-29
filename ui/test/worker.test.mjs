@@ -3817,3 +3817,30 @@ test("a_conversation_update_during_the_list_load_is_not_undone_by_the_older_list
   const last = posts.flatMap((e) => e.items).filter((c) => c.id === "aci:9").at(-1);
   assert.equal(last.pinned, 0, `the renderer's last copy of Note to Self lost its pin: ${JSON.stringify(posts)}`);
 });
+
+test("a_chat_hidden_during_the_list_load_stays_removed", async () => {
+  const core = fakeCore();
+  const self = { ...conv, id: "aci:9", title: "Note to Self", noteToSelf: true };
+  // The core read the list before the chat was deleted on the phone, and answers only after
+  // the sync's hidden conversationUpdated.
+  let answer;
+  core.client.conversations = () => new Promise((r) => { answer = () => r(JSON.stringify([self])); });
+  const out = [];
+  const h = startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.emit({ type: "conversationUpdated", conversation: { ...self, hidden: true } });
+  await Promise.resolve();
+  answer();
+  await settle();
+  const posts = out.filter((e) => e.t === "conversations");
+  assert.ok(posts.length > 0 && posts.at(-1).complete === true, `the list load ended: ${JSON.stringify(posts)}`);
+  assert.ok(!posts.some((e) => e.items.some((c) => c.id === "aci:9")), `the older list brought the hidden chat back: ${JSON.stringify(posts)}`);
+  // Later updates of the hidden chat (a read, auto-keep) bring nothing back either.
+  core.emit({ type: "conversationUpdated", conversation: { ...self, hidden: true, unread: 0 } });
+  await settle();
+  assert.ok(!out.some((e) => e.t === "conversations" && e.items.some((c) => c.id === "aci:9")), "no later post brings it back");
+  // Not listed: not pinnable (Task 3's listed() gate).
+  await h({ t: "pinChat", convId: "aci:9" });
+  assert.deepEqual(core.calls.filter((c) => c[0] === "setPinned"), []);
+  assert.deepEqual(out.filter((e) => e.t === "pinFailed"), [{ t: "pinFailed", convId: "aci:9", pinned: true, code: "failed" }]);
+});
