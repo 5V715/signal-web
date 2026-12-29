@@ -43,12 +43,15 @@ const TEXT = [
   ["text", "warn-bg", "warning card text"], ["muted", "danger-bg", "danger card fine print"],
   ["muted", "warn-bg", "warning card fine print"], ["text", "subtle", "text on subtle fills"],
   ["text", "draft-spoiler", "spoiler text in the composer"],
+  ["text", "menu-surface", "the chat list's row menu (raised)"],
 ];
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],
   ["primary", "surface", "send button"], ["primary", "bg", "send button on the page"],
   // Boundaries of inputs, the search field (on bg) and toggles.
   ["border-strong", "surface", "input, textarea, toggle"], ["border-strong", "bg", "search field"],
+  // The row menu's in-flight entry (muted, exempt from 4.5:1) and its focus ring.
+  ["muted", "menu-surface", "row menu entry in flight"], ["accent", "menu-surface", "row menu focus ring"],
 ];
 
 const PALETTES = [["dark", ":root"], ["light", ':root[data-theme="light"]']];

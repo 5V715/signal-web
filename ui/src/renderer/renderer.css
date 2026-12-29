@@ -801,8 +801,13 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .row-menu { position: fixed; inset: 0; z-index: 100; outline: none; }
 .row-menu .action-box {
   position: fixed; left: var(--x, 0px); top: var(--y, 0px); width: auto; min-width: 160px; max-width: calc(100% - 16px);
-  padding: 6px; border-radius: 12px;
+  padding: 6px; border-radius: 12px; background: var(--menu-surface); box-shadow: var(--menu-shadow);
 }
+.row-menu .action-item { background: var(--menu-surface); }
+/* An entry with Desktop's menu symbol (AxoBaseMenu.ItemSymbol, 16 px) before its label: the row
+   menu's and the header menu's Pin chat / Unpin chat. */
+.action-item:has(> svg) { display: flex; align-items: center; gap: 8px; }
+.action-item > svg { flex: none; width: 16px; height: 16px; }
 .react-picker {
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
   padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
@@ -1181,14 +1186,17 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
    minWidth 200dp; signal_context_menu_background.xml corner radius 18dp on signal_colorSurface2;
    signal_context_menu_item.xml padding 16dp / 13dp, a 24dp icon, the title 16dp after it in
    Signal.Text.BodyLarge, 16sp). 13 + 24 + 13 = 50 px rows, over Android's 48 dp target. Its
-   20dp elevation shadow is left out (theme variables only): the border sets it off. */
+   20dp elevation becomes the palette's menu shadow and surface. */
 :root[data-layout="phone"] .row-menu .action-box {
-  min-width: 200px; padding: 0; gap: 0; border-radius: 18px; border: 1px solid var(--border); background: var(--surface); overflow: hidden;
+  min-width: 200px; padding: 0; gap: 0; border-radius: 18px; border: 1px solid var(--border); background: var(--menu-surface);
+  box-shadow: var(--menu-shadow); overflow: hidden;
 }
 :root[data-layout="phone"] .row-menu .action-item {
   display: flex; align-items: center; gap: 16px; min-height: 50px; padding: 13px 16px; border-radius: 0; font-size: 16px; line-height: 24px;
 }
 :root[data-layout="phone"] .row-menu .action-item > svg { flex: none; width: 24px; height: 24px; }
+/* The row whose popup shows is drawn selected (Android's view.setSelected, L1438). */
+:root[data-layout="phone"] .conv[data-menu-open] { background: var(--subtle); }
 /* Touch (a coarse pointer in phone or tablet, main.ts "layout"): a long press opens the action
    sheet and a swipe right replies, so the "…" is visually hidden (still a tab stop and named for
    screen readers, shown while keyboard-focused). Vertical panning and pinch-zoom stay the browser's; the bubble follows the finger by --swipe (CSSOM, main.ts) and snaps back. */

@@ -1138,6 +1138,22 @@ test("pin_menus_in_every_layout", { skip, timeout: 180000 }, async () => {
       const [x, y, rowLeft, rowBottom] = rowAt;
       const pinLabel = mode === "phone" ? "Pin" : "Pin chat";
       if (mode === "phone") {
+        // A real scroll from a row, past the slop and held past LONG_PRESS_MS: no popup, the list scrolled.
+        const tp = (type, px, py) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: px, y: py }] }, b.sessionId);
+        const listTop = await b.ev(`document.querySelector(".list").scrollTop`, true);
+        await tp("touchStart", x, y);
+        for (let i = 1; i <= 15; i++) { await tp("touchMove", x + i * 0.5, y - i * 12); await sleep(30); }
+        await sleep(700);
+        const during = await b.ev(`({ menu: document.querySelectorAll(".row-menu").length, top: document.querySelector(".list").scrollTop })`, true);
+        await tp("touchEnd", x + 7, y - 180);
+        await sleep(300);
+        const after = await b.ev(`({ menu: document.querySelectorAll(".row-menu").length, open: document.querySelector(".chats").hasAttribute("data-open") })`, true);
+        assert.equal(during.menu, 0, "phone: a scroll held past the long-press time opens no popup");
+        assert.notEqual(during.top, listTop, "phone: the list scrolled");
+        assert.equal(after.menu, 0, "phone: none after the release");
+        assert.equal(after.open, false, "phone: the scroll opened no chat");
+        await b.ev(`document.querySelector(".list").scrollTop = 0`, true);
+        await sleep(200);
         // Android's long press: the popup opens while the finger is down and stays after the release.
         const t = (type) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] }, b.sessionId);
         await t("touchStart");
@@ -1150,6 +1166,8 @@ test("pin_menus_in_every_layout", { skip, timeout: 180000 }, async () => {
         assert.ok(m.items[0].icon && m.items[0].iconW === 24, `phone: the 24 px pin icon ${JSON.stringify(m.items)}`);
         assert.ok(m.items[0].h >= 48, `phone: a 48 px target ${JSON.stringify(m.items)}`);
         assert.equal(m.radius, "18px");
+        assert.ok(await b.ev(`[...document.querySelectorAll(".conv")].find((n) => n.textContent.includes("Chat 26")).hasAttribute("data-menu-open")`, true),
+          "phone: the row is drawn selected");
         assert.equal(m.open, false, "phone: the release did not open the chat");
         // SignalContextMenu: 12 px in from the row's start, 12 px under it.
         assert.ok(Math.abs(m.box[0] - (rowLeft + 12)) <= 0.5 && Math.abs(m.box[1] - (rowBottom + 12)) <= 0.5, `phone: anchored to the row ${JSON.stringify({ m, rowLeft, rowBottom })}`);
@@ -1167,7 +1185,8 @@ test("pin_menus_in_every_layout", { skip, timeout: 180000 }, async () => {
       let m = await b.ev(MENU(".row-menu"), true);
       assert.ok(m, `${mode}: the row menu opens`);
       assert.deepEqual(m.items.map((i) => i.text), [pinLabel], mode);
-      assert.ok(m.items.every((i) => i.h >= 44 && !i.icon), `${mode}: 44 px entries ${JSON.stringify(m.items)}`);
+      assert.ok(m.items.every((i) => i.h >= 44), `${mode}: 44 px entries ${JSON.stringify(m.items)}`);
+      assert.ok(m.items[0].icon && m.items[0].iconW === 16, `${mode}: Desktop's 16 px pin symbol ${JSON.stringify(m.items)}`);
       assert.ok(Math.abs(m.box[0] - x) <= 0.5 && Math.abs(m.box[1] - y) <= 0.5, `${mode}: at the pointer ${JSON.stringify({ m, x, y })}`);
       inside(m, mode);
       await shot(b, `pin-row-${mode}`);
@@ -1187,7 +1206,7 @@ test("pin_menus_in_every_layout", { skip, timeout: 180000 }, async () => {
       await sleep(200);
       m = await b.ev(MENU(".overflow-menu"), true);
       assert.ok(m, `${mode}: the header menu opens`);
-      assert.ok(m.items.some((i) => i.text === "Pin chat"), `${mode}: ${JSON.stringify(m.items)}`);
+      assert.ok(m.items.some((i) => i.text === "Pin chat" && i.icon && i.iconW === 16), `${mode}: Pin chat with its symbol ${JSON.stringify(m.items)}`);
       assert.ok(m.items.every((i) => i.h >= 44), `${mode}: 44 px entries ${JSON.stringify(m.items)}`);
       inside(m, `${mode} header`);
       await shot(b, `pin-head-${mode}`);

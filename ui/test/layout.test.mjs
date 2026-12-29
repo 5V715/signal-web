@@ -509,6 +509,19 @@ test("row_menu_css_has_both_looks", () => {
   assert.ok(parseFloat(valIn(rules, `${P} .action-item`, "min-height")) >= 48, "Android's 48 dp touch target");
   assert.equal(valIn(rules, `${P} .action-item > svg`, "width"), "24px");
   assert.equal(valIn(rules, `${P} .action-item > svg`, "height"), "24px");
+  // Raised above the list (Desktop's menu shadow; Android's signal_colorSurface2 and elevation 20):
+  // the palette's menu surface and shadow, on desktop and tablet and on the phone.
+  assert.equal(prop(".row-menu .action-box", "background"), "var(--menu-surface)");
+  assert.equal(prop(".row-menu .action-box", "box-shadow"), "var(--menu-shadow)");
+  assert.equal(prop(".row-menu .action-item", "background"), "var(--menu-surface)");
+  assert.equal(valIn(rules, `${P} .action-box`, "background"), "var(--menu-surface)");
+  assert.equal(valIn(rules, `${P} .action-box`, "box-shadow"), "var(--menu-shadow)");
+  // Desktop's menu item symbol: 16 px (AxoBaseMenu.ItemSymbol), before the label.
+  assert.equal(prop(".action-item > svg", "width"), "16px");
+  assert.equal(prop(".action-item > svg", "height"), "16px");
+  assert.equal(prop(".action-item:has(> svg)", "display"), "flex");
+  // The phone's row is drawn selected while its popup shows (Android's setSelected).
+  assert.equal(valIn(rules, ':root[data-layout="phone"] .conv[data-menu-open]', "background"), "var(--subtle)");
   // Theme variables only: no colour literal in any row-menu rule.
   const all = [...RULES, ...rules].filter(([sels]) => sels.some((s) => s.includes(".row-menu")));
   assert.ok(all.length >= 5, "the rules are there");

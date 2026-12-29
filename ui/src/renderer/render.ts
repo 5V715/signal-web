@@ -68,9 +68,11 @@ export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGEl
 }
 
 /**
- * The pin icon of the phone's row menu (Android's symbol_pin_24 / symbol_pin_slash_24 are its
- * model, this is our own drawing): a 24 px line pushpin in currentColor, "unpin" crossed by a
- * slash. Decorative (the entry's label names it). Built element by element.
+ * The Pin / Unpin entries' icon (Desktop's menu symbols "pin" / "pin-slash", Android's
+ * symbol_pin_24 / symbol_pin_slash_24; this is our own drawing): a line pushpin in currentColor
+ * on a 24 px grid, "unpin" crossed by a slash. The CSS sizes it: 16 px in Desktop's menus (row and
+ * header, desktop and tablet), 24 px in the phone's popup. Decorative (the label names the entry).
+ * Built element by element.
  */
 export function pinIcon(kind: "pin" | "unpin", doc: Document = document): SVGElement {
   const svg = svgEl("svg", {

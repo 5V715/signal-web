@@ -2163,10 +2163,10 @@ test("pin_entry_label_update_keeps_an_icon", () => {
   const d = r.document;
   r.click(chatOverflow(d));
   const item = menuItem(d, "Pin chat");
-  const svg = d.createElementNS("http://www.w3.org/2000/svg", "svg");
-  item.prepend(svg);
+  assert.equal(item.firstChild.getAttribute("data-icon"), "pin");
   r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
-  assert.ok(item.firstChild === svg, "the icon stays");
+  assert.equal(item.childNodes.length, 2, "one icon, one label");
+  assert.equal(item.firstChild.getAttribute("data-icon"), "unpin", "the icon stays, as pin-slash");
   assert.equal(item.textContent, "Unpin chat");
 });
 
@@ -2178,8 +2178,11 @@ test("pin_menu_is_built_without_sinks", () => {
     const items = [...overflowMenu(d).querySelectorAll("button")];
     assert.ok(items.length > 0);
     for (const b of items) {
-      assert.equal(b.childNodes.length, 1, layout);
-      assert.equal(b.childNodes[0].nodeType, 3, layout + ": the label is a text node");
+      // The Pin entry carries Desktop's pin symbol (an svgEl drawing) before its label.
+      const pin = b.textContent === "Pin chat";
+      assert.equal(b.childNodes.length, pin ? 2 : 1, layout);
+      if (pin) assert.equal(b.childNodes[0].nodeName.toLowerCase(), "svg", layout);
+      assert.equal(b.lastChild.nodeType, 3, layout + ": the label is a text node");
     }
     assert.equal(chatOverflow(d).childNodes.length, 1);
     assert.equal(chatOverflow(d).childNodes[0].nodeType, 3);
@@ -11587,7 +11590,9 @@ test("desktop_row_right_click_opens_pin_chat_at_the_pointer", () => {
     assert.deepEqual(rowMenuLabels(d), ["Pin chat"]);
     assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "40px");
     assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "60px");
-      assert.ok(rowMenuItem(d).querySelector("svg") === null, "Desktop's entry has no icon here");
+    // Desktop's AxoContextMenu.Item symbol="pin" (pin-slash when pinned), before the label.
+    assert.equal(rowMenuItem(d).firstChild.nodeName.toLowerCase(), "svg", "Desktop's pin symbol");
+    assert.equal(rowMenuItem(d).firstChild.getAttribute("data-icon"), "pin");
     assert.ok(!appOf(d).contains(rowMenuOf(d)) && appOf(d).inert, "a modal over the inert UI");
     assert.ok(f.last === rowMenuItem(d), "focus on the entry");
     assert.deepEqual(navOf(r.sent), [], "no history on desktop");
@@ -11608,6 +11613,7 @@ test("desktop_row_right_click_opens_pin_chat_at_the_pointer", () => {
     // A pinned row unpins.
     contextMenu(listRow(d, "P0"), { x: 5, y: 5 });
     assert.deepEqual(rowMenuLabels(d), ["Unpin chat"]);
+    assert.equal(rowMenuItem(d).firstChild.getAttribute("data-icon"), "unpin", "pin-slash");
     r.click(rowMenuItem(d));
     assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: "aci:p0" });
     // Search results get it too (Desktop and Android offer pin there).
@@ -11827,4 +11833,160 @@ test("android_contextmenu_after_the_long_press_keeps_the_popup", () => {
   assert.equal(cm.defaultPrevented, true);
   assert.ok(rowMenuOf(d), "still open");
   assert.equal(d.querySelectorAll(".row-menu").length, 1);
+});
+
+// ---- Task 6 fix round 1 ----
+
+/** A chats screen in `mode` with a window of `innerWidth` x `innerHeight`; `resize()` fires its resize listeners. */
+function sizedChats({ mode = "desktop", innerWidth = 800, innerHeight = 600, items = [CONV, CONV2] } = {}) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const resizers = [];
+  const win = {
+    parent, innerWidth, innerHeight,
+    addEventListener: (t, fn) => { if (t === "message") onMsg = fn; if (t === "resize") resizers.push(fn); },
+  };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "layout", mode, touch: mode !== "desktop" });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items });
+  return { h, document, window, win, sent, resize: () => resizers.forEach((fn) => fn(new window.Event("resize"))) };
+}
+/** Boxes by element: the menu box `menu`, any other element `other` (row rects are set per row). */
+function withRects(window, menu, run) {
+  const proto = window.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () { return this.getAttribute("role") === "menu" ? menu : rect(0, 0, 0, 0); };
+  try { run(); } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
+}
+
+test("back_closes_the_row_menu", () => {
+  for (const mode of ["phone", "tablet"]) {
+    const r = touchChat(undefined, { mode });
+    const d = r.document;
+    const f = trackFocus(d);
+    try {
+      r.h.apply({ t: "navLevel", level: "list" });
+      pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+      r.fire();
+      pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+      assert.ok(rowMenuOf(d), mode);
+      r.sent.length = 0;
+      // Android's back: the shell's history already moved to the list.
+      r.h.apply({ t: "navLevel", level: "list" });
+      assert.ok(rowMenuOf(d) === null, mode + ": back closes it");
+      assert.equal(appOf(d).inert, false, mode);
+      assert.ok(f.last === r.row("Max"), mode + ": focus back on the row");
+      assert.deepEqual(navOf(r.sent), [], mode + ": nothing pushed again");
+    } finally { f.restore(); }
+  }
+});
+
+test("header_pin_entry_has_desktops_icon", () => {
+  for (const layout of ["desktop", "tablet"]) {
+    const r = phoneChat({ layout });
+    const d = r.document;
+    r.click(chatOverflow(d));
+    const item = menuItem(d, "Pin chat");
+    assert.equal(item.firstChild.nodeName.toLowerCase(), "svg", layout);
+    assert.equal(item.firstChild.getAttribute("data-icon"), "pin", layout);
+    assert.equal(item.firstChild.getAttribute("aria-hidden"), "true", layout);
+    // The core's pin while the menu is open: the label and the symbol follow.
+    r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+    const un = menuItem(d, "Unpin chat");
+    assert.ok(un === item, layout + ": the same entry");
+    assert.equal(un.firstChild.getAttribute("data-icon"), "unpin", layout);
+    assert.equal(un.querySelectorAll("svg").length, 1, layout);
+  }
+});
+
+test("release_click_focuses_the_row_menus_entry", () => {
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+  r.fire();
+  const f = trackFocus(d);
+  try {
+    // Chrome's compat mousedown focuses the layer (tabindex -1); the release and its click put it back.
+    rowMenuOf(d).focus();
+    assert.ok(f.last === rowMenuOf(d));
+    pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+    click(d, rowMenuOf(d));
+    assert.ok(rowMenuOf(d), "the swallowed click closes nothing");
+    assert.ok(f.last === rowMenuItem(d), "focus on the entry");
+  } finally { f.restore(); }
+});
+
+test("desktop_right_click_outside_closes_the_row_menu", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    contextMenu(listRow(d, "Lena"), { x: 40, y: 60 });
+    const cm = contextMenu(rowMenuOf(d), { x: 400, y: 300 });
+    assert.equal(cm.defaultPrevented, true);
+    assert.ok(rowMenuOf(d) === null, "closed");
+    assert.ok(f.last === listRow(d, "Lena"), "focus back on the row");
+  } finally { f.restore(); }
+});
+
+test("resize_places_the_row_menu_again", () => {
+  const r = sizedChats();
+  withRects(r.window, rect(0, 0, 200, 50), () => {
+    contextMenu(listRow(r.document, "Lena"), { x: 790, y: 590 });
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--x"), "592px");
+    r.win.innerWidth = 400;
+    r.win.innerHeight = 300;
+    r.resize();
+    assert.ok(rowMenuOf(r.document), "still open");
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--x"), "192px", "400 - 200 - 8");
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--y"), "242px", "300 - 50 - 8");
+  });
+});
+
+test("phone_popup_goes_above_the_row_or_centres_on_it", () => {
+  // SignalContextMenu.show: under the row; above it when the window has no room under it; else centred.
+  const r = sizedChats({ mode: "phone", innerWidth: 380, innerHeight: 600 });
+  const d = r.document;
+  withRects(r.window, rect(0, 0, 200, 50), () => {
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 100, 380, 72);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 130 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "184px", "under the row");
+    key(d, rowMenuItem(d), "Escape");
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 520, 380, 72);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 550 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "458px", "above: 520 - 50 - 12");
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "12px");
+    key(d, rowMenuItem(d), "Escape");
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 20, 380, 560);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 300 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "275px", "centred: (20 + 580) / 2 - 25");
+  });
+});
+
+test("phone_row_is_drawn_selected_while_its_popup_shows", () => {
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+  r.fire();
+  pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+  assert.ok(r.row("Max").hasAttribute("data-menu-open"), "Android's setSelected");
+  assert.equal(r.row("Lena").hasAttribute("data-menu-open"), false);
+  // A redraw draws a new row: still selected.
+  const before = r.row("Max");
+  r.h.apply({ t: "conversations", items: [{ ...CONV2, lastTs: 9 }] });
+  assert.ok(r.row("Max") !== before);
+  assert.ok(r.row("Max").hasAttribute("data-menu-open"), "re-applied after a redraw");
+  key(d, rowMenuItem(d), "Escape");
+  assert.equal(r.row("Max").hasAttribute("data-menu-open"), false, "cleared on close");
+  // Desktop draws no selection.
+  const t = chatsOnly();
+  contextMenu(listRow(t.document, "Lena"), { x: 40, y: 60 });
+  assert.equal(listRow(t.document, "Lena").hasAttribute("data-menu-open"), false);
 });

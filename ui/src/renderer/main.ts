@@ -474,7 +474,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   // Registered before the message listener (so it is in place before any content arrives).
   win.addEventListener("pagehide", () => wipeSending());
   // A desktop window narrowed or widened: the chat may wrap under the list (sendSlotFixed).
-  win.addEventListener("resize", () => syncVoiceSlot());
+  win.addEventListener("resize", () => {
+    syncVoiceSlot();
+    // The open row menu stays inside the window (clamped again for its new size).
+    const m = rowMenu;
+    const box = m?.node.querySelector<HTMLElement>("[role=menu]");
+    if (m && box) placeRowMenu(box, m.row, rowMenuAt);
+  });
   // A file dragged anywhere outside the open chat's pane is swallowed, so the frame never
   // navigates to a dropped file (the pane's own handler, which runs first, accepts drops).
   for (const type of ["dragover", "drop"] as const) {
@@ -538,6 +544,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * One sheet-level overlay like the others; memory only.
    */
   let rowMenu: { convId: string; node: HTMLElement; row: HTMLElement } | null = null;
+  /** Where the open row menu was asked for (the pointer, or null: by its row), to place it again on a resize. */
+  let rowMenuAt: { x: number; y: number } | null = null;
 
   // ---- the back chain (phone and tablet) --------------------------------------------------
   // The shell owns the history; this renderer only says which levels it has open (navPush,
@@ -594,6 +602,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     quietly(() => {
       if (rank(level) < rank("sheet")) {
         closeOverflow(true);
+        closeRowMenu(true);
         closeReactions("user");
         closeAction("user");
         closeEmojiDialog(true);
@@ -2649,8 +2658,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const convId = st.current;
     if (!item || convId === null) return;
     setEntryLabel(item, isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin);
+    setPinIcon(item, isPinned(convId));
     if (pinsPending.has(convId)) item.setAttribute("aria-disabled", "true");
     else item.removeAttribute("aria-disabled");
+  }
+
+  /** A Pin entry's icon follows the pin state: pin-slash while pinned (an entry without an icon gets none). */
+  function setPinIcon(item: HTMLElement, pinned: boolean): void {
+    const icon = item.querySelector("svg");
+    const kind = pinned ? "unpin" : "pin";
+    if (!icon || icon.getAttribute("data-icon") === kind) return;
+    icon.replaceWith(pinIcon(kind, doc));
   }
 
   /** Set a menu entry's label in its own text node (an ActionEntry icon before it stays). */
@@ -3437,7 +3455,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       // the removed chat that stays open is not listed, so it may only be unpinned (the worker
       // refuses to pin it; the account may still hold its pin).
       if (layout.mode !== "phone" && (convId !== st.removedOpen || isPinned(convId))) {
-        entries.push({ label: isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin, act: () => {
+        // Desktop's symbol "pin" / "pin-slash" (ConversationHeader L906-917) before the label.
+        entries.push({ label: isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin, icon: () => pinIcon(isPinned(convId) ? "unpin" : "pin", doc), act: () => {
           if (pinsPending.has(convId)) return; // disabled until its answer comes
           closeOverflow(true);
           if (st.current === convId) requestPin(convId);
@@ -3507,7 +3526,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     return null;
   }
 
-  /** The row menu's entry for `convId` now: the layout's label, and on the phone its icon. */
+  /** The row menu's entry for `convId` now: the layout's label and the pin or pin-slash icon. */
   function rowMenuEntry(convId: string): ActionEntry {
     const pinned = isPinned(convId);
     const phone = layout.mode === "phone";
@@ -3516,8 +3535,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       closeRowMenu(true);
       requestPin(convId);
     };
-    if (!phone) return { label: pinned ? PIN_TEXT.unpin : PIN_TEXT.pin, act };
-    return { label: pinned ? PIN_TEXT.phoneUnpin : PIN_TEXT.phonePin, act, icon: () => pinIcon(pinned ? "unpin" : "pin", doc) };
+    // Desktop's AxoContextMenu.Item symbol "pin" / "pin-slash"; Android's symbol_pin_24 / symbol_pin_slash_24.
+    const icon = (): SVGElement => pinIcon(pinned ? "unpin" : "pin", doc);
+    if (!phone) return { label: pinned ? PIN_TEXT.unpin : PIN_TEXT.pin, act, icon };
+    return { label: pinned ? PIN_TEXT.phoneUnpin : PIN_TEXT.phonePin, act, icon };
   }
 
   /**
@@ -3536,14 +3557,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (takeSwallowedClick()) return;
       closeRowMenu(true);
     });
-    // Never the browser's menu over this one. It closes nothing: Android sends its own long-press
-    // contextmenu to the layer now under the finger, right after our timer opened the popup.
-    overlay.addEventListener("contextmenu", (e) => e.preventDefault());
+    // Never the browser's menu over this one. With a mouse (no touch) a right click outside closes
+    // it, as Desktop's (Radix) menu does on an outside press. With touch it closes nothing: Android
+    // sends its own long-press contextmenu to the layer now under the finger, right after our
+    // timer opened the popup.
+    overlay.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (!layout.touch && e.target === overlay) closeRowMenu(true);
+    });
     modalKeys(overlay, () => closeRowMenu(true));
     overlay.appendChild(box);
     doc.body.appendChild(overlay);
     root.inert = true;
     rowMenu = { convId, node: overlay, row };
+    rowMenuAt = at;
     placeRowMenu(box, row, at);
     refreshRowMenu();
     box.querySelector<HTMLElement>("[role=menuitem]")?.focus?.();
@@ -3595,17 +3622,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!m) return;
     const row = rowEls.get(m.convId);
     if (!row) { closeRowMenu(false); return; }
+    if (m.row !== row) m.row.removeAttribute("data-menu-open");
     m.row = row;
+    // The phone draws the row selected while its popup shows (Android's view.setSelected, L1438).
+    if (layout.mode === "phone") row.setAttribute("data-menu-open", "");
     const item = m.node.querySelector<HTMLElement>("[role=menuitem]");
     if (!item) return;
-    const e = rowMenuEntry(m.convId);
-    setEntryLabel(item, e.label);
-    const icon = item.querySelector("svg");
-    if (icon && e.icon) {
-      const next = e.icon();
-      next.setAttribute("aria-hidden", "true");
-      icon.replaceWith(next);
-    }
+    setEntryLabel(item, rowMenuEntry(m.convId).label);
+    setPinIcon(item, isPinned(m.convId));
     if (pinsPending.has(m.convId)) item.setAttribute("aria-disabled", "true");
     else item.removeAttribute("aria-disabled");
   }
@@ -3615,7 +3639,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const m = rowMenu;
     if (!m) return;
     rowMenu = null;
+    rowMenuAt = null;
     m.node.remove();
+    m.row.removeAttribute("data-menu-open");
+    rowEls.get(m.convId)?.removeAttribute("data-menu-open");
     if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action && !overflow) root.inert = false;
     reportNav();
     if (!refocus) return;
@@ -3759,6 +3786,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
 
   /** The touch sheet's first control: our reaction, the first emoji, else the first entry. */
   function focusSheetStart(): void {
+    // The row menu's popup (opened by a long press): its entry, not the layer.
+    if (rowMenu) { rowMenu.node.querySelector<HTMLElement>("[role=menuitem]")?.focus?.(); return; }
     const o = action?.node;
     if (!o || !o.classList.contains("action-sheet")) return;
     const buttons = [...o.querySelectorAll<HTMLElement>(".react-emoji")];

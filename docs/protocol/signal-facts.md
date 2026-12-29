@@ -4349,26 +4349,38 @@ The chat list's row menu (renderer `main.ts` `rowGestures`, `openRowMenu`, `clos
   padded 16 dp sideways and 13 dp up and down, a 24 dp icon and the title 16 dp after it in
   `Signal.Text.BodyLarge` (`core/ui/src/main/res/values/text_styles.xml` L36-38, parent
   Material 3 BodyLarge: 16 sp, INFERRED from Material, not in the repo), so 13 + 24 + 13 = 50 dp tall. Below the row, else
-  above it, else centred on it (`show`). signal-web: the same numbers in px on `--surface` with
-  a `--border` line. **DIFFERS:** no shadow (the renderer's colours are theme variables only)
-  and the row is not drawn selected while the popup shows (L1438 `setSelected`).
+  above it, else centred on it (`show`). The row is drawn selected while the popup shows (L1438
+  `view.setSelected(true)`, cleared on dismiss). signal-web: the same numbers in px on the
+  palette's raised `--menu-surface` with `--menu-shadow` (both themes; Desktop's context menu box
+  uses them too) and a `--border` line; the row gets `data-menu-open`, drawn on `--subtle`, kept
+  across a redraw and removed when the popup closes. The shadow and surface colours are
+  signal-web's own (INFERRED stand-ins for `signal_colorSurface2` and elevation 20).
 - **The limit, CONFIRMED** (Desktop as for the header; Android `ConversationListFragment.java`
   L1283-1300: `toPin.size() + pinnedCount > pinnedChatLimit` → the snackbar "You can only pin up
   to %1$d chats", `conversation_list__you_can_only_pin_up_to_d_chats`, L4074, nothing pinned).
   signal-web: the row menu runs the header's `requestPin`, so the same listed-pins count (a
   pinned chat removed while open does not count), the same toast in the status region, and the
   same in-flight map: while a request of the chat runs its entry is disabled and muted.
-- **Closing, signal-web:** Escape, a click outside, choosing the entry, a lock,
-  a wipe, a screen change, a layout change and a list redraw without the row (the chat removed,
-  or filtered out by the search) close it. A user close puts focus back on the row (its current
+- **Closing, signal-web:** Escape, a click outside (on desktop, without touch, a right click
+  outside too, as Desktop's Radix menu closes on an outside press; with touch the layer's
+  `contextmenu` closes nothing, since Android's own long-press event lands there right after the
+  popup opened), a back gesture on phone and tablet (`navLevel` below the sheet level), choosing
+  the entry, a lock, a wipe, a screen change, a layout change and a list redraw without the row
+  (the chat removed, or filtered out by the search) close it. A window resize places it again,
+  clamped to the new size. A user close puts focus back on the row (its current
   node after a redraw); choosing the entry does too. A redraw that keeps the row keeps the menu
   open and updates its entry (label, icon, disabled).
 - **DIFFERS: only the Pin entry.** Desktop's menu and Android's popup also hold read or unread,
   mute, archive, delete (Android: Select, folders); signal-web offers none of those yet, so each
   menu has the one entry.
-- **DIFFERS: the desktop and tablet entry has no icon.** Desktop's items carry the `pin` /
-  `pin-slash` symbols; signal-web's desktop menus (row and header) show the label only. The
-  phone's popup has the icon, as Android's.
+- **The entries' icons, CONFIRMED** (`LeftPaneConversationListItemContextMenu.dom.tsx` L180-189
+  `AxoContextMenu.Item symbol="pin"` / `"pin-slash"`; `ConversationHeader.dom.tsx` L906-917;
+  `packages/axo/src/menus/_AxoBaseMenu.dom.tsx` L191-192 `ItemSymbol`: `AxoSymbol.Icon
+  size={16}`): Desktop's row and header entries show a 16 px pin or pin-slash symbol before the
+  label. signal-web: `pinIcon` (our own drawing) at 16 px, 8 px before the label (the gap is
+  signal-web's own), on desktop and tablet in the row menu and the header menu; 24 px in the
+  phone's popup (Android's `symbol_pin_24` / `symbol_pin_slash_24`). The icon follows the pin
+  state while a menu is open.
 - **DIFFERS: the header offers Pin for chats Desktop calls unaccepted** (above): signal-web's UI
   has no acceptance flag, so both menus offer it for every listed chat.
 - **DIFFERS: no optimistic pin** (the owner, 2026-12-29). Desktop and Android show a pin at
