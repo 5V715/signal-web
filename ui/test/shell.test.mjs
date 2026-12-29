@@ -919,6 +919,44 @@ test("an_integrity_alert_during_the_reset_is_not_replaced", async () => {
   assert.equal(env.installerOpened, 0);
 });
 
+test("an_integrity_alert_during_the_grace_keeps_the_install", async () => {
+  const { env, w, r, h } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  env.alertCb(); // before the worker confirmed the lock
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.equal(env.resets.length, 0, "the pinned install stays");
+  assert.equal(env.installerOpened, 0);
+  assert.equal(h.screen, "integrityAlert");
+  assert.match(env.doc.body.textContent, /could not be verified/);
+});
+
+test("an_integrity_alert_during_a_reset_that_succeeds_opens_no_installer", async () => {
+  const { env, w, r, h } = await ciMismatch({ reset: (e) => { e.alertCb(); return Promise.resolve(true); } });
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.equal(env.resets.length, 1);
+  assert.equal(env.installerOpened, 0, "the alert is not navigated away");
+  assert.equal(h.screen, "integrityAlert");
+  assert.match(env.doc.body.textContent, /could not be verified/);
+});
+
+test("a_lost_lock_during_the_grace_shows_other_tab_and_keeps_the_install", async () => {
+  const { env, w, r, h } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  env.lostCb(); // another tab took the connection before the worker confirmed the lock
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.equal(env.resets.length, 0);
+  assert.equal(env.installerOpened, 0);
+  assert.equal(h.screen, "otherTab");
+  assert.match(env.doc.body.textContent, /open in another tab/);
+});
+
 test("load_new_build_works_from_the_pair_screen_without_a_session", async () => {
   const { env, w, r, h } = await ciMismatch();
   w.emit({ t: "state", state: "pair" });

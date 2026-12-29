@@ -207,6 +207,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const { doc } = env;
   let screen: ShellScreen | null = null;
   let stopped = false; // otherTab / integrityAlert / newBuild: final
+  let lockLost = false; // the connection lock went to another tab
   let worker: WorkerPort | null = null;
   let renderer: RendererPort | null = null;
   /** Renderers told to "wipe" and not yet destroyed (ownScreen keeps their hidden frames). */
@@ -862,22 +863,34 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /**
    * End the session (as a lock does), then remove this install, then open the installer. Runs
-   * once: stop() makes the shell final, so no second confirm or action gets here. A reset that
-   * did not fully succeed (false or a rejection) shows newBuildFailed and stays, unless an
-   * integrity alert came meanwhile: the alert wins.
+   * once: stop() makes the shell final, so no second confirm or action gets here.
+   * - An integrity alert wins at every step: one during the session's end keeps the install
+   *   (the pinned service worker is what protects the user), and one during the reset keeps
+   *   its screen (no installer, no newBuildFailed).
+   * - A connection lock lost during the session's end shows otherTab and keeps the install;
+   *   once the reset has started it runs to its end.
+   * - A reset that did not fully succeed (false or a rejection) shows newBuildFailed and stays.
    */
   async function loadNewBuild(): Promise<void> {
     const resetInstall = env.resetInstall!;
     const openInstaller = env.openInstaller!;
+    // A function, not a narrowed read: an alert may come while each step is awaited.
+    const alerted = (): boolean => screen === "integrityAlert";
     await stop("newBuild");
+    if (alerted()) return;
+    if (lockLost) {
+      ownScreen("otherTab");
+      return;
+    }
     let ok = false;
     try {
       ok = (await resetInstall()) === true;
     } catch {
       ok = false;
     }
+    if (alerted()) return;
     if (ok) openInstaller();
-    else if (screen !== "integrityAlert") ownScreen("newBuildFailed");
+    else ownScreen("newBuildFailed");
   }
 
   /**
@@ -2379,7 +2392,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   doc.body.replaceChildren(loadingIndicator(doc, LOADING_TEXT, "shell-card"));
   let haveLock: boolean;
   try {
-    haveLock = await env.acquireLock(() => stop("otherTab"));
+    haveLock = await env.acquireLock(() => {
+      lockLost = true; // heard even when already stopped (a Load new build ending the session)
+      void stop("otherTab");
+    });
   } catch {
     haveLock = false;
   }
