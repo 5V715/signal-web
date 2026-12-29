@@ -820,7 +820,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       parts.push("Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts.");
     }
     if (st.refused) parts.push(refusalText(st.refused, st.channel, st.signer));
-    banner.textContent = parts.join(" ");
+    const kids: HTMLElement[] = [el("span", "build-text", parts.join(" "), doc)];
+    // A CI install only (a throwaway key, nothing to protect) whose worker refused another build:
+    // the shell checks the same condition again, confirms, and resets. Never on an owner release.
+    if (st.channel === "ci-ephemeral" && st.refused?.kind === "mismatch") {
+      const load = el("button", "build-load", "Load new build", doc);
+      load.setAttribute("type", "button");
+      load.addEventListener("click", () => { send({ t: "loadNewBuild" }); });
+      kids.push(load);
+    }
+    banner.replaceChildren(...kids);
     banner.hidden = parts.length === 0;
     if (ui.footer) ui.footer.textContent = footerText();
   }

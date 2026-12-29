@@ -421,6 +421,69 @@ test("a_matching_install_clears_an_old_refusal", async () => {
   assert.equal((await meta.get()).refusal ?? null, null);
 });
 
+// ---- after "Load new build" cleared the install (ui/src/install-reset.ts) -------------
+// clearInstall releases INSTALL_LOCK before the installer page's navigation takes effect. An
+// update check that gets the lock in that window must leave nothing the installer trips on. Only
+// the old worker's can (the registration is gone, so no new install job runs), and it pins the
+// old key, so it cannot install the offered build.
+
+/** A meta store whose writes are counted (the install was just cleared: it starts empty). */
+function countedMeta() {
+  const m = memoryMeta();
+  m.writes = 0;
+  const set = m.set;
+  m.set = async (s) => { m.writes++; return set(s); };
+  return m;
+}
+
+test("after_a_reset_the_old_workers_update_check_writes_no_cache_and_no_pin", async () => {
+  // The old worker (key K1) is still running; the server offers the new build (key K2).
+  const k1 = await newKeypair();
+  const k2 = await newKeypair();
+  const next = await makeRelease(k2.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  const caches = new FakeCaches(), meta = countedMeta();
+  await assert.rejects(installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k1.pub) }), /signature invalid/);
+  assert.deepEqual(await caches.keys(), [], "no release cache");
+  assert.equal(meta.writes, 0, "no pin and no refusal recorded");
+  // The installer's worker (K2) then installs as on a fresh browser.
+  const r = await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+  assert.equal(r.status, "installed");
+  assert.equal((await loadRelease({ caches, meta, publicKeyB64: b64(k2.pub) })).manifest.signer, await sha256Hex(k2.pub));
+});
+
+test("the_installer_copes_with_a_leftover_install_of_the_offered_build", async () => {
+  const k2 = await newKeypair();
+  const next = await makeRelease(k2.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
+  // The installer is robust against every leftover shape installRelease can produce (none of
+  // these can arise from the window above; they pin that the installer does not depend on it).
+  // A complete pin and cache of the offered build:
+  {
+    const caches = new FakeCaches(), meta = memoryMeta();
+    await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+    const again = await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+    assert.equal(again.status, "not-upgrade");
+    assert.equal((await meta.get()).refusal ?? null, null);
+    await loadRelease({ caches, meta, publicKeyB64: b64(k2.pub) });
+  }
+  // A damaged leftover cache of the same pin is repaired.
+  {
+    const caches = new FakeCaches(), meta = memoryMeta();
+    await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+    (await caches.open(RELEASE_CACHE_PREFIX + "0")).m.delete("/app.js");
+    const again = await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+    assert.equal(again.status, "repaired");
+    await loadRelease({ caches, meta, publicKeyB64: b64(k2.pub) });
+  }
+  // A partial cache without a pin (an install cut off before it pinned) is refilled.
+  {
+    const caches = new FakeCaches(), meta = memoryMeta();
+    (await caches.open(RELEASE_CACHE_PREFIX + "0")).m.set("/app.js", new TextEncoder().encode("half"));
+    const r = await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
+    assert.equal(r.status, "installed");
+    await loadRelease({ caches, meta, publicKeyB64: b64(k2.pub) });
+  }
+});
+
 // ---- install progress (startup-speed Task 2) ------------------------------------------
 
 /** A response like the relay's: Content-Length, and for an encoded body X-Decoded-Length. */
