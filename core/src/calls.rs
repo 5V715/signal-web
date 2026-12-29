@@ -4,9 +4,11 @@
 //! RingRTC 2.78.1 reads it, and Desktop's call-history status and
 //! timestamp transitions. Pure: no store, no clock, no network.
 //!
-//! [`classify`] turns one `CallMessage` into [`CallSignal`]s in RingRTC's
-//! order (offer, answer, ICE, hangup, busy, opaque; `Service.ts`
-//! L1814-1955), with its early returns. Group rings come from the opaque
+//! [`classify`] turns one `CallMessage` into [`CallSignal`]s as Desktop's
+//! `protoToCallingMessage` (`calling.preload.ts` L439-489) filters it and
+//! RingRTC reads it, in RingRTC's order (offer, answer, ICE, hangup, busy,
+//! opaque; `Service.ts` L1814-1955): a malformed field is skipped and the
+//! rest is still read. Group rings come from the opaque
 //! payload, decoded through the vendored subset of RingRTC's
 //! `signaling.proto` (`core/proto/RingRtcSignaling.proto`). Every id is
 //! redacted from `Debug`.
@@ -161,15 +163,16 @@ impl fmt::Debug for CallSignal {
     }
 }
 
-/// What `cm` says, for the device `our_device`, in RingRTC's order
-/// (`Service.ts` `handleCallingMessage` L1814-1955):
+/// What `cm` says, for the device `our_device`, as Desktop's
+/// `protoToCallingMessage` (`calling.preload.ts` L439-489) filters it and
+/// RingRTC then reads it, in RingRTC's order (`Service.ts`
+/// `handleCallingMessage` L1814-1955):
 /// - nothing when `destinationDeviceId` is set (non-zero) and not ours;
-/// - an offer with a non-zero `id` and an `opaque` (absent: RingRTC stops
-///   here; empty: signal-web drops the offer and goes on, INFERRED from
-///   RingRTC failing to parse it);
-/// - an answer with a non-zero `id` but no `opaque`, or an ICE update with
-///   no candidate opaque or a zero first `id`, stops here (RingRTC's early
-///   returns); answers, ICE and busy otherwise produce nothing;
+/// - an offer with a non-zero `id` and a non-empty `opaque` (otherwise
+///   Desktop leaves it out and the rest is still read);
+/// - answers, ICE and busy produce nothing (Desktop keeps only answers
+///   with an id and an opaque, and ICE candidates with both, so RingRTC's
+///   early returns for them never fire);
 /// - a hangup with a non-zero `id`;
 /// - `opaque.data` (absent: stop) of at most [`MAX_OPAQUE_BYTES`], decoded
 ///   as RingRTC does (`call_manager.rs` L1977-2088): a ring intention if
@@ -185,31 +188,16 @@ pub(crate) fn classify(cm: &sp::CallMessage, our_device: u32) -> Vec<CallSignal>
     }
     if let Some(offer) = &cm.offer
         && let Some(call_id) = nonzero(offer.id)
+        && offer.opaque.as_ref().is_some_and(|o| !o.is_empty())
     {
-        let Some(opaque) = &offer.opaque else {
-            return out;
-        };
-        if !opaque.is_empty() {
-            out.push(CallSignal::Offer {
-                call_id,
-                video: offer.r#type == Some(sp::call_message::offer::Type::OfferVideoCall as i32),
-            });
-        }
+        out.push(CallSignal::Offer {
+            call_id,
+            video: offer.r#type == Some(sp::call_message::offer::Type::OfferVideoCall as i32),
+        });
     }
-    if let Some(answer) = &cm.answer
-        && nonzero(answer.id).is_some()
-        && answer.opaque.is_none()
-    {
-        return out;
-    }
-    if let Some(first) = cm.ice_update.first() {
-        if cm.ice_update.iter().all(|c| c.opaque.is_none()) {
-            return out;
-        }
-        if nonzero(first.id).is_none() {
-            return out;
-        }
-    }
+    // Answers, ICE candidates and busy carry nothing shown here; Desktop
+    // drops the malformed ones before RingRTC sees them, so none of
+    // RingRTC's early returns for them can fire.
     if let Some(hangup) = &cm.hangup
         && let Some(call_id) = nonzero(hangup.id)
     {

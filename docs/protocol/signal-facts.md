@@ -5361,24 +5361,31 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
 - **Destination device, CONFIRMED** (RR `src/node/ringrtc/Service.ts` L1814-1820): a message
   whose `destinationDeviceId` is set (truthy, so not 0) and not ours is dropped (test
   `classify_reads_offers_hangups_and_group_rings`).
-- **Field order and early returns, CONFIRMED** (RR `Service.ts` L1822-1955): offer, answer,
-  ICE, hangup, busy, opaque, each on its own. Ids are checked by truthiness (`?.callId`), so
-  call id 0 is no offer and no hangup. An offer without `opaque` returns at once (later fields
-  are not read); so does an answer with an id but no `opaque`, an ICE update whose candidates
-  all lack `opaque`, or whose first `id` is 0, and an `opaque` without `data`. Offer type is
-  `type || AudioCall`, video only for `VIDEO_CALL`. Hangup type is `type || Normal` and device
-  `deviceId || null`; signal-web reads an unknown hangup type as `Normal` and "no device" as 0.
-  INFERRED: Desktop passes an empty offer `opaque` on (an empty `Uint8Array` is truthy) and
-  RingRTC then fails to parse it; signal-web drops that offer at once and reads the other
-  fields. Answers, ICE and busy carry nothing signal-web shows.
+- **Desktop filters the fields first, CONFIRMED** (CS `protoToCallingMessage` L439-489, called
+  at L3537): an offer or answer counts only with a truthy `id` and a truthy `opaque`, an ICE
+  candidate only with both, busy and hangup only with a truthy `id`; anything else is left out
+  and the rest is still read. Ids are truthy-checked, so call id 0 is no offer and no hangup.
+  An unknown offer type is audio, video only for `OFFER_VIDEO_CALL` (L397-413); an unknown
+  hangup type is `Normal` (L415-437); the hangup device is `deviceId || 0`. So RingRTC's early
+  returns for an offer or answer without `opaque`, or ICE without candidates or id (RR
+  `Service.ts` L1822-1906), never fire from Desktop: an offer without `opaque` plus a hangup
+  gives the hangup (test `classify_reads_offers_hangups_and_group_rings`).
+- **Field order, CONFIRMED** (RR `Service.ts` L1822-1955): offer, answer, ICE, hangup, busy,
+  opaque, each on its own; an `opaque` without `data` is dropped (it is the last field).
+  Answers, ICE and busy carry nothing signal-web shows.
+- **signal-web rule: an empty offer `opaque` drops the offer.** INFERRED: Desktop's truthiness
+  check passes an empty `Uint8Array` on, and RingRTC then fails to parse it; signal-web drops
+  that offer at once and reads the other fields.
 - **Opaque decode, CONFIRMED** (RR `src/rust/src/core/call_manager.rs`
   `handle_received_call_message` L1977-2088): a ring intention is matched first (a malformed
   one hides any ring response in the same payload); it needs a group id, a known type and a
   ring id. A ring response needs the same, counts only from our own ACI (L2039-2050, checked
-  by the receiver), and `RINGING` is ignored (L2062-2064). signal-web bounds: `opaque.data` of
-  at most 4096 bytes (`MAX_OPAQUE_BYTES`) and a group id of exactly 32 bytes; anything else,
-  and garbage, gives nothing (INFERRED bounds: a ring payload is under 60 bytes; v2 group ids
-  are 32 bytes).
+  by the receiver), and `RINGING` is ignored (L2062-2064). signal-web bound: `opaque.data` of
+  at most 4096 bytes (`MAX_OPAQUE_BYTES`); a longer payload, and garbage, gives nothing
+  (INFERRED: a ring payload is under 60 bytes).
+- **signal-web rule: a group id is exactly 32 bytes.** RingRTC takes any group id; a ring
+  intention or response whose group id is not 32 bytes (the length of a v2 group id) gives
+  nothing (tests with 31 and 33 bytes in `classify_reads_offers_hangups_and_group_rings`).
 - **Call ids of group calls, CONFIRMED**: a ring's call id is `ring_id` as `u64` (RR
   `Service.ts` `callIdFromRingId` L18-20, `BigInt.asUintN(64, …)`). From an era id: 16 hex
   digits (Rust `u64::from_str_radix`) give that number, 0 becoming −1 (`u64::MAX`); anything
@@ -5468,8 +5475,9 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   offer's or ring's envelope server time, the `groupCallUpdate`'s sent timestamp, or the sync's
   `timestamp`. If that id is taken by another message, `ts + 1` is tried, up to 16 times; then
   the event is dropped. `callidx` maps (conversation, call id) to the line id and the
-  call-history timestamp; that timestamp can move earlier (a `groupCallUpdate`, a `CallEvent`,
-  per `transitionTimestamp`), the line's own `ts` and id never change (CD `saveCallHistory`
+  call-history timestamp; that timestamp moves per `transitionTimestamp` (a `CallEvent` can
+  only keep it or move it later), and only a `groupCallUpdate` can move it earlier (CD
+  `updateLocalHistoryFromGroupCallUpdateMessage` L1773-1777 ignores a later one); the line's own `ts` and id never change (CD `saveCallHistory`
   keeps `prevMessage.timestamp`, L1348). DIFFERS: Desktop takes `Date.now()` at ringing (CS
   L3797, L3908, L4012); signal-web never stores browser-clock times.
 - **Hangups resolve lines, rings follow (plan R8).** A hangup or ring update applies to the line
@@ -5503,8 +5511,8 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   (ignored). Transitions as local events; DELETE removes the line for good. No conversation →
   dropped.
 - **`CallLogEvent`, CONFIRMED** (`ts/util/onCallLogEventSync.preload.ts` L41-79;
-  `ts/sql/Server.node.ts` `clearCallHistory` L4824-4904, `getCallHistoryForCallLogEventTarget`
-  L5025-5065): `CLEAR` deletes every line with a call timestamp `<=` the target's; the target is
+  `ts/sql/Server.node.ts` `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget`
+  L5025-5099): `CLEAR` deletes every line with a call timestamp `<=` the target's; the target is
   by call id and peer, else the newest call of that peer (or of all, with no peer) at or before
   `timestamp`. `MARKED_AS_READ*` touch only the calls tab; `CLEAR_IN_CONVERSATION` is
   unsupported.

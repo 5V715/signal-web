@@ -57,6 +57,12 @@ fn response(group_id: &[u8], ty: i32, ring_id: Option<i64>) -> Vec<u8> {
     .encode_to_vec()
 }
 
+fn cm_with(f: impl FnOnce(&mut sp::CallMessage)) -> Vec<CallSignal> {
+    let mut m = sp::CallMessage::default();
+    f(&mut m);
+    classify(&m, 1)
+}
+
 #[test]
 fn bounds_are_ringrtcs() {
     assert_eq!(MAX_MESSAGE_AGE_MS, 60_000);
@@ -203,60 +209,67 @@ fn classify_reads_offers_hangups_and_group_rings() {
         ]
     );
 
-    // RingRTC returns early: an offer without opaque, an answer without
-    // opaque and an ICE update without candidates or id stop the rest.
+    // Desktop's `protoToCallingMessage` (CS L439-489) skips an offer or
+    // answer without an id and a non-empty opaque, and ICE candidates
+    // without both, and reads on: RingRTC's early returns never fire.
+    let h8 = CallSignal::Hangup {
+        call_id: 8,
+        kind: HangupKind::Normal,
+        device_id: 0,
+    };
+    for opaque in [None, Some(vec![])] {
+        assert_eq!(
+            cm_with(|m| {
+                m.offer = Some(offer(Some(7), false, opaque.clone()));
+                m.hangup = Some(hangup(Some(8), None, None));
+            }),
+            vec![h8.clone()]
+        );
+        assert_eq!(
+            cm_with(|m| {
+                m.offer = Some(offer(Some(7), false, Some(vec![1])));
+                m.answer = Some(sp::call_message::Answer {
+                    id: Some(7),
+                    opaque: opaque.clone(),
+                });
+                m.hangup = Some(hangup(Some(8), None, None));
+            }),
+            vec![
+                CallSignal::Offer {
+                    call_id: 7,
+                    video: false
+                },
+                h8.clone()
+            ]
+        );
+    }
+    for (id, opaque) in [
+        (Some(7), None),
+        (Some(0), Some(vec![1])),
+        (None, Some(vec![1])),
+    ] {
+        assert_eq!(
+            cm_with(|m| {
+                m.ice_update = vec![sp::call_message::IceUpdate {
+                    id,
+                    opaque: opaque.clone(),
+                }];
+                m.hangup = Some(hangup(Some(8), None, None));
+            }),
+            vec![h8.clone()]
+        );
+    }
+    // A hangup after an opaque without data is still read (the opaque is
+    // last in RingRTC's order, so nothing follows it).
     assert_eq!(
-        cm(|m| {
-            m.offer = Some(offer(Some(7), false, None));
-            m.hangup = Some(hangup(Some(8), None, None));
-        }),
-        vec![]
-    );
-    assert_eq!(
-        cm(|m| {
-            m.offer = Some(offer(Some(7), false, Some(vec![1])));
-            m.answer = Some(sp::call_message::Answer {
-                id: Some(7),
-                opaque: None,
+        cm_with(|m| {
+            m.opaque = Some(sp::call_message::Opaque {
+                data: None,
+                urgency: None,
             });
             m.hangup = Some(hangup(Some(8), None, None));
         }),
-        vec![CallSignal::Offer {
-            call_id: 7,
-            video: false
-        }]
-    );
-    assert_eq!(
-        cm(|m| {
-            m.ice_update = vec![sp::call_message::IceUpdate {
-                id: Some(7),
-                opaque: None,
-            }];
-            m.hangup = Some(hangup(Some(8), None, None));
-        }),
-        vec![]
-    );
-    assert_eq!(
-        cm(|m| {
-            m.ice_update = vec![sp::call_message::IceUpdate {
-                id: Some(0),
-                opaque: Some(vec![1]),
-            }];
-            m.hangup = Some(hangup(Some(8), None, None));
-        }),
-        vec![]
-    );
-    // An empty offer opaque is dropped on its own; the hangup still counts.
-    assert_eq!(
-        cm(|m| {
-            m.offer = Some(offer(Some(7), false, Some(vec![])));
-            m.hangup = Some(hangup(Some(8), None, None));
-        }),
-        vec![CallSignal::Hangup {
-            call_id: 8,
-            kind: HangupKind::Normal,
-            device_id: 0
-        }]
+        vec![h8.clone()]
     );
     // Answer, ICE and busy produce nothing.
     assert_eq!(
