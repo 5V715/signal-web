@@ -23,6 +23,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     messages: async (c, b, l) => { calls.push(["messages", c, b, l]); return JSON.stringify([msg(), msg({ id: "x", convId: "other" })]); },
     sendText: async (c, t) => { calls.push(["sendText", c, t]); return JSON.stringify({ message: msg({ id: "me.2", outgoing: true, status: "sent", body: t }), syncOk: true, persistError: null }); },
     lock: async () => { calls.push(["lock"]); },
+    setPinned: async (c, p) => { calls.push(["setPinned", c, p]); return null; },
     confirmSas: async () => { calls.push(["confirmSas"]); },
     cancelPairing: async () => { calls.push(["cancelPairing"]); },
     free: () => calls.push(["free"]),
@@ -3630,6 +3631,95 @@ test("decline_goes_to_the_core_and_fails_with_fixed_codes", async () => {
   await h({ t: "declineCall", convId: "a" });
   assert.deepEqual(out.slice(n).filter((e) => e.t === "declineFailed"), [{ t: "declineFailed", convId: "a", code: "locked" }]);
   assert.equal(declines.length, 6);
+});
+
+test("pin_goes_to_the_core_and_fails_with_fixed_codes", async () => {
+  const { core, out, h } = await boot();
+  const pins = () => core.calls.filter((c) => c[0] === "setPinned");
+  const failed = () => out.filter((e) => e.t === "pinFailed");
+  await h({ t: "pinChat", convId: "a" });
+  await h({ t: "unpinChat", convId: "a" });
+  assert.deepEqual(pins(), [["setPinned", "a", true], ["setPinned", "a", false]]);
+  assert.deepEqual(failed(), [], "success posts nothing (the core's conversationUpdated shows it)");
+  const answer = core.client.setPinned;
+  for (const [reason, code] of [["full", "full"], ["unavailable", "unavailable"], ["locked", "locked"],
+    ["failed", "failed"], ["x", "failed"], ["pin: full", "failed"], [null, "failed"]]) {
+    core.client.setPinned = async (c, p) => {
+      await answer(c, p);
+      throw reason === null ? "full" : new Error(reason);
+    };
+    for (const [t, pinned] of [["pinChat", true], ["unpinChat", false]]) {
+      const n = out.length;
+      await h({ t, convId: "a" });
+      assert.deepEqual(out.slice(n), [{ t: "pinFailed", convId: "a", pinned, code }], `${t} ${reason}`);
+    }
+  }
+  assert.equal(pins().length, 16);
+  // Malformed: never reaches the core.
+  await h({ t: "pinChat", convId: "a", pinned: true });
+  await h({ t: "unpinChat", convId: "" });
+  assert.equal(pins().length, 16);
+  // Locked: answered "locked" without a core.
+  await h({ t: "lock" });
+  await tick();
+  const n = out.length;
+  await h({ t: "pinChat", convId: "a" });
+  await h({ t: "unpinChat", convId: "b" });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "pinFailed"), [
+    { t: "pinFailed", convId: "a", pinned: true, code: "locked" },
+    { t: "pinFailed", convId: "b", pinned: false, code: "locked" },
+  ]);
+  assert.equal(pins().length, 16);
+});
+
+test("a_second_pin_request_while_one_runs_is_dropped", async () => {
+  const { core, out, h } = await boot();
+  const calls = [];
+  const answers = [];
+  core.client.setPinned = (c, p) => { calls.push([c, p]); return new Promise((res, rej) => answers.push({ res, rej })); };
+  const first = h({ t: "pinChat", convId: "a" });
+  await tick();
+  assert.deepEqual(calls, [["a", true]]);
+  // The same chat again, either way: no second call, no post.
+  await h({ t: "pinChat", convId: "a" });
+  await h({ t: "unpinChat", convId: "a" });
+  assert.deepEqual(calls, [["a", true]]);
+  // Another chat is not held up.
+  const other = h({ t: "pinChat", convId: "b" });
+  await tick();
+  assert.deepEqual(calls, [["a", true], ["b", true]]);
+  answers[0].res(null);
+  await first;
+  answers[1].rej(new Error("full"));
+  await other;
+  assert.deepEqual(out.filter((e) => e.t === "pinFailed"), [{ t: "pinFailed", convId: "b", pinned: true, code: "full" }]);
+  // Answered: the next request is called.
+  const next = h({ t: "unpinChat", convId: "a" });
+  await tick();
+  assert.deepEqual(calls.at(-1), ["a", false]);
+  answers[2].rej(new Error("unavailable"));
+  await next;
+  // A failure frees the chat as well.
+  const again = h({ t: "unpinChat", convId: "a" });
+  await tick();
+  assert.equal(calls.length, 4);
+  answers[3].res(null);
+  await again;
+});
+
+test("pin_answer_after_lock_is_dropped", async () => {
+  const { core, out, h } = await boot();
+  const answers = [];
+  core.client.setPinned = () => new Promise((res, rej) => answers.push({ res, rej }));
+  const running = h({ t: "pinChat", convId: "a" });
+  await tick();
+  assert.equal(answers.length, 1);
+  await h({ t: "lock" });
+  await tick();
+  answers[0].rej(new Error("locked"));
+  await running;
+  await tick();
+  assert.deepEqual(out.filter((e) => e.t === "pinFailed"), [], "the old session's answer posts nothing");
 });
 
 // pin-bug: a list read before a storage sync's commit must not undo that sync's update.

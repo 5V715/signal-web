@@ -4,11 +4,11 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, DECLINE_ERRORS, LIMITS, MAX_RINGS, parseCoreCallRingEnded, parseCoreCallRinging, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, DECLINE_ERRORS, LIMITS, PIN_ERRORS, MAX_RINGS, parseCoreCallRingEnded, parseCoreCallRinging, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, parseCoreTyping, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
-  type DeclineError, type ErrorCode, type RingView, type VoiceMeta, type WorkerEvent,
+  type DeclineError, type ErrorCode, type PinError, type RingView, type VoiceMeta, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -100,6 +100,12 @@ export interface CoreClient {
    * message is exactly one of DECLINE_ERRORS ("no call", "locked", "send failed").
    */
   declineCall(convId: string): Promise<null>;
+  /**
+   * Pin (`pinned` true) or unpin `convId`, written to the storage service. Resolves null (the
+   * pin shows with the core's conversationUpdated); rejects with an Error whose message is
+   * exactly one of PIN_ERRORS ("full", "unavailable", "locked", "failed").
+   */
+  setPinned(convId: string, pinned: boolean): Promise<null>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
@@ -257,6 +263,12 @@ export function actionError(e: unknown): ActionError {
 export function declineError(e: unknown): DeclineError {
   const m = e instanceof Error ? e.message : "";
   return (DECLINE_ERRORS as readonly string[]).includes(m) ? m as DeclineError : "send failed";
+}
+
+/** Core rejection of setPinned -> exactly one of PIN_ERRORS (anything else: "failed"). */
+export function pinError(e: unknown): PinError {
+  const m = e instanceof Error ? e.message : "";
+  return (PIN_ERRORS as readonly string[]).includes(m) ? m as PinError : "failed";
 }
 
 /** Keeps as the core reads them (JSON, exactly start and from), or null for none. */
@@ -539,6 +551,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
    */
   const pictureLatest = new Map<string, number>();
   let pictureSeq = 0;
+  /**
+   * Chats whose pin or unpin runs in this generation: a second request for one is dropped
+   * until the first answers. Cleared with the generation.
+   */
+  const pinsInFlight = new Set<string>();
 
   let client: CoreClient | null = null;
   /** The client between `pair()` and "active": the one a code decision goes to. */
@@ -567,6 +584,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     voiceSends.clear();
     progressAt.clear();
     pictureLatest.clear();
+    pinsInFlight.clear();
     textHolds.clear(); // held core events of the old session's text sends go with them
     // The old session's notification texts are dropped; one hanging never holds up the next.
     notifyQueue = [];
@@ -1958,6 +1976,29 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
           await c.declineCall(convId);
         } catch (e) {
           if (gen === generation) post({ t: "declineFailed", convId, code: declineError(e) });
+        }
+        return;
+      }
+      case "pinChat":
+      case "unpinChat": {
+        // The shell lets only a known chat through; the core checks the id and the limit.
+        // Success shows as the core's conversationUpdated; a failure is a fixed code.
+        const c = client;
+        const { convId } = cmd;
+        const pinned = cmd.t === "pinChat";
+        if (!c) {
+          post({ t: "pinFailed", convId, pinned, code: "locked" });
+          return;
+        }
+        if (pinsInFlight.has(convId)) return;
+        const gen = generation;
+        pinsInFlight.add(convId);
+        try {
+          await c.setPinned(convId, pinned);
+        } catch (e) {
+          if (gen === generation) post({ t: "pinFailed", convId, pinned, code: pinError(e) });
+        } finally {
+          if (gen === generation) pinsInFlight.delete(convId);
         }
         return;
       }
