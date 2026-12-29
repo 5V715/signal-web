@@ -11129,6 +11129,40 @@ test("closing_a_phone_card_focuses_the_next_close_never_a_decline", () => {
   }
 });
 
+test("widening_from_phone_with_a_focused_close_focuses_the_decline", () => {
+  // Off phone the Close control is display:none (renderer.css), so a redraw there must not hand
+  // the focus to it (it would drop to <body>): a focused Close or Decline goes to the new Decline.
+  const r = callRenderer("phone");
+  const d = r.document;
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
+  const tf = trackFocus(d);
+  Object.defineProperty(d, "activeElement", { configurable: true, get: () => tf.last ?? d.body });
+  try {
+    const close = () => r.bar().querySelector(".call-dismiss");
+    const decline = () => r.bar().querySelector(".call-decline");
+    // The layout switches, then a redraw (a title change).
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+    close().focus();
+    r.h.apply({ t: "layout", mode: "desktop", touch: false });
+    r.h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2, GROUP] });
+    assert.ok(tf.last === decline(), "a later redraw: the Decline");
+    // The switch itself redraws: the dismissed card comes back while the next one's Close has focus.
+    r.h.apply({ t: "layout", mode: "phone", touch: true });
+    r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 4 }, g] });
+    close().focus();
+    click(d, close());
+    assert.ok(r.bar()?.querySelector(".call-title").textContent === "Team");
+    assert.ok(tf.last === close());
+    r.h.apply({ t: "layout", mode: "tablet", touch: true });
+    assert.ok(r.bar()?.querySelector(".call-title").textContent === "Lena B", "the dismissed card is back");
+    assert.ok(tf.last === decline(), "the layout redraw: the Decline");
+    assert.deepEqual(r.declines(), []);
+  } finally {
+    delete d.activeElement;
+    tf.restore();
+  }
+});
+
 test("desktop_and_tablet_bars_are_not_dismissed", () => {
   // Desktop behaviour is unchanged: no dismissing (the control is hidden by the CSS, and a click
   // or swipe there does nothing); a card dismissed on phone shows again on a wider layout.

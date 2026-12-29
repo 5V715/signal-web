@@ -1918,7 +1918,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
   /**
    * Draw the bar for shownRing() (or nothing) when what it shows changed. A focused Decline or
-   * Close keeps the focus on its new node. After a dismiss (`dismissedConv`, the dismissed ring's
+   * Close keeps the focus on its new node; off phone, where Close is not shown, a focused Close
+   * goes to the new Decline. After a dismiss (`dismissedConv`, the dismissed ring's
    * chat) with the focus in the card, the next card's Close takes it, never its Decline (a second
    * activation must not decline a caller, final re-review NB2); with no card left,
    * focusAfterCards.
@@ -1949,8 +1950,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const btn = bar.querySelector<HTMLButtonElement>(".call-decline");
     if (btn && pressed) btn.disabled = true;
     slot.replaceChildren(bar);
-    if (focused && (dismissedConv !== null || closeFocused)) bar.querySelector<HTMLElement>(".call-dismiss")?.focus?.();
-    else if (declineFocused) btn?.focus?.();
+    if (focused && layout.mode === "phone" && (dismissedConv !== null || closeFocused)) {
+      bar.querySelector<HTMLElement>(".call-dismiss")?.focus?.();
+    } else if (declineFocused || closeFocused) btn?.focus?.();
   }
   /**
    * The focus after the last phone card was dismissed: the dismissed ring's row (else the search
