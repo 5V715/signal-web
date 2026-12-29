@@ -5478,7 +5478,11 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   and Missed always take the later one.
 - **A mismatching event is ignored, CONFIRMED** (CD `transitionCallHistory` L656-742): a stored
   line's call id, peer, type and mode must match, and its direction too, except that a group
-  line with an unknown creator may turn outgoing.
+  line with an unknown creator (incoming, `GenericGroupCall`, no ringer:
+  `isGroupCallHistoryWithUnknownCreator` L585-594) may turn outgoing. A failed assert leaves the
+  history as it is (`updateLocalCallHistory` L1089-1099). signal-web checks the type only where
+  the event names one (a `CallEvent`; a hangup carries none); the direction is the `CallEvent`'s,
+  or for a group ring update its ringer's (ours: outgoing) (`receive::call::fits`).
 - **Line identity (plan R7).** A line's id is `"<sender>.<ts>"`, like any message. The sender is
   the peer (1:1 incoming), our ACI (outgoing), the ringer (group ring), the `groupCallUpdate`
   sender, or the `CallEvent` peer (direct) or our ACI (group). `ts` is the call's timestamp: the
@@ -5642,15 +5646,89 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   nothing: no conversation, no line, no event.
 - **Lines and timers (R6, UNCONFIRMED in Desktop: remote config).** A new line takes its chat's
   timer, started at its creation (server time). Maximum security (owner ruling, Task 3 fix
-  round 1): every removal of a line (its timer, a wipe, a later delete; `expiry::remove` →
-  `receive::drop_call_index_of`) deletes its `callidx` entry too, so no call id, line id or
-  call time outlives the line. A later event for that call can then make a new line (the
-  plan's R4 tombstone no longer holds for a removed line).
+  round 1): every removal of a line (its timer, a wipe, a delete from the phone;
+  `expiry::remove` → `receive::drop_call_index_of`) deletes its `callidx` entry too, so no call
+  id, line id or call time outlives the line. A line gone by its timer or a wipe leaves nothing,
+  and a later event for that call can make a new line. Only a delete from the phone leaves a
+  tombstone, which holds nothing but its key (§12.6).
 - **Saving a line** (CD `saveCallHistory` L1390-1400): every save, an update too, raises the
   chat's `last_ts` to the call-history timestamp and un-hides a chat deleted on the phone.
 - **The 16-ring bound**: a ring dropped past it ends as its timeout would: its line goes Missed
   (`calls::Rings`, the ring worker). A wipe of the chat ends its rings in envelope order
   (`RingOp::EndConv` in the batch): a call after the wipe in the same batch still rings.
+
+### 12.6 Calls from the phone: `CallEvent` and `CallLogEvent`
+
+The receiver's part is `Receiver::on_call_event` and `on_call_log_event` in
+`core/src/receive/call.rs`, reached from `on_sync_message`, so only from our own ACI and never
+from this device (Desktop accepts sync messages only from our own account). Tests:
+`core/src/client/tests/calls.rs` (`call_events_from_the_phone_create_and_update_lines`,
+`a_creator_less_line_that_is_not_started_keeps_its_direction`,
+`a_call_event_for_a_ringing_call_ends_the_ring`, `delete_removes_a_line_for_good`,
+`only_a_delete_from_the_phone_leaves_a_tombstone`, `clear_removes_every_line_up_to_the_target`,
+`call_events_from_others_or_for_unknown_peers_are_dropped`,
+`a_call_event_for_a_known_contact_without_a_chat_creates_it`) and `core/src/model.rs`
+(`call_index_record_is_strict`).
+
+- **Parsing, CONFIRMED** (CD `getCallEventForProto` L207-279; `ts/types/CallDisposition.std.ts`
+  `callEventNormalizeSchema` L285-307, `conversationPeerIdInBytesSchema` L262-275): types
+  AUDIO_CALL, VIDEO_CALL, GROUP_CALL and AD_HOC_CALL, directions INCOMING and OUTGOING, events
+  ACCEPTED, NOT_ACCEPTED, DELETE and OBSERVED; any other value throws (the event is ignored). A
+  direct peer is the 16-byte ACI, a group one the group id. The synced history has no ringer and
+  no starter (`ringerId: null`, `startedById: null`, L268-269).
+  - signal-web drops AD_HOC_CALL (no call links here), a missing call id, timestamp, type,
+    direction, event or peer, a direct peer that is not 16 bytes or is our own ACI, and a group
+    peer that is not 32 bytes. INFERRED/DIFFERS: a call id or timestamp of 0 is dropped too
+    (Desktop's `longToStringSchema` takes 0; RingRTC never makes a 1:1 call id 0, §12.1).
+- **Conversation (R10, DIFFERS as §12.5).** Desktop drops an event without a conversation
+  (`ts/util/onCallEventSync.preload.ts` L20-32). signal-web takes the stored chat; with none
+  stored, a new one only for a known contact (accepted for calls) or for a group whose record is
+  stored (a new group chat takes the group's timer). A stranger or a group without a record gets
+  nothing. Like Desktop, a stored chat needs no acceptance and no block check here (the phone
+  says what happened).
+- **ACCEPTED, NOT_ACCEPTED, OBSERVED, CONFIRMED** (`updateCallHistoryFromRemoteEvent` CD
+  L1464-1479 → `updateLocalCallHistory` L1050-1115): `RemoteAccepted`, `RemoteNotAccepted`,
+  `RemoteObserved` through Desktop's asserts (§12.3) and transitions (`calls::transition`; a
+  direct OBSERVED and a group NOT_ACCEPTED or OBSERVED throw: ignored). The call-history
+  timestamp follows `transitionTimestamp`. A missing line is created at the event's `timestamp`
+  (R7: id `<peer>.<ts>` for an incoming 1:1 call, else `<our ACI>.<ts>`), with the event's
+  direction and type and no creator: a synced outgoing group line has no ringer, as on Desktop,
+  so it shows "You started a video call" (R3), and a member's later ring for that call leaves
+  it ours (the direction assert). A new outgoing line counts as sent in (§12.3).
+- **The ring ends (plan R9, INFERRED).** An event that applied (not ignored by an assert or a
+  throwing transition, and not for a tombstoned call) ends the call's ring, if one is up. On
+  Desktop RingRTC's own hangups end it first.
+- **DELETE, CONFIRMED** (CD `transitionDirectCallStatus`/`transitionGroupCallStatus` → Deleted,
+  L831-839, L904-912; `saveCallHistory` removes the message, L1238-1282): through the same asserts (a
+  delete of another type or direction leaves the line), the line is removed as the sweep removes
+  a message (`expiry::remove`, `MessageRemoved`, `ConversationUpdated`) and a tombstone takes its
+  `callidx` entry. With no line, only the tombstone is written (Desktop saves a Deleted history
+  row) and no chat is stored. Desktop never transitions a Deleted call again; nothing makes a
+  line for a tombstoned call again (offer, hangup, ring, `groupCallUpdate`, `CallEvent`, ring
+  timeout).
+- **The tombstone (plan R4, signal-web's record).** `CallIndexRecord::Tombstone` holds nothing
+  but its key (conversation id, call id): no line id and no time (the bytes `01 00 00 01`); the
+  decoder accepts only it and the live shape (`call_index_record_is_strict`), and `Debug` shows
+  only that it is one. Only a DELETE or a CLEAR writes one; a wipe drops a chat's tombstones with
+  its other entries (§12.5). DIFFERS: Desktop keeps the whole history row with the status
+  Deleted (and a CLEAR sets its timestamp to `Date.now()`, `Server.node.ts` L4877-4887).
+  Tombstones are written only on our own devices' word, so they are not bounded in number.
+- **`CallLogEvent`, CONFIRMED** (`ts/util/onCallLogEventSync.preload.ts` L57-119; `Server.node.ts`
+  `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099;
+  `CallDisposition.std.ts` `callLogEventNormalizeSchema` L330-337): only CLEAR changes history.
+  Its target is the call named by peer and call id; else the newest call of the peer (with a
+  peer) or of all (without one; a call id without a peer counts as none) at or before
+  `timestamp`. No target: nothing. Then every call of every chat whose call-history timestamp is
+  at or before the target's is deleted: its line removed (`MessageRemoved`, one
+  `ConversationUpdated` per chat) and a tombstone written. MARKED_AS_READ and
+  MARKED_AS_READ_IN_CONVERSATION touch only Desktop's calls tab (none here; lines are already
+  read, R2); CLEAR_IN_CONVERSATION is unsupported (L113-115): nothing.
+  - The peer is the 16-byte ACI's chat or the 32-byte group's; any other peer is a call link's
+    room id, which signal-web has none of: nothing.
+  - DIFFERS: a tombstoned call is no target (it keeps no time; Desktop would clear up to its
+    deletion time). INFERRED: a missing type or timestamp does nothing (no CLEAR without both).
+  - A CLEAR does not end a ring (Desktop's does not touch RingRTC); a ring of a cleared call
+    times out with no line.
 
 ---
 

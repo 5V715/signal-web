@@ -306,7 +306,7 @@ pub enum CallStatus {
 }
 
 /// Desktop's `LocalCallEvent` and `RemoteCallEvent`, without the deletes
-/// (R4).
+/// (R4: a `CallEvent` DELETE is handled apart, `receive::call`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallEv {
     LocalAccepted,
@@ -321,8 +321,6 @@ pub(crate) enum CallEv {
     LocalRinging,
     RemoteAccepted,
     RemoteNotAccepted,
-    // `CallEvent` syncs (Task 4).
-    #[cfg_attr(not(test), expect(dead_code))]
     RemoteObserved,
 }
 

@@ -38,7 +38,7 @@
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | `BlockedRecord` (`client/blocked`, `accept` module) | `V1` (ACI, number and group block entries with their times, `live`) | none |
 //! | `KeysRecord` (`client/account-keys`, `storage_service::keys`) | `V1` (`Option<[u8; 32]>` master key, `Option<String>` account entropy pool of exactly 64 `[0-9a-z]`; the keys of the latest `Keys` sync) | none (unknown versions, an invalid pool and trailing bytes are errors) |
-//! | [`CallIndexRecord`] (namespace `callidx`, key `<conv id>/<call id decimal>`) | `V1` (`Option<String>` line id (1..=[`MAX_CALL_LINE_ID`] bytes), `u64` call-history timestamp, `deleted` (a strict bool: a tombstone)) | none (no M1 layout; unknown versions and trailing bytes are errors) |
+//! | [`CallIndexRecord`] (namespace `callidx`, key `<conv id>/<call id decimal>`) | `V1` (`Option<String>` line id, `u64` call-history timestamp, `deleted` (a strict bool)), in exactly two shapes: a line `(Some(id), ts, false)` (id 1..=[`MAX_CALL_LINE_ID`] bytes) or a tombstone `(None, 0, true)` (nothing but its key) | none (no M1 layout; unknown versions, trailing bytes and any other shape are errors) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
@@ -4179,38 +4179,40 @@ pub(crate) fn call_index_key(conv_id: &str, call_id: u64) -> String {
 }
 
 /// One call of a conversation in the call index (namespace
-/// [`NS_CALLIDX`], key [`call_index_key`]): the id of its call-history
-/// line (a [`Message`] with [`Message::call`], 1..=[`MAX_CALL_LINE_ID`]
-/// bytes), the call-history timestamp (ms; it can move earlier, while the
-/// line's own `ts` and id never change: plan R7) and whether the call was
-/// deleted (a tombstone: no later event recreates it, plan R4).
+/// [`NS_CALLIDX`], key [`call_index_key`]: the conversation and the call
+/// id). Exactly one of two fixed shapes:
+/// - [`Self::Line`]: the id of the call's call-history line (a
+///   [`Message`] with [`Message::call`], 1..=[`MAX_CALL_LINE_ID`] bytes)
+///   and the call-history timestamp (ms; it can move earlier, while the
+///   line's own `ts` and id never change: plan R7). It goes with its line
+///   (every removal, `expiry::remove`).
+/// - [`Self::Tombstone`]: the call was deleted from our phone (a
+///   `CallEvent` DELETE or a `CallLogEvent` CLEAR, plan R4): no later
+///   event recreates it. It holds nothing but its key: no line id, no
+///   time.
 ///
-/// `V1` is postcard discriminant 1 followed by `(Option<line id>, ts,
-/// deleted (bool byte 0/1))`. There is no M1 layout: any other first byte,
-/// an unknown version, trailing bytes and a line id out of bounds are
-/// errors. `Debug` redacts the line id (it names an ACI).
+/// Both are version `V1`: postcard discriminant 1 followed by
+/// `(Option<line id>, ts, deleted (bool byte 0/1))`, a line as
+/// `(Some(id), ts, false)`, a tombstone as exactly `(None, 0, true)`
+/// (the bytes `01 00 00 01`). There is no M1 layout: any other first
+/// byte, an unknown version, trailing bytes, a line id out of bounds and
+/// any other combination are errors. `Debug` redacts the line id (it
+/// names an ACI).
 #[derive(Clone, PartialEq, Eq)]
 pub enum CallIndexRecord {
-    V1 {
-        line_id: Option<String>,
-        ts: u64,
-        deleted: bool,
-    },
+    Line { line_id: String, ts: u64 },
+    Tombstone,
 }
 
 impl fmt::Debug for CallIndexRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::V1 {
-                line_id,
-                ts,
-                deleted,
-            } => f
-                .debug_struct("CallIndexRecord::V1")
-                .field("line_id", &presence(line_id))
+            Self::Line { ts, .. } => f
+                .debug_struct("CallIndexRecord::Line")
+                .field("line_id", &"<redacted>")
                 .field("ts", ts)
-                .field("deleted", deleted)
                 .finish(),
+            Self::Tombstone => f.write_str("CallIndexRecord::Tombstone"),
         }
     }
 }
@@ -4219,43 +4221,41 @@ impl CallIndexRecord {
     const WHAT: &str = "call index";
 
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-        if !self.in_bounds() {
-            return Err(CoreError::Storage(format!(
-                "{} record: out of bounds",
-                Self::WHAT
-            )));
-        }
-        let Self::V1 {
-            line_id,
-            ts,
-            deleted,
-        } = self;
-        encode_tagged(Self::WHAT, V1, &(line_id.as_deref(), *ts, *deleted))
+        let wire = match self {
+            Self::Line { line_id, ts } => {
+                if !line_id_in_bounds(line_id) {
+                    return Err(CoreError::Storage(format!(
+                        "{} record: out of bounds",
+                        Self::WHAT
+                    )));
+                }
+                (Some(line_id.as_str()), *ts, false)
+            }
+            Self::Tombstone => (None, 0, true),
+        };
+        encode_tagged(Self::WHAT, V1, &wire)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CoreError> {
-        let (line_id, ts, deleted): (Option<String>, u64, bool) = match record_layout(bytes) {
+        let wire: (Option<String>, u64, bool) = match record_layout(bytes) {
             Layout::Version(V1) => exact(Self::WHAT, &bytes[1..])?,
             Layout::Version(tag) => return Err(unknown_version(Self::WHAT, tag)),
             Layout::M1 => return Err(record_err(Self::WHAT, "not a versioned record")),
         };
-        let r = Self::V1 {
-            line_id,
-            ts,
-            deleted,
-        };
-        if !r.in_bounds() {
-            return Err(record_err(Self::WHAT, "out of bounds"));
+        match wire {
+            (Some(line_id), ts, false) if line_id_in_bounds(&line_id) => {
+                Ok(Self::Line { line_id, ts })
+            }
+            (None, 0, true) => Ok(Self::Tombstone),
+            _ => Err(record_err(Self::WHAT, "out of bounds")),
         }
-        Ok(r)
     }
+}
 
-    fn in_bounds(&self) -> bool {
-        let Self::V1 { line_id, .. } = self;
-        line_id
-            .as_ref()
-            .is_none_or(|id| (1..=MAX_CALL_LINE_ID).contains(&id.len()))
-    }
+/// Whether `id` fits a [`CallIndexRecord::Line`] (1..=[`MAX_CALL_LINE_ID`]
+/// bytes).
+fn line_id_in_bounds(id: &str) -> bool {
+    (1..=MAX_CALL_LINE_ID).contains(&id.len())
 }
 
 /// Most devices per member a [`GroupSenderKeyRecord`] lists as holders.
@@ -8907,66 +8907,82 @@ mod tests {
 
     #[test]
     fn call_index_record_is_strict() {
-        for r in [
-            CallIndexRecord::V1 {
-                line_id: Some("a.7".into()),
-                ts: 300,
-                deleted: false,
-            },
-            CallIndexRecord::V1 {
-                line_id: None,
-                ts: 5,
-                deleted: true,
-            },
-        ] {
+        let line = CallIndexRecord::Line {
+            line_id: "a.7".into(),
+            ts: 300,
+        };
+        for r in [line.clone(), CallIndexRecord::Tombstone] {
             let b = r.encode().unwrap();
             assert_eq!(CallIndexRecord::decode(&b).unwrap(), r);
         }
-        let r = CallIndexRecord::V1 {
-            line_id: Some("a.7".into()),
-            ts: 300,
-            deleted: false,
-        };
-        let b = r.encode().unwrap();
+        let b = line.encode().unwrap();
         // Tag 1, Some, "a.7", ts varint 300, not deleted.
         assert_eq!(&b[..], &[1, 1, 3, b'a', b'.', b'7', 0xac, 0x02, 0][..]);
+        // A tombstone: tag 1, no line id, no time, deleted. Nothing else.
+        let t = CallIndexRecord::Tombstone.encode().unwrap();
+        assert_eq!(&t[..], &[1, 0, 0, 1][..]);
         let mut unknown = b.to_vec();
         unknown[0] = 2;
         assert!(CallIndexRecord::decode(&unknown).is_err(), "unknown tag");
         let mut trailing = b.to_vec();
         trailing.push(0);
         assert!(CallIndexRecord::decode(&trailing).is_err(), "trailing");
+        let mut trailing = t.to_vec();
+        trailing.push(0);
+        assert!(
+            CallIndexRecord::decode(&trailing).is_err(),
+            "tombstone trailing"
+        );
         assert!(CallIndexRecord::decode(&b[..b.len() - 1]).is_err(), "short");
         assert!(CallIndexRecord::decode(&[]).is_err(), "empty");
         let mut flag = b.to_vec();
         *flag.last_mut().unwrap() = 2;
         assert!(CallIndexRecord::decode(&flag).is_err(), "deleted 2");
+        // Only the two fixed shapes: a tombstone never holds a line id or a
+        // time, a line is never deleted and always names its line.
+        let raw = |id: Option<&str>, ts: u64, deleted: bool| {
+            encode_tagged("call index", V1, &(id, ts, deleted)).unwrap()
+        };
+        for (what, bytes) in [
+            ("tombstone with a time", raw(None, 5, true)),
+            ("tombstone with a line id", raw(Some("a.7"), 0, true)),
+            ("deleted line", raw(Some("a.7"), 300, true)),
+            ("line without an id", raw(None, 300, false)),
+            ("nothing", raw(None, 0, false)),
+        ] {
+            assert!(CallIndexRecord::decode(&bytes).is_err(), "{what}");
+        }
         // No M1 layout: a first byte >= 32 is no record.
         let mut m1 = vec![40u8];
         m1.extend_from_slice(&b[1..]);
         assert!(CallIndexRecord::decode(&m1).is_err(), "M1 bytes");
         // The line id is bounded on write and read.
         for id in [String::new(), "a".repeat(MAX_CALL_LINE_ID + 1)] {
-            let r = CallIndexRecord::V1 {
-                line_id: Some(id.clone()),
+            let r = CallIndexRecord::Line {
+                line_id: id.clone(),
                 ts: 1,
-                deleted: false,
             };
             assert!(r.encode().is_err(), "{}", id.len());
-            let raw = encode_tagged("call index", V1, &(Some(id.as_str()), 1u64, false)).unwrap();
-            assert!(CallIndexRecord::decode(&raw).is_err(), "{}", id.len());
+            assert!(
+                CallIndexRecord::decode(&raw(Some(id.as_str()), 1, false)).is_err(),
+                "{}",
+                id.len()
+            );
         }
-        let edge = CallIndexRecord::V1 {
-            line_id: Some("a".repeat(MAX_CALL_LINE_ID)),
+        let edge = CallIndexRecord::Line {
+            line_id: "a".repeat(MAX_CALL_LINE_ID),
             ts: u64::MAX,
-            deleted: true,
         };
         assert_eq!(
             CallIndexRecord::decode(&edge.encode().unwrap()).unwrap(),
             edge
         );
-        // `Debug` redacts the line id.
-        assert!(!format!("{r:?}").contains("a.7"));
+        // `Debug` redacts the line id; a tombstone shows only that it is one.
+        assert!(!format!("{line:?}").contains("a.7"));
+        assert_eq!(
+            format!("{:?}", CallIndexRecord::Tombstone),
+            "CallIndexRecord::Tombstone"
+        );
         assert_eq!(NS_CALLIDX, "callidx");
         assert_eq!(call_index_key("g:ab", 1234), "g:ab/1234");
     }

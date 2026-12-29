@@ -165,7 +165,7 @@ Copy (D `_locales/en/messages.json`):
   DIFFERS: no "The video call has ended" (it needs a peek).
 - **R4 Delete-for-me (spec conflict).**
   - signal-web has no delete-for-me for anything. "Delete-for-me removes them" is implemented as Desktop's sync deletes: `CallEvent.DELETE` and `CallLogEvent.CLEAR` from the phone remove lines and leave a tombstone in `callidx`, so no later event recreates them.
-  - A `callidx` entry whose line is gone (its disappearing timer ran out) counts as a tombstone too.
+  - A line removed any other way (its disappearing timer, a wipe) takes its `callidx` entry with it (`expiry::remove` → `drop_call_index_of`, Task 3 ruling) and leaves no tombstone: a later event for that call can make a new line. The tombstone holds only the conversation and call id (its key), no line id and no time. (Corrected in Task 4.)
   - Lines cannot be quoted, reacted to, edited or deleted for everyone. The core refuses each with its existing fixed error, and the UI offers no action.
 - **R5 Nothing is sent automatically.**
   - Desktop's RingRTC sends `Busy` for an offer while another call rings, and `NeedPermission` for an offer from an unaccepted chat (CS L3462-3530). Desktop also cancels a group ring as `Busy` to our own devices while it is busy, and re-cancels a previously cancelled ring (CS L3756-3759).
@@ -184,8 +184,8 @@ Copy (D `_locales/en/messages.json`):
   - `callidx` maps `(conv id, call id)` to the line id and the call-history timestamp. That timestamp can move earlier (`groupCallUpdate`, a `CallEvent`, per `transitionTimestamp` CD L744-823); the line's own `ts` and id never change.
   - Desktop takes `Date.now()` at ringing (CS L3797, L3908, L4012). signal-web never stores browser-clock times.
 - **R8 Hangups resolve lines; rings follow (changed 2026-12-29).**
-  - A hangup or ring update applies to the line found by (sender's chat, call id) through `callidx`, as Desktop's call history does. It then ends the matching ring, if one is up.
-  - With no line it is ignored, and no line is created (RingRTC ignores a hangup for an unknown call).
+  - A hangup or ring update applies to the line found by (sender's chat, call id) through `callidx`, as Desktop's call history does. It ends the matching ring, if one is up, whether or not a line is found (the line may be gone by its timer; RingRTC drives the ring). (Corrected in Task 4.)
+  - With no line the line part is ignored, and no line is created (RingRTC ignores a hangup for an unknown call).
   - A `Pending` line whose hangup never arrives stays `Pending` ("Incoming voice call", Desktop's text for it) until a `CallEvent` sync says more.
 - **R9 A `CallEvent` sync for a ringing call** (our phone answered or declined) ends the ring as well as updating the line. INFERRED: on Desktop, RingRTC's own hangups end it first.
 - **R10 Calls in chats signal-web has not stored yet (owner, 2026-12-29).**
@@ -458,7 +458,7 @@ Cover each of these with a test in its owning task.
       - `Accepted` → `LocalAccepted`;
       - `Declined` → `LocalMissed`;
       - `Busy` → `LocalMissed`;
-      - `NeedPermission` → ignored.
+      - `NeedPermission` → `LocalRemoteHangup`, as `Normal` (RR `call_fsm.rs` L697-701: "unexpected, mostly like normal"). (Corrected in Task 4.)
   - **GroupRing** from a contact. The group is found through `NS_GROUPIDX` (hex of `group_id`). It passes the gate shared with `on_typing` (stored state, member, ringer a member, not terminated, announcements-only → admin), plus not blocked (`blocked.group_blocked`) and accepted for calls. Its conversation is the stored one or `conversation_for`'s (R10; the group record is required by the gate). Failing any: nothing.
     - Not cancelled, not expired: `RingOp::Start` (`GROUP_RING_TIMEOUT_MS`) whatever line the call has (CS L3757-3801), and the line event `LocalRinging` (a new `Ringing` line: group, incoming, creator = ringer, `ts = d.received_ms`; a creator-less "started" line turns `Ringing` and takes the ringer). (Corrected in Task 3 fix round 1.)
     - Not cancelled but its id was cancelled before: no ring, the line event `LocalStarted`.

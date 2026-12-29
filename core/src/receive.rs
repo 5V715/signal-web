@@ -3631,6 +3631,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             // Boxed: rare, kept off the stack of every envelope's future.
             Some(sp::sync_message::Content::Keys(k)) => Box::pin(self.on_keys(k)).await?,
+            // Our phone's call history (facts §12.6), boxed as above.
+            Some(sp::sync_message::Content::CallEvent(e)) => {
+                events.extend(Box::pin(self.on_call_event(d, &e)).await?);
+            }
+            Some(sp::sync_message::Content::CallLogEvent(e)) => {
+                events.extend(Box::pin(self.on_call_log_event(&e)).await?);
+            }
             _ => {}
         }
         for r in sm.read.into_iter().take(MAX_RECEIPTS_PER_ENVELOPE) {

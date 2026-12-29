@@ -543,10 +543,9 @@ fn an_offer_rings_and_records_a_pending_line_run() {
     assert_eq!((conv.last_ts, conv.unread), (server(ts), 0));
     assert_eq!(
         k.index(&id, 77),
-        Some(crate::model::CallIndexRecord::V1 {
-            line_id: Some(m.id.clone()),
+        Some(crate::model::CallIndexRecord::Line {
+            line_id: m.id.clone(),
             ts: server(ts),
-            deleted: false
         })
     );
     // An audio offer rings as audio; in a chat deleted on the phone, its
@@ -1408,8 +1407,8 @@ fn group_call_update_creates_a_started_line_once_run() {
     assert!(line.group && line.incoming && line.creator.is_none());
     assert_eq!(line.call_id, call_id);
     let idx_ts = |k: &mut Calls| match k.index(&gid, call_id) {
-        Some(crate::model::CallIndexRecord::V1 { ts, .. }) => ts,
-        None => panic!("no entry"),
+        Some(crate::model::CallIndexRecord::Line { ts, .. }) => ts,
+        _ => panic!("no entry"),
     };
     assert_eq!(idx_ts(&mut k), ts);
     // A later one: nothing.
@@ -1970,8 +1969,8 @@ fn a_line_update_raises_the_chat_and_unhides_it_run() {
     // The call-history timestamp moved to the hangup's server time
     // (`transitionTimestamp`), and so did the chat.
     match k.index(&aid, 1) {
-        Some(crate::model::CallIndexRecord::V1 { ts, .. }) => assert_eq!(ts, server(hts)),
-        None => panic!("no entry"),
+        Some(crate::model::CallIndexRecord::Line { ts, .. }) => assert_eq!(ts, server(hts)),
+        _ => panic!("no entry"),
     }
     assert_eq!(k.conv(&aid).unwrap().last_ts, server(hts));
     let store = k.store();
@@ -2117,5 +2116,1075 @@ fn a_wipe_ends_only_the_rings_before_it_in_the_batch_run() {
     k.pass(RING_TIMEOUT_MS);
     assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
     assert_eq!(k.status_of(&aid, 2), Some(CallStatus::Missed));
+    k.lock();
+}
+
+// ---- Task 4: calls from the phone (`CallEvent`, `CallLogEvent`) ----
+
+use sp::sync_message::call_event::{Direction as Dir, Event as CeEvent, Type as CeType};
+use sp::sync_message::call_log_event::Type as LogType;
+
+/// A `CallEvent` sync about call `call_id` with peer bytes `peer`.
+fn call_event(
+    peer: &[u8],
+    call_id: u64,
+    ts: u64,
+    ty: CeType,
+    dir: Dir,
+    ev: CeEvent,
+) -> sp::sync_message::Content {
+    sp::sync_message::Content::CallEvent(sp::sync_message::CallEvent {
+        conversation_id: Some(peer.to_vec()),
+        call_id: Some(call_id),
+        timestamp: Some(ts),
+        r#type: Some(ty as i32),
+        direction: Some(dir as i32),
+        event: Some(ev as i32),
+    })
+}
+
+/// A `CallLogEvent` sync.
+fn call_log(
+    ty: LogType,
+    ts: u64,
+    peer: Option<&[u8]>,
+    call_id: Option<u64>,
+) -> sp::sync_message::Content {
+    sp::sync_message::Content::CallLogEvent(sp::sync_message::CallLogEvent {
+        r#type: Some(ty as i32),
+        timestamp: Some(ts),
+        conversation_id: peer.map(<[u8]>::to_vec),
+        call_id,
+    })
+}
+
+/// The 16 bytes of `aci` (a `CallEvent`'s direct peer).
+fn aci_bytes(aci: &Aci) -> Vec<u8> {
+    uuid::Uuid::from(*aci).into_bytes().to_vec()
+}
+
+impl Calls {
+    /// A line planted in `conv` as a production write leaves it (record,
+    /// message index, call index at `ts`).
+    fn plant(&mut self, conv: &str, sender: &str, ts: u64, line: crate::model::CallLine) {
+        let call_id = line.call_id;
+        let m = Message {
+            id: format!("{sender}.{ts}"),
+            conv_id: conv.into(),
+            sender: sender.into(),
+            ts,
+            body: String::new(),
+            outgoing: false,
+            status: MessageStatus::Read,
+            received_ts: ts,
+            attachments: vec![],
+            expires_in_ms: None,
+            expires_at: None,
+            not_delivered: vec![],
+            not_kept: None,
+            revisions: vec![],
+            edited_at: None,
+            index_ts: vec![],
+            quote: None,
+            ranges: vec![],
+            reactions: vec![],
+            deleted: false,
+            delete_failed: None,
+            delivered_some: None,
+            call: Some(line),
+            edit_failed: None,
+        };
+        self.with_store(|store| async move {
+            store
+                .put(crate::receive::NS_MSGIDX, &m.id, &m.conv_id)
+                .await
+                .unwrap();
+            let rec = crate::model::CallIndexRecord::Line {
+                line_id: m.id.clone(),
+                ts,
+            };
+            store
+                .put_encoded(
+                    crate::model::NS_CALLIDX,
+                    &crate::model::call_index_key(&m.conv_id, call_id),
+                    &rec.encode().unwrap(),
+                )
+                .await
+                .unwrap();
+            crate::receive::put_message(&store, &m).await.unwrap();
+        });
+    }
+
+    /// The line of call `call_id` in `conv`.
+    fn line_of(&mut self, conv: &str, call_id: u64) -> Option<Message> {
+        self.lines(conv)
+            .into_iter()
+            .find(|m| m.call.as_ref().unwrap().call_id == call_id)
+    }
+
+    fn sent_flag(&mut self, conv: &str) -> Option<bool> {
+        let store = self.store();
+        self.c
+            .pool
+            .run_until(crate::receive::sent_flag(&store, conv))
+            .unwrap()
+    }
+}
+
+fn removed_json(conv: &str, id: &str) -> Value {
+    json!({"type": "messageRemoved", "convId": conv, "messageId": id})
+}
+
+fn direct_line(
+    call_id: u64,
+    video: bool,
+    incoming: bool,
+    status: CallStatus,
+) -> crate::model::CallLine {
+    crate::model::CallLine {
+        call_id,
+        group: false,
+        video,
+        incoming,
+        status,
+        creator: None,
+    }
+}
+
+/// Facts §12.6: our phone's `CallEvent`s create and update lines as
+/// Desktop's `updateCallHistoryFromRemoteEvent` does (CD L656-742,
+/// L825-982): the event's type and direction must match a stored line,
+/// except a group line of unknown creator, which may turn outgoing; a
+/// synced line has no ringer (`getCallEventForProto` `ringerId: null`).
+#[test]
+fn call_events_from_the_phone_create_and_update_lines() {
+    on_big_stack(call_events_from_the_phone_create_and_update_lines_run);
+}
+
+fn call_events_from_the_phone_create_and_update_lines_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let me = k.c.phone.aci.service_id_string();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    // Outgoing VIDEO ACCEPTED with no line: an accepted outgoing line at
+    // the event's timestamp, from our ACI; the chat counts as sent in.
+    let t = T0 + 500;
+    k.sync(
+        &own,
+        1,
+        call_event(
+            &peer,
+            10,
+            t,
+            CeType::VideoCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    let evs = k.take();
+    let added: Vec<_> = evs.iter().filter(|e| e["type"] == "messageAdded").collect();
+    assert_eq!(added.len(), 1, "{evs:?}");
+    assert_eq!(
+        added[0]["message"]["call"],
+        json!({"group": false, "video": true, "incoming": false, "status": "accepted"})
+    );
+    let m = k.line_of(&aid, 10).unwrap();
+    assert_eq!(
+        (m.id.clone(), m.ts, m.sender.clone()),
+        (format!("{me}.{t}"), t, me.clone())
+    );
+    assert_eq!(
+        k.index(&aid, 10),
+        Some(crate::model::CallIndexRecord::Line {
+            line_id: m.id.clone(),
+            ts: t
+        })
+    );
+    assert_eq!(k.sent_flag(&aid), Some(true));
+    assert_eq!(k.conv(&aid).unwrap().last_ts, t);
+    // Incoming AUDIO NOT_ACCEPTED on a Pending line: Missed.
+    k.send(&a, 0, 2, &offer(11, false), fresh(2));
+    k.take();
+    k.sync(
+        &own,
+        3,
+        call_event(
+            &peer,
+            11,
+            fresh(3),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::NotAccepted,
+        ),
+    );
+    assert_eq!(k.status_of(&aid, 11), Some(CallStatus::Missed));
+    // On a Declined line: Declined (and the call-history time moves on).
+    k.plant(
+        &aid,
+        &aid,
+        T0 + 600,
+        direct_line(12, false, true, CallStatus::Declined),
+    );
+    k.sync(
+        &own,
+        4,
+        call_event(
+            &peer,
+            12,
+            T0 + 700,
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::NotAccepted,
+        ),
+    );
+    assert_eq!(k.status_of(&aid, 12), Some(CallStatus::Declined));
+    match k.index(&aid, 12) {
+        Some(crate::model::CallIndexRecord::Line { ts, .. }) => assert_eq!(ts, T0 + 700),
+        other => panic!("{other:?}"),
+    }
+    // A VIDEO event on an audio line, or the other direction: ignored.
+    k.send(&a, 0, 5, &offer(13, false), fresh(5));
+    k.take();
+    k.sync(
+        &own,
+        6,
+        call_event(
+            &peer,
+            13,
+            fresh(6),
+            CeType::VideoCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    k.sync(
+        &own,
+        7,
+        call_event(
+            &peer,
+            13,
+            fresh(7),
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    assert!(line_events(&k.take()).is_empty());
+    assert_eq!(k.status_of(&aid, 13), Some(CallStatus::Pending));
+    // OBSERVED for a direct call: Desktop throws; ignored.
+    k.sync(
+        &own,
+        8,
+        call_event(
+            &peer,
+            13,
+            fresh(8),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Observed,
+        ),
+    );
+    assert_eq!(k.status_of(&aid, 13), Some(CallStatus::Pending));
+    // The matching one: Accepted.
+    k.sync(
+        &own,
+        9,
+        call_event(
+            &peer,
+            13,
+            fresh(9),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert_eq!(k.status_of(&aid, 13), Some(CallStatus::Accepted));
+    // Groups: ACCEPTED on a Ringing line → Accepted; NOT_ACCEPTED → ignored.
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    k.send(&a, 0, 10, &ring(&g, 5, false), fresh(10));
+    k.send(&a, 0, 11, &ring(&g, 6, false), fresh(11));
+    k.take();
+    k.sync(
+        &own,
+        12,
+        call_event(
+            &g,
+            5,
+            fresh(12),
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    k.sync(
+        &own,
+        13,
+        call_event(
+            &g,
+            6,
+            fresh(13),
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::NotAccepted,
+        ),
+    );
+    assert_eq!(k.status_of(&gid, 5), Some(CallStatus::Accepted));
+    assert_eq!(k.status_of(&gid, 6), Some(CallStatus::Ringing));
+    // A GROUP event for a direct call id, or a direct one for a group
+    // call: another kind, ignored.
+    k.sync(
+        &own,
+        14,
+        call_event(
+            &peer,
+            11,
+            fresh(14),
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert_eq!(k.status_of(&aid, 11), Some(CallStatus::Missed));
+    // Outgoing GROUP on a `groupCallUpdate` line: it turns outgoing and
+    // keeps no creator (Desktop's synced line has no ringer).
+    let era = "00000000000000aa";
+    let call_id = crate::calls::call_id_from_era(era).unwrap();
+    let ts = fresh(15);
+    k.send(&a, 0, 15, &group_call_update(KEY, era, ts), ts);
+    k.take();
+    k.sync(
+        &own,
+        16,
+        call_event(
+            &g,
+            call_id,
+            fresh(16),
+            CeType::GroupCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    let line = k.line_of(&gid, call_id).unwrap().call.unwrap();
+    assert_eq!(
+        (line.status, line.incoming, line.creator),
+        (CallStatus::Joined, false, None)
+    );
+    // An outgoing group line created by a sync has no creator either, and
+    // a member's ring for that call leaves it ours.
+    k.sync(
+        &own,
+        17,
+        call_event(
+            &g,
+            9,
+            T0 + 800,
+            CeType::GroupCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    let m = k.line_of(&gid, 9).unwrap();
+    assert_eq!(m.sender, me);
+    let line = m.call.unwrap();
+    assert_eq!(
+        (line.status, line.incoming, line.creator),
+        (CallStatus::Joined, false, None)
+    );
+    k.send(&a, 0, 18, &ring(&g, 9, false), fresh(18));
+    let line = k.line_of(&gid, 9).unwrap().call.unwrap();
+    assert_eq!(
+        (line.status, line.incoming, line.creator),
+        (CallStatus::Joined, false, None)
+    );
+    assert_eq!(k.puts(), 0, "nothing is sent");
+    k.lock();
+}
+
+/// Carry from Task 3 (CD L686-690): a line with no creator that is not a
+/// "started" one keeps its direction; an event of the other direction
+/// leaves it as it is (an own-device ring response, a `CallEvent`).
+#[test]
+fn a_creator_less_line_that_is_not_started_keeps_its_direction() {
+    on_big_stack(a_creator_less_line_that_is_not_started_keeps_its_direction_run);
+}
+
+fn a_creator_less_line_that_is_not_started_keeps_its_direction_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let a = k.alice();
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    // An incoming group ACCEPTED with no line: Joined, incoming, no
+    // creator (not `GenericGroupCall`).
+    k.sync(
+        &own,
+        1,
+        call_event(
+            &g,
+            7,
+            fresh(1),
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    let line = k.line_of(&gid, 7).unwrap().call.unwrap();
+    assert_eq!(
+        (line.status, line.incoming, line.creator),
+        (CallStatus::Joined, true, None)
+    );
+    k.take();
+    // Our own device declines ring 7 (us as ringer: outgoing): left.
+    k.send(&own, PHONE_AT, 2, &response(&g, 7, 2), fresh(2));
+    // An outgoing CallEvent: left.
+    k.sync(
+        &own,
+        3,
+        call_event(
+            &g,
+            7,
+            fresh(3),
+            CeType::GroupCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    assert!(line_events(&k.take()).is_empty());
+    let line = k.line_of(&gid, 7).unwrap().call.unwrap();
+    assert_eq!(
+        (line.status, line.incoming, line.creator),
+        (CallStatus::Joined, true, None)
+    );
+    k.lock();
+}
+
+/// Plan R9: a `CallEvent` for a ringing call (our phone answered or
+/// declined it) ends the ring as it updates the line.
+#[test]
+fn a_call_event_for_a_ringing_call_ends_the_ring() {
+    on_big_stack(a_call_event_for_a_ringing_call_ends_the_ring_run);
+}
+
+fn a_call_event_for_a_ringing_call_ends_the_ring_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    k.send(&a, 0, 1, &offer(1, true), fresh(1));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&aid, "video")]);
+    k.sync(
+        &own,
+        2,
+        call_event(
+            &peer,
+            1,
+            fresh(2),
+            CeType::VideoCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&aid)]);
+    assert_eq!(k.status_of(&aid, 1), Some(CallStatus::Accepted));
+    // Declined on the phone (NOT_ACCEPTED): Missed here, the ring ends.
+    k.send(&a, 0, 3, &offer(2, false), fresh(3));
+    k.take();
+    k.sync(
+        &own,
+        4,
+        call_event(
+            &peer,
+            2,
+            fresh(4),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::NotAccepted,
+        ),
+    );
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    assert_eq!(k.status_of(&aid, 2), Some(CallStatus::Missed));
+    // A group ring.
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    k.send(&a, 0, 5, &ring(&g, 3, false), fresh(5));
+    assert_eq!(ring_events(&k.take()).len(), 1);
+    k.sync(
+        &own,
+        6,
+        call_event(
+            &g,
+            3,
+            fresh(6),
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
+    assert_eq!(k.status_of(&gid, 3), Some(CallStatus::Accepted));
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// Plan R4 (corrected in Task 4): a DELETE from our phone removes the line
+/// and leaves a tombstone (nothing but its key), so no later event for
+/// that call makes a line again; with no line it leaves the tombstone
+/// alone. A delete of another type or direction is left (Desktop's
+/// asserts, CD L686-694).
+#[test]
+fn delete_removes_a_line_for_good() {
+    on_big_stack(delete_removes_a_line_for_good_run);
+}
+
+fn delete_removes_a_line_for_good_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.take();
+    let m = k.line_of(&aid, 1).unwrap();
+    // Another type: left.
+    k.sync(
+        &own,
+        2,
+        call_event(
+            &peer,
+            1,
+            fresh(2),
+            CeType::VideoCall,
+            Dir::Incoming,
+            CeEvent::Delete,
+        ),
+    );
+    assert!(k.line_of(&aid, 1).is_some());
+    k.take();
+    k.sync(
+        &own,
+        3,
+        call_event(
+            &peer,
+            1,
+            fresh(3),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Delete,
+        ),
+    );
+    let evs = k.take();
+    assert!(evs.contains(&removed_json(&aid, &m.id)), "{evs:?}");
+    assert_eq!(ring_events(&evs), vec![ended_json(&aid)]);
+    assert!(k.line_of(&aid, 1).is_none());
+    assert_eq!(
+        k.index(&aid, 1),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    let store = k.store();
+    let idx =
+        k.c.pool
+            .run_until(store.get::<String>(crate::receive::NS_MSGIDX, &m.id))
+            .unwrap();
+    assert!(idx.is_none(), "its message index entry went");
+    // Nothing brings it back: an ACCEPTED, the offer again, a hangup.
+    k.sync(
+        &own,
+        4,
+        call_event(
+            &peer,
+            1,
+            fresh(4),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    k.send(&a, 0, 5, &offer(1, false), fresh(5));
+    k.send(&a, 0, 6, &hangup(1, 0, None), fresh(6));
+    let evs = k.take();
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert!(ring_events(&evs).iter().all(|e| e["type"] != "callRinging"));
+    assert!(k.lines(&aid).is_empty());
+    assert_eq!(
+        k.index(&aid, 1),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    // A delete with no line: a tombstone; the offer then leaves nothing.
+    k.sync(
+        &own,
+        7,
+        call_event(
+            &peer,
+            2,
+            fresh(7),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Delete,
+        ),
+    );
+    assert_eq!(
+        k.index(&aid, 2),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    k.send(&a, 0, 8, &offer(2, false), fresh(8));
+    assert!(ring_events(&k.take()).is_empty());
+    assert!(k.lines(&aid).is_empty());
+    k.lock();
+}
+
+/// The Task 3 ruling with plan R4: only a delete from our phone leaves a
+/// tombstone. A line removed by its disappearing timer or by a wipe takes
+/// its index entry with it, and a later event for that call makes a new
+/// line.
+#[test]
+fn only_a_delete_from_the_phone_leaves_a_tombstone() {
+    on_big_stack(only_a_delete_from_the_phone_leaves_a_tombstone_run);
+}
+
+fn only_a_delete_from_the_phone_leaves_a_tombstone_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    // The timer.
+    let id = aid.clone();
+    k.with_store(|store| async move {
+        let mut c = crate::receive::get_conversation(&store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        c.expire_timer_s = Some(120);
+        crate::receive::put_conversation(&store, &c).await.unwrap();
+    });
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.pass(RING_TIMEOUT_MS + 1000);
+    assert_eq!(k.status_of(&aid, 1), Some(CallStatus::Missed));
+    // Fresh server time for the sweep (`expiry::FRESH_MS`).
+    push_timestamp(&k.tx, SERVER_NOW + RING_TIMEOUT_MS + 1000);
+    k.pass(0);
+    k.pass(60_000);
+    k.pass(1000);
+    assert!(k.lines(&aid).is_empty(), "swept");
+    assert_eq!(k.index(&aid, 1), None, "no tombstone");
+    k.take();
+    k.sync(
+        &own,
+        2,
+        call_event(
+            &peer,
+            1,
+            fresh(2),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert_eq!(
+        k.status_of(&aid, 1),
+        Some(CallStatus::Accepted),
+        "a new line"
+    );
+    // A wipe on the phone.
+    let (b, bid) = k.contact();
+    let peer_b = aci_bytes(&b.aci);
+    k.send(&b, 1, 3, &offer(2, false), fresh(3));
+    use sp::sync_message::message_request_response::Type;
+    k.sync(
+        &own,
+        4,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: Some(bid.clone()),
+                r#type: Some(Type::Delete as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    assert!(k.lines(&bid).is_empty());
+    assert_eq!(k.index(&bid, 2), None, "no tombstone");
+    k.take();
+    k.sync(
+        &own,
+        5,
+        call_event(
+            &peer_b,
+            2,
+            fresh(5),
+            CeType::AudioCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert_eq!(
+        k.status_of(&bid, 2),
+        Some(CallStatus::Accepted),
+        "a new line"
+    );
+    k.lock();
+}
+
+/// Facts §12.6 (`onCallLogEventSync` L81-96; `clearCallHistory`
+/// L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099): CLEAR
+/// removes every line, in every chat, whose call-history timestamp is at
+/// or before the target's, each leaving a tombstone. The target is the
+/// call named (peer and call id), else the newest call of the peer (or of
+/// all) at or before the timestamp. The other types change nothing.
+#[test]
+fn clear_removes_every_line_up_to_the_target() {
+    on_big_stack(clear_removes_every_line_up_to_the_target_run);
+}
+
+fn clear_removes_every_line_up_to_the_target_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    let (pa, pb) = (aci_bytes(&a.aci), aci_bytes(&b.aci));
+    let out = |peer: &[u8], id: u64, ts: u64| {
+        call_event(
+            peer,
+            id,
+            ts,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        )
+    };
+    // a: 10, 30, 40; b: 20, 50.
+    k.sync(&own, 1, out(&pa, 1, 10));
+    k.sync(&own, 2, out(&pb, 2, 20));
+    k.sync(&own, 3, out(&pa, 3, 30));
+    k.sync(&own, 4, out(&pa, 4, 40));
+    k.sync(&own, 5, out(&pb, 5, 50));
+    k.take();
+    let ids = |k: &mut Calls, conv: &str| -> Vec<u64> {
+        k.lines(conv)
+            .iter()
+            .map(|m| m.call.as_ref().unwrap().call_id)
+            .collect()
+    };
+    // The other types, and a CLEAR before every call: nothing.
+    k.sync(&own, 6, call_log(LogType::MarkedAsRead, 1000, None, None));
+    k.sync(
+        &own,
+        7,
+        call_log(LogType::MarkedAsReadInConversation, 1000, Some(&pa), None),
+    );
+    k.sync(
+        &own,
+        8,
+        call_log(LogType::ClearInConversation, 1000, Some(&pa), None),
+    );
+    k.sync(&own, 9, call_log(LogType::Clear, 5, None, None));
+    assert!(k.take().is_empty());
+    assert_eq!(
+        (ids(&mut k, &aid), ids(&mut k, &bid)),
+        (vec![1, 3, 4], vec![2, 5])
+    );
+    // CLEAR at 25, no peer, no call id: 10 and 20 go, in both chats.
+    let (m1, m2) = (k.line_of(&aid, 1).unwrap(), k.line_of(&bid, 2).unwrap());
+    k.sync(&own, 10, call_log(LogType::Clear, 25, None, None));
+    let evs = k.take();
+    assert!(evs.contains(&removed_json(&aid, &m1.id)), "{evs:?}");
+    assert!(evs.contains(&removed_json(&bid, &m2.id)), "{evs:?}");
+    assert_eq!(
+        (ids(&mut k, &aid), ids(&mut k, &bid)),
+        (vec![3, 4], vec![5])
+    );
+    assert_eq!(
+        k.index(&aid, 1),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    assert_eq!(
+        k.index(&bid, 2),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    // A cleared call never comes back.
+    k.sync(&own, 11, out(&pa, 1, 60));
+    assert!(k.line_of(&aid, 1).is_none());
+    // A peer with nothing at or before the time (a's 40 is not b's):
+    // nothing.
+    k.sync(&own, 12, call_log(LogType::Clear, 45, Some(&pb), None));
+    assert_eq!(
+        (ids(&mut k, &aid), ids(&mut k, &bid)),
+        (vec![3, 4], vec![5])
+    );
+    // A peer only: that chat's newest call at or before 45 (a's 40) is
+    // the target; every line up to it goes, b's 50 stays.
+    k.sync(&own, 13, call_log(LogType::Clear, 45, Some(&pa), None));
+    assert_eq!((ids(&mut k, &aid), ids(&mut k, &bid)), (vec![], vec![5]));
+    // A tombstoned call is no target.
+    k.sync(&own, 14, call_log(LogType::Clear, 1000, Some(&pb), Some(2)));
+    assert_eq!(ids(&mut k, &bid), vec![5]);
+    // The call named, whatever the time.
+    k.sync(&own, 15, call_log(LogType::Clear, 1, Some(&pb), Some(5)));
+    assert!(ids(&mut k, &bid).is_empty());
+    assert_eq!(
+        k.index(&bid, 5),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    k.lock();
+}
+
+/// `CallEvent`s and `CallLogEvent`s count only from our own other
+/// devices (Desktop: sync messages); a `CallEvent` needs a known peer: a
+/// direct one that is not us and has a stored chat or is a known contact,
+/// a group with a record. Ad-hoc calls, unknown values and missing fields
+/// are dropped (`getCallEventForProto` throws).
+#[test]
+fn call_events_from_others_or_for_unknown_peers_are_dropped() {
+    on_big_stack(call_events_from_others_or_for_unknown_peers_are_dropped_run);
+}
+
+fn call_events_from_others_or_for_unknown_peers_are_dropped_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let me = k.c.phone.aci.service_id_string();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    let accepted = || {
+        call_event(
+            &peer,
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        )
+    };
+    // From a contact.
+    let c = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(accepted()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    k.send(&a, 0, 1, &c, fresh(1));
+    // Our own ACI as the peer (Note to Self stored).
+    k.chat(&me, ConversationKind::Direct, T0 - 1000, true);
+    let mine = aci_bytes(&k.c.phone.aci);
+    k.sync(
+        &own,
+        2,
+        call_event(
+            &mine,
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    // Ad hoc, unknown type, direction or event, missing fields, a bad
+    // peer length.
+    let mut n = 3;
+    let mut bad = vec![
+        call_event(
+            &peer,
+            1,
+            T0,
+            CeType::AdHocCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+        call_event(
+            &peer,
+            1,
+            T0,
+            CeType::UnknownType,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+        call_event(
+            &peer,
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::UnknownDirection,
+            CeEvent::Accepted,
+        ),
+        call_event(
+            &peer,
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::UnknownEvent,
+        ),
+        call_event(
+            &peer[..15],
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+        call_event(
+            &[0x77; 32],
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    ];
+    let edits: [fn(&mut sp::sync_message::CallEvent); 6] = [
+        |e: &mut sp::sync_message::CallEvent| e.call_id = None,
+        |e: &mut sp::sync_message::CallEvent| e.timestamp = None,
+        |e: &mut sp::sync_message::CallEvent| e.conversation_id = None,
+        |e: &mut sp::sync_message::CallEvent| e.r#type = Some(99),
+        |e: &mut sp::sync_message::CallEvent| e.direction = None,
+        |e: &mut sp::sync_message::CallEvent| e.event = Some(99),
+    ];
+    for f in edits {
+        let sp::sync_message::Content::CallEvent(mut e) = accepted() else {
+            unreachable!()
+        };
+        f(&mut e);
+        bad.push(sp::sync_message::Content::CallEvent(e));
+    }
+    for ev in bad {
+        k.sync(&own, n, ev);
+        n += 1;
+    }
+    // A stranger with no chat; a group with no record.
+    let s = k.alice();
+    let sid = s.aci.service_id_string();
+    k.sync(
+        &own,
+        n,
+        call_event(
+            &aci_bytes(&s.aci),
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    // (Its index entry, without the record: defensive, a production
+    // write stores both.)
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = crate::receive::group_conversation_id(&KEY);
+    let (gx, id) = (crate::receive::hex(&g), gid.clone());
+    k.with_store(|store| async move {
+        store
+            .put(crate::receive::NS_GROUPIDX, &gx, &id)
+            .await
+            .unwrap();
+    });
+    k.sync(
+        &own,
+        n + 1,
+        call_event(
+            &g,
+            1,
+            T0,
+            CeType::GroupCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    // A CallLogEvent from a contact clears nothing.
+    k.sync(&own, n + 2, accepted());
+    let m = k.line_of(&aid, 1).expect("the control line");
+    k.take();
+    let c = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            content: Some(call_log(LogType::Clear, u64::MAX, None, None)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    k.send(&a, 0, n + 3, &c, fresh(n + 3));
+    assert!(k.take().is_empty());
+    assert_eq!(k.lines(&aid), vec![m], "only the control line");
+    assert!(k.lines(&me).is_empty());
+    assert!(k.index(&me, 1).is_none());
+    assert!(k.conv(&sid).is_none());
+    assert!(k.index(&sid, 1).is_none());
+    assert!(k.conv(&gid).is_none());
+    assert!(k.index(&gid, 1).is_none());
+    k.lock();
+}
+
+/// R10 (owner, every call line): a `CallEvent` for a known contact with no
+/// stored chat creates the chat as an incoming message does; so does one
+/// for a group with its record. A delete stores no chat.
+#[test]
+fn a_call_event_for_a_known_contact_without_a_chat_creates_it() {
+    on_big_stack(a_call_event_for_a_known_contact_without_a_chat_creates_it_run);
+}
+
+fn a_call_event_for_a_known_contact_without_a_chat_creates_it_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let a = k.alice();
+    let aid = a.aci.service_id_string();
+    k.name(&a.aci, "Ada");
+    assert!(k.conv(&aid).is_none());
+    // A delete first: a tombstone, no chat.
+    k.sync(
+        &own,
+        1,
+        call_event(
+            &aci_bytes(&a.aci),
+            2,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Delete,
+        ),
+    );
+    assert!(k.conv(&aid).is_none());
+    assert_eq!(
+        k.index(&aid, 2),
+        Some(crate::model::CallIndexRecord::Tombstone)
+    );
+    k.take();
+    k.sync(
+        &own,
+        2,
+        call_event(
+            &aci_bytes(&a.aci),
+            1,
+            T0,
+            CeType::AudioCall,
+            Dir::Outgoing,
+            CeEvent::Accepted,
+        ),
+    );
+    let evs = k.take();
+    let conv = evs
+        .iter()
+        .find(|e| e["type"] == "conversationUpdated")
+        .expect("conversationUpdated");
+    assert_eq!(conv["conversation"]["id"], aid);
+    assert_eq!(conv["conversation"]["title"], "Ada");
+    assert!(k.conv(&aid).is_some());
+    let line = k.line_of(&aid, 1).unwrap().call.unwrap();
+    assert_eq!((line.status, line.incoming), (CallStatus::Accepted, false));
+    // A group with its record and no chat.
+    let gid = k.group(&[(a.aci, false)], false, |s| s.timer_secs = Some(60));
+    let g = crate::receive::group_identifier(&KEY);
+    assert!(k.conv(&gid).is_none());
+    k.sync(
+        &own,
+        3,
+        call_event(
+            &g,
+            4,
+            T0,
+            CeType::GroupCall,
+            Dir::Incoming,
+            CeEvent::Accepted,
+        ),
+    );
+    assert!(k.conv(&gid).is_some());
+    assert_eq!(k.conv(&gid).unwrap().expire_timer_s, Some(60));
+    assert_eq!(k.status_of(&gid, 4), Some(CallStatus::Joined));
     k.lock();
 }
