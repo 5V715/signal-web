@@ -4846,6 +4846,15 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   `typing_for_unknown_group_is_ignored`, `typing_for_a_group_we_left_is_ignored`,
   `typing_from_a_non_member_is_ignored`, `typing_in_an_ended_group_is_ignored`,
   `typing_in_blocked_group_is_ignored`, `typing_from_blocked_sender_is_ignored`.
+- **A block hides its typers at once, CONFIRMED for the row** (`ConversationListItem.dom.tsx`
+  L136-151 at `2ad75a9`: `isBlocked` comes first, so the row shows "Blocked", not the dots, from
+  the moment of the block). After a receive batch whose Blocked sync (or message request
+  response) changed the block lists, and after each storage sync, the client drops every typer
+  whose sender is blocked or whose group is blocked, with a `typing off` each; others stay
+  (tests `a_blocked_sync_clears_that_senders_typers_at_once`,
+  `a_blocked_group_clears_its_typers_at_once`,
+  `a_storage_sync_block_clears_that_senders_typers_at_once`,
+  `drop_pairs_turns_only_those_pairs_off`). A check that cannot read hides the typer.
 - **Envelope checks, CONFIRMED** (MR L2699-2702, L2919-2973, L2927-2938): a typing timestamp
   that is not the envelope's is dropped, compared only when both are truthy
   (`if (envelope.timestamp && typingMessage.timestamp)`, L2927): an absent or zero typing
@@ -4880,7 +4889,10 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   (a typing message lost to a crash is not redelivered); it creates no conversation, message
   or other record, and its events never notify (tests
   `typing_plaintext_never_reaches_unprocessed`, `typing_never_notifies`). The state is applied
-  after the batch commit (test `client_typing_event_follows_the_commit`).
+  after the batch commit (test `client_typing_event_follows_the_commit`). A typing record an
+  older build left in `unprocessed` (it stored every plaintext before processing) is deleted
+  when its envelope is redelivered and replayed (test
+  `replayed_typing_left_in_unprocessed_is_deleted`).
 - **DIFFERS: a `groupId` that is not 32 bytes is dropped** (owner ruling 2026-12-28, security).
   Desktop logs and falls back to the direct chat (MR L2950-2957); signal-web never shows a
   malformed group message's typing in a different chat (test
@@ -4896,6 +4908,16 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
 - **DIFFERS: a direct chat must already be stored.** Desktop's `maybeMergeContacts` creates one;
   signal-web never creates a conversation for typing (test
   `typing_for_unknown_direct_chat_is_ignored`).
+- **No typing from a chat we have not accepted** (final ruling 2026-12-28). A direct message
+  request, a group we have not accepted (empty and not whitelisted, §7.1) and an invite are
+  dropped in `on_typing` by `conversation_accepted`, the rule and listing cache our own sends
+  use (§11.2). **The row: CONFIRMED, as Desktop.** `ConversationListItem.dom.tsx` L136-151
+  checks `isBlocked`, then `!acceptedMessageRequest && removalStage !== 'justNotification'`
+  ("Message request"), and only then `isSomeoneTyping`, so its row never shows the dots there.
+  **The in-chat bubble: DIFFERS** (stricter than Desktop, flagged to the owner). Desktop still
+  draws the bubble in such a chat's timeline. signal-web hides it too, under maximum security:
+  an unknown sender's activity is not surfaced. Tests `typing_in_a_message_request_is_ignored`
+  (direct, group, invite) and `typing_is_shown_once_the_request_is_accepted`.
 - **INFERRED: the bound of 64** (`MAX_TYPING`): at most 64 (chat, sender, device) entries; a
   new typer past that is ignored, an existing one still refreshes. A receive batch takes typing
   messages of at most 64 distinct (chat, sender) pairs, so one sender's flood never crowds out
@@ -4921,12 +4943,56 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   STOPPED and clears both timers. Android agrees: refresh 10 s, pause 3 s
   (`components/TypingStatusSender.java` L20-21, L29-77). signal-web: `typing::Outgoing`, ticked by
   the connection's typing worker on the fake clock (tests `first_bump_sends_started_once`,
-  `bumps_within_300ms_are_ignored`, `refresh_every_10s_while_typing`, `pause_3s_sends_stopped`,
+  `refresh_every_10s_while_typing`, `pause_3s_sends_stopped`,
   `composing_drives_started_refresh_stopped`, `composing_flood_sends_one_started_per_refresh`).
+- **The throttle has a trailing call, CONFIRMED** (conv L4 `import lodash from 'lodash'`, L304
+  `const { …, throttle, … } = lodash`, L555; Desktop `package.json` L280 `"lodash": "4.18.1"`;
+  lodash 4.18.1 `throttle.js` L52-53 `leading = true, trailing = true`, from the npm package). A
+  bump within 300 ms of the last one that ran makes one more run at the end of that window,
+  which re-arms the pause from there; the window restarts at that run (lodash's
+  `lastInvokeTime`). signal-web's core throttle does the same (`Outgoing::bump`, `tick`), and
+  a send (`clear`) or the setting going off drops a pending trailing run (tests
+  `a_bump_within_300ms_runs_at_the_trailing_edge`,
+  `the_throttle_window_restarts_at_the_trailing_run`,
+  `clear_and_setting_off_drop_the_trailing_run`,
+  `composing_within_300ms_runs_at_the_trailing_edge`). Desktop's trailing run survives
+  `clearTypingTimers` (it clears only the two timers and never calls lodash's `cancel`, conv L1351-1356). signal-web drops it, so
+  nothing re-arms a chat after its message (the rule below).
+- **The trigger is the 100 ms debounced draft path, CONFIRMED.**
+  - The editor reports each change (`ts/components/CompositionInput.dom.tsx` L693-710
+    `onEditorStateChange`, after a `setTimeout` 0).
+  - `onEditorStateChange` calls `debouncedSaveDraft` (`ts/state/ducks/composer.preload.ts`
+    L1331). That is `debounce(saveDraft, 100)` (L1682), shared by all chats. lodash's
+    `debounce` is trailing only, with no `maxWait` (4.18.1 `debounce.js` L74-76), and runs with
+    the last call's arguments.
+  - `saveDraft` bumps (`throttledBumpTyping`) only when the settled text differs from the saved
+    draft and is not empty (L1707-1722). A draft that settles empty bumps nothing (L1697-1705).
+  - So Desktop's STARTED goes 100 ms after the typing pauses, and continuous typing with gaps
+    under 100 ms postpones it.
+  - signal-web: the renderer reports each change of the draft (`{t: "composing", convId,
+    hasText}`, "empty" once after "has text"). The shell restarts a `COMPOSING_DEBOUNCE_MS`
+    (100 ms) timer on each report. When the draft settles, a non-empty one goes to the worker
+    through the shell's `COMPOSING_MS` (300 ms) throttle, which is also lodash-style with a
+    trailing call, and an empty one goes once after a forwarded "has text". The core's throttle
+    then sees forwards at least 300 ms apart, as Desktop's `throttledBumpTyping` would pass
+    them.
+  - Tests: `composer_reports_each_change_and_only_where_it_may_send`,
+    `shell_forwards_composing_after_desktops_draft_debounce_and_throttle`,
+    `shell_bounds_composing_to_one_has_text_per_300ms`.
+- **signal-web rule: only the open chat's draft goes.** The shell checks its gates (the open,
+  known chat on the chats screen whose composer may send) on each report and again when the
+  draft settles or the trailing call runs; a draft of a chat closed or left within those 100 ms
+  is dropped. Desktop's shared debounce still bumps the chat just left. This is stricter and
+  only skips a send.
 - **Bumped only for a non-empty draft, CONFIRMED** (`ts/state/ducks/composer.preload.ts`
   L1720-1722): `composing(convId, false)` does nothing at once; the STOPPED comes at the pause
   (owner ruling 2026-12-28; tests `composing_empty_sends_nothing_at_once`,
   `leaving_the_chat_sends_stopped_at_the_pause`).
+- **Typing while editing our message sends typing, CONFIRMED.**
+  `ts/components/CompositionArea.dom.tsx` L1415 passes `onEditorStateChange` to the input
+  whether or not it edits (`draftEditMessage`, L1407). The draft path above checks no edit
+  state. So signal-web's composer reports while it edits too (final ruling 2026-12-28; test
+  `composer_reports_each_change_and_only_where_it_may_send`).
 - **No STOPPED on send, CONFIRMED** (conv L4448; composer.preload L627; owner ruling): a text,
   edit or attachment (a voice note too) clears the chat's timers and sends nothing (tests
   `no_stopped_on_send`, `clear_drops_pending_without_stopped`,
@@ -4940,7 +5006,12 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   sent while it is off. `send_typing` refuses a STARTED with the setting off and never holds back
   a STOPPED (tests `setting_off_keeps_one_stopped_at_the_pause`,
   `typing_started_when_setting_off_is_not_sent`, `typing_stopped_goes_with_the_setting_off`,
-  `setting_off_sends_nothing`).
+  `setting_off_sends_nothing`). A STARTED already on the wire when the setting goes off (taken,
+  its answer not back) may reach the peer. Its chat keeps its pause until the answer comes: a
+  success owes the one STOPPED, and a failure or skip forgets the chat, so nothing goes (tests
+  `setting_off_while_a_started_is_in_flight_keeps_its_stopped`,
+  `setting_off_while_a_started_is_in_flight_then_fails_sends_nothing`,
+  `a_failed_started_with_the_setting_on_keeps_the_chat`).
 - **Recipients, CONFIRMED** (conv L1497-1604): never to ourselves (Note to Self); a group with no
   other member or that we are not a member of gets nothing (tests
   `typing_to_note_to_self_is_never_sent`, `typing_to_a_group_we_left_is_not_sent`).
@@ -5022,11 +5093,10 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   none until the chat is accepted again (owner ruling 2026-12-28, maximum security).
 - **signal-web rule: incoming expiry never waits for a send.** The typing worker expires incoming
   typers in its own loop, apart from our sends (test `incoming_expiry_runs_while_a_send_waits`).
-- **signal-web rule: only a STARTED that went out owes a STOPPED** after the setting goes off; a
-  skipped or failed one told nobody (test `started_out_only_after_a_successful_send`).
-- **INFERRED: the 300 ms throttle is leading-edge only.** lodash `throttle` also runs a trailing
-  call; signal-web ignores a bump within 300 ms of the last one that counted (its pause starts
-  from that one, at most 300 ms earlier).
+- **signal-web rule: only a STARTED that went out, or is on the wire, owes a STOPPED** after the
+  setting goes off; a skipped or failed one told nobody (tests
+  `started_out_only_after_a_successful_send`,
+  `setting_off_while_a_started_is_in_flight_then_fails_sends_nothing`).
 - **INFERRED: no STOPPED at lock.** The lock drops the session with its timers; no PUT goes after
   it, and the recipients time the STARTED out after 15 s, as after an app quit on Desktop (test
   `lock_while_typing_sends_nothing_more`).
@@ -5084,7 +5154,9 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   and `sendTypingMessage` do not check the setting, conv L1344-1349, L1497-1528); nothing else
   is sent while it is off: `composing` and every STARTED check it (tests
   `setting_off_clears_typers_and_sends_one_stopped`, `configuration_sync_off_clears_typers`,
-  `setting_off_keeps_one_stopped_at_the_pause`).
+  `setting_off_keeps_one_stopped_at_the_pause`). A STARTED on the wire at that moment gets its
+  STOPPED too, once it succeeded (11.2; test
+  `setting_off_while_a_started_is_in_flight_keeps_its_stopped`).
 - **DIFFERS: incoming typers are cleared at once when it goes off.** Desktop drops new typing
   while off (bg L2509-2512) but keeps the typers it shows until their timers end; signal-web
   sends `typing off` for every typer right after the commit (after a storage sync's
@@ -5135,7 +5207,7 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   inline padding, 8 px high: 15 px from dot to dot (11 px in the bubble). The chat list's
   (`typing-animation-bare`; signal-web's class `typing-anim bare`) animates opacity only. Colour,
   in the row and the bubble alike: white in the dark theme, `$color-gray-60` (#5e5e5e) in the
-  light one (L2141-2146, L2166-2172).
+  light one (L2141-2146, L2166-2172). The phone uses Android's tints instead (below).
 - **CONFIRMED: the copy** (`_locales/en/messages.json`): `icu:typingAlt` "Typing animation for
   this chat" (L1305-1308) is the `title` and `aria-label` of every animation (signal-web adds
   `role="img"`, as the element has no text); the overflow avatar is labelled
@@ -5147,8 +5219,10 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   `conversationlist/ConversationListItem.java` L443-452): the second line's "Direct chat" /
   "Group" is replaced by the animation; the unread badge stays. Lines Desktop puts first keep
   theirs: of those the renderer knows only a group invite (`sendState` "pending", Desktop's
-  message request line). Blocked chats and direct message requests get no `typing` from the
-  core (11.1), and the renderer has no flag for them. Note to Self never shows typing.
+  message request line). Message requests (direct, groups, invites) get no `typing` from the core
+  (11.1), and a block drops that sender's or group's typers at once (11.1). So their rows keep
+  Desktop's "Message request" / "Blocked" line, and the renderer needs no flag for them. Note to
+  Self never shows typing.
 - **CONFIRMED: Android's phone values** (`layout/typing_indicator_view.xml` L12-39;
   `components/TypingIndicatorView.java` L19-25, L75-117; `layout/conversation_typing_view.xml`
   L5-11, L15-109, L121-145; `values/dimens.xml` L91; `layout/conversation_list_item_view.xml`
@@ -5156,14 +5230,35 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   and scale .75, each rising to full over 300 ms and falling over 300 ms of a 1500 ms linear
   cycle (`@keyframes typing-android`), offsets 0 / 150 / 300 ms; the bubble's card pads 12 px;
   avatars 28 px, each the next 16 px further along; the row's dots 4 px down. Dot to dot: 14 px.
+- **CONFIRMED: Android's dot colours on the phone.** `TypingIndicatorView.java` L55-65 multiplies
+  each white dot by the view's tint.
+  - The bubble's tint is `conversation_typing_indicator_foreground_tint_normal`, set without a
+    wallpaper (`ConversationTypingView.java` L78). That is `signal_colorOnSurfaceVariant`
+    (`values-night/dark_colors.xml` L103, `values/light_colors.xml` L102), which is
+    `signal_dark_colorOnSurfaceVariant` **#BEBFC5** dark and `signal_light_colorOnSurfaceVariant`
+    **#545863** light (`core/ui/src/main/res/values-night/material3_colors.xml` L19,
+    `values/material3_colors.xml` L19, `values/material3_colors_dark.xml` L18,
+    `values/material3_colors_light.xml` L18).
+  - The row's tint is `signal_icon_tint_secondary` (`layout/conversation_list_item_view.xml`
+    L117). Dark, that is `core_grey_25` **#b9b9b9** (`values-night/dark_colors.xml` L31;
+    `core/ui/src/main/res/values/core_colors.xml` L26). Light, it is
+    `signal_colorOnSurfaceVariant` **#545863** (`values/light_colors.xml` L29).
+  - signal-web applies these under `[data-layout="phone"]`; desktop and tablet keep Desktop's
+    white / #5e5e5e. The e2e test checks all four. (Paths under `app/src/main/res/` unless
+    given.)
 - **CONFIRMED: the phone's avatars follow Android** (`layout/conversation_typing_view.xml`, the
   `typing_count` block; `ConversationTypingView.java` L88-110). No ring around them. Past 3
   typers, 2 avatars and the count "+(n−2)" in slot 3, 16 px after the second avatar (12 px over
   it) and drawn on top of it (later in the XML); desktop and tablet keep Desktop's 3 avatars and
   "+(n−3)". CSS only, on `data-layout`: the renderer builds both counts (`typing-more` and
   `typing-more phone`) and marks the third avatar `not-phone`; each layout hides the other's.
-  The e2e test checks 2 avatars, "+3" for five typers, the 12 px overlap and that the count is
-  the element at its centre.
+  The avatars are laid out left to right, each later one in the XML drawn over the one before
+  it, so the right-hand avatar is on top. The phone's z-index rises from the box's last DOM child
+  (the leftmost in the `row-reverse` box), with or without the count, and the count sits above
+  all of them. The e2e test checks 2 avatars, "+3" for five typers, the 12 px overlap, that the
+  count is the element at its centre and, via `elementFromPoint` at the middle of the two
+  avatars' overlap, that the right-hand avatar is on top (desktop and tablet: the left, newest,
+  as Desktop).
 - **DIFFERS (place only): which two avatars on the phone.** Android shows its list's first two
   typists (L89-97); signal-web keeps Desktop's choice and order, the newest two, newest leftmost.
 - **The boundary.** The worker forwards the core's `typing` event strictly parsed
@@ -5173,11 +5268,12 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   passes it on for known chats on the chats screen only. The renderer keeps at most 32 typers
   in each of at most 64 chats (`MAX_TYPERS_PER_CHAT`, `MAX_TYPING_CHATS`; a new one past that
   is dropped) and clears them on leaving the chats screen (a lock) and with a removed chat. The
-  composer reports `{t: "composing", convId, hasText}`: "has text" at most once per 300 ms
-  (`COMPOSING_MS`, leading edge), "empty" once after a reported "has text". The shell forwards
-  it only for the open, known chat on the chats screen, where the composer may send (a group
-  "ok"), with the same 300 ms bound; the worker calls `composing` only for the chat the shell
-  opened in this session. The core owns every timer and send (11.2).
+  composer reports `{t: "composing", convId, hasText}` on each change of the draft ("empty" once
+  after a reported "has text"), while editing too. The shell takes it only for the open, known
+  chat on the chats screen, where the composer may send (a group "ok"). It runs Desktop's
+  100 ms draft debounce, then forwards at most one "has text" per 300 ms (`COMPOSING_MS`, with a
+  trailing call) (11.2). The worker calls `composing` only for the chat the shell opened in this
+  session. The core owns every timer and send (11.2).
 - **DIFFERS: no entrance animation.** Desktop's bubble enters and leaves with react-spring
   (TypingBubble L208-245); signal-web shows and removes it at once.
 - **DIFFERS: group avatars are the coloured initial.** Desktop draws each typer's avatar
@@ -5193,9 +5289,11 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   clears a typer whose message arrives (11.1), so the renderer needs no check of its own.
 - **INFERRED: reduced motion.** With `prefers-reduced-motion: reduce` the dots stand still at
   rest (opacity .4; on the phone also scale .75). Neither Desktop nor Android checks it.
-- **INFERRED: no typing while editing.** The composer reports no "has text" while it edits our
-  message: an edit is no new message to announce (Desktop's behaviour while editing was not
-  checked).
+- **CONFIRMED: typing while editing.** The composer reports while it edits our message, as
+  Desktop does (11.2, `CompositionArea.dom.tsx` L1415).
+- **signal-web rule: an error note goes before the bubble.** Who types is always the messages
+  section's last child: a "Message not sent" or other error note of the open chat is inserted
+  before the bubble (test `error_notes_go_before_the_typing_bubble`).
 
 ---
 

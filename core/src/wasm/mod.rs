@@ -1027,8 +1027,9 @@ impl JsClient {
 
     /// The user is composing in chat `convId`; `hasText`: the draft is not
     /// empty ([`Client::composing`]). Resolves `undefined`, also when locked,
-    /// not linked or with the typing setting off (nothing happens then);
-    /// rejects only when the setting could not be read.
+    /// not linked, with the typing setting off, for a chat the core does not
+    /// have or a message request (nothing happens then); rejects on a
+    /// storage error (reading the setting, the chat or its acceptance).
     pub fn composing(&self, conv_id: String, has_text: bool) -> Promise {
         let core = self.core.clone();
         future_to_promise(async move {

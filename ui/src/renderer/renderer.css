@@ -948,7 +948,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
    6 px dots at .4 with growing spacers, 38 px wide (30 px in the bubble) with 1 px inline padding,
    8 px high; each dot fully opaque and scaled to 1.3 at 20 % of a 1600 ms cycle (only the opacity
    returns at 40 %), the second and third 160 / 320 ms later. The chat list's (`bare`,
-   typing-animation-bare) is opacity only. White in the dark theme, gray-60 in the light one. */
+   typing-animation-bare) is opacity only. White in the dark theme, gray-60 in the light one (the
+   phone's Android tints are below). */
 .typing-anim {
   display: flex; align-items: center; flex: none; box-sizing: border-box; width: 38px; height: 8px; padding: 0 1px;
 }
@@ -1114,13 +1115,29 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout="phone"] .typing-anim .dot.second { animation-delay: 150ms; }
 :root[data-layout="phone"] .typing-anim .dot.third { animation-delay: 300ms; }
 :root[data-layout="phone"] .typing-anim.bare { margin-top: 4px; }
+/* Android's dot tints: the bubble's conversation_typing_indicator_foreground_tint_normal
+   (ConversationTypingView.java L78) = signal_colorOnSurfaceVariant, #BEBFC5 dark / #545863 light
+   (dark_colors.xml L103, light_colors.xml L102; core/ui material3_colors_dark.xml L18,
+   material3_colors_light.xml L18); the row's signal_icon_tint_secondary
+   (conversation_list_item_view.xml L117) = core_grey_25 #b9b9b9 dark (dark_colors.xml L31,
+   core_colors.xml L26) / signal_colorOnSurfaceVariant #545863 light (light_colors.xml L29). */
+:root[data-layout="phone"] .typing-anim .dot { background: #bebfc5; }
+:root[data-layout="phone"] .typing-anim.bare .dot { background: #b9b9b9; }
+:root[data-layout="phone"][data-theme="light"] .typing-anim .dot,
+:root[data-layout="phone"][data-theme="light"] .typing-anim.bare .dot { background: #545863; }
 :root[data-layout="phone"] .msg.typing .bubble { padding: 12px; }
 :root[data-layout="phone"] .typing-avs > .av:not(:last-child) { margin-left: -12px; }
 /* Android past three typers (ConversationTypingView.java L105-108): two avatars and "+(n−2)" in
-   slot 3, drawn over the avatar before it (later in the XML: on top); no ring around the avatars. */
+   slot 3, drawn over the avatar before it (later in the XML: on top); no ring around the avatars.
+   Android lays the avatars out left to right, each later one over the one before it
+   (conversation_typing_view.xml L15-109): in the row-reverse box the leftmost is the last DOM
+   child, so the z-index rises from the end (with or without the count), the count above all. */
 :root[data-layout="phone"] .typing-avs > .av.typing-more:not(.phone),
 :root[data-layout="phone"] .typing-avs > .av.not-phone { display: none; }
-:root[data-layout="phone"] .typing-avs > .av.typing-more.phone { display: flex; z-index: 1; }
+:root[data-layout="phone"] .typing-avs > .av:nth-last-child(1) { z-index: 1; }
+:root[data-layout="phone"] .typing-avs > .av:nth-last-child(2) { z-index: 2; }
+:root[data-layout="phone"] .typing-avs > .av:nth-last-child(3) { z-index: 3; }
+:root[data-layout="phone"] .typing-avs > .av.typing-more.phone { display: flex; z-index: 4; }
 :root[data-layout="phone"] .typing-avs > .av { outline: 0 none; }
 @media (prefers-reduced-motion: reduce) {
   :root[data-layout="phone"] .typing-anim .dot,

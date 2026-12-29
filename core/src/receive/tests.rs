@@ -12735,7 +12735,19 @@ async fn typing_setup() -> (Us, Receiver<MemoryBackend>, Peer) {
     establish(&a, &us, 0).await;
     take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
     assert!(rx.take_typing_seen().is_empty());
+    // Accepted: typing from a message request is dropped
+    // (`typing_in_a_message_request_is_ignored`).
+    accept_typing_chat(&us, &a.aci()).await;
     (us, rx, a)
+}
+
+/// Accept chat `id` (as tapping "Accept" would).
+async fn accept_typing_chat(us: &Us, id: &str) {
+    let a = accept::Acceptance {
+        response: Some(accept::MrrType::Accept),
+        ..Default::default()
+    };
+    accept::put_acceptance(&us.store, id, &a).await.unwrap();
 }
 
 /// A group state with `members` (ACI, admin) and us as a full member.
@@ -12760,6 +12772,8 @@ async fn put_typing_group(us: &Us, state: Option<crate::model::StoredGroupState>
     )
     .await
     .unwrap();
+    // Accepted, unless a test takes it back (`typing_in_a_message_request_is_ignored`).
+    accept_typing_chat(us, &group_conversation_id(&TYPING_GROUP)).await;
 }
 
 fn typing_gid() -> Vec<u8> {
@@ -13120,6 +13134,105 @@ fn group_typing_is_queued_under_the_group_id() {
     });
 }
 
+/// Final review I1: typing in a chat we have not accepted (a direct
+/// message request, a group not accepted, an invite) is dropped, so the
+/// row keeps Desktop's "Message request" line (ConversationListItem
+/// L136-151) and no bubble shows (stricter than Desktop, DIFFERS).
+#[test]
+fn typing_in_a_message_request_is_ignored() {
+    block_on(async {
+        // A direct message request: a stranger's first text made the chat.
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        assert_eq!(typing_convs(&us).await.len(), 1, "the request is stored");
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+        // A group we are a full member of but have not accepted (empty and
+        // not whitelisted: a request, signal-facts 7.1).
+        put_typing_group(
+            &us,
+            Some(typing_group_state(vec![
+                (parsed(&a.aci()), false),
+                (us.aci, false),
+            ])),
+        )
+        .await;
+        accept::put_acceptance(
+            &us.store,
+            &group_conversation_id(&TYPING_GROUP),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let g = typing(Some(T0 + 1), STARTED, Some(typing_gid()));
+        let ev = take(&rx, &a, &us, g, T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(rx.take_typing_seen().is_empty(), "unaccepted group");
+        // An invite (pending), not accepted either.
+        let mut s = typing_group_state(vec![(parsed(&a.aci()), false)]);
+        s.our_status = crate::groups::state::MembershipStatus::Pending;
+        put_typing_group(&us, Some(s)).await;
+        accept::put_acceptance(
+            &us.store,
+            &group_conversation_id(&TYPING_GROUP),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let g = typing(Some(T0 + 2), STARTED, Some(typing_gid()));
+        take(&rx, &a, &us, g, T0 + 2).await;
+        assert!(rx.take_typing_seen().is_empty(), "invite");
+    });
+}
+
+/// Final review I1: the same typing is shown once the chat is accepted.
+#[test]
+fn typing_is_shown_once_the_request_is_accepted() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+        accept_typing_chat(&us, &a.aci()).await;
+        take(&rx, &a, &us, typing(Some(T0 + 1), STARTED, None), T0 + 1).await;
+        assert_eq!(rx.take_typing_seen().len(), 1, "direct, accepted");
+        // A group: once accepted, its typing is queued.
+        let gs = typing_group_state(vec![(parsed(&a.aci()), false), (us.aci, false)]);
+        put_typing_group(&us, Some(gs)).await;
+        let gconv = group_conversation_id(&TYPING_GROUP);
+        accept::put_acceptance(&us.store, &gconv, &Default::default())
+            .await
+            .unwrap();
+        take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0 + 2), STARTED, Some(typing_gid())),
+            T0 + 2,
+        )
+        .await;
+        assert!(rx.take_typing_seen().is_empty(), "group, not yet");
+        accept_typing_chat(&us, &gconv).await;
+        take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0 + 3), STARTED, Some(typing_gid())),
+            T0 + 3,
+        )
+        .await;
+        let seen = rx.take_typing_seen();
+        assert_eq!(seen.len(), 1, "group, accepted");
+        assert_eq!(seen[0].conv_id, gconv);
+    });
+}
+
 /// Records the physical key of every `put` and `put_if_absent`.
 #[derive(Clone)]
 struct PutLog {
@@ -13168,6 +13281,13 @@ fn typing_plaintext_never_reaches_unprocessed() {
         let a = alice().await;
         establish(&a, &us, 0).await;
         take_from(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&lstore, &a.aci(), &acc)
+            .await
+            .unwrap();
         // A text does go through `unprocessed` (the check below sees it).
         let text_key =
             lstore.physical_key_for_test(NS_UNPROCESSED, &format!("{}.1.{}", a.aci(), T0 - 1000));
@@ -13185,6 +13305,38 @@ fn typing_plaintext_never_reaches_unprocessed() {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    });
+}
+
+/// Final review M2: a typing plaintext an older build left in
+/// `unprocessed` (it stored every plaintext before processing) is deleted
+/// when the server redelivers its envelope (the replay path), so nothing
+/// about typing stays in the vault.
+#[test]
+fn replayed_typing_left_in_unprocessed_is_deleted() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let c = typing(Some(T0), STARTED, None);
+        let env = send(&a, &us, &c, T0).await;
+        rx.handle(&env, T0).await.unwrap();
+        assert_eq!(rx.take_typing_seen().len(), 1);
+        // As an older build would have left it after a crash.
+        let key = format!("{}.1.{T0}", a.aci());
+        us.store
+            .put(NS_UNPROCESSED, &key, &c.encode_to_vec())
+            .await
+            .unwrap();
+        // Redelivered: the duplicate replays the stored plaintext.
+        let ev = rx.handle(&env, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(
+            us.store
+                .list::<Vec<u8>>(NS_UNPROCESSED)
+                .await
+                .unwrap()
+                .is_empty(),
+            "deleted on replay"
         );
     });
 }
@@ -13239,6 +13391,7 @@ fn batch_queues_at_most_max_typing() {
             let p = alice().await;
             establish_last_resort(&p, &us).await;
             take(&rx, &p, &us, text("hi", T0 - 1000), T0 - 1000).await;
+            accept_typing_chat(&us, &p.aci()).await;
             peers.push(p);
         }
         assert!(rx.take_typing_seen().is_empty());
@@ -13263,6 +13416,7 @@ fn typing_queue_cap_counts_distinct_pairs() {
         let b = alice().await;
         establish_last_resort(&b, &us).await;
         take(&rx, &b, &us, text("hi", T0 - 500), T0 - 500).await;
+        accept_typing_chat(&us, &b.aci()).await;
         take(
             &rx,
             &b,

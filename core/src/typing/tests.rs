@@ -269,15 +269,70 @@ fn first_bump_sends_started_once() {
     assert!(out.take_pending().is_empty());
 }
 
+/// Final review M4: Desktop's `throttle(bumpTyping, 300)` is lodash's
+/// (conv L4, L304, L555), whose `trailing` defaults to `true` (lodash
+/// 4.18.1 `throttle.js` L52-53): bumps within 300 ms of the last one that
+/// ran make one more run at its end, which re-arms the pause from there.
 #[test]
-fn bumps_within_300ms_are_ignored() {
+fn a_bump_within_300ms_runs_at_the_trailing_edge() {
     let mut out = Outgoing::default();
     assert!(out.bump(C, 0));
     out.take_pending();
-    assert!(!out.bump(C, BUMP_THROTTLE_MS - 1));
-    // The ignored bump did not re-arm the pause: it ends 3 s after 0.
+    assert!(out.bump(C, 100), "the worker wakes for the trailing run");
+    assert!(!out.bump(C, BUMP_THROTTLE_MS - 1), "one trailing run");
+    assert_eq!(out.next_due(), Some(BUMP_THROTTLE_MS));
+    out.tick(BUMP_THROTTLE_MS);
+    assert!(out.take_pending().is_empty(), "its refresh timer runs");
+    // The pause now ends 3 s after the trailing run, not after 0.
+    assert_eq!(out.next_due(), Some(BUMP_THROTTLE_MS + PAUSE_MS));
     out.tick(PAUSE_MS);
+    assert!(out.take_pending().is_empty());
+    out.tick(BUMP_THROTTLE_MS + PAUSE_MS);
     assert_eq!(out.take_pending(), vec![(C.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+}
+
+/// Final review M4: the window restarts at the trailing run (lodash's
+/// `lastInvokeTime`): a bump 100 ms after it runs 300 ms after it.
+#[test]
+fn the_throttle_window_restarts_at_the_trailing_run() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    out.take_pending();
+    out.bump(C, 100);
+    out.tick(300);
+    assert!(out.bump(C, 400));
+    assert_eq!(out.next_due(), Some(600));
+    // A bump 300 ms or more after the last run counts at once.
+    out.tick(600);
+    assert!(!out.bump(C, 900));
+    assert_eq!(out.next_due(), Some(900 + PAUSE_MS));
+}
+
+/// Final review M4: a send (clear) or the setting going off drops a
+/// trailing run: nothing re-arms the chat after its message, and nothing
+/// bumps while the setting is off.
+#[test]
+fn clear_and_setting_off_drop_the_trailing_run() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    out.take_pending();
+    out.bump(C, 100);
+    out.clear(C);
+    assert_eq!(out.next_due(), None);
+    out.tick(BUMP_THROTTLE_MS);
+    assert!(out.take_pending().is_empty());
+    assert!(!out.tracks(C));
+    // Setting off: only the pause from 1 000 is left.
+    out.bump(C, 1_000);
+    let g = out.generation(C);
+    out.take_pending();
+    out.sent(C, true, g);
+    out.bump(C, 1_100);
+    out.setting_off();
+    assert_eq!(out.next_due(), Some(1_000 + PAUSE_MS));
+    let sent = drive(&mut out, C, 1_100, 4 * REFRESH_MS, 100, false);
+    assert_eq!(sent, vec![(1_000 + PAUSE_MS, C.to_owned(), false)]);
 }
 
 #[test]
@@ -390,7 +445,9 @@ fn started_out_only_after_a_successful_send() {
     let mut out = Outgoing::default();
     // C's STARTED was taken but did not go (skipped or failed).
     out.bump(C, 0);
+    let gc = out.generation(C);
     assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    out.send_failed(C, gc);
     // D's went.
     out.bump(D, 0);
     let g = out.generation(D);
@@ -440,4 +497,73 @@ fn a_late_sent_does_not_mark_a_newer_tracking() {
     out.setting_off();
     assert!(out.take_pending().is_empty());
     assert_eq!(out.next_due(), None, "the new tracking owes no STOPPED");
+}
+
+/// Final review M3: the setting goes off while our first STARTED is on the
+/// wire (taken, its answer not back yet). It reaches the peer, so its one
+/// STOPPED still goes at the pause (owner ruling; Desktop's pause timer
+/// does not check the setting, conv L1344-1349).
+#[test]
+fn setting_off_while_a_started_is_in_flight_keeps_its_stopped() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let g = out.generation(C);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    out.setting_off();
+    assert_eq!(out.next_due(), Some(PAUSE_MS), "its pause is kept");
+    out.sent(C, true, g);
+    let sent = drive(&mut out, C, 500, 4 * REFRESH_MS, 500, false);
+    assert_eq!(sent, vec![(PAUSE_MS, C.to_owned(), false)]);
+    assert_eq!(out.next_due(), None);
+}
+
+/// Final review M3: the same, but that STARTED failed (or was skipped):
+/// nobody was told, so nothing goes while the setting is off.
+#[test]
+fn setting_off_while_a_started_is_in_flight_then_fails_sends_nothing() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let g = out.generation(C);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    out.setting_off();
+    out.send_failed(C, g);
+    assert_eq!(out.next_due(), None);
+    assert!(!out.tracks(C));
+    let sent = drive(&mut out, C, 500, 4 * REFRESH_MS, 500, false);
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// Final review M3: a failed STARTED with the setting on leaves the chat
+/// tracked as before (the next refresh tries again).
+#[test]
+fn a_failed_started_with_the_setting_on_keeps_the_chat() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let g = out.generation(C);
+    out.take_pending();
+    out.send_failed(C, g);
+    assert!(out.tracks(C));
+    let sent = drive(&mut out, C, 500, REFRESH_MS, 500, true);
+    assert_eq!(sent, vec![(REFRESH_MS, C.to_owned(), true)], "the refresh");
+}
+
+/// Final review M7: a block drops the named pairs (every device), with one
+/// `off` each; other typers stay.
+#[test]
+fn drop_pairs_turns_only_those_pairs_off() {
+    let mut inc = Incoming::default();
+    inc.apply(seen(C, A, 1, true), 0);
+    inc.apply(seen(C, A, 2, true), 0);
+    inc.apply(seen(C, B, 1, true), 0);
+    let gone: BTreeSet<(String, String)> =
+        [(C.to_owned(), A.to_owned()), ("other".into(), B.into())]
+            .into_iter()
+            .collect();
+    assert_eq!(inc.drop_pairs(&gone), vec![ev(C, A, false)]);
+    assert_eq!(inc.len(), 1);
+    assert_eq!(
+        inc.pairs(),
+        [(C.to_owned(), B.to_owned())].into_iter().collect()
+    );
+    assert!(inc.drop_pairs(&BTreeSet::new()).is_empty());
 }

@@ -1554,9 +1554,11 @@ export function renderListHead(text: string, doc: Document = document): HTMLHead
 /** `picture`: the conversation's picture URL, or null (the initial only). */
 /**
  * The chat-list row of `c`. `typing`: someone types in it (facts 11.4): Desktop's animation in
- * place of the second line's text (ConversationListItem L136-149), except where that line comes
- * first: a group invite (Desktop's message request line; blocked chats and direct message
- * requests get no typing from the core). Never in Note to Self.
+ * place of the second line's text (ConversationListItem L136-151), except where that line comes
+ * first: a group invite (Desktop's message request line). The core sends no typing for a chat we
+ * have not accepted (a direct message request, an unaccepted group, an invite) and drops a
+ * blocked sender's or group's typers at once (facts 11.1), so those rows keep their line. Never
+ * in Note to Self.
  */
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,

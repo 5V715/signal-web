@@ -91,8 +91,8 @@ export interface CoreClient {
   /**
    * Typing indicators: the open chat's composer has text (`hasText`) or became empty. The
    * core's throttle decides what is sent; resolves also when nothing happens (locked, the
-   * setting off, an unknown chat or a message request); rejects only when the setting could
-   * not be read.
+   * setting off, an unknown chat or a message request); rejects on a storage error (reading the
+   * setting, the chat or its acceptance). The worker drops a rejection.
    */
   composing(convId: string, hasText: boolean): Promise<void>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */

@@ -14,7 +14,7 @@ import {
   type MediaLoadProgress, type MediaLoadState, type MemberView, type Message, type Notice, type QuoteView, type RangeView,
   type ReactionsView, type RendererAction, type Screen, type SendText, type ThemeMode, type ViewUpdate, type NotifyContent, NOTIFY_CONTENTS,
   type Layout, type NavLevel, NAV_LEVELS, type StyleKind, type StyleOut,
-  isAudioType, isSendCaption, isSendRefusal, validRanges, COMPOSING_MS, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
+  isAudioType, isSendCaption, isSendRefusal, validRanges, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
 } from "../protocol.js";
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, conversationKind, conversationTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
@@ -238,8 +238,6 @@ export interface RendererOptions {
   codec?: Codec;
   /** For tests only: the drafts budget (default DRAFT_BUDGET_BYTES), to check its wiring. */
   draftBudget?: number;
-  /** For tests only: the monotonic ms clock of the composing report (default performance.now). */
-  now?: () => number;
 }
 
 export interface RendererHandle {
@@ -1837,7 +1835,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let typingEl: HTMLElement | null = null;
   const typersOf = (convId: string): readonly string[] =>
     st.convs.get(convId)?.noteToSelf === true ? [] : typing.get(convId) ?? [];
-  const nowMs = opts.now ?? (() => performance.now());
   function setTyping(convId: string, sender: string, on: boolean): boolean {
     const list = typing.get(convId);
     if (!on) {
@@ -2178,10 +2175,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       if (hasFiles(e)) return;
       try { pastedText = e.dataTransfer?.getData("text/plain") ?? null; } catch { pastedText = null; }
     });
-    // Typing indicators (facts 11.4): "has text" at most once per COMPOSING_MS (leading edge),
-    // never while editing; "empty" once after a "has text" was reported. Only for a chat that
-    // may send and is not Note to Self. Only a report: the core owns every timer and send.
-    let composingAt = Number.NEGATIVE_INFINITY;
+    // Typing indicators (facts 11.2, 11.4): each change of the draft is reported, as Desktop's
+    // editor reports each one (CompositionInput L693-710), while editing our message too
+    // (CompositionArea L1415): "has text", or "empty" once after a reported "has text". Only for
+    // a chat that may send and is not Note to Self. Only a report: the shell runs Desktop's
+    // 100 ms draft debounce and 300 ms throttle on it, and the core owns every timer and send.
     // A send clears the textarea without an input event, so it reports no "empty": on purpose,
     // the core clears its timers on a send (Desktop sends no STOPPED for it).
     let composingText = false;
@@ -2189,9 +2187,6 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       const cur = st.convs.get(convId);
       if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
       if (ta.value !== "") {
-        const t = nowMs();
-        if (editing !== null || t - composingAt < COMPOSING_MS) return;
-        composingAt = t;
         composingText = true;
         send({ t: "composing", convId, hasText: true });
       } else if (composingText) {
@@ -2738,7 +2733,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (!msgSection) return;
     const note = el("div", "note err", text, doc);
     note.setAttribute("role", "alert");
-    msgSection.appendChild(note);
+    addNote(note);
+  }
+
+  /** Add an error note to the open chat's messages: last, but before who types (always last). */
+  function addNote(note: HTMLElement): void {
+    if (!msgSection) return;
+    msgSection.insertBefore(note, typingEl?.parentNode === msgSection ? typingEl : null);
   }
 
   /** Queue files of `convId` to send (one at a time across all chats). */
@@ -5076,7 +5077,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           // A removal refusal is a fixed text of its own (no "Message not sent: ").
           if (u.where !== "remove") note.appendChild(doc.createTextNode(u.where === "send" ? "Message not sent: " : "Error: "));
           note.appendChild(safeText(text, doc));
-          msgSection.appendChild(note);
+          addNote(note);
         }
         return;
     }

@@ -84,10 +84,13 @@ export interface Conversation {
 export const MAX_PINNED = 32;
 
 /**
- * Typing indicators (facts 11): the shell forwards the renderer's "composer has text" at most
- * once per COMPOSING_MS (Desktop's `throttle(bumpTyping, 300)`); the renderer keeps at most
- * MAX_TYPERS_PER_CHAT typers in each of at most MAX_TYPING_CHATS chats (a new one past that is dropped).
+ * Typing indicators (facts 11): the shell runs Desktop's draft path on the renderer's reports: a
+ * report settles after COMPOSING_DEBOUNCE_MS without another (`debounce(saveDraft, 100)`), and a
+ * settled "has text" is forwarded at most once per COMPOSING_MS with a trailing call
+ * (`throttle(bumpTyping, 300)`, lodash's); the renderer keeps at most MAX_TYPERS_PER_CHAT typers
+ * in each of at most MAX_TYPING_CHATS chats (a new one past that is dropped).
  */
+export const COMPOSING_DEBOUNCE_MS = 100;
 export const COMPOSING_MS = 300;
 export const MAX_TYPERS_PER_CHAT = 32;
 export const MAX_TYPING_CHATS = 64;
@@ -503,8 +506,8 @@ export type RendererAction =
    */
   | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
   /**
-   * Typing indicators: the open chat's composer has text (`hasText`, at most once per
-   * COMPOSING_MS) or became empty (once). Only a report: the core decides what is sent.
+   * Typing indicators: the open chat's draft changed and has text (`hasText`), or became empty
+   * (once). Only a report: the shell debounces and bounds it, the core decides what is sent.
    */
   | { t: "composing"; convId: string; hasText: boolean }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */

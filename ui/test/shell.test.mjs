@@ -5654,51 +5654,95 @@ test("a_chat_no_longer_known_is_refused_with_discard_only", async () => {
 
 const TYPER = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
-test("shell_forwards_composing_for_the_open_chat_at_most_every_300ms", async () => {
+test("shell_forwards_composing_after_desktops_draft_debounce_and_throttle", async (t) => {
+  // Final review M4: Desktop's path, per report: `debounce(saveDraft, 100)` (composer.preload
+  // L1331, L1682), then, for a non-empty draft, `throttle(bumpTyping, 300)` (conv L555), lodash's
+  // with its trailing call. "Empty" goes once after a forwarded "has text".
   const { env, w, r } = await chatsWith("a", "b");
   r.act({ t: "openConversation", id: "a" });
   w.sent.length = 0;
-  const composings = () => w.sent.filter((c) => c.t === "composing");
-  const at = (ms, hasText, convId = "a") => { env.clock = ms; r.act({ t: "composing", convId, hasText }); };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pass = (ms) => { env.clock += ms; t.mock.timers.tick(ms); };
+  const report = (hasText, convId = "a") => r.act({ t: "composing", convId, hasText });
+  const comps = () => w.sent.filter((c) => c.t === "composing");
+  const has = { t: "composing", convId: "a", hasText: true };
   env.clock = 1000;
-  // 10 keystrokes in 100 ms: one.
-  for (let i = 0; i < 10; i++) at(1000 + i * 10, true);
-  assert.deepEqual(composings(), [{ t: "composing", convId: "a", hasText: true }]);
-  // 300 ms after the last one forwarded: the next.
-  at(1299, true);
-  assert.equal(composings().length, 1, "299 ms later: not yet");
-  at(1300, true);
-  assert.equal(composings().length, 2);
-  // Empty once per change to empty, never throttled away; a second empty is not forwarded.
-  at(1310, false);
-  at(1320, false);
-  assert.deepEqual(composings().slice(2), [{ t: "composing", convId: "a", hasText: false }]);
-  // Text again within 300 ms of the last text: throttled, and so is the empty after it.
-  at(1330, true);
-  at(1340, false);
-  assert.equal(composings().length, 3);
-  at(1700, true);
-  at(1710, false);
-  assert.deepEqual(composings().slice(3), [{ t: "composing", convId: "a", hasText: true }, { t: "composing", convId: "a", hasText: false }]);
+  // A burst of 10 keystrokes 10 ms apart: one "has text", 100 ms after the last (1 090).
+  for (let i = 0; i < 10; i++) { report(true); pass(10); }
+  pass(89);
+  assert.equal(comps().length, 0, "debounced");
+  pass(1);
+  assert.deepEqual(comps(), [has], "at 1 190");
+  // The next draft settles at 1 400, 210 ms after that: lodash's trailing call at 1 490.
+  pass(110);
+  report(true);
+  pass(100);
+  assert.equal(comps().length, 1, "throttled");
+  pass(89);
+  assert.equal(comps().length, 1);
+  pass(1);
+  assert.deepEqual(comps(), [has, has], "the trailing call");
+  // A draft that settles empty: no "has text", and "empty" once.
+  pass(1000);
+  report(true);
+  pass(10);
+  report(false);
+  pass(100);
+  assert.deepEqual(comps().slice(2), [{ t: "composing", convId: "a", hasText: false }]);
+  report(false);
+  pass(100);
+  assert.equal(comps().length, 3, "a second empty is not forwarded");
+  // A burst far apart from the last forward goes at its debounce end.
+  pass(1000);
+  report(true);
+  pass(100);
+  assert.deepEqual(comps().slice(3), [has]);
   // A known chat that is not open, an unknown one, a malformed one: dropped.
-  at(5000, true, "b");
-  at(6000, true, "attacker-aci");
-  env.clock = 7000;
+  pass(1000);
+  report(true, "b");
+  report(true, "attacker-aci");
   r.act({ t: "composing", convId: "a", hasText: "yes" });
   r.act({ t: "composing", convId: "a", hasText: true, sender: TYPER });
-  assert.equal(composings().length, 5);
-  // Closed (phone back): nothing is open.
+  pass(1000);
+  assert.equal(comps().length, 4);
+  // The chat closes before the debounce ends: nothing (only the open chat is forwarded).
+  report(true);
   r.act({ t: "closeConversation" });
-  at(8000, true);
-  assert.equal(composings().length, 5, "no open chat");
+  pass(1000);
+  assert.equal(comps().length, 4, "closed meanwhile");
+  report(true);
+  pass(1000);
+  assert.equal(comps().length, 4, "no open chat");
   // Another screen: dropped.
   r.act({ t: "openConversation", id: "a" });
   w.emit({ t: "state", state: "link" });
-  at(9000, true);
-  assert.equal(composings().length, 5, "not on the chats screen");
+  report(true);
+  pass(1000);
+  assert.equal(comps().length, 4, "not on the chats screen");
 });
 
-test("shell_forwards_composing_only_where_a_composer_may_send", async () => {
+test("shell_bounds_composing_to_one_has_text_per_300ms", async (t) => {
+  // A renderer's flood (a report every 150 ms, each settling past the 100 ms debounce): at most
+  // one "has text" per COMPOSING_MS reaches the worker, and the trailing calls are kept.
+  const P = await import("../build/protocol.js");
+  const { env, w, r } = await chatsWith("a");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const times = [];
+  for (let ms = 0; ms < 4000; ms += 10) {
+    if (ms < 3000 && ms % 150 === 0) r.act({ t: "composing", convId: "a", hasText: true });
+    env.clock += 10;
+    t.mock.timers.tick(10);
+    const n = w.sent.filter((c) => c.t === "composing").length;
+    while (times.length < n) times.push(env.clock);
+  }
+  const gaps = times.slice(1).map((x, i) => x - times[i]);
+  assert.ok(gaps.every((g) => g >= P.COMPOSING_MS), `${gaps}`);
+  assert.ok(times.length >= 9, `${times.length} forwards`);
+});
+
+test("shell_forwards_composing_only_where_a_composer_may_send", async (t) => {
   // A group whose state is not "ok" (an invite, not a member, ended, admins only) has no composer.
   const env = fakeEnv();
   await S.startShell(env);
@@ -5707,11 +5751,12 @@ test("shell_forwards_composing_only_where_a_composer_may_send", async () => {
   w.emit({ t: "state", state: "chats" });
   const g = (id, sendState) => ({ id, kind: "group", title: id, lastTs: 1, unread: 0, autoKeep: false, sendState });
   w.emit({ t: "conversations", items: [g("g:ok", "ok"), g("g:pending", "pending"), g("g:ended", "ended")] });
-  let t = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const id of ["g:pending", "g:ended", "g:ok"]) {
     r.act({ t: "openConversation", id });
-    env.clock = (t += 1000);
+    env.clock += 1000;
     r.act({ t: "composing", convId: id, hasText: true });
+    t.mock.timers.tick(1000);
   }
   assert.deepEqual(w.sent.filter((c) => c.t === "composing"), [{ t: "composing", convId: "g:ok", hasText: true }]);
 });

@@ -4778,15 +4778,17 @@ where
     /// The user is composing in chat `conv_id` (the renderer's report for
     /// the open chat, through the shell): `has_text` is whether the draft is
     /// non-empty. A non-empty draft bumps our typing
-    /// ([`crate::typing::Outgoing::bump`], Desktop's `bumpTyping`); the
-    /// typing worker sends the STARTED, its refreshes and the STOPPED at
-    /// the pause. An empty draft does nothing at once, as Desktop (its
-    /// STOPPED comes at the pause). Nothing happens with no session, with
-    /// the typing setting off, for a chat the core does not have (not
-    /// stored and not pinned, or an id longer than any chat id), so junk
-    /// ids never take one of the tracked chats, or for a message request
-    /// (a chat we have not accepted: Desktop shows no composer there). The core decides
-    /// every send; this only reports a keystroke.
+    /// ([`crate::typing::Outgoing::bump`], Desktop's `throttledBumpTyping`,
+    /// with its trailing run); the typing worker sends the STARTED, its
+    /// refreshes and the STOPPED at the pause. An empty draft does nothing
+    /// at once, as Desktop (its STOPPED comes at the pause). Nothing happens
+    /// with no session, with the typing setting off, for a chat the core
+    /// does not have (not stored and not pinned, or an id longer than any
+    /// chat id), so junk ids never take one of the tracked chats, or for a
+    /// message request (a chat we have not accepted: Desktop shows no
+    /// composer there). Fails only on a storage error (reading the setting,
+    /// the chat or its acceptance). The core decides every send; this only
+    /// reports a keystroke.
     pub async fn composing(&self, conv_id: &str, has_text: bool) -> Result<(), CoreError> {
         if !has_text || conv_id.len() > MAX_CONV_ID_LEN {
             return Ok(());
@@ -6564,6 +6566,8 @@ where
                 SyncOutcome::Done => {
                     s.storage_stop.set(None);
                     self.apply_typing_setting(s, sink).await;
+                    // Its records may have blocked a typer.
+                    Box::pin(self.drop_blocked_typers(s, sink)).await;
                 }
                 // Cut off by the connection's end: the next one tries again.
                 SyncOutcome::Failed if ended.is_set() => {
@@ -7538,6 +7542,12 @@ where
                 if !typing.is_empty() {
                     s.typing_wake.bump();
                 }
+                // A block of this batch hides its typers at once, as
+                // Desktop's row turns "Blocked" (a STARTED before it in the
+                // batch too).
+                if s.receiver.take_blocked_changed() {
+                    Box::pin(self.drop_blocked_typers(s, sink)).await;
+                }
                 // A new profile key: the view is looked at again now, so
                 // the new profile's picture is fetched (rate-limited).
                 if events
@@ -7578,6 +7588,55 @@ where
         // The workers' deadlines changed.
         s.typing_wake.bump();
         false
+    }
+
+    /// Drop the incoming typers the stored block lists now hide (final
+    /// review M7): a blocked sender anywhere, and everyone in a blocked
+    /// group, each with a `typing` off to `sink` at once. Desktop's row
+    /// shows "Blocked" from the moment of the block (ConversationListItem
+    /// L136-151); new typing from them is dropped on receive
+    /// (`is_blocked_content`). Reads only; a pair whose check fails to read
+    /// is dropped too (hidden, never shown wrongly).
+    async fn drop_blocked_typers(&self, s: &Session<B>, sink: &EventSink) {
+        let pairs = s.typing_in.borrow().pairs();
+        if pairs.is_empty() {
+            return;
+        }
+        let blocked = crate::accept::load_blocked(&s.store).await;
+        let mut gone = std::collections::BTreeSet::new();
+        for (conv, sender) in pairs {
+            let hidden = match &blocked {
+                Err(_) => true,
+                Ok(b) => {
+                    let by_sender = match Aci::parse_from_service_id_string(&sender) {
+                        Some(aci) => crate::accept::is_sender_blocked(&s.store, b, &aci)
+                            .await
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    by_sender
+                        || (crate::receive::kind_of(&conv) == crate::model::ConversationKind::Group
+                            && !b.groups.is_empty()
+                            && match crate::receive::get_group(&s.store, &conv).await {
+                                Ok(Some(g)) => b.group_blocked(&crate::receive::group_identifier(
+                                    &g.master_key,
+                                )),
+                                Ok(None) => false,
+                                Err(_) => true,
+                            })
+                }
+            };
+            if hidden {
+                gone.insert((conv, sender));
+            }
+        }
+        let off = s.typing_in.borrow_mut().drop_pairs(&gone);
+        for e in &off {
+            emit(sink, e);
+        }
+        if !off.is_empty() {
+            s.typing_wake.bump();
+        }
     }
 
     /// While the connection is up (`ended` not fired): incoming typers
@@ -7692,10 +7751,13 @@ where
                     &current,
                 ))
                 .await;
+                // A skipped or failed one told nobody (`send_failed`).
                 if matches!(sent, Ok(true)) {
                     s.typing_out
                         .borrow_mut()
                         .sent(&conv_id, started, generation);
+                } else {
+                    s.typing_out.borrow_mut().send_failed(&conv_id, generation);
                 }
             }
         }

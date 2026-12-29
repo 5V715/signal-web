@@ -34,6 +34,22 @@ impl Chat {
         });
     }
 
+    /// Accept chat `conv` (as from the phone): typing from a message
+    /// request is dropped (final review I1).
+    fn accept(&mut self, conv: &str) {
+        let store = self.client.store().unwrap();
+        let a = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            ..Default::default()
+        };
+        self.pool.run_until(async {
+            crate::accept::put_acceptance(&store, conv, &a)
+                .await
+                .unwrap();
+            store.flush().await.unwrap();
+        });
+    }
+
     /// Connect with a push channel kept open; also returns the vault
     /// commits done when each event was emitted.
     fn typing_connect(&mut self) -> (Push, Rc<RefCell<Vec<usize>>>) {
@@ -135,6 +151,7 @@ fn typing_chat_seen(n: usize) -> (Chat, Push, Vec<(Alice, String)>, Rc<RefCell<V
         let a = c.pool.run_until(Alice::new());
         let id = a.aci.service_id_string();
         c.push_from(&tx, &a, i, 1 + i as u64, &text("hi", T0 - 1000), T0 - 1000);
+        c.accept(&id);
         peers.push((a, id));
     }
     c.take_events();
@@ -366,6 +383,7 @@ fn group_message_clears_its_typer_run() {
         .unwrap();
         store.flush().await.unwrap();
     });
+    c.accept(&gid);
     let group_typing = sp::Content {
         content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
             timestamp: Some(T0),
@@ -575,6 +593,31 @@ fn composing_flood_sends_one_started_per_refresh_run() {
     }
     c.pool.run_until_stalled();
     assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Final review M4: a keystroke within 300 ms of the last one that ran
+/// runs at the end of that window (lodash `throttle`'s trailing call, conv
+/// L555): the worker wakes for it, and the STOPPED comes 3 s after it.
+#[test]
+fn composing_within_300ms_runs_at_the_trailing_edge() {
+    on_big_stack(composing_within_300ms_runs_at_the_trailing_edge_run);
+}
+
+fn composing_within_300ms_runs_at_the_trailing_edge_run() {
+    let (mut c, _tx, mut bob) = Chat::typing_bob(true);
+    let conv = bob.id.clone();
+    c.compose(&conv, true);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(100);
+    c.compose(&conv, true);
+    // The trailing run at 300 re-arms the pause: 3 300, not 3 000.
+    c.pass(PAUSE_MS - 100);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED], "not at 3 000");
+    c.pass(BUMP_THROTTLE - 1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED]);
+    c.pass(1);
+    assert_eq!(c.sent_to_bob(&mut bob), vec![STARTED, STOPPED], "at 3 300");
     c.pool.run_until(c.client.lock());
 }
 
@@ -856,6 +899,7 @@ fn incoming_expiry_runs_while_a_send_waits_run() {
     let a = c.pool.run_until(Alice::new());
     let aid = a.aci.service_id_string();
     c.push_from(&tx, &a, 0, 1, &text("hi", T0 - 1000), T0 - 1000);
+    c.accept(&aid);
     c.push_from(&tx, &a, 0, 2, &started(T0), T0);
     assert_eq!(
         typing_events(&c.take_events()),
@@ -989,6 +1033,7 @@ impl Chat {
         let a = self.pool.run_until(Alice::new());
         let a_id = a.aci.service_id_string();
         self.push_from(tx, &a, 0, id, &text("hi", T0 - 1000), T0 - 1000);
+        self.accept(&a_id);
         self.push_from(tx, &a, 1, id + 1, &started(T0 + id), T0 + id);
         (a, a_id)
     }
@@ -1294,5 +1339,189 @@ fn off_after_a_failed_storage_commit_clears_the_typers_run() {
     c.phone_syncs(&own, &tx, 4, configuration(Some(false)));
     assert_eq!(c.typing(), Some(false));
     assert_eq!(c.take_events(), vec![typing_json(&a_id, false)]);
+    c.pool.run_until(c.client.lock());
+}
+
+// ---- Final review M7: a block clears that sender's typers at once ----
+
+/// A Blocked sync from our phone naming `acis` and groups `groups` (their
+/// identifiers).
+fn blocked_sync(acis: &[Aci], groups: &[[u8; 32]]) -> sp::sync_message::Content {
+    use sp::sync_message::blocked::{BlockedAci, BlockedGroup};
+    sp::sync_message::Content::Blocked(sp::sync_message::Blocked {
+        blocked_acis: acis
+            .iter()
+            .map(|a| BlockedAci {
+                aci_binary: Some(a.service_id_binary()),
+                timestamp: Some(T0),
+            })
+            .collect(),
+        blocked_groups: groups
+            .iter()
+            .map(|g| BlockedGroup {
+                group_id: Some(g.to_vec()),
+                timestamp: Some(T0),
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+/// Desktop's row switches to "Blocked" at once (ConversationListItem
+/// L136-151): the blocked sender's dots go with the Blocked sync's batch,
+/// another typer's stay.
+#[test]
+fn a_blocked_sync_clears_that_senders_typers_at_once() {
+    on_big_stack(a_blocked_sync_clears_that_senders_typers_at_once_run);
+}
+
+fn a_blocked_sync_clears_that_senders_typers_at_once_run() {
+    let (mut c, tx, _bob) = Chat::typing_bob(true);
+    let own = c.own_phone();
+    let (a, a_id) = c.alice_typing(&tx, 1);
+    let b = c.pool.run_until(Alice::new());
+    let b_id = b.aci.service_id_string();
+    c.push_from(&tx, &b, 2, 3, &text("hi", T0 - 1000), T0 - 1000);
+    c.accept(&b_id);
+    c.push_from(&tx, &b, 2, 4, &started(T0 + 4), T0 + 4);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true), typing_json(&b_id, true)]
+    );
+    c.phone_syncs(&own, &tx, 5, blocked_sync(&[a.aci], &[]));
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, false)],
+        "at once, not after 15 s"
+    );
+    c.pass(TYPING_TIMEOUT_MS);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&b_id, false)],
+        "the other typer expires as usual"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// A group blocked by the Blocked sync: every typer in it goes off.
+#[test]
+fn a_blocked_group_clears_its_typers_at_once() {
+    on_big_stack(a_blocked_group_clears_its_typers_at_once_run);
+}
+
+fn a_blocked_group_clears_its_typers_at_once_run() {
+    const KEY: [u8; 32] = [0x4f; 32];
+    let (mut c, tx, _bob) = Chat::typing_bob(true);
+    let own = c.own_phone();
+    let a = c.pool.run_until(Alice::new());
+    let aid = a.aci.service_id_string();
+    c.push_from(&tx, &a, 0, 1, &text("hi", T0 - 1000), T0 - 1000);
+    c.accept(&aid);
+    let me = c.phone.aci;
+    let store = c.client.store().unwrap();
+    let gid = crate::receive::group_conversation_id(&KEY);
+    let mut s = crate::testutil::sample_group_state();
+    s.announcements_only = false;
+    s.terminated = false;
+    s.our_status = crate::groups::state::MembershipStatus::Member { admin: false };
+    s.members = vec![(me, false), (a.aci, false)];
+    s.endorsements = None;
+    c.pool.run_until(async {
+        crate::receive::put_group(
+            &store,
+            &crate::model::GroupInfo {
+                title: None,
+                master_key: KEY,
+                state: Some(s),
+            },
+        )
+        .await
+        .unwrap();
+        store.flush().await.unwrap();
+    });
+    c.accept(&gid);
+    let group_typing = sp::Content {
+        content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
+            timestamp: Some(T0),
+            action: Some(0),
+            group_id: Some(crate::receive::group_identifier(&KEY).to_vec()),
+        })),
+        ..Default::default()
+    };
+    c.push_from(&tx, &a, 0, 2, &group_typing, T0);
+    c.push_from(&tx, &a, 0, 3, &started(T0 + 1), T0 + 1);
+    let on = json!({"type": "typing", "convId": gid, "sender": aid, "on": true});
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![on, typing_json(&aid, true)]
+    );
+    c.phone_syncs(
+        &own,
+        &tx,
+        4,
+        blocked_sync(&[], &[crate::receive::group_identifier(&KEY)]),
+    );
+    let off = json!({"type": "typing", "convId": gid, "sender": aid, "on": false});
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![off],
+        "the group's typer only; Alice's own chat is not blocked"
+    );
+    c.pool.run_until(c.client.lock());
+}
+
+/// A contact blocked by a storage sync: its dots go after the sync's
+/// commit, as for the setting.
+#[test]
+fn a_storage_sync_block_clears_that_senders_typers_at_once() {
+    on_big_stack(a_storage_sync_block_clears_that_senders_typers_at_once_run);
+}
+
+fn a_storage_sync_block_clears_that_senders_typers_at_once_run() {
+    let (mut c, _bob) = Chat::typing_bob_offline(true);
+    c.e.world.storage.on.set(true);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: true,
+            pins: vec![],
+        }],
+    );
+    let (tx, _) = c.typing_connect();
+    let own = c.own_phone();
+    c.sync();
+    let (a, a_id) = c.alice_typing(&tx, 1);
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, true)]
+    );
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[
+            Rec::Account {
+                typing: true,
+                pins: vec![],
+            },
+            Rec::Contact {
+                aci: a.aci,
+                blocked: true,
+                whitelisted: true,
+                hidden: false,
+                blocked_at: T0,
+            },
+        ],
+    );
+    c.phone_syncs(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert!(c.blocked().sender_blocked(&a.aci, None), "stored");
+    assert_eq!(
+        typing_events(&c.take_events()),
+        vec![typing_json(&a_id, false)],
+        "at once, not after 15 s"
+    );
     c.pool.run_until(c.client.lock());
 }

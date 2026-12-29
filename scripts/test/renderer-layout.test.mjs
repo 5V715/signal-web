@@ -1074,8 +1074,14 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         const moreCover = left.getBoundingClientRect().right - more.getBoundingClientRect().left;
         const mr = more.getBoundingClientRect();
         const onTop = document.elementFromPoint(mr.left + mr.width / 2, mr.top + mr.height / 2) === more;
+        // Final review M1: the two leftmost avatars, at the middle of their overlap: which is drawn.
+        const avs = [...items].filter((e) => !e.classList.contains("typing-more"))
+          .sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left);
+        const [al, ar] = [avs[0].getBoundingClientRect(), avs[1].getBoundingClientRect()];
+        const hit = document.elementFromPoint((ar.left + al.right) / 2, al.top + al.height / 2);
+        const overlapTop = hit === avs[1] ? "right" : hit === avs[0] ? "left" : String(hit?.className);
         return { last: bub.matches(".msg.in.typing"), avs: items.filter((e) => !e.classList.contains("typing-more")).length, mores: mores.length,
-          more: more.textContent, label: more.getAttribute("aria-label"), onTop,
+          more: more.textContent, label: more.getAttribute("aria-label"), onTop, overlapTop, overlap: al.right - ar.left,
           inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0,
           sw: app.scrollWidth, cw: app.clientWidth, ssw: sec.scrollWidth, scw: sec.clientWidth,
           dot: getComputedStyle(dot).width, rowDot: rowDot ? getComputedStyle(rowDot).width : null,
@@ -1103,13 +1109,26 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         assert.deepEqual([g.ring, g.ringStyle], ["0px", "none"], `${mode}: no avatar ring`);
         assert.ok(Math.abs(g.moreCover - 12) <= 0.5, `${mode}: Android's 12 px overlap (${g.moreCover})`);
         assert.ok(g.onTop, `${mode}: "+N" drawn on top`);
+        // Android lays the avatars out left to right, each later one drawn over the one before it
+        // (conversation_typing_view.xml L15-109): the right-hand avatar is on top.
+        assert.ok(g.overlap > 0, `${mode}: the avatars overlap (${g.overlap})`);
+        assert.equal(g.overlapTop, "right", `${mode}: the right-hand avatar drawn on top`);
       } else {
+        // Desktop: the newest avatar leftmost and painted on top (TypingBubble L206-238).
+        assert.equal(g.overlapTop, "left", `${mode}: the leftmost (newest) avatar drawn on top`);
         assert.equal(g.ring, "3px", `${mode}: the 3 px avatar ring`);
         assert.ok(g.moreCover <= 4.5, `${mode}: "+N" readable (covered ${g.moreCover} px)`);
       }
+      // Dark theme dots: Desktop's white; on the phone Android's tints (final review M8): the bubble's
+      // conversation_typing_indicator_foreground_tint_normal = signal_colorOnSurfaceVariant #BEBFC5
+      // (ConversationTypingView.java L78; values-night/dark_colors.xml L103; core/ui
+      // material3_colors_dark.xml L18), the row's signal_icon_tint_secondary = core_grey_25 #b9b9b9
+      // (conversation_list_item_view.xml L117; dark_colors.xml L31; core_colors.xml L26).
       assert.deepEqual({ dot: g.dotColor, row: g.rowDotColor, bg: g.moreBg, fg: g.moreColor },
-        { dot: "rgb(255, 255, 255)", row: "rgb(255, 255, 255)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" },
-        `${mode}: Desktop's dark theme colours`);
+        mode === "phone"
+          ? { dot: "rgb(190, 191, 197)", row: "rgb(185, 185, 185)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" }
+          : { dot: "rgb(255, 255, 255)", row: "rgb(255, 255, 255)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" },
+        `${mode}: dark theme colours`);
       if (mode !== "phone") {
         assert.equal(g.rowDot, "6px", `${mode}: the row's dots`);
         assert.equal(g.bubbleH, 32, `${mode}: Desktop's 32 px bubble`);
@@ -1129,14 +1148,18 @@ test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async (
         const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
         writeFileSync(join(process.env.TYPING_SHOT, `typing-${mode}.png`), Buffer.from(shot.data, "base64"));
       }
-      // Desktop's light theme: gray-60 dots, a gray-05 / gray-60 "+N".
+      // The light theme: a gray-05 / gray-60 "+N" (Desktop's).
       await post({ t: "theme", mode: "light" });
       await sleep(50);
       const light = await inR(`(() => { const b = document.querySelector(".messages > .msg.in.typing"), more = [...b.querySelectorAll(".typing-more")].find((e) => getComputedStyle(e).display !== "none");
         const row = document.querySelector(".conv .typing-anim.bare .dot");
         return { dot: getComputedStyle(b.querySelector(".dot")).backgroundColor, row: getComputedStyle(row).backgroundColor,
           bg: getComputedStyle(more).backgroundColor, fg: getComputedStyle(more).color }; })()`);
-      assert.deepEqual(light, { dot: "rgb(94, 94, 94)", row: "rgb(94, 94, 94)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }, `${mode}: light theme`);
+      // Light: Desktop's gray-60; on the phone Android's signal_colorOnSurfaceVariant #545863 for
+      // both (light_colors.xml L29, L102; material3_colors_light.xml L18).
+      assert.deepEqual(light, mode === "phone"
+        ? { dot: "rgb(84, 88, 99)", row: "rgb(84, 88, 99)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }
+        : { dot: "rgb(94, 94, 94)", row: "rgb(94, 94, 94)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }, `${mode}: light theme`);
       await post({ t: "theme", mode: "dark" });
       if (mode === "phone") {
         // The row's dots (the list is covered on the phone: measured all the same).

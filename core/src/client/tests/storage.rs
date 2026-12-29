@@ -281,7 +281,7 @@ impl Chat {
         futures::executor::block_on(crate::accept::get_acceptance(&store, key)).unwrap()
     }
 
-    fn blocked(&self) -> Blocked {
+    pub(super) fn blocked(&self) -> Blocked {
         let store = self.client.store().unwrap();
         futures::executor::block_on(crate::accept::load_blocked(&store)).unwrap()
     }

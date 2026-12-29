@@ -10428,41 +10428,64 @@ test("lock_clears_typing_in_the_renderer", () => {
   assert.ok(r.rowOf("Ana").querySelector(".typing-anim") === null);
 });
 
-test("composer_reports_composing_throttled_and_only_where_it_may_send", () => {
+test("error_notes_go_before_the_typing_bubble", () => {
+  // Final review M6: who types stays last; a note of the open chat goes before the bubble.
+  const s = typers(1);
+  const r = typingRenderer([ANA, CREW], "Ana");
+  r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [] });
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  const section = r.document.querySelector(".messages");
+  assert.ok(section.lastElementChild === bubbleOf(r.document));
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "network error" });
+  assert.ok(section.lastElementChild === bubbleOf(r.document), "the bubble stays last");
+  const note = bubbleOf(r.document).previousElementSibling;
+  assert.ok(note.classList.contains("note") && note.textContent === "Message not sent: network error");
+  // Without a bubble, the note goes last as before.
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: false });
+  assert.ok(bubbleOf(r.document) === null);
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "again" });
+  assert.ok(section.lastElementChild.textContent === "Message not sent: again");
+});
+
+test("composer_reports_each_change_and_only_where_it_may_send", () => {
+  // Final review M4/M5: the renderer reports each change of the draft, as Desktop's editor calls
+  // onEditorStateChange on each one (CompositionInput L693-710); the shell runs Desktop's 100 ms
+  // draft debounce and 300 ms throttle on them, and the core decides what is sent.
   const INVITE = { id: "g:inv", kind: "group", title: "Invite", lastTs: 0, unread: 0, autoKeep: false, sendState: "pending" };
   const SELF = { id: "aci:self", kind: "direct", title: "x", lastTs: 0, unread: 0, autoKeep: false, noteToSelf: true };
   const r = typingRenderer([ANA, CREW, INVITE, SELF], "Ana");
   const comp = () => r.sent.filter((a) => a.t === "composing");
   const type = (text, dt = 0) => { r.clock.t += dt; typeIn(r.document, text); };
+  const has = { t: "composing", convId: ANA.id, hasText: true };
+  const empty = { t: "composing", convId: ANA.id, hasText: false };
   type("h");
   type("he", 10);
   type("hel", 100);
-  assert.deepEqual(comp(), [{ t: "composing", convId: ANA.id, hasText: true }], "leading edge, once per 300 ms");
-  type("hell", 190);
-  assert.equal(comp().length, 2, "300 ms after the last report");
+  assert.deepEqual(comp(), [has, has, has], "each change, no time throttle here");
   type("", 10);
   type("", 10);
-  assert.deepEqual(comp().at(-1), { t: "composing", convId: ANA.id, hasText: false });
-  assert.equal(comp().length, 3, "empty once per change to empty");
+  assert.deepEqual(comp().slice(3), [empty], "empty once per change to empty");
   type("x", 1000);
-  assert.equal(comp().length, 4);
-  // While editing our message: no report.
+  assert.equal(comp().length, 5);
+  // While editing our message: reported too (Desktop passes onEditorStateChange while editing,
+  // CompositionArea L1415, and its draft path never checks draftEditMessage).
   r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [mine({ convId: ANA.id })] });
   type("", 1000);
   const n = comp().length;
   key(r.document, ta(r.document), "ArrowUp");
   assert.ok(r.document.querySelector(".compose-bar").hidden === false, "the edit bar shows");
   assert.ok(ta(r.document).value === "my text", "editing our message");
-  type("my text!", 1000);
-  assert.equal(comp().length, n, "no report while editing");
+  type("my text!", 10);
+  assert.deepEqual(comp().slice(n), [has], "reported while editing");
   // A chat that may not send, and Note to Self: nothing.
   r.open("Invite");
   assert.ok(ta(r.document) === null, "an invite has no composer");
   r.open("Note to Self");
   assert.ok(ta(r.document) !== null, "Note to Self has a composer");
+  const m = comp().length;
   type("hi", 1000);
   type("", 1000);
-  assert.equal(comp().length, n, "nothing for Note to Self");
+  assert.equal(comp().length, m, "nothing for Note to Self");
 });
 
 test("typing_redraw_keeps_a_focused_row_focused", () => {
