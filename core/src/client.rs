@@ -2653,42 +2653,6 @@ async fn store_read_syncs<B: KvBackend + Clone>(
     }
 }
 
-/// Whether a ring of caller or ringer `peer` in group `group` is hidden by
-/// the block lists `blocked` (signal-facts §12.5): the peer or the group
-/// is blocked; a list or check that fails to read hides it too (never
-/// shown wrongly).
-async fn ring_hidden<B: KvBackend + Clone>(
-    store: &EncryptedStore<B>,
-    blocked: &Result<crate::accept::Blocked, CoreError>,
-    peer: Option<Aci>,
-    group: Option<[u8; 32]>,
-) -> bool {
-    let Ok(b) = blocked else {
-        return true;
-    };
-    let by_peer = match peer {
-        Some(aci) => crate::accept::is_sender_blocked(store, b, &aci)
-            .await
-            .unwrap_or(true),
-        None => false,
-    };
-    by_peer || group.is_some_and(|g| b.group_blocked(&g))
-}
-
-/// Ready on the second poll: other ready tasks of the executor run first
-/// (no timer; the browser's microtask queue alike).
-async fn yield_once() {
-    let mut polled = false;
-    futures::future::poll_fn(|cx| {
-        if std::mem::replace(&mut polled, true) {
-            return std::task::Poll::Ready(());
-        }
-        cx.waker().wake_by_ref();
-        std::task::Poll::Pending
-    })
-    .await;
-}
-
 fn emit(sink: &EventSink, e: &Event) {
     // Core only: never serialized (`drop_taken_back` removes it first).
     if matches!(e, Event::ReactionTakenBack { .. }) {
@@ -4869,7 +4833,9 @@ where
     ///   `handle_hangup`, `call_manager.rs` L1560-1570): `CallMessage {
     ///   hangup { id, HANGUP_NORMAL, deviceId 0 } }` to every device of the
     ///   caller, `urgent: false` (CS L3842-3844). Then the line follows our
-    ///   hangup ([`Receiver::ring_declined`]), committed; only if it is now
+    ///   hangup ([`Receiver::ring_declined`]) under the same ACI lock,
+    ///   committed; a write that fails for any reason but a gone vault
+    ///   (`locked`) is not an error, the hangup went out. Only if it is now
     ///   Declined (an Accepted one stays Accepted) our own devices get the
     ///   `CallEvent` NOT_ACCEPTED sync (CD `updateRemoteCallHistory`
     ///   L1410-1462). A failed sync is not an error (DIFFERS: Desktop's
@@ -4896,7 +4862,8 @@ where
             emit(sink, &end);
         }
         let blocked = crate::accept::load_blocked(&s.store).await;
-        if ring_hidden(&s.store, &blocked, ring.peer, ring.group.map(|(g, _)| g)).await {
+        let hidden_by = (ring.peer, ring.group.map(|(g, _)| g));
+        if crate::send::call::ring_hidden(&s.store, &blocked, hidden_by.0, hidden_by.1).await {
             return Err(perr(ERR_NO_CALL));
         }
         let now = self.inner.clock.now_ms();
@@ -4920,7 +4887,15 @@ where
                 }),
                 ..Default::default()
             };
-            return Box::pin(s.sender.send_call_message(&s.account.aci, cm, true, now)).await;
+            return Box::pin(s.sender.send_call_message(
+                &s.account.aci,
+                cm,
+                true,
+                now,
+                hidden_by,
+                async || {},
+            ))
+            .await;
         }
         let Some(peer) = ring.peer else {
             return Err(perr(ERR_NO_CALL));
@@ -4933,8 +4908,21 @@ where
             }),
             ..Default::default()
         };
-        Box::pin(s.sender.send_call_message(&peer, cm, false, now)).await?;
-        let (events, declined) = Box::pin(self.record_decline(&s, &ring)).await?;
+        let written =
+            Box::pin(
+                s.sender
+                    .send_call_message(&peer, cm, false, now, hidden_by, async || {
+                        Box::pin(self.record_decline(&s, &ring)).await
+                    }),
+            )
+            .await?;
+        let (events, declined) = match written {
+            Ok(w) => w,
+            // The vault is gone (locked, wiped, an uncommitted session).
+            Err(e) if decline_error_text(&e) == "locked" => return Err(e),
+            // The hangup went out; the line stays as it was.
+            Err(_) => return Ok(()),
+        };
         if let Some(sink) = &sink {
             for e in &events {
                 emit(sink, e);
@@ -4961,25 +4949,24 @@ where
         Ok(())
     }
 
-    /// Record our hangup of `ring` ([`Receiver::ring_declined`]) under the
-    /// ACI and the persist lock, as [`Self::time_out_ring`], and commit;
-    /// the events, and the sync's timestamp and type if it is now Declined.
-    /// A receive waiting for the ACI lock (a hangup that came in while our
-    /// hangup was on its way: the call answered on the phone) goes first.
+    /// Record our hangup of `ring` ([`Receiver::ring_declined`]) and
+    /// commit. Called under the ACI lock the hangup was sent under (nothing
+    /// is received between the two: Desktop's order, CD
+    /// `transitionDirectCallStatus` L867-871: Declined and the NOT_ACCEPTED
+    /// sync first; a caller's `ACCEPTED` hangup handled afterwards turns
+    /// the line Accepted, L846-852); takes the persist lock inside, as
+    /// [`Self::time_out_ring`]. The events, and the sync's timestamp and
+    /// type if the line is now Declined.
     async fn record_decline(
         &self,
         s: &Session<B>,
         ring: &crate::calls::Ring,
     ) -> Result<(Vec<Event>, Option<(u64, bool)>), CoreError> {
-        yield_once().await;
-        let out = {
-            let _aci = s.receiver.aci_lock().lock().await;
-            let server_now = self
-                .inner
-                .server_offset_ms
-                .fresh_now_ms(self.inner.clock.now_ms());
-            s.receiver.ring_declined(ring, server_now).await?
-        };
+        let server_now = self
+            .inner
+            .server_offset_ms
+            .fresh_now_ms(self.inner.clock.now_ms());
+        let out = s.receiver.ring_declined(ring, server_now).await?;
         if out.0.is_empty() && out.1.is_none() {
             return Ok(out);
         }
@@ -7962,7 +7949,7 @@ where
         let blocked = crate::accept::load_blocked(&s.store).await;
         let mut gone = std::collections::BTreeSet::new();
         for (conv, peer, group) in ringing {
-            if ring_hidden(&s.store, &blocked, peer, group).await {
+            if crate::send::call::ring_hidden(&s.store, &blocked, peer, group).await {
                 gone.insert(conv);
             }
         }

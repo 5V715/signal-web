@@ -3451,17 +3451,21 @@ fn declining_a_group_ring_tells_only_our_devices_run() {
             }),
         }
     );
-    // The same ring again: it never rings.
+    // The same ring again: it never rings; as a ring id cancelled before
+    // (Desktop's "started" event for it, CS L3757-3814), the line goes to
+    // the "started" status.
     k.send(&a, 0, 2, &ring(&g, 5, false), fresh(2));
     assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.statuses(&gid), vec![CallStatus::GenericGroupCall]);
     assert_eq!(k.puts(), 1, "nothing more sent");
     k.lock();
 }
 
 /// A decline goes once: a second one, or one after the call was answered
-/// elsewhere, is "no call" and sends nothing; an Accepted hangup handled
-/// while the decline's PUT is in flight keeps the line Accepted and sends
-/// no `CallEvent`.
+/// elsewhere, is "no call" and sends nothing; an Accepted hangup that
+/// arrives while the decline's PUT is in flight is handled after the
+/// decline's line write (Desktop's order: Declined and its NOT_ACCEPTED
+/// sync, then Accepted wins).
 #[test]
 fn decline_twice_or_after_answer_sends_at_most_one_hangup() {
     on_big_stack(decline_twice_or_after_answer_sends_at_most_one_hangup_run);
@@ -3485,41 +3489,161 @@ fn decline_twice_or_after_answer_sends_at_most_one_hangup_run() {
     assert_eq!(k.decline(&id), Err("no call"));
     assert_eq!(k.status_of(&id, 2), Some(CallStatus::Accepted));
     assert_eq!(k.puts_to(&aid).len(), 1);
-    // Answered on the phone while our hangup is on its way.
+    // Answered on the phone while our hangup is on its way: the caller's
+    // ACCEPTED hangup waits for the ACI lock the decline holds through its
+    // line write (Desktop's order: Declined and the NOT_ACCEPTED sync
+    // first), then turns the line Accepted.
     k.send(&a, 0, 4, &offer(3, false), fresh(4));
     k.take();
-    *k.c.e.world.hold_path.borrow_mut() = Some(messages_path(&aid));
-    let result: Rc<RefCell<Option<Result<(), &'static str>>>> = Rc::default();
-    let (client, out, conv) = (k.c.client.clone(), result.clone(), id.clone());
-    k.c.pool
-        .spawner()
-        .spawn_local(async move {
-            let r = client.decline_call(&conv).await;
-            *out.borrow_mut() = Some(r.map_err(|e| crate::client::decline_error_text(&e)));
-        })
-        .unwrap();
-    k.c.pool.run_until_stalled();
+    k.hold(&aid);
+    let result = k.spawn_decline(&id);
     assert_eq!(k.c.e.world.held.borrow().len(), 1, "the hangup in flight");
     let accepted = k.envelope(&a, 0, &hangup(3, 1, Some(1)), fresh(5));
-    k.tx.unbounded_send(WebSocketRequestMessage {
-        verb: Some("PUT".into()),
-        path: Some("/api/v1/message".into()),
-        body: Some(accepted),
-        headers: vec![format!("X-Signal-Timestamp:{}", header(5))],
-        id: Some(5),
-    })
-    .unwrap();
-    k.c.pool.run_until_stalled();
+    k.push_unacked(5, accepted);
     assert!(result.borrow().is_none());
-    // Answer the held PUT at the socket's next event.
-    *k.c.e.world.hold_path.borrow_mut() = None;
-    push_timestamp(&k.tx, header(6));
-    k.c.pool.run_until_stalled();
+    k.release();
     assert_eq!(*result.borrow(), Some(Ok(())));
     assert!(k.c.e.world.acks.borrow().contains(&(5, 200)));
+    let statuses: Vec<Value> = line_events(&k.take())
+        .iter()
+        .map(|e| e["message"]["call"]["status"].clone())
+        .collect();
+    assert_eq!(statuses, vec![json!("declined"), json!("accepted")]);
     assert_eq!(k.status_of(&id, 3), Some(CallStatus::Accepted));
     assert_eq!(k.puts_to(&aid).len(), 2, "one hangup per decline");
-    assert_eq!(k.puts_to(&own).len(), 1, "no sync for an Accepted line");
+    assert_eq!(k.puts_to(&own).len(), 2, "the decline's NOT_ACCEPTED sync");
+    k.lock();
+}
+
+impl Calls {
+    /// Hold every `PUT /v1/messages/{sid}` unanswered until [`Self::release`].
+    fn hold(&mut self, sid: &str) {
+        *self.c.e.world.hold_path.borrow_mut() = Some(messages_path(sid));
+    }
+
+    /// Answer the held requests (at the socket's next event: a push) and
+    /// run until stalled.
+    fn release(&mut self) {
+        *self.c.e.world.hold_path.borrow_mut() = None;
+        push_timestamp(&self.tx, SERVER_NOW);
+        self.c.pool.run_until_stalled();
+    }
+
+    /// Decline in `conv` in a task of its own, run until stalled; its
+    /// result once it ends.
+    fn spawn_decline(&mut self, conv: &str) -> Rc<RefCell<Option<Result<(), &'static str>>>> {
+        let result: Rc<RefCell<Option<Result<(), &'static str>>>> = Rc::default();
+        let (client, out, conv) = (self.c.client.clone(), result.clone(), conv.to_owned());
+        self.c
+            .pool
+            .spawner()
+            .spawn_local(async move {
+                let r = client.decline_call(&conv).await;
+                *out.borrow_mut() = Some(r.map_err(|e| crate::client::decline_error_text(&e)));
+            })
+            .unwrap();
+        self.c.pool.run_until_stalled();
+        result
+    }
+
+    /// Push `bytes` as envelope `id`, run until stalled; not asserted acked.
+    fn push_unacked(&mut self, id: u64, bytes: Vec<u8>) {
+        self.tx
+            .unbounded_send(WebSocketRequestMessage {
+                verb: Some("PUT".into()),
+                path: Some("/api/v1/message".into()),
+                body: Some(bytes),
+                headers: vec![format!("X-Signal-Timestamp:{}", header(id))],
+                id: Some(id),
+            })
+            .unwrap();
+        self.c.pool.run_until_stalled();
+    }
+}
+
+/// Review M2: once the hangup went out, a line write that fails for any
+/// reason but a gone vault is not an error (the caller has the decline; a
+/// retry would only find no call); one that fails because the session
+/// ended uncommitted is `locked`. No sync goes in either case.
+#[test]
+fn a_failed_line_write_after_the_hangup_is_not_an_error() {
+    on_big_stack(a_failed_line_write_after_the_hangup_is_not_an_error_run);
+}
+
+fn a_failed_line_write_after_the_hangup_is_not_an_error_run() {
+    let mut k = Calls::new();
+    let _dev = k.own_device();
+    let (a, id) = k.contact();
+    let (aid, own) = (a.aci.service_id_string(), k.c.phone.aci.service_id_string());
+    // The commit fails (a storage error, not the lock).
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.take();
+    k.hold(&aid);
+    let result = k.spawn_decline(&id);
+    k.c.e.backend.fail_flush.set(true);
+    k.release();
+    k.c.e.backend.fail_flush.set(false);
+    assert_eq!(*result.borrow(), Some(Ok(())));
+    assert_eq!(k.puts_to(&aid).len(), 1, "the hangup went out");
+    assert!(k.puts_to(&own).is_empty(), "no sync");
+    assert!(line_events(&k.take()).is_empty());
+    // The session ended uncommitted meanwhile: locked.
+    k.send(&a, 0, 2, &offer(2, false), fresh(2));
+    k.take();
+    let s = k.c.client.session().unwrap();
+    k.hold(&aid);
+    let result = k.spawn_decline(&id);
+    s.receiver.end_uncommitted();
+    k.release();
+    assert_eq!(*result.borrow(), Some(Err("locked")));
+    assert_eq!(k.puts_to(&aid).len(), 2, "the hangup went out");
+    assert!(k.puts_to(&own).is_empty(), "no sync");
+    drop(s);
+    k.lock();
+}
+
+/// Review M3/M5: a block stored while the decline waits for the ACI lock
+/// (here held by the test) is seen under the lock: `no call`, nothing
+/// sent, for the caller and for the group alike.
+#[test]
+fn a_block_while_the_decline_waits_for_the_lock_sends_nothing() {
+    on_big_stack(a_block_while_the_decline_waits_for_the_lock_sends_nothing_run);
+}
+
+fn a_block_while_the_decline_waits_for_the_lock_sends_nothing_run() {
+    let mut k = Calls::new();
+    let _dev = k.own_device();
+    let (a, aid) = k.contact();
+    let b = k.alice();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (b.aci, false)], true, |_| {});
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&b, 1, 2, &ring(&g, 7, false), fresh(2));
+    k.take();
+    let s = k.c.client.session().unwrap();
+    for (conv, block_aci) in [(aid.clone(), true), (gid.clone(), false)] {
+        let guard = k.c.pool.run_until(s.receiver.aci_lock().lock());
+        let result = k.spawn_decline(&conv);
+        assert!(result.borrow().is_none(), "waits for the lock");
+        let aci = a.aci;
+        k.with_store(|store| async move {
+            let mut l = crate::accept::load_blocked(&store).await.unwrap();
+            if block_aci {
+                l.block_aci(aci, Some(T0));
+            } else {
+                l.block_group(g, Some(T0));
+            }
+            crate::accept::store_blocked(&store, &l).await.unwrap();
+        });
+        drop(guard);
+        k.c.pool.run_until_stalled();
+        assert_eq!(*result.borrow(), Some(Err("no call")), "{conv}");
+        assert_eq!(ring_events(&k.take()), vec![ended_json(&conv)]);
+    }
+    assert_eq!(k.puts(), 0);
+    assert_eq!(k.status_of(&aid, 1), Some(CallStatus::Pending));
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    drop(s);
     k.lock();
 }
 

@@ -141,6 +141,8 @@ struct World {
     /// While set, requests to this path are held unanswered (in
     /// [`World::held`]); once cleared, they are answered at the socket's
     /// next event (a push, say).
+    /// Held requests still unanswered when the socket loop ends are
+    /// dropped silently.
     hold_path: RefCell<Option<String>>,
     /// Requests held by [`World::hold_path`], in order.
     held: RefCell<Vec<WebSocketRequestMessage>>,
