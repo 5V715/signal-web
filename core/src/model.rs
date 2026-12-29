@@ -9065,6 +9065,62 @@ mod tests {
         assert_eq!(call_index_key("g:ab", 1234), "g:ab/1234");
     }
 
+    /// The UI's cross-check (plan Task 6 fix round 1): the call events and
+    /// line views exactly as the core serializes them, kept in
+    /// `ui/test/fixtures/core-call-events.json`, which `ui/test/protocol.test.mjs`
+    /// parses with the UI's exact parsers. A serde change that renames or
+    /// drops a key fails here until the fixture is regenerated
+    /// (`UPDATE_FIXTURES=1 cargo test -p signal-web-core --lib core_call_events_fixture`), and
+    /// then fails the UI test if the UI no longer reads it.
+    #[test]
+    fn core_call_events_fixture_matches_the_serialization() {
+        let ring = |kind: &str, name: Option<&str>, others: &[&str], count: u32| RingView {
+            kind: kind.into(),
+            ringer_name: name.map(Into::into),
+            others: others.iter().map(|s| (*s).to_owned()).collect(),
+            others_count: count,
+        };
+        let direct = MessageView::from(&call_line(false, CallStatus::Missed, None));
+        let mut group =
+            MessageView::from(&call_line(true, CallStatus::GenericGroupCall, Some(ACI_A)));
+        group.sender_name = Some("Ann".into());
+        group.call.as_mut().unwrap().creator_name = Some("Ann".into());
+        let gid = format!("g:{}", "ab".repeat(32));
+        let events = vec![
+            Event::CallRinging {
+                conv_id: "11111111-2222-4333-8444-555555555555".into(),
+                ring: ring("audio", None, &[], 0),
+            },
+            Event::CallRinging {
+                conv_id: "11111111-2222-4333-8444-555555555555".into(),
+                ring: ring("video", None, &[], 0),
+            },
+            Event::CallRinging {
+                conv_id: gid.clone(),
+                ring: ring("group", Some("Ann"), &["Bo", "Cy"], 4),
+            },
+            Event::CallRinging {
+                conv_id: gid.clone(),
+                ring: ring("group", Some("Ann"), &[], 0),
+            },
+            Event::CallRingEnded { conv_id: gid },
+            Event::MessageAdded { message: direct },
+            Event::MessageAdded { message: group },
+        ];
+        let text = serde_json::to_string_pretty(&events).unwrap() + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ui/test/fixtures/core-call-events.json");
+        if std::env::var_os("UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &text).unwrap();
+        }
+        let stored = std::fs::read_to_string(&path).expect("the UI fixture exists");
+        assert_eq!(
+            stored, text,
+            "regenerate with UPDATE_FIXTURES=1 and re-run the UI tests"
+        );
+    }
+
     #[test]
     fn call_line_view_carries_only_fixed_fields() {
         let mut group = call_line(true, CallStatus::GenericGroupCall, Some(ACI_A));

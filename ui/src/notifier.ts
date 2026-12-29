@@ -247,7 +247,8 @@ export class Notifier {
    * A chat new since the last list raises CALL_TEXT under CALL_TAG (replacing the call
    * notification shown), whatever the content level and outside the message window: only
    * while on, with the permission granted and the tab hidden (Desktop shows none while its
-   * window is active). Its click opens the newest ringing chat. An empty list closes it.
+   * window is active). Its click opens the chat of the ring that raised it (the newest new one).
+   * An empty list closes it.
    */
   setCalls(convIds: readonly string[]): void {
     const before = this.calls;
@@ -256,14 +257,16 @@ export class Notifier {
       this.closeCall();
       return;
     }
-    if (!convIds.some((c) => !before.has(c))) return;
+    const fresh = convIds.filter((c) => !before.has(c));
+    if (fresh.length === 0) return;
     if (!this.enabled || this.env.permission() !== "granted" || !this.env.hidden()) return;
     this.closeCall();
     const gen = this.gen;
     let mine: { close(): void } | null = null;
     mine = this.env.show(CALL_TEXT, () => this.callClicked(gen, mine), true);
     this.callShown = mine;
-    this.callChat = mine === null ? null : convIds[convIds.length - 1]!;
+    // Desktop opens the ring the notification was raised for: the newest new one (ring order).
+    this.callChat = mine === null ? null : fresh[fresh.length - 1]!;
     if (mine === null && !this.failReported) {
       this.failReported = true;
       this.onFailed();

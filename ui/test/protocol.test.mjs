@@ -9,6 +9,7 @@ import {
   parseMessage, parseCoreCallRinging, parseCoreCallRingEnded, MAX_RINGS,
 } from "../build/protocol.js";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
+import { readFileSync } from "node:fs";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
 const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] };
@@ -2535,4 +2536,26 @@ test("call_views_and_rings_are_exact", () => {
   for (const p of XSS_PAYLOADS) {
     assert.deepEqual(ringing([{ ...groupRing, ringerName: p }]).calls[0].ringerName, p);
   }
+});
+
+test("the_cores_serialized_call_events_parse", () => {
+  // Cross-check (fix round 1): core/src/model.rs `core_call_events_fixture_matches_the_serialization`
+  // writes these exactly as the core serializes them; the UI's exact parsers must read every one.
+  const events = JSON.parse(readFileSync(new URL("./fixtures/core-call-events.json", import.meta.url), "utf8"));
+  const rings = events.filter((e) => e.type === "callRinging");
+  assert.equal(rings.length, 4);
+  assert.deepEqual(rings.map(parseCoreCallRinging), [
+    { convId: rings[0].convId, kind: "audio" },
+    { convId: rings[1].convId, kind: "video" },
+    { convId: rings[2].convId, kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 },
+    { convId: rings[3].convId, kind: "group", ringerName: "Ann", others: [], othersCount: 0 },
+  ]);
+  const ended = events.filter((e) => e.type === "callRingEnded");
+  assert.equal(ended.length, 1);
+  assert.equal(parseCoreCallRingEnded(ended[0]), ended[0].convId);
+  const lines = events.filter((e) => e.type === "messageAdded").map((e) => parseMessage(e.message));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines[0].call, { group: false, video: true, incoming: true, status: "missed" });
+  assert.deepEqual(lines[1].call, { group: true, video: true, incoming: true, status: "started", creatorName: "Ann" });
+  assert.equal(lines[1].senderName, "Ann");
 });

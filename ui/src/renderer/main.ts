@@ -1866,6 +1866,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    */
   let calls: readonly RingView[] = [];
   let declined: string | null = null;
+  /** The chat whose Decline failed last: the bar shows the error until another try or its ring ends. */
+  let callError: string | null = null;
   let callDrawn: string | null = null;
   const ringingIn = (convId: string): boolean => calls.some((r) => r.convId === convId);
   /** The ring the bar shows: pickRing of the rings whose chat is in the list (null: none). */
@@ -1880,7 +1882,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const c = r !== null ? st.convs.get(r.convId) : undefined;
     const picture = r !== null ? pictures.url(r.convId) : null;
     const key = r === null || c === undefined ? "" :
-      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, declined === r.convId]);
+      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, declined === r.convId, callError === r.convId]);
     if (key === callDrawn) return;
     callDrawn = key;
     const focused = slot.contains(doc.activeElement);
@@ -1889,7 +1891,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       return;
     }
     const convId = r.convId;
-    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url));
+    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url),
+      callError === convId ? ACTION_TOAST.error : null);
     const btn = bar.querySelector<HTMLButtonElement>(".call-decline");
     if (btn && declined === convId) btn.disabled = true;
     slot.replaceChildren(bar);
@@ -1900,6 +1903,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const r = st.screen === "chats" ? shownRing() : null;
     if (r === null || declined === r.convId) return false;
     declined = r.convId;
+    callError = null;
     send({ t: "declineCall", convId: r.convId });
     refreshCallBar();
     return true;
@@ -3534,10 +3538,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     focusSheetStart();
   }, true);
   doc.addEventListener("keydown", () => clearSwallow(), true);
-  // Desktop's IncomingCallBar shortcut (L295-308): Ctrl/Alt+Shift+D declines the shown call, also
-  // with the composer focused; only while a bar shows.
+  // Desktop's IncomingCallBar shortcut (L295-308): Control+Shift+D on macOS, Alt+Shift+D elsewhere
+  // (getControlOrAltKey, useKeyboardShortcuts.dom.tsx L11-13), exact modifiers as tinykeys, the key
+  // or its physical code; also with the composer focused; only while a bar shows.
   doc.addEventListener("keydown", (e) => {
-    if (!(e.ctrlKey || e.altKey) || !e.shiftKey || (e.key !== "d" && e.key !== "D")) return;
+    const mac = isMac();
+    if (!e.shiftKey || e.metaKey || e.ctrlKey !== mac || e.altKey === mac) return;
+    if (e.key !== "d" && e.key !== "D" && e.code !== "KeyD") return;
     if (!declineShown()) return;
     e.preventDefault();
     e.stopPropagation();
@@ -4718,6 +4725,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.screen !== "chats") {
           calls = [];
           declined = null;
+          callError = null;
         }
         navQuiet++;
         try {
@@ -4850,17 +4858,19 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Calls (facts 12.8): shown only, never a badge, unread change or notification here.
         if (st.screen !== "chats") return;
         calls = u.calls;
-        declined = null; // a new list: the shown Decline may be pressed again
+        // A Decline in flight stays pressed while its chat still rings (another chat's change
+        // must not allow a second one); its error goes with its ring.
+        if (declined !== null && !ringingIn(declined)) declined = null;
+        if (callError !== null && !ringingIn(callError)) callError = null;
         refreshListKeepingFocus();
         refreshCallBar();
         return;
       case "declineFailed":
-        if (st.screen !== "chats") return;
-        if (declined === u.convId) {
-          declined = null;
-          refreshCallBar();
-        }
-        showToast(ACTION_TOAST.error);
+        // Said in the bar itself (Desktop has no decline error), so it shows wherever the bar is.
+        if (st.screen !== "chats" || !ringingIn(u.convId)) return;
+        if (declined === u.convId) declined = null;
+        callError = u.convId;
+        refreshCallBar();
         return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);

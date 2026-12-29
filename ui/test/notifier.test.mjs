@@ -561,3 +561,20 @@ test("a_call_notification_is_always_anonymous", () => {
   bn.onIncoming("aci:x", null, false);
   assert.deepEqual(made[1].options, { body: "New Message", tag: "signal-web", silent: false });
 });
+
+test("a_call_notification_click_opens_the_ring_that_raised_it", () => {
+  // Fix round 1 (M2): Desktop's notifyForCall opens the notified ring's chat. A ring that is
+  // new but not last (a chat that became known later, inserted in ring order) is the one.
+  const { env, n, clicks } = setup();
+  n.setCalls(["a"]);
+  n.setCalls(["late", "a"]);
+  assert.equal(env.shown.length, 2);
+  env.shown[1].onClick();
+  assert.deepEqual(clicks(), ["late"]);
+  // Several new at once: the newest of them (the last new one in ring order).
+  const two = setup();
+  two.n.setCalls(["a"]);
+  two.n.setCalls(["x", "a", "y"]);
+  two.env.shown[1].onClick();
+  assert.deepEqual(two.clicks(), ["y"]);
+});

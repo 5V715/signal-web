@@ -5844,9 +5844,14 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
   pane, whatever chat is open. It shows the first ringing direct call, else the first group ring.
   Desktop look on desktop and tablet: fixed 22 px from the top, centred, at most 600 px wide,
   70 px high, 8 px corners, `#3b3b3b`; a 48 px avatar, the chat's title (bold, white) over the
-  call text; a 40 px round `#f44336` Decline with the phone-down glyph and the tooltip
-  "Decline"; a 0.2 s slide-in, off under reduced motion; Ctrl/Alt+Shift+D declines, also in the
-  composer (L295-308). Tablet: 48 px touch targets.
+  call text (white, up to 2 lines, scss L60-68); a 40 px round `#f44336` Decline with a 24 px
+  phone-down glyph (L165-168) and the tooltip "Decline"; a 0.2 s slide-in from 100 px above
+  (L174-183), off under reduced motion. The shortcut is Control+Shift+D on macOS and
+  Alt+Shift+D elsewhere, with exactly those modifiers (`getControlOrAltKey`,
+  `ts/hooks/useKeyboardShortcuts.dom.tsx` L11-13, through tinykeys), also in the composer
+  (L295-308). Stacking: Desktop's `$z-index-calling` (101) is below its modal host (102) and
+  context menu (125) (`stylesheets/_variables.scss` L147-152), so here every renderer modal, sheet
+  and menu covers the bar. Tablet: 48 px touch targets.
   - **DIFFERS: no accept buttons.** Desktop's are replaced by the muted hint "Answer on your
     phone" (signal-web cannot take calls).
   - **DIFFERS: a group ring shows at once.** Desktop shows it only once a peek finds someone else
@@ -5856,17 +5861,26 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
     `webrtc/CallNotificationBuilder.java` L113-131), which the system draws. signal-web draws it
     as a card at the top, 8 px inset, full width, with the avatar, the title, the call text, the
     hint and a red Decline button labelled "Decline". It adds no back level (§8.2).
-  - The bar takes no focus and plays no sound; the Decline is disabled once pressed, until the
-    next list or its failure (the error toast, `icu:Toast--error`, in the open chat).
+  - The bar takes no focus and plays no sound. The Decline is disabled once pressed, while its
+    chat still rings (another chat's ring changing does not re-enable it), until its failure.
+  - **DIFFERS: a decline error.** Desktop shows none (RingRTC ends the call locally and retries
+    the send, §12.7). signal-web says a failed Decline inside the bar, wherever it shows, as a
+    line under the call text with `icu:Toast--error` "An error has occurred", until another try
+    or the ring's end.
 - **Row marker, signal-web's own:** every ringing chat's row leads its second line with a
   handset named "Incoming call", before the typing dots or the kind; never in Note to Self.
-- **Call notification, CONFIRMED with R11** (§12.4): only while notifications are on, the
-  permission is granted and the page is hidden (Desktop: none while its window is active;
-  focus is not tracked, as for messages). Exactly title "Signal", body "Incoming call", at
-  every content level, silent, under its own tag `signal-web-call`, so it neither replaces nor
-  is replaced by a message notification and is never held by the message window. It is raised
-  for a ring new since the last list, closed when no ring is left (a lock closes it too), and its
-  click opens the newest ringing chat.
+- **Call notification.** CONFIRMED as Desktop (CS `notifyForCall` L4761-4816, §12.4): none while
+  the page is visible (Desktop: while its window is active; focus is not tracked, as for
+  messages), only with notifications on and permitted, silent, and a click opens the chat of
+  the ring that raised it (Desktop passes that ring's `conversationId`, L4803-4814).
+  DIFFERS (R11, signal-web's own):
+  - the text is always title "Signal", body "Incoming call", at every content level (Desktop
+    shows the caller's name from its NameOnly level up, and the body "Incoming voice call" /
+    "Incoming video call");
+  - it has its own tag `signal-web-call`, so it neither replaces nor is replaced by a message
+    notification, and is never held by the message window;
+  - it is raised for every ring new since the last list (Desktop notifies once, from the shown
+    bar, `IncomingCallBar.dom.tsx` L245-250) and closed when no ring is left (a lock too).
 - **Lines never notify, CONFIRMED** (CD `saveCallHistory` L1218-1408): a call line arrives as
   `messageAdded` but the worker posts no `incoming` for it at any content level (at "count" it
   would not ask the core).
@@ -5897,6 +5911,15 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
 - **No actions on lines (R4):** the renderer offers none itself (no "…" menu, long-press sheet,
   swipe reply, reaction or quote), though it offers a reaction on every other incoming live
   message; the core refuses each too.
+  - **DIFFERS: no call button.** Desktop's line has a "Call back", "Call again" or "Join" button
+    (`ts/components/conversation/CallingNotification.dom.tsx` `renderCallingNotificationButton`);
+    signal-web cannot place or join calls, so it has none. Nor does it draw Desktop's " · "
+    separator before the time: the time stands on its own, as in signal-web's other rows.
+- **Lines are read and order the chat (R2), CONFIRMED** (CD `saveCallHistory` L1353, L1374-1381,
+  L1390-1395): a line is stored read, so it never counts as unread, gets no read receipt or read
+  sync and never shows a badge; every line write raises the chat's `last_ts` (its place in the
+  list), as a message does. The UI adds nothing: the row's order and badge come from the core's
+  conversation as for any message.
 
 ---
 

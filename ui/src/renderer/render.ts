@@ -1654,12 +1654,13 @@ export function ringText(r: RingView): string {
  * The app-wide incoming call bar (plan R14; Desktop `IncomingCallBar.dom.tsx` L311-374): the
  * ringing chat's 48 px avatar, its title over the call text, the muted hint "Answer on your phone"
  * in place of Desktop's accept buttons, and the round red Decline (a phone-down glyph, named and
- * titled "Decline"; on phone its label shows too: the CSS decides, the DOM is the same). Text
- * nodes only; no sound or media element. A polite status region: it takes no focus.
+ * titled "Decline"; on phone its label shows too: the CSS decides, the DOM is the same). `error`:
+ * a failed Decline's fixed text, as a line under the call text. Text nodes only; no sound or
+ * media element. A polite status region: it takes no focus.
  */
 export function renderCallBar(
   r: RingView, c: Conversation, picture: string | null, onDecline: () => void, doc: Document = document,
-  onBroken: (url: string) => void = () => {},
+  onBroken: (url: string) => void = () => {}, error: string | null = null,
 ): HTMLDivElement {
   const bar = el("div", "call-bar", "", doc);
   bar.setAttribute("role", "status");
@@ -1675,6 +1676,8 @@ export function renderCallBar(
   text.className = "call-text";
   text.setAttribute("dir", "auto");
   body.append(name, text);
+  // A failed Decline says so here, wherever the bar shows (the bar is the status region).
+  if (error !== null) body.appendChild(el("span", "call-error", error, doc));
   const hint = el("span", "call-hint", CALL_TEXT_UI.answerOnPhone, doc);
   const decline = el("button", "call-decline", "", doc);
   decline.setAttribute("type", "button");

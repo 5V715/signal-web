@@ -1,0 +1,89 @@
+[
+  {
+    "type": "callRinging",
+    "convId": "11111111-2222-4333-8444-555555555555",
+    "ring": {
+      "kind": "audio",
+      "ringerName": null,
+      "others": [],
+      "othersCount": 0
+    }
+  },
+  {
+    "type": "callRinging",
+    "convId": "11111111-2222-4333-8444-555555555555",
+    "ring": {
+      "kind": "video",
+      "ringerName": null,
+      "others": [],
+      "othersCount": 0
+    }
+  },
+  {
+    "type": "callRinging",
+    "convId": "g:abababababababababababababababababababababababababababababababab",
+    "ring": {
+      "kind": "group",
+      "ringerName": "Ann",
+      "others": [
+        "Bo",
+        "Cy"
+      ],
+      "othersCount": 4
+    }
+  },
+  {
+    "type": "callRinging",
+    "convId": "g:abababababababababababababababababababababababababababababababab",
+    "ring": {
+      "kind": "group",
+      "ringerName": "Ann",
+      "others": [],
+      "othersCount": 0
+    }
+  },
+  {
+    "type": "callRingEnded",
+    "convId": "g:abababababababababababababababababababababababababababababababab"
+  },
+  {
+    "type": "messageAdded",
+    "message": {
+      "id": "11111111-2222-4333-8444-555555555555.1700000000000",
+      "convId": "11111111-2222-4333-8444-555555555555",
+      "sender": "11111111-2222-4333-8444-555555555555",
+      "ts": 1700000000000,
+      "body": "",
+      "outgoing": false,
+      "status": "read",
+      "attachments": [],
+      "call": {
+        "group": false,
+        "video": true,
+        "incoming": true,
+        "status": "missed"
+      }
+    }
+  },
+  {
+    "type": "messageAdded",
+    "message": {
+      "id": "11111111-2222-4333-8444-555555555555.1700000000000",
+      "convId": "g:abababababababababababababababababababababababababababababababab",
+      "sender": "11111111-2222-4333-8444-555555555555",
+      "ts": 1700000000000,
+      "body": "",
+      "outgoing": false,
+      "status": "read",
+      "attachments": [],
+      "senderName": "Ann",
+      "call": {
+        "group": true,
+        "video": true,
+        "incoming": true,
+        "status": "started",
+        "creatorName": "Ann"
+      }
+    }
+  }
+]

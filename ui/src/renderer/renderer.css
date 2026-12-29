@@ -1008,9 +1008,12 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
    It covers the top of the content without moving it (sized in px and %, never the viewport). */
 .call-slot:empty { display: none; }
 .call-bar {
-  position: fixed; top: 22px; left: 0; right: 0; z-index: 101; display: flex; justify-content: center;
+  position: fixed; top: 22px; left: 0; right: 0; display: flex; justify-content: center;
   padding: 0 16px; box-sizing: border-box; pointer-events: none;
 }
+/* Desktop's $z-index-calling (101) is below its modal host (102) and context menu (125): every
+   renderer overlay (z-index 100) covers the bar, so it sits just below them here. */
+.call-bar { z-index: 99; }
 .call-bar-inner {
   pointer-events: auto; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 600px; height: 70px;
   box-sizing: border-box; padding: 0 16px; border-radius: 8px; background: #3b3b3b; color: #fff;
@@ -1019,7 +1022,14 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .call-bar .call-av { width: 48px; height: 48px; font-size: 18px; }
 .call-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .call-title { font-weight: 700; font-size: 14px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.call-text { font-size: 13px; color: #e9e9e9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Desktop's call text: --message-text (white), up to 2 lines (IncomingCallBar.scss L60-68). */
+.call-text {
+  font-size: 13px; line-height: 16px; color: #fff; overflow: hidden; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+/* A failed Decline (signal-web's own): a line under the call text; the bar grows to hold it. */
+.call-error { font-size: 12px; font-weight: 600; color: #ffb4ab; }
+.call-bar-inner:has(.call-error) { height: auto; min-height: 70px; padding-top: 8px; padding-bottom: 8px; }
 .call-hint { flex: none; font-size: 12px; color: #c6c6c6; }
 .call-decline {
   flex: none; display: flex; align-items: center; justify-content: center; gap: 8px; width: 40px; height: 40px; padding: 0;
@@ -1028,8 +1038,9 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .call-decline:disabled { opacity: .5; cursor: default; }
 .call-decline:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .call-decline-label { display: none; }
+.call-decline > svg { width: 24px; height: 24px; }
 @keyframes call-bar-in {
-  from { transform: translateY(-100%); opacity: 0; }
+  from { transform: translateY(-100px); opacity: 0; }
   to { transform: none; opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -10680,30 +10680,30 @@ test("one_bar_for_the_whole_app", () => {
   click(d, r.bar().querySelector(".call-decline"));
   assert.deepEqual(r.declines(), [{ t: "declineCall", convId: GROUP.id }]);
   assert.ok(r.bar().querySelector(".call-decline").disabled);
-  // A failure re-enables it and shows the error toast in the open chat.
+  // A failure re-enables it and says so in the bar itself (fix round 1, I1).
   r.open("Lena");
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
   r.h.apply({ t: "declineFailed", convId: GROUP.id, code: "send failed" });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
-  assert.ok(d.querySelector(".toast").textContent === "An error has occurred");
-  // Ctrl+Shift+D with the composer focused declines the shown ring (and is swallowed).
+  assert.ok(r.bar().querySelector(".call-error").textContent === "An error has occurred");
+  // Alt+Shift+D (not macOS) with the composer focused declines the shown ring (and is swallowed).
   r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
   const ta = d.querySelector(".composer textarea");
   ta.focus();
-  const ev = keyWith(d, ta, { key: "D", ctrlKey: true, shiftKey: true });
+  const ev = keyWith(d, ta, { key: "D", altKey: true, shiftKey: true });
   assert.ok(ev.defaultPrevented);
   assert.deepEqual(r.declines().at(-1), { t: "declineCall", convId: CONV.id });
-  keyWith(d, ta, { key: "d", altKey: true, shiftKey: true }); // disabled until the next update: nothing
+  keyWith(d, ta, { key: "d", altKey: true, shiftKey: true }); // disabled while in flight: nothing
   assert.equal(r.declines().length, 2);
   r.h.apply({ t: "ringing", calls: [g] });
   keyWith(d, ta, { key: "d", altKey: true, shiftKey: true });
   assert.deepEqual(r.declines().at(-1), { t: "declineCall", convId: GROUP.id });
-  // Other combinations do nothing; with no ring, Ctrl+Shift+D does nothing either.
-  keyWith(d, ta, { key: "d", ctrlKey: true });
-  keyWith(d, ta, { key: "x", ctrlKey: true, shiftKey: true });
+  // Other combinations do nothing; with no ring, Alt+Shift+D does nothing either.
+  keyWith(d, ta, { key: "d", altKey: true });
+  keyWith(d, ta, { key: "x", altKey: true, shiftKey: true });
   r.h.apply({ t: "ringing", calls: [] });
   assert.ok(r.bar() === null, "no ring: no bar");
-  const quiet = keyWith(d, ta, { key: "D", ctrlKey: true, shiftKey: true });
+  const quiet = keyWith(d, ta, { key: "D", altKey: true, shiftKey: true });
   assert.ok(!quiet.defaultPrevented);
   assert.equal(r.declines().length, 3);
   // A title change redraws it; a lock clears it.
@@ -10828,4 +10828,98 @@ test("call_lines_read_like_desktop_and_take_no_actions", () => {
   const desk = touchChat([line], { mode: "desktop", touch: false });
   assert.ok(desk.document.querySelector(".call-line button") === null);
   assert.ok(desk.document.querySelector(".messages .msg-line") === null);
+});
+
+/** callRenderer with a platform (`navigator.platform`) for the shortcut. */
+function callRendererOn(platform, mode = "desktop") {
+  const { document } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, navigator: { platform }, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; } }, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "layout", mode, touch: mode !== "desktop" });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV, CONV2, GROUP] });
+  return { h, document, sent, declines: () => sent.filter((a) => a.t === "declineCall"), bar: () => document.querySelector(".call-bar") };
+}
+
+test("decline_shortcut_is_desktops_exactly", () => {
+  // Fix round 1 (M1): Desktop's getControlOrAltKey (useKeyboardShortcuts.dom.tsx L11-13):
+  // Control+Shift+D on macOS, Alt+Shift+D elsewhere; tinykeys matches the modifiers exactly.
+  const cases = [
+    ["MacIntel", { ctrlKey: true, shiftKey: true }, true],
+    ["MacIntel", { altKey: true, shiftKey: true }, false],
+    ["MacIntel", { ctrlKey: true, shiftKey: true, metaKey: true }, false],
+    ["MacIntel", { ctrlKey: true, shiftKey: true, altKey: true }, false],
+    ["Linux x86_64", { altKey: true, shiftKey: true }, true],
+    ["Win32", { altKey: true, shiftKey: true }, true],
+    ["Win32", { ctrlKey: true, shiftKey: true }, false],
+    ["Win32", { altKey: true, shiftKey: true, ctrlKey: true }, false],
+    ["Win32", { altKey: true, shiftKey: true, metaKey: true }, false],
+    ["Win32", { altKey: true }, false],
+  ];
+  for (const [platform, mods, fires] of cases) {
+    const r = callRendererOn(platform);
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+    const ev = keyWith(r.document, r.document.body, { key: "D", code: "KeyD", ...mods });
+    assert.equal(r.declines().length, fires ? 1 : 0, `${platform} ${JSON.stringify(mods)}`);
+    assert.equal(ev.defaultPrevented, fires, `${platform} ${JSON.stringify(mods)}`);
+  }
+  // Option changes e.key on macOS keyboards; the physical key still counts (tinykeys matches code too).
+  const r = callRendererOn("Linux x86_64");
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  keyWith(r.document, r.document.body, { key: "∂", code: "KeyD", altKey: true, shiftKey: true });
+  assert.equal(r.declines().length, 1);
+});
+
+test("decline_error_shows_in_the_bar_wherever_it_is", () => {
+  // Fix round 1 (I1): no chat open on desktop and tablet, and the phone chat list.
+  for (const mode of ["desktop", "tablet", "phone"]) {
+    const r = callRenderer(mode);
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": no error before a failure");
+    click(r.document, r.bar().querySelector(".call-decline"));
+    r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
+    const err = r.bar().querySelector(".call-error");
+    assert.ok(err !== null && err.textContent === "An error has occurred", mode);
+    assert.ok(err.closest(".call-bar-inner") !== null, mode + ": inside the bar");
+    assert.ok(!r.bar().querySelector(".call-decline").disabled, mode);
+    // Another try clears it; its ring's end takes it away.
+    click(r.document, r.bar().querySelector(".call-decline"));
+    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": cleared by the next Decline");
+    r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+    assert.ok(r.bar().querySelector(".call-error") !== null);
+    r.h.apply({ t: "ringing", calls: [] });
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": a new ring starts clean");
+  }
+  // A failure for a chat the bar does not show changes nothing there.
+  const r = callRenderer();
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  r.h.apply({ t: "declineFailed", convId: CONV2.id, code: "no call" });
+  assert.ok(r.bar().querySelector(".call-error") === null);
+  // Text only: the bar's structure stays text nodes.
+  const { document } = installDom();
+  const bar = R.renderCallBar(DIRECT_RING, CONV, null, () => {}, document, () => {}, "An error has occurred");
+  assert.ok(bar.querySelector(".call-error").getAttribute("role") === null, "the bar is the status region");
+});
+
+test("a_new_ringing_list_keeps_an_in_flight_decline", () => {
+  // Fix round 1 (M6): another chat's ring changing does not re-enable the pressed Decline, so no
+  // second decline (and no spurious "no call") can go while the first is in flight.
+  const r = callRenderer();
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0 };
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  click(r.document, r.bar().querySelector(".call-decline"));
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING, g] });
+  assert.ok(r.bar().querySelector(".call-decline").disabled, "still in flight");
+  click(r.document, r.bar().querySelector(".call-decline"));
+  assert.equal(r.declines().length, 1);
+  // Its ring ends: the bar moves to the next ring, enabled.
+  r.h.apply({ t: "ringing", calls: [g] });
+  assert.ok(!r.bar().querySelector(".call-decline").disabled);
+  // Its chat rings again later: a new ring, enabled.
+  r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
+  assert.ok(!r.bar().querySelector(".call-decline").disabled);
 });

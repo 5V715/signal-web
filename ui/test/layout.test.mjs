@@ -437,3 +437,23 @@ test("call_bar_uses_desktops_geometry_and_androids_card_on_phone", () => {
     .filter(([, d]) => [...d.values()].some((v) => /\d(\.\d+)?[sld]?v(h|w|min|max)\b/.test(v)));
   assert.deepEqual(viewport, []);
 });
+
+test("call_bar_stacks_and_reads_like_desktop", () => {
+  // Fix round 1 (M3): Desktop's $z-index-calling (101) is below its modal host (102) and context
+  // menu (125): every renderer overlay (modals, sheets, menus at z-index 100+) covers the bar.
+  const bar = Number(prop(".call-bar", "z-index"));
+  const overlays = RULES.filter(([sels, d]) => d.get("position") === "fixed" && d.has("z-index") &&
+    !sels.some((x) => x.includes("call-"))).map(([sels, d]) => [sels.join(","), Number(d.get("z-index"))]);
+  assert.ok(overlays.length >= 5, "the overlays are found");
+  for (const [sel, z] of overlays) assert.ok(z > bar, `${sel} (${z}) covers the bar (${bar})`);
+  // M4: Desktop's call text: white, wrapping to 2 lines (IncomingCallBar.scss L60-68); the
+  // slide-in from 100 px above (L174-183); a 24 px Decline glyph (L165-168).
+  assert.equal(prop(".call-text", "color"), "#fff");
+  assert.equal(prop(".call-text", "-webkit-line-clamp"), "2");
+  assert.equal(prop(".call-text", "display"), "-webkit-box");
+  assert.equal(prop(".call-text", "-webkit-box-orient"), "vertical");
+  assert.notEqual(prop(".call-text", "white-space"), "nowrap");
+  assert.match(CSS, /@keyframes call-bar-in \{\s*from \{ transform: translateY\(-100px\);/);
+  assert.equal(prop(".call-decline > svg", "width"), "24px");
+  assert.equal(prop(".call-decline > svg", "height"), "24px");
+});
