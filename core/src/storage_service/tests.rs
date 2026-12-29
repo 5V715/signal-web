@@ -1886,3 +1886,694 @@ fn typing_record_round_trip_and_strict_decode() {
         assert_eq!(block_on(load_typing(&s)).unwrap(), None, "{bad:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The one write: the pin list (wire-level rewrite and sealing)
+
+use super::wire;
+use super::write::{
+    OpenedManifest, PIN_LIMIT, PinChange, PinTarget, WriteError, entry_id, new_storage_id,
+    open_manifest, prepare_write, record_pins, rewrite_manifest, rewrite_pins,
+};
+use std::collections::BTreeSet;
+
+/// A varint field (tag and value).
+fn varint_field(field: u32, v: u64) -> Vec<u8> {
+    let mut out = varint(u64::from(field) << 3);
+    out.extend(varint(v));
+    out
+}
+
+fn uuid16(aci: Aci) -> [u8; 16] {
+    uuid::Uuid::from(aci).into_bytes()
+}
+
+/// signal-web's new contact entry: `serviceIdBinary` only.
+fn bin_entry(aci: Aci) -> Vec<u8> {
+    len_field(14, &len_field(1, &len_field(3, &uuid16(aci))))
+}
+
+fn group_entry(key: &[u8; 32]) -> Vec<u8> {
+    len_field(14, &len_field(4, key))
+}
+
+fn str_entry(aci: Aci) -> Vec<u8> {
+    len_field(
+        14,
+        &len_field(1, &len_field(1, aci.service_id_string().as_bytes())),
+    )
+}
+
+/// A `StorageRecord`: the account (field 4), then an unknown wrapper
+/// field 9.
+fn storage_record(account: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = len_field(4, &account.concat());
+    out.extend(len_field(9, b"w"));
+    out
+}
+
+struct AccountFixture {
+    a: Aci,
+    b: Aci,
+    c: Aci,
+    g: [u8; 32],
+    parts: Vec<Vec<u8>>,
+}
+
+/// `ACCOUNT_PARTS` of the brief, in order; indexes 2 and 8 are A's
+/// entries, 9 is G's.
+fn account_fixture() -> AccountFixture {
+    let (a, b, c) = (random_aci(), random_aci(), random_aci());
+    let g = gkey(0x33);
+    let pni = format!("PNI:{}", uuid::Uuid::from(random_aci()));
+    let mut fixed64 = vec![0x61];
+    fixed64.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+    let parts = vec![
+        len_field(1, &[0x11; 32]),
+        len_field(2, b"Given"),
+        bin_entry(a),
+        varint_field(8, 1),
+        raw_pin(1, &len_field(2, b"+4915112345678")),
+        raw_pin(1, &len_field(1, pni.as_bytes())),
+        raw_pin(3, &[0x22; 16]),
+        raw_pin(5, &[]),
+        str_entry(a),
+        group_entry(&g),
+        vec![0x5d, 1, 2, 3, 4],
+        fixed64,
+        len_field(999, b"future"),
+    ];
+    AccountFixture { a, b, c, g, parts }
+}
+
+fn contact_pin(aci: Aci) -> PinChange {
+    PinChange::Pin(PinTarget::Contact(aci))
+}
+
+#[test]
+fn account_round_trip_keeps_every_other_byte() {
+    let f = account_fixture();
+    let record = storage_record(&f.parts);
+    let (a, g) = (f.a.service_id_string(), gid(0x33));
+    assert_eq!(record_pins(&record).unwrap(), [a.clone(), g.clone()]);
+    // The same list as the read path.
+    assert_eq!(
+        pinned_ids(&mut account_record(f.parts.clone())),
+        [a.clone(), g.clone()]
+    );
+
+    // Unpin A: both spellings go, every other byte stays.
+    let got = rewrite_pins(&record, &PinChange::Unpin(a.clone()))
+        .unwrap()
+        .unwrap();
+    let mut want = f.parts.clone();
+    want.remove(8);
+    want.remove(2);
+    assert_eq!(hex(&got), hex(&storage_record(&want)));
+
+    // Pin B: one entry right after G's.
+    let got = rewrite_pins(&record, &contact_pin(f.b)).unwrap().unwrap();
+    let mut want = f.parts.clone();
+    want.insert(10, bin_entry(f.b));
+    assert_eq!(hex(&got), hex(&storage_record(&want)));
+    let decoded = proto::StorageRecord::decode(&got[..]).unwrap();
+    let Some(Record::Account(mut acc)) = decoded.record else {
+        panic!("not an account");
+    };
+    assert!(acc.typing_indicators);
+    assert_eq!(
+        pinned_ids(&mut acc),
+        [a.clone(), g, f.b.service_id_string()]
+    );
+    assert_eq!(
+        record_pins(&got).unwrap(),
+        [a.clone(), gid(0x33), f.b.service_id_string()]
+    );
+
+    // Already pinned / not pinned: no change.
+    assert!(rewrite_pins(&record, &contact_pin(f.a)).unwrap().is_none());
+    let group = PinChange::Pin(PinTarget::Group(Zeroizing::new(f.g)));
+    assert!(rewrite_pins(&record, &group).unwrap().is_none());
+    let unpin_c = PinChange::Unpin(f.c.service_id_string());
+    assert!(rewrite_pins(&record, &unpin_c).unwrap().is_none());
+
+    // Unpin G.
+    let got = rewrite_pins(&record, &PinChange::Unpin(gid(0x33)))
+        .unwrap()
+        .unwrap();
+    let mut want = f.parts.clone();
+    want.remove(9);
+    assert_eq!(hex(&got), hex(&storage_record(&want)));
+}
+
+#[test]
+fn account_without_pins_appends_at_the_end() {
+    let parts = vec![len_field(1, &[0x11; 32]), varint_field(8, 1)];
+    let record = storage_record(&parts);
+    assert!(record_pins(&record).unwrap().is_empty());
+    let g = gkey(7);
+    let got = rewrite_pins(
+        &record,
+        &PinChange::Pin(PinTarget::Group(Zeroizing::new(g))),
+    )
+    .unwrap()
+    .unwrap();
+    let mut want = parts.clone();
+    want.push(group_entry(&g));
+    assert_eq!(hex(&got), hex(&storage_record(&want)));
+    assert_eq!(record_pins(&got).unwrap(), [gid(7)]);
+    for id in [random_aci().service_id_string(), gid(7), String::new()] {
+        assert!(
+            rewrite_pins(&record, &PinChange::Unpin(id))
+                .unwrap()
+                .is_none()
+        );
+    }
+    // An empty account record (field 4 of length 0) takes a pin too.
+    let empty = len_field(4, &[]);
+    let a = random_aci();
+    let got = rewrite_pins(&empty, &contact_pin(a)).unwrap().unwrap();
+    assert_eq!(hex(&got), hex(&len_field(4, &bin_entry(a))));
+}
+
+#[test]
+fn new_pin_entries_are_desktops_shape() {
+    let a = random_aci();
+    let g = gkey(9);
+    let got = rewrite_pins(&len_field(4, &[]), &contact_pin(a))
+        .unwrap()
+        .unwrap();
+    let entry = len_field(14, &len_field(1, &len_field(3, &uuid16(a))));
+    assert_eq!(hex(&got), hex(&len_field(4, &entry)));
+    // No serviceId string, no e164.
+    assert!(
+        !got.windows(36)
+            .any(|w| w == a.service_id_string().as_bytes())
+    );
+    let got = rewrite_pins(
+        &len_field(4, &[]),
+        &PinChange::Pin(PinTarget::Group(Zeroizing::new(g))),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        hex(&got),
+        hex(&len_field(4, &len_field(14, &len_field(4, &g))))
+    );
+    // conv_id of the targets and changes.
+    assert_eq!(PinTarget::Contact(a).conv_id(), a.service_id_string());
+    assert_eq!(PinTarget::Group(Zeroizing::new(g)).conv_id(), gid(9));
+    assert_eq!(contact_pin(a).conv_id(), a.service_id_string());
+    assert_eq!(PinChange::Unpin(gid(9)).conv_id(), gid(9));
+    assert_eq!(PIN_LIMIT, 4);
+    // A contact whose entry would not read back as it is refused.
+    for bad in [
+        "11111111-1111-4111-8111-111111111111",
+        "de1e7ed0-0000-4000-8000-000000000000",
+        "8a3c5e4f-1b2d-1c6e-9f80-123456789abc",
+    ] {
+        let aci = Aci::parse_from_service_id_string(bad).unwrap();
+        assert_eq!(
+            rewrite_pins(&len_field(4, &[]), &contact_pin(aci)).unwrap_err(),
+            WriteError::Malformed
+        );
+    }
+}
+
+/// One identifier: `raw` and `ty`, with `extra` inner fields first.
+fn ident_bytes(raw: &[u8], ty: u64, extra: &[u8]) -> Vec<u8> {
+    let mut inner = extra.to_vec();
+    inner.extend(len_field(1, raw));
+    inner.extend(varint_field(2, ty));
+    len_field(2, &inner)
+}
+
+const ACC_OLD: &[u8] = b"account-old-raw!";
+const ACC_NEW: &[u8] = b"account-new-raw!";
+
+/// The manifest fixture's parts: version 5, sourceDevice 1, identifiers
+/// of every type (ACCOUNT, index 6, with an inner field 7 first), a
+/// second ACCOUNT one, `recordIkm`, an unknown field 15.
+fn manifest_parts(second_account: &[u8]) -> Vec<Vec<u8>> {
+    let mut parts = vec![varint_field(1, 5), varint_field(3, 1)];
+    for ty in (0..=11).chain([99]) {
+        if ty == 4 {
+            parts.push(ident_bytes(ACC_OLD, 4, &len_field(7, b"z")));
+        } else {
+            parts.push(ident_bytes(&[ty as u8; 16], ty, &[]));
+        }
+    }
+    parts.push(ident_bytes(second_account, 4, &[]));
+    parts.push(len_field(4, &IKM));
+    parts.push(len_field(15, b"x"));
+    parts
+}
+
+#[test]
+fn manifest_rewrite_keeps_all_identifiers_and_fields() {
+    for second in [&b"account-two-raw!"[..], ACC_OLD] {
+        let parts = manifest_parts(second);
+        let got = rewrite_manifest(&parts.concat(), 6, ACC_OLD, ACC_NEW, 3).unwrap();
+        let mut want = parts.clone();
+        want[0] = varint_field(1, 6);
+        want[1] = varint_field(3, 3);
+        want[6] = ident_bytes(ACC_NEW, 4, &len_field(7, b"z"));
+        assert_eq!(hex(&got), hex(&want.concat()));
+        // The trimmed proto reads it too.
+        let m = proto::ManifestRecord::decode(&got[..]).unwrap();
+        assert_eq!(m.version, 6);
+        assert_eq!(m.identifiers.len(), 14);
+        assert_eq!(m.record_ikm, IKM);
+    }
+
+    // Without sourceDevice: inserted right after the version.
+    let mut parts = manifest_parts(b"account-two-raw!");
+    parts.remove(1);
+    let got = rewrite_manifest(&parts.concat(), 6, ACC_OLD, ACC_NEW, 3).unwrap();
+    let mut want = parts.clone();
+    want[0] = varint_field(1, 6);
+    want.insert(1, varint_field(3, 3));
+    want[6] = ident_bytes(ACC_NEW, 4, &len_field(7, b"z"));
+    assert_eq!(hex(&got), hex(&want.concat()));
+
+    // A version and sourceDevice after the identifiers stay in place.
+    let mut parts = manifest_parts(b"account-two-raw!");
+    let v = parts.remove(0);
+    let d = parts.remove(0);
+    parts.push(d);
+    parts.push(v);
+    let got = rewrite_manifest(&parts.concat(), 6, ACC_OLD, ACC_NEW, 3).unwrap();
+    let n = parts.len();
+    let mut want = parts.clone();
+    want[n - 1] = varint_field(1, 6);
+    want[n - 2] = varint_field(3, 3);
+    want[4] = ident_bytes(ACC_NEW, 4, &len_field(7, b"z"));
+    assert_eq!(hex(&got), hex(&want.concat()));
+
+    // The wrong old id, a CONTACT id, or none: no ACCOUNT identifier.
+    let plain = manifest_parts(b"account-two-raw!").concat();
+    for old in [&b"account-xxx-raw!"[..], &[1u8; 16], b""] {
+        assert_eq!(
+            rewrite_manifest(&plain, 6, old, ACC_NEW, 3).unwrap_err(),
+            WriteError::NoAccount
+        );
+    }
+}
+
+#[test]
+fn malformed_wire_is_refused() {
+    let mut eleven = vec![0x08];
+    eleven.extend([0xff; 10]);
+    eleven.push(0x01);
+    let mut tag_eleven = vec![0xff; 10];
+    tag_eleven.push(0x01);
+    // 10 bytes, but past u64::MAX (a 10th byte above 1).
+    let mut overflow = vec![0x08];
+    overflow.extend([0xff; 9]);
+    overflow.push(0x02);
+    let mut bad: Vec<Vec<u8>> = vec![
+        vec![0x08, 0x80],       // truncated varint value
+        vec![0x80],             // truncated tag
+        eleven,                 // 11-byte varint
+        tag_eleven,             // 11-byte tag
+        overflow,               // a varint past u64::MAX
+        vec![0x0a, 0x05, 1, 2], // length past the end
+        vec![0x09, 1, 2, 3],    // truncated fixed64
+        vec![0x0d, 1, 2],       // truncated fixed32
+        vec![0x00, 0x00],       // field number 0
+        vec![0x02, 0x00],
+        // field number 536_870_912
+        [varint(536_870_912 << 3), vec![0]].concat(),
+    ];
+    for w in [3u8, 4, 6, 7] {
+        bad.push(vec![(1 << 3) | w, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    for b in &bad {
+        assert!(wire::fields(b).is_err(), "{}", hex(b));
+        assert_eq!(record_pins(b).unwrap_err(), WriteError::Malformed);
+        let a = random_aci();
+        assert_eq!(
+            rewrite_pins(b, &contact_pin(a)).unwrap_err(),
+            WriteError::Malformed
+        );
+        // Inside the account record too.
+        let inner = len_field(4, b);
+        assert_eq!(record_pins(&inner).unwrap_err(), WriteError::Malformed);
+        assert_eq!(
+            rewrite_pins(&inner, &PinChange::Unpin(a.service_id_string())).unwrap_err(),
+            WriteError::Malformed
+        );
+        let m = [varint_field(1, 5), b.clone()].concat();
+        assert_eq!(
+            rewrite_manifest(&m, 6, ACC_OLD, ACC_NEW, 3).unwrap_err(),
+            WriteError::Malformed
+        );
+    }
+    // What is accepted: a 10-byte varint, the largest field number,
+    // every accepted wire type.
+    let mut ten = vec![0x08];
+    ten.extend([0xff; 9]);
+    ten.push(0x01);
+    let top = [varint((536_870_911 << 3) | 2), vec![1, 0xaa]].concat();
+    let ok = [
+        ten.clone(),
+        vec![0x09, 0, 0, 0, 0, 0, 0, 0, 0],
+        vec![0x0d, 0, 0, 0, 0],
+        top,
+    ]
+    .concat();
+    let f = wire::fields(&ok).unwrap();
+    assert_eq!(f.len(), 4);
+    assert_eq!((f[0].number, f[0].wire, f[0].bytes), (1, 0, &ten[..]));
+    assert_eq!(f[0].payload, &ten[1..]);
+    assert_eq!(
+        (f[3].number, f[3].wire, f[3].payload),
+        (536_870_911, 2, &[0xaa][..])
+    );
+    assert!(wire::fields(&[]).unwrap().is_empty());
+    assert_eq!(wire::varint_field(1, 300), varint_field(1, 300));
+    assert_eq!(*wire::len_field(14, b"abc"), len_field(14, b"abc"));
+
+    // A StorageRecord with two account fields, none, or one not LEN.
+    let acc = len_field(4, &varint_field(8, 1));
+    for b in [
+        [acc.clone(), acc.clone()].concat(),
+        len_field(9, b"w"),
+        vec![],
+        varint_field(4, 1),
+        [acc.clone(), varint_field(4, 1)].concat(),
+    ] {
+        assert_eq!(record_pins(&b).unwrap_err(), WriteError::Malformed);
+        assert_eq!(
+            rewrite_pins(&b, &contact_pin(random_aci())).unwrap_err(),
+            WriteError::Malformed
+        );
+    }
+    // A pin entry that is not LEN, or whose payload does not decode.
+    for entry in [varint_field(14, 1), len_field(14, &[0x0a, 0x05])] {
+        let b = len_field(4, &entry);
+        assert_eq!(record_pins(&b).unwrap_err(), WriteError::Malformed);
+        assert_eq!(
+            rewrite_pins(&b, &contact_pin(random_aci())).unwrap_err(),
+            WriteError::Malformed
+        );
+    }
+    // A manifest with two versions, none, two sourceDevices, a version
+    // or sourceDevice not a varint, an identifier not LEN, or an
+    // identifier with two raws or two types.
+    let ids = manifest_parts(b"account-two-raw!")[2..].concat();
+    for head in [
+        [varint_field(1, 5), varint_field(1, 5)].concat(),
+        vec![],
+        [varint_field(1, 5), varint_field(3, 1), varint_field(3, 1)].concat(),
+        len_field(1, &[5]),
+        [varint_field(1, 5), len_field(3, &[1])].concat(),
+        [varint_field(1, 5), varint_field(2, 1)].concat(),
+        [
+            varint_field(1, 5),
+            len_field(
+                2,
+                &[len_field(1, b"r"), len_field(1, b"s"), varint_field(2, 1)].concat(),
+            ),
+        ]
+        .concat(),
+        [
+            varint_field(1, 5),
+            len_field(
+                2,
+                &[len_field(1, b"r"), varint_field(2, 1), varint_field(2, 4)].concat(),
+            ),
+        ]
+        .concat(),
+        [varint_field(1, 5), len_field(2, &varint_field(1, 1))].concat(),
+        [varint_field(1, 5), len_field(2, &len_field(2, b"t"))].concat(),
+    ] {
+        let m = [head.clone(), ids.clone()].concat();
+        assert_eq!(
+            rewrite_manifest(&m, 6, ACC_OLD, ACC_NEW, 3).unwrap_err(),
+            WriteError::Malformed,
+            "{}",
+            hex(&head)
+        );
+    }
+}
+
+#[test]
+fn seal_matches_the_node_vector_and_opens() {
+    let item_key: [u8; 32] = unhex(ITEM_KEY_HKDF).try_into().unwrap();
+    let sealed = super::keys::seal_with_iv(&item_key, &[0x04; 12], &unhex(RECORD_PLAINTEXT));
+    assert_eq!(hex(&sealed), RECORD_SEALED);
+    let p = b"some record plaintext";
+    let a = super::keys::seal(&item_key, p);
+    let b = super::keys::seal(&item_key, p);
+    assert_ne!(a, b);
+    assert_eq!(a.len(), 12 + p.len() + 16);
+    assert_eq!(&open(&item_key, &a).unwrap()[..], p);
+    assert_eq!(&open(&item_key, &b).unwrap()[..], p);
+}
+
+/// The manifest fixture sealed at version 5.
+fn sealed_fixture(k: &StorageKey, parts: &[Vec<u8>]) -> proto::StorageManifest {
+    proto::StorageManifest {
+        version: 5,
+        value: seal(&k.manifest_key(5), &parts.concat()),
+    }
+}
+
+#[test]
+fn open_manifest_keeps_the_plaintext_and_every_raw() {
+    let k = key();
+    let parts = manifest_parts(b"account-two-raw!");
+    let m = open_manifest(&k, &sealed_fixture(&k, &parts)).unwrap();
+    assert_eq!(m.version, 5);
+    assert_eq!(&m.plain[..], &parts.concat()[..]);
+    assert_eq!(m.account.as_deref(), Some(ACC_OLD));
+    assert_eq!(m.record_ikm.as_deref().map(|v| &v[..]), Some(&IKM[..]));
+    assert_eq!(m.raws.len(), 14);
+    assert!(m.raws.contains(ACC_OLD) && m.raws.contains(&b"account-two-raw!"[..]));
+    for ty in (0..=11).chain([99]).filter(|t| *t != 4) {
+        assert!(m.raws.contains(&[ty as u8; 16][..]));
+    }
+
+    // An empty ACCOUNT raw is skipped for the first non-empty one; an
+    // empty recordIkm is none.
+    let parts = vec![
+        varint_field(1, 5),
+        ident_bytes(b"", 4, &[]),
+        ident_bytes(ACC_OLD, 4, &[]),
+        len_field(4, &[]),
+    ];
+    let m = open_manifest(&k, &sealed_fixture(&k, &parts)).unwrap();
+    assert_eq!(m.account.as_deref(), Some(ACC_OLD));
+    assert!(m.record_ikm.is_none());
+    // No ACCOUNT identifier.
+    let parts = vec![varint_field(1, 5), ident_bytes(b"c", 1, &[])];
+    assert!(
+        open_manifest(&k, &sealed_fixture(&k, &parts))
+            .unwrap()
+            .account
+            .is_none()
+    );
+
+    // The wrong key, another inner version, too many identifiers.
+    let other = StorageKey::from_master(&[0x2b; 32]);
+    let fx = sealed_fixture(&k, &manifest_parts(b"x"));
+    assert_eq!(
+        open_manifest(&other, &fx).unwrap_err(),
+        ManifestError::Undecryptable
+    );
+    let mut inner = manifest_parts(b"x");
+    inner[0] = varint_field(1, 4);
+    assert_eq!(
+        open_manifest(&k, &sealed_fixture(&k, &inner)).unwrap_err(),
+        ManifestError::Malformed
+    );
+    let mut many = vec![varint_field(1, 5)];
+    many.extend((0..=MAX_STORAGE_RECORDS).map(|_| ident_bytes(b"c", 1, &[])));
+    assert_eq!(
+        open_manifest(&k, &sealed_fixture(&k, &many)).unwrap_err(),
+        ManifestError::Malformed
+    );
+    let garbage = [varint_field(1, 5), vec![0x0a, 0x09]];
+    assert_eq!(
+        open_manifest(&k, &sealed_fixture(&k, &garbage)).unwrap_err(),
+        ManifestError::Malformed
+    );
+    // Not stale-checked: an old version opens.
+    let mut v1 = manifest_parts(b"x");
+    v1[0] = varint_field(1, 1);
+    let sm = proto::StorageManifest {
+        version: 1,
+        value: seal(&k.manifest_key(1), &v1.concat()),
+    };
+    assert_eq!(open_manifest(&k, &sm).unwrap().version, 1);
+}
+
+#[test]
+fn new_storage_ids_are_16_random_bytes_not_taken() {
+    let taken: BTreeSet<Vec<u8>> = (0..64).map(|_| new_storage_id(&BTreeSet::new())).collect();
+    assert_eq!(taken.len(), 64);
+    assert!(taken.iter().all(|id| id.len() == 16));
+    let id = new_storage_id(&taken);
+    assert!(!taken.contains(&id));
+}
+
+#[test]
+fn prepare_write_builds_one_insert_one_delete() {
+    let k = key();
+    for with_ikm in [true, false] {
+        let mut parts = manifest_parts(b"account-two-raw!");
+        if !with_ikm {
+            parts.retain(|p| p != &len_field(4, &IKM));
+        }
+        let m = open_manifest(&k, &sealed_fixture(&k, &parts)).unwrap();
+        let raws = m.raws.clone();
+        let record = storage_record(&account_fixture().parts);
+        let w = prepare_write(&k, &m, Zeroizing::new(record.clone()), 3).unwrap();
+        assert_eq!(w.version, 6);
+        assert_eq!(&w.record[..], &record[..]);
+        assert_eq!(w.new_account.len(), 16);
+        assert!(!raws.contains(&w.new_account));
+
+        let op = proto::WriteOperation::decode(&w.body[..]).unwrap();
+        assert!(!op.clear_all);
+        assert_eq!(op.delete_key, [ACC_OLD.to_vec()]);
+        assert_eq!(op.insert_item.len(), 1);
+        let item = &op.insert_item[0];
+        assert_eq!(item.key, w.new_account);
+        let ikm = with_ikm.then_some(&IKM[..]);
+        let opened = open(&k.item_key(&item.key, ikm), &item.value).unwrap();
+        assert_eq!(&opened[..], &record[..]);
+        if !with_ikm {
+            // The legacy key, not the HKDF one.
+            assert!(open(&k.item_key(&item.key, Some(&IKM)), &item.value).is_err());
+        }
+        let sm = op.manifest.clone().unwrap();
+        assert_eq!(sm.version, 6);
+        let plain = open(&k.manifest_key(6), &sm.value).unwrap();
+        let want = rewrite_manifest(&parts.concat(), 6, ACC_OLD, &w.new_account, 3).unwrap();
+        assert_eq!(hex(&plain), hex(&want));
+        // The body is exactly the encoded operation.
+        assert_eq!(hex(&w.body), hex(&op.encode_to_vec()));
+    }
+
+    // No ACCOUNT identifier: nothing prepared.
+    let parts = vec![varint_field(1, 5), ident_bytes(b"c", 1, &[])];
+    let m = open_manifest(&k, &sealed_fixture(&k, &parts)).unwrap();
+    let rec = Zeroizing::new(storage_record(&[]));
+    assert_eq!(
+        prepare_write(&k, &m, rec, 3).unwrap_err(),
+        WriteError::NoAccount
+    );
+    // The version cannot overflow.
+    let m = OpenedManifest {
+        version: u64::MAX,
+        plain: Zeroizing::new(manifest_parts(b"x").concat()),
+        account: Some(ACC_OLD.to_vec()),
+        record_ikm: None,
+        raws: BTreeSet::new(),
+    };
+    let rec = Zeroizing::new(storage_record(&[]));
+    assert_eq!(
+        prepare_write(&k, &m, rec, 3).unwrap_err(),
+        WriteError::Malformed
+    );
+}
+
+#[test]
+fn write_types_debug_and_errors_carry_no_secrets() {
+    let k = key();
+    let aci = Aci::from_uuid_bytes([0x5c; 16]);
+    let key32 = [0x5c; 32];
+    let aci_s = aci.service_id_string();
+    let gid_s = crate::receive::group_conversation_id(&key32);
+    let forbidden = [
+        "5c".to_owned(),
+        "92".to_owned(),
+        STANDARD.encode(key32),
+        STANDARD.encode([0x5c; 16]),
+        aci_s.clone(),
+        gid_s[2..10].to_owned(),
+    ];
+    let check = |dbg: String| {
+        for f in &forbidden {
+            assert!(!dbg.contains(f.as_str()), "{dbg}");
+        }
+    };
+    check(format!("{:?}", PinTarget::Contact(aci)));
+    check(format!("{:?}", PinTarget::Group(Zeroizing::new(key32))));
+    check(format!("{:?}", PinChange::Pin(PinTarget::Contact(aci))));
+    check(format!("{:?}", PinChange::Unpin(aci_s.clone())));
+    check(format!("{:?}", PinChange::Unpin(gid_s.clone())));
+    let parts = vec![
+        varint_field(1, 5),
+        ident_bytes(&[0x5c; 16], 4, &[]),
+        len_field(4, &[0x5c; 32]),
+    ];
+    let m = open_manifest(&k, &sealed_fixture(&k, &parts)).unwrap();
+    check(format!("{m:?}"));
+    let rec = Zeroizing::new(storage_record(&[bin_entry(aci), group_entry(&key32)]));
+    let w = prepare_write(&k, &m, rec, 3).unwrap();
+    let dbg = format!("{w:?}");
+    check(dbg.clone());
+    assert!(!dbg.contains(&hex(&w.new_account)), "{dbg}");
+    assert!(!dbg.contains(&STANDARD.encode(&w.new_account)), "{dbg}");
+    assert_eq!(format!("{:?}", WriteError::Malformed), "Malformed");
+    assert_eq!(format!("{:?}", WriteError::NoAccount), "NoAccount");
+    let field = len_field(4, &key32);
+    let f = wire::fields(&field).unwrap();
+    check(format!("{f:?}"));
+
+    // Every decoded groupMasterKey is wiped: resolved, of the wrong
+    // length, or a duplicate.
+    for (payload, id) in [
+        (len_field(4, &key32), Some(gid_s.clone())),
+        (len_field(4, &[0x5c; 16]), None),
+        (len_field(4, &key32), Some(gid_s.clone())),
+    ] {
+        let mut pin = PinnedConversation::decode(&payload[..]).unwrap();
+        assert_eq!(entry_id(&mut pin), id);
+        let rec = proto::AccountRecord {
+            pinned_conversations: vec![pin],
+            ..Default::default()
+        };
+        assert!(keys_wiped(&rec));
+    }
+    // A contact entry resolves by the read path's rule.
+    let upper = aci_s.to_uppercase();
+    let mut pin = pin_str(&upper);
+    assert_eq!(entry_id(&mut pin), None); // 0x5c...: not a v4/v7 UUID
+    let good = random_aci();
+    let mut pin = pin_bin(good);
+    assert_eq!(entry_id(&mut pin), Some(good.service_id_string()));
+    let mut pin = pin_str("11111111-1111-4111-8111-111111111111");
+    assert_eq!(entry_id(&mut pin), None);
+}
+
+#[test]
+fn record_pins_follow_the_read_paths_rules() {
+    // Distinct, at most MAX_PINNED, the same as pinned_ids.
+    let mut parts = vec![];
+    for n in 0..40u8 {
+        parts.push(group_entry(&gkey(n)));
+        parts.push(group_entry(&gkey(n)));
+    }
+    let record = storage_record(&parts);
+    let got = record_pins(&record).unwrap();
+    assert_eq!(got.len(), MAX_PINNED);
+    assert_eq!(got, pinned_ids(&mut account_record(parts.clone())));
+    // A pin past the bound still unpins, and pins nothing twice.
+    assert!(
+        rewrite_pins(
+            &record,
+            &PinChange::Pin(PinTarget::Group(Zeroizing::new(gkey(39))))
+        )
+        .unwrap()
+        .is_none()
+    );
+    let got = rewrite_pins(&record, &PinChange::Unpin(gid(39)))
+        .unwrap()
+        .unwrap();
+    let want: Vec<Vec<u8>> = parts[..78].to_vec();
+    assert_eq!(hex(&got), hex(&storage_record(&want)));
+}

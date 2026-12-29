@@ -234,8 +234,9 @@ fn contact_aci(c: &proto::ContactRecord) -> Option<Aci> {
 
 /// [`contact_aci`]'s rule for a `binary` and a `string` spelling: a
 /// non-empty `binary` must be 16 bytes, else `string`; then
-/// [`is_valid_uuid`].
-fn aci_from(binary: &[u8], string: &str) -> Option<Aci> {
+/// [`is_valid_uuid`]. Also the pin write's rule
+/// ([`super::write::entry_id`]).
+pub(super) fn aci_from(binary: &[u8], string: &str) -> Option<Aci> {
     let aci = if !binary.is_empty() {
         let bytes: [u8; 16] = binary.try_into().ok()?;
         Aci::from_uuid_bytes(bytes)

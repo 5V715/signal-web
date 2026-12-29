@@ -4138,6 +4138,84 @@ UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `re
   `setArchived` L4919-4934). signal-web the same: blocking hides nothing, so a blocked pinned
   contact (with a chat or a placeholder) or group is listed under "Pinned".
 
+### 7.9 Pinning from signal-web
+
+Spec: `docs/superpowers/specs/2026-12-29-pin-from-web-design.md`; signal-web:
+`storage_service::wire`, `storage_service::write` (`rewrite_pins`, `rewrite_manifest`,
+`open_manifest`, `prepare_write`), `storage_service::keys::seal`. Desktop at
+`2ad75a9dd52da7ff64b042232400183c406ed4a3`. Write format part: the one write signal-web makes to
+the storage service, the pin list. (The storage job that sends it, the UI and the copy follow
+in their own bullets.)
+
+- **The request, CONFIRMED** (`protos/SignalStorage.proto` L34-39, L67):
+  `WriteOperation { StorageManifest manifest = 1; repeated StorageItem insertItem = 2; repeated
+  bytes deleteKey = 3; bool clearAll = 4; }`; `ManifestRecord.sourceDevice = 3` (uint32),
+  declared between `version` 1 and `identifiers` 2. signal-web declares `WriteOperation`; it
+  still does not declare `sourceDevice`, which the write sets at the wire level (below).
+- **A changed record goes under a new id, CONFIRMED** (`ts/services/storage.preload.ts`
+  L262-285 (L282), `generateStorageID` L207-209): "create it under a new key and delete the
+  existing key"; ids are 16 random bytes. signal-web: the new ACCOUNT id is 16 bytes from
+  `getrandom03::fill`, drawn again while it equals any raw of the manifest; the request has
+  exactly one `insertItem` (the new ACCOUNT record), exactly one `deleteKey` (the old ACCOUNT
+  id) and `clearAll` false.
+- **Sealing, CONFIRMED** (`storage.preload.ts` `encryptRecord` L176-205; `ts/Crypto.node.ts`
+  `encryptProfile` L613-626): the record is sealed with the item key of its new id
+  (`deriveStorageItemKey`: storage key, `recordIkm` and id, the chain of 7.4), as random 12-byte
+  iv ‖ AES-256-GCM ciphertext ‖ tag. signal-web's `seal` matches the node vector of
+  `scripts/storage-vectors.mjs` (iv `[0x04; 12]`) byte for byte.
+- **`recordIkm` kept, CONFIRMED** (`storage.preload.ts` L1176-1188): the previous manifest's
+  `recordIkm` is kept; a new one is made only for a new manifest. signal-web never makes a
+  manifest (a 404 is not created, 7.4), so it never creates or changes a master key, storage key
+  or `recordIkm`; without a `recordIkm` the legacy item key is used, as when reading.
+- **The manifest, CONFIRMED** (`storage.preload.ts` `encryptManifest` L1244-1260 (L1246)):
+  `version`, `sourceDevice: itemStorage.user.getDeviceId() ?? 0`, the identifiers and
+  `recordIkm`, sealed with the manifest key of `version`. signal-web: version v+1 (the manifest
+  just read, plus one), `sourceDevice` our device id, sealed with the key of v+1.
+- **How Desktop writes pins, CONFIRMED** (`ts/services/storageRecordOps.preload.ts`
+  `toAccountRecord` L440, L498-557): a contact is `{serviceIdBinary, serviceId: null, e164}`, a
+  GV2 group `groupMasterKey`, a GV1 group `legacyGroupId`, the Signal chat `releaseNotes: {}`;
+  ids it cannot resolve are dropped.
+- **DIFFERS: a new contact pin is `serviceIdBinary` only.** Desktop also writes the contact's
+  `e164` (L515-527), which signal-web never knows. The new entry is
+  `pinnedConversations { contact { serviceIdBinary = uuid16 } }`; a group's is
+  `pinnedConversations { groupMasterKey = key32 }`. Desktop reads the binary form first
+  (`fromServiceIdBinaryOrString`, 7.8).
+- **DIFFERS: pins signal-web cannot resolve are kept.** Desktop rebuilds the list from its
+  resolved ids (L498-557); signal-web cannot resolve e164-only, PNI, `legacyGroupId` and
+  `releaseNotes` pins or a key of another length (7.8), so it never touches them: an unpin
+  removes only the entries that resolve to the chat, and a pin adds one entry.
+- **DIFFERS: the limit is a constant 4** (`PIN_LIMIT`, Desktop's `getPinnedConversationLimit`
+  default, `ts/util/Conversation.preload.ts` L45-48): signal-web reads no remote config, so
+  `global.pinnedChatLimit` is not read.
+- **INFERRED: a wire-level rewrite, for byte fidelity** (signal-web's own rule). The trimmed proto
+  declares few fields (7.4), so a decode and re-encode would drop the rest of the account. The
+  write therefore never re-encodes a decoded record or manifest:
+  - ACCOUNT record: of the `StorageRecord`, exactly one field 4 (LEN) is required; inside the
+    `AccountRecord` every field but 14 is copied verbatim and in order (unknown fields, the
+    profile key, settings, unresolvable pins). An unpin removes, in place, every field-14 entry
+    that resolves to the chat (both ACI spellings, duplicates, also past the 32 bound); a pin
+    that is already there changes nothing; a new entry goes right after the last field-14 entry,
+    or at the end of the `AccountRecord` when there is none. Only the `AccountRecord`'s length
+    prefix and the `StorageRecord` around it are re-encoded.
+  - Manifest: the version (field 1, exactly once) is replaced in place; `sourceDevice` (field 3,
+    at most once) is replaced in place, or inserted right after field 1 (the order Desktop's
+    encoder writes); of the identifiers only the first ACCOUNT one whose raw is the record read
+    gets its raw swapped, its other inner fields kept. Every other identifier of every type,
+    `recordIkm` and unknown fields are copied byte for byte.
+- **INFERRED: what cannot be read exactly is refused, never "fixed"** (signal-web's own rule).
+  Wire types 3, 4, 6 and 7, a varint over 10 bytes or past `u64::MAX`, a field number outside
+  1..=536 870 911, a length past the end, two or no account fields, a pin entry that is not LEN
+  or does not decode, two or no manifest versions, two `sourceDevice`s, an identifier with two
+  raws or two types: nothing is written. A manifest without the ACCOUNT identifier read, or
+  without an ACCOUNT record, writes nothing either. A pin of a contact whose entry would not
+  read back as it (a reserved or not `isValidUuid` ACI, 7.8) is refused too: it could never be
+  found again, so each pin would add one more entry.
+- **Secrets:** every plaintext (record and manifest) and the encoded request are `Zeroizing`;
+  every decoded `groupMasterKey` is wiped (resolved, skipped or a duplicate, also when its entry
+  fails to decode); the sealing buffer is allocated at its final size and encrypted in place.
+  The write's types print no id, key or raw in `Debug`, and its errors carry nothing. The
+  prost `Bytes` residual of 7.4 applies to each decoded pin entry.
+
 ## 8. Phone layout and installed app
 
 Spec: `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md`; plan rulings R4-R6.
