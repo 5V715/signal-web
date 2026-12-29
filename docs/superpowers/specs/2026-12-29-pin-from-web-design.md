@@ -94,6 +94,29 @@ storage sync) is overwritten by the older list copy until that chat's next updat
 - The worker forwards only ids it lists; the core re-checks that the id is a pin-able
   conversation id (an ACI or a `g:` group id it knows) before writing.
 
+## Calls made after the builder check (mine, as Desktop where it applies)
+- **Runs inside the storage job.** A pin change is queued to the storage worker and runs in its
+  serialized job: first a normal sync (apply the latest manifest, as today), then the write of
+  version v+1 built from that just-applied manifest, under the same commit gate, persist lock
+  and aborts (key changed, store wiped, connection ended). No write runs beside a sync, so a
+  sync can never commit an older version or older pins over the write.
+- **Local state after the write:** version v+1, the new ACCOUNT storage id and the new pin list,
+  staged and committed together (`client/storage-state`, `client/storage-pinned`), then
+  `conversationUpdated` for the changed chats. The records between v and v+1 were applied by the
+  sync that ran first, so nothing is skipped.
+- **No key / backoff:** while the storage key is missing or dropped, or a decrypt stop is pending,
+  a pin change is refused with an error toast (nothing queued). A successful write resets the
+  storage backoff, as Desktop's upload does (facts §7.5 gets the write case).
+- **Manifest rewrite at the wire level too:** the writer keeps every manifest identifier (all
+  types, including ones the reader skips) and every other field byte for byte, swaps only the
+  ACCOUNT identifier, sets the version to v+1 and sets `sourceDevice` as Desktop's upload does
+  (our device id — verify); `recordIkm` is kept as read.
+- **Matching against the raw record:** the limit counts the pins signal-web lists (the resolved,
+  deduplicated chats), as Desktop counts its resolved `pinnedConversationIds`. Unpin X removes
+  every entry that resolves to X (both spellings, duplicates). Entries that resolve to no chat
+  are kept untouched. A new contact pin is written in the identifier form Desktop writes
+  (verify); a new group pin as its `groupMasterKey`.
+
 ## Left to the builder (verify against Desktop at the facts §7.8 commit)
 - Desktop's exact write path: `storage.preload.ts` upload (new manifest version, record id
   generation, WriteOperation shape, `deleteKey`, the 409 handling and its attempt bound), and
