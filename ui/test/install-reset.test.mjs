@@ -8,7 +8,8 @@ import * as release from "../../web/release.mjs";
 
 /**
  * A fake InstallStore that logs every call in order. `fail` switches:
- * unregister: "false" | "reject"; deleteCache: Set of names that reject; deleteDatabase: true = reject.
+ * unregister: "false" | "reject"; deleteCache: Set of names that reject; deleteCacheFalse: Set of names that resolve false;
+ * deleteDatabase: true = reject.
  */
 function fakeStore({ regs = 2, keys = ["release-6", "release-7", "other", "releases"], fail = {}, lock } = {}) {
   const log = [];
@@ -26,7 +27,7 @@ function fakeStore({ regs = 2, keys = ["release-6", "release-7", "other", "relea
     async deleteCache(name) {
       log.push(`deleteCache:${name}`);
       if (fail.deleteCache?.has(name)) throw new Error("delete failed");
-      return true;
+      return !fail.deleteCacheFalse?.has(name);
     },
     async deleteDatabase(name) {
       log.push(`deleteDatabase:${name}`);
@@ -85,11 +86,22 @@ test("a_later_failure_still_tries_the_rest_and_reports_false", async () => {
   }
 });
 
+test("a_cache_that_is_already_gone_is_not_a_failure", async () => {
+  const { store, log } = fakeStore({ fail: { deleteCacheFalse: new Set(["release-6"]) } });
+  assert.equal(await clearInstall(store), true);
+  assert.ok(log.includes("deleteCache:release-7") && log.includes("deleteDatabase:sw-meta"), JSON.stringify(log));
+});
+
 test("waits_for_a_running_install", async () => {
   let release_;
   const held = new Promise((r) => { release_ = r; });
   const { store, log } = fakeStore({
-    lock: async (fn) => { log.push("lock-wait"); await held; log.push("lock"); return fn(); },
+    lock: async (fn) => {
+      log.push("lock-wait");
+      await held;
+      log.push("lock");
+      try { return await fn(); } finally { log.push("unlock"); }
+    },
   });
   const p = clearInstall(store);
   for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
@@ -164,7 +176,13 @@ test("browser_store_uses_the_page_apis", async () => {
   }
   {
     const { g } = fakeGlobals({ dbEvents: ["error"] });
-    await assert.rejects(browserInstallStore(g).deleteDatabase("sw-meta"));
+    await assert.rejects(browserInstallStore(g).deleteDatabase("sw-meta"), /idb error/, "carries req.error");
+  }
+  {
+    // req.error null: the fallback error is used.
+    const { g } = fakeGlobals();
+    g.indexedDB = { deleteDatabase() { const r = fakeRequest(["error"]); r.error = null; return r; } };
+    await assert.rejects(browserInstallStore(g).deleteDatabase("sw-meta"), /deleteDatabase failed/);
   }
   {
     const { g, calls } = fakeGlobals();

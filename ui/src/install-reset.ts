@@ -16,6 +16,7 @@ export interface InstallStore {
   /** Every service worker registration of this origin. */
   registrations(): Promise<readonly { unregister(): Promise<boolean> }[]>;
   cacheKeys(): Promise<readonly string[]>;
+  /** Resolves false when no cache of that name exists (already gone, which is the goal); rejects on error. */
   deleteCache(name: string): Promise<boolean>;
   /** Resolves on success, rejects on error; "blocked" only waits (the SW's connections are short-lived). */
   deleteDatabase(name: string): Promise<void>;
@@ -40,6 +41,7 @@ export async function clearInstall(store: InstallStore): Promise<boolean> {
       for (const key of await store.cacheKeys()) {
         if (!key.startsWith(RELEASE_CACHE_PREFIX)) continue;
         try {
+          // false = already gone, which is the goal; only a rejection is a failure.
           await store.deleteCache(key);
         } catch {
           ok = false;
