@@ -3631,3 +3631,23 @@ test("decline_goes_to_the_core_and_fails_with_fixed_codes", async () => {
   assert.deepEqual(out.slice(n).filter((e) => e.t === "declineFailed"), [{ t: "declineFailed", convId: "a", code: "locked" }]);
   assert.equal(declines.length, 6);
 });
+
+// pin-bug: a list read before a storage sync's commit must not undo that sync's update.
+test("a_conversation_update_during_the_list_load_is_not_undone_by_the_older_list", async () => {
+  const core = fakeCore();
+  const self = { ...conv, id: "aci:9", title: "Note to Self", noteToSelf: true };
+  // The core read the list (Note to Self not pinned yet) before the sync committed the pins,
+  // and answers only after the sync's conversationUpdated.
+  let answer;
+  core.client.conversations = () => new Promise((r) => { answer = () => r(JSON.stringify([self])); });
+  const out = [];
+  startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+  await settle();
+  core.emit({ type: "conversationUpdated", conversation: { ...self, pinned: 0 } });
+  await Promise.resolve();
+  answer();
+  await settle();
+  const posts = out.filter((e) => e.t === "conversations");
+  const last = posts.flatMap((e) => e.items).filter((c) => c.id === "aci:9").at(-1);
+  assert.equal(last.pinned, 0, `the renderer's last copy of Note to Self lost its pin: ${JSON.stringify(posts)}`);
+});
