@@ -1832,10 +1832,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * chats screen (a lock) and with a removed chat. `typingEl`: the open chat's bubble, if drawn.
    */
   const typing = new Map<string, string[]>();
-  // The draft revision (Desktop's saveDraft check, facts 11.2): raised only when an open chat's
-  // trimmed draft changed, compared here; the shell bumps when a settled revision differs from
-  // the last one. One counter for all chats, so a revision never repeats. Nothing of the text
-  // leaves the renderer: the shell learns only how often it changed.
+  // The draft revision (Desktop's saveDraft check, facts 11.2): raised with each composing
+  // report, and only then (a report goes when the raw draft changed and has text, or on its
+  // change to empty); the shell bumps when a settled revision differs from the last one. One
+  // counter for all chats, so a revision never repeats. Nothing of the text leaves the renderer:
+  // the shell learns only how many reports there were.
   let draftRev = 0;
   let typingEl: HTMLElement | null = null;
   const typersOf = (convId: string): readonly string[] =>
@@ -2187,26 +2188,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // 100 ms draft debounce and 300 ms throttle on it, and the core owns every timer and send.
     // A send clears the textarea without an input event, so it reports no "empty": on purpose,
     // the core clears its timers on a send (Desktop sends no STOPPED for it).
-    // Whitespace only counts as empty (Desktop's saveDraft, composer.preload L1697-1705). Each
-    // report carries the draft revision (draftRev, raised when the trimmed draft changed), never
-    // anything of the text, so the shell can skip a settled draft that did not change
-    // (L1707-1722).
+    // A report goes when the raw draft changed (Desktop compares the untrimmed text,
+    // composer.preload L1707-1722); whitespace only counts as empty (L1697-1705) and is reported
+    // once, on the change to empty. Each report carries a new draft revision (draftRev), never
+    // anything of the text, so the shell learns only how many reports there were.
     let composingText = false;
     let composingLastText = "";
     const reportComposing = (): void => {
       const cur = st.convs.get(convId);
       if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
-      const trimmed = ta.value.trim();
-      if (trimmed !== composingLastText) {
-        composingLastText = trimmed;
-        draftRev++;
-      }
-      if (trimmed !== "") {
+      const raw = ta.value;
+      if (raw === composingLastText) return;
+      composingLastText = raw;
+      if (raw.trim() !== "") {
         composingText = true;
-        send({ t: "composing", convId, hasText: true, rev: draftRev });
+        send({ t: "composing", convId, hasText: true, rev: ++draftRev });
       } else if (composingText) {
         composingText = false;
-        send({ t: "composing", convId, hasText: false, rev: draftRev });
+        send({ t: "composing", convId, hasText: false, rev: ++draftRev });
       }
     };
     ta.addEventListener("input", (e) => {

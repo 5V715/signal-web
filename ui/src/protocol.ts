@@ -508,10 +508,10 @@ export type RendererAction =
   /**
    * Typing indicators: the open chat's draft changed and has text (`hasText`; whitespace only
    * counts as empty), or became empty (once). `rev`: the renderer's draft revision, a counter it
-   * raises only when the trimmed draft changed (compared in the renderer), so the shell can tell
-   * an unchanged settled draft (Desktop's saveDraft check). Nothing derived from the text: the
-   * shell learns only how often the draft changed. Shell memory only, never forwarded, stored or
-   * logged. Only a report: the shell debounces and bounds it, the core decides what is sent.
+   * raises with each report and only then (the raw draft changed, compared in the renderer), so
+   * the shell can tell an unchanged settled draft (Desktop's saveDraft check). Nothing derived
+   * from the text: the shell learns only how many reports there were. Shell memory only, never
+   * forwarded, stored or logged. Only a report: the shell debounces and bounds it, the core decides what is sent.
    */
   | { t: "composing"; convId: string; hasText: boolean; rev: number }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */

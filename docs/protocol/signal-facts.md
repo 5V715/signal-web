@@ -4971,10 +4971,14 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
     under 100 ms postpones it.
   - signal-web: the renderer reports each change of the draft (`{t: "composing", convId,
     hasText, rev}`, "empty" once after "has text"). Whitespace-only text counts as empty
-    (`hasText: false`). `rev` is the renderer's draft revision: one counter for all chats,
-    raised only when the trimmed draft differs from the last one the renderer saw. The
-    comparison happens in the renderer. No hash, salt or anything else derived from the text
-    is sent, so the shell learns only how often the draft changed.
+    (`hasText: false`) and is reported only once, on the change to empty. A report goes when
+    the raw (untrimmed) draft differs from the last one the renderer saw, as Desktop compares
+    the untrimmed text (L1707-1722). The comparison happens in the renderer. `rev` is the
+    renderer's draft revision: one counter for all chats, raised with each report and only
+    then, so every report carries a new value. No hash, salt or anything else derived from the
+    text is sent, so the shell learns only how many reports there were. (A first version
+    compared the trimmed text, which showed the shell which keystrokes were whitespace, and so
+    word lengths: final re-review 3.)
   - The boundary: renderer → shell is exactly `{t: "composing", convId, hasText, rev}`, with
     `rev` a safe non-negative integer, own data properties only (`exactKeys`, strictly
     validated). `rev` stays in the shell's memory: it is never forwarded, stored or logged.
@@ -4992,16 +4996,17 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
       clears its draft.
   - The core's throttle then sees forwards at least 300 ms apart, as Desktop's
     `throttledBumpTyping` would pass them.
-  - DIFFERS (timing only): two exact Desktop details are not copied.
+  - DIFFERS (timing only): three exact Desktop details are not copied.
     - Desktop compares the body ranges too (`isEqual(bodyRanges, draftBodyRanges)`, L1709); a
       style-only change fires no input event here.
     - Desktop bumps for a first whitespace-only draft when none was saved (L1707-1722); the
       ruling counts whitespace as empty.
-    - Desktop compares the settled text with the saved draft. A burst that returns to the saved
-      text (typing a letter and deleting it) raises `rev` twice, so signal-web bumps where
-      Desktop would not.
+    - Desktop compares the settled text with the saved draft. signal-web's reports carry a new
+      `rev` each, so after a burst that returns to the saved text (typing a letter and deleting
+      it) signal-web bumps where Desktop would not.
   - Tests: `composer_reports_each_change_and_only_where_it_may_send`,
     `composer_reports_a_revision_never_the_text`,
+    `every_composing_report_carries_a_new_revision`,
     `composing_reports_carry_nothing_derived_from_the_text`,
     `shell_forwards_composing_after_desktops_draft_debounce_and_throttle`,
     `shell_bumps_only_for_a_changed_settled_draft`,
@@ -5299,8 +5304,8 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   in each of at most 64 chats (`MAX_TYPERS_PER_CHAT`, `MAX_TYPING_CHATS`; a new one past that
   is dropped) and clears them on leaving the chats screen (a lock) and with a removed chat. The
   composer reports `{t: "composing", convId, hasText, rev}` on each change of the draft ("empty"
-  once after a reported "has text"; whitespace only is empty; `rev` the draft revision counter,
-  with nothing derived from the text, 11.2), while editing too. The shell's command to the worker stays
+  once after a reported "has text"; whitespace only is empty; `rev` a new revision with each
+  report, with nothing derived from the text, 11.2), while editing too. The shell's command to the worker stays
   `{t: "composing", convId, hasText}`. The shell takes it only for the open, known
   chat on the chats screen, where the composer may send (a group "ok"). It runs Desktop's
   100 ms draft debounce, then forwards at most one "has text" per 300 ms (`COMPOSING_MS`, with a

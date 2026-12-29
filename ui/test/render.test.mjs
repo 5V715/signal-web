@@ -10489,9 +10489,9 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
 });
 
 test("composer_reports_a_revision_never_the_text", () => {
-  // Final re-review 2 (Desktop's draft check, composer.preload L1697-1722): each report carries
-  // `rev`, a counter the renderer raises only when its trimmed draft changed; the shell bumps when
-  // the settled revision changed. Whitespace only counts as empty.
+  // Final re-review 3 (Desktop compares the raw draft, composer.preload L1707-1722): `rev` rises
+  // only together with a report, so the shell learns only how many reports there were.
+  // Whitespace only counts as empty and is not reported while the draft is empty.
   const r = typingRenderer([ANA, CREW], "Ana");
   const comp = () => r.sent.filter((a) => a.t === "composing");
   typeIn(r.document, "  ");
@@ -10505,14 +10505,29 @@ test("composer_reports_a_revision_never_the_text", () => {
     assert.ok(Number.isSafeInteger(x.rev) && x.rev >= 0, String(x.rev));
     assert.equal(x.hasText, true);
   }
-  assert.equal(b.rev, a.rev, "a trailing space: the trimmed draft did not change");
+  assert.ok(b.rev > a.rev, "a trailing space changes the raw draft: a new revision");
   assert.ok(c.rev > b.rev, "changed: a new revision");
   typeIn(r.document, " \n\t ");
   const e = comp()[3];
   assert.equal(e.hasText, false, "whitespace only is empty");
-  assert.ok(e.rev > c.rev, "emptied: changed");
+  assert.ok(e.rev > c.rev, "emptied: a new revision");
   typeIn(r.document, "   ");
   assert.equal(comp().length, 4, "empty once");
+});
+
+test("every_composing_report_carries_a_new_revision", () => {
+  // Final re-review 3: no report repeats a revision and none is skipped, whatever was typed
+  // (whitespace edits while empty, an unchanged value), so the revisions say only how many
+  // reports there were.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  for (const t of ["a", "a ", "a  ", "a b", "", " ", "  ", "x", "x", "x\n", "\t", "y"]) typeIn(r.document, t);
+  r.open("Crew");
+  for (const t of ["g", "g ", ""]) typeIn(r.document, t);
+  const revs = r.sent.filter((a) => a.t === "composing").map((a) => a.rev);
+  assert.deepEqual(revs, revs.map((_, i) => revs[0] + i), `consecutive, no repeats or gaps: ${revs}`);
+  // "a" "a " "a  " "a b" "" | "x" "x\n" "\t" "y" | "g" "g " "": whitespace while empty and the
+  // repeated "x" are not reported.
+  assert.equal(revs.length, 12);
 });
 
 test("composing_reports_carry_nothing_derived_from_the_text", () => {
