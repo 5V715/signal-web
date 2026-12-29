@@ -567,3 +567,21 @@ fn drop_pairs_turns_only_those_pairs_off() {
     );
     assert!(inc.drop_pairs(&BTreeSet::new()).is_empty());
 }
+
+/// Final re-review nit: a bump means the setting is on again, so it ends
+/// `draining`. Off while a STARTED is in flight, on again, we type, then
+/// that STARTED fails: the new STARTED still goes and the chat stays.
+#[test]
+fn a_bump_after_the_setting_is_back_keeps_the_chat_when_the_old_started_fails() {
+    let mut out = Outgoing::default();
+    out.bump(C, 0);
+    let g = out.generation(C);
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    out.setting_off();
+    // On again (nothing to do in `Outgoing`), and we type.
+    assert!(out.bump(C, 1_000), "a new STARTED is queued");
+    out.send_failed(C, g);
+    assert!(out.tracks(C), "the chat is not forgotten");
+    assert_eq!(out.take_pending(), vec![(C.to_owned(), true)]);
+    assert_eq!(out.next_due(), Some(1_000 + PAUSE_MS));
+}

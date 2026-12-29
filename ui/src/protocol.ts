@@ -506,10 +506,13 @@ export type RendererAction =
    */
   | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
   /**
-   * Typing indicators: the open chat's draft changed and has text (`hasText`), or became empty
-   * (once). Only a report: the shell debounces and bounds it, the core decides what is sent.
+   * Typing indicators: the open chat's draft changed and has text (`hasText`; whitespace only
+   * counts as empty), or became empty (once). `fp`: the draft's fingerprint (a uint32, salted per
+   * renderer; never the text), so the shell can tell an unchanged settled draft (Desktop's
+   * saveDraft check). Only a report: the shell debounces and bounds it, the core decides what is
+   * sent.
    */
-  | { t: "composing"; convId: string; hasText: boolean }
+  | { t: "composing"; convId: string; hasText: boolean; fp: number }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -2414,7 +2417,20 @@ function typingOf(o: Rec): { convId: string; sender: string; on: boolean } | nul
   return convId !== null && typeof sender === "string" && TYPER_ID.test(sender) && on !== null ? { convId, sender, on } : null;
 }
 
-/** `composing`: exactly "t", `convId` (1..LIMITS.id) and `hasText` (a boolean). */
+/**
+ * The renderer's `composing`: exactly "t", `convId` (1..LIMITS.id), `hasText` (a boolean) and `fp`
+ * (an integer 0..2^32-1), own data properties only.
+ */
+function composingActionOf(o: Rec): { t: "composing"; convId: string; hasText: boolean; fp: number } | null {
+  if (!exactKeys(o, ["convId", "hasText", "fp"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const hasText = bool(o, "hasText");
+  const fp = own(o, "fp");
+  if (typeof fp !== "number" || !Number.isInteger(fp) || fp < 0 || fp > 0xffffffff) return null;
+  return convId !== null && hasText !== null ? { t: "composing", convId, hasText, fp } : null;
+}
+
+/** The shell's `composing` to the worker: exactly "t", `convId` (1..LIMITS.id) and `hasText`. */
 function composingOf(o: Rec): { t: "composing"; convId: string; hasText: boolean } | null {
   if (!exactKeys(o, ["convId", "hasText"])) return null;
   const convId = str(o, "convId", LIMITS.id);
@@ -2590,7 +2606,7 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "pictures":
       return parsePictures(o);
     case "composing":
-      return composingOf(o);
+      return composingActionOf(o);
     default:
       return null;
   }

@@ -300,7 +300,8 @@ struct Slot {
     /// [`Outgoing::send_failed`] says.
     in_flight: bool,
     /// The setting went off while this chat was tracked
-    /// ([`Outgoing::setting_off`]): it only waits for its one STOPPED.
+    /// ([`Outgoing::setting_off`]): it only waits for its one STOPPED,
+    /// until a bump (the setting is on again) ends it.
     draining: bool,
     /// Which tracking of the chat this is ([`Outgoing::generation`]).
     generation: u64,
@@ -377,7 +378,10 @@ impl Outgoing {
     /// Desktop `bumpTyping` (conv L1305-1317) at `at_ms`: no refresh timer
     /// yet queues a STARTED and arms one; the pause is always re-armed.
     /// `true` when a value was queued.
+    /// A bump means the setting is on (`composing` checks it), so the chat
+    /// is no longer draining.
     fn run_bump(slot: &mut Slot, at_ms: u64) -> bool {
+        slot.draining = false;
         slot.last_bump = at_ms;
         slot.trailing_due = None;
         slot.pause_due = Some(at_ms.saturating_add(PAUSE_MS));

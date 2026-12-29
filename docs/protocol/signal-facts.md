@@ -4970,15 +4970,31 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   - So Desktop's STARTED goes 100 ms after the typing pauses, and continuous typing with gaps
     under 100 ms postpones it.
   - signal-web: the renderer reports each change of the draft (`{t: "composing", convId,
-    hasText}`, "empty" once after "has text"). The shell restarts a `COMPOSING_DEBOUNCE_MS`
-    (100 ms) timer on each report. When the draft settles, a non-empty one goes to the worker
-    through the shell's `COMPOSING_MS` (300 ms) throttle, which is also lodash-style with a
-    trailing call, and an empty one goes once after a forwarded "has text". The core's throttle
-    then sees forwards at least 300 ms apart, as Desktop's `throttledBumpTyping` would pass
-    them.
+    hasText, fp}`, "empty" once after "has text"). Whitespace-only text counts as empty
+    (`hasText: false`). `fp` is a fingerprint of the draft (a salted 32-bit FNV-1a, with a new
+    salt for each renderer; never the text), validated strictly at the boundary as an integer
+    0..2^32-1.
+  - The shell restarts a `COMPOSING_DEBOUNCE_MS` (100 ms) timer on each report. When the draft
+    settles:
+    - A non-empty one that differs from the chat's last settled draft (`fp`, Desktop's saved
+      draft check) goes to the worker through the shell's `COMPOSING_MS` (300 ms) throttle,
+      which is also lodash-style with a trailing call. An unchanged one bumps nothing.
+    - An empty one clears the last settled draft and goes once after a forwarded "has text".
+    - A forwarded text, edit or attachment send clears the last settled draft, as Desktop
+      clears its draft.
+  - The core's throttle then sees forwards at least 300 ms apart, as Desktop's
+    `throttledBumpTyping` would pass them.
+  - DIFFERS (timing only): two exact Desktop details are not copied.
+    - Desktop compares the body ranges too (`isEqual(bodyRanges, draftBodyRanges)`, L1709); a
+      style-only change fires no input event here.
+    - Desktop bumps for a first whitespace-only draft when none was saved (L1707-1722); the
+      ruling counts whitespace as empty.
   - Tests: `composer_reports_each_change_and_only_where_it_may_send`,
+    `composer_fingerprints_the_draft_never_its_text`,
     `shell_forwards_composing_after_desktops_draft_debounce_and_throttle`,
-    `shell_bounds_composing_to_one_has_text_per_300ms`.
+    `shell_bumps_only_for_a_changed_settled_draft`,
+    `shell_bounds_composing_to_one_has_text_per_300ms`,
+    `typing_view_update_and_composing_action_are_strict`.
 - **signal-web rule: only the open chat's draft goes.** The shell checks its gates (the open,
   known chat on the chats screen whose composer may send) on each report and again when the
   draft settles or the trailing call runs; a draft of a chat closed or left within those 100 ms
@@ -5011,7 +5027,9 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
   success owes the one STOPPED, and a failure or skip forgets the chat, so nothing goes (tests
   `setting_off_while_a_started_is_in_flight_keeps_its_stopped`,
   `setting_off_while_a_started_is_in_flight_then_fails_sends_nothing`,
-  `a_failed_started_with_the_setting_on_keeps_the_chat`).
+  `a_failed_started_with_the_setting_on_keeps_the_chat`). A bump means the setting is on again
+  and ends that wait, so a later failure of the old STARTED leaves the new tracking alone (test
+  `a_bump_after_the_setting_is_back_keeps_the_chat_when_the_old_started_fails`).
 - **Recipients, CONFIRMED** (conv L1497-1604): never to ourselves (Note to Self); a group with no
   other member or that we are not a member of gets nothing (tests
   `typing_to_note_to_self_is_never_sent`, `typing_to_a_group_we_left_is_not_sent`).
@@ -5268,8 +5286,10 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   passes it on for known chats on the chats screen only. The renderer keeps at most 32 typers
   in each of at most 64 chats (`MAX_TYPERS_PER_CHAT`, `MAX_TYPING_CHATS`; a new one past that
   is dropped) and clears them on leaving the chats screen (a lock) and with a removed chat. The
-  composer reports `{t: "composing", convId, hasText}` on each change of the draft ("empty" once
-  after a reported "has text"), while editing too. The shell takes it only for the open, known
+  composer reports `{t: "composing", convId, hasText, fp}` on each change of the draft ("empty"
+  once after a reported "has text"; whitespace only is empty; `fp` the draft's salted
+  fingerprint, never its text), while editing too. The shell's command to the worker stays
+  `{t: "composing", convId, hasText}`. The shell takes it only for the open, known
   chat on the chats screen, where the composer may send (a group "ok"). It runs Desktop's
   100 ms draft debounce, then forwards at most one "has text" per 300 ms (`COMPOSING_MS`, with a
   trailing call) (11.2). The worker calls `composing` only for the chat the shell opened in this

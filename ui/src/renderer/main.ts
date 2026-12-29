@@ -1832,6 +1832,15 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * chats screen (a lock) and with a removed chat. `typingEl`: the open chat's bubble, if drawn.
    */
   const typing = new Map<string, string[]>();
+  // The draft fingerprint's salt, new for each renderer: a fingerprint says nothing across
+  // sessions and gives the shell no fixed table to look a short draft up in.
+  const draftSalt = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+  /** A salted 32-bit FNV-1a of `text` (UTF-16 code units): equal texts, equal fingerprints. */
+  const draftFingerprint = (text: string): number => {
+    let h = (0x811c9dc5 ^ draftSalt) >>> 0;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    return h;
+  };
   let typingEl: HTMLElement | null = null;
   const typersOf = (convId: string): readonly string[] =>
     st.convs.get(convId)?.noteToSelf === true ? [] : typing.get(convId) ?? [];
@@ -2182,16 +2191,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // 100 ms draft debounce and 300 ms throttle on it, and the core owns every timer and send.
     // A send clears the textarea without an input event, so it reports no "empty": on purpose,
     // the core clears its timers on a send (Desktop sends no STOPPED for it).
+    // Whitespace only counts as empty (Desktop's saveDraft, composer.preload L1697-1705). Each
+    // report carries the draft's fingerprint (draftFingerprint), never its text, so the shell can
+    // skip a settled draft that did not change (L1707-1722).
     let composingText = false;
     const reportComposing = (): void => {
       const cur = st.convs.get(convId);
       if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
-      if (ta.value !== "") {
+      const fp = draftFingerprint(ta.value);
+      if (ta.value.trim() !== "") {
         composingText = true;
-        send({ t: "composing", convId, hasText: true });
+        send({ t: "composing", convId, hasText: true, fp });
       } else if (composingText) {
         composingText = false;
-        send({ t: "composing", convId, hasText: false });
+        send({ t: "composing", convId, hasText: false, fp });
       }
     };
     ta.addEventListener("input", (e) => {

@@ -218,7 +218,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // with the session.
   let composingAt = Number.NEGATIVE_INFINITY;
   const composingText = new Set<string>();
-  let composingDraft: { convId: string; hasText: boolean } | null = null;
+  let composingDraft: { convId: string; hasText: boolean; fp: number } | null = null;
+  // Each chat's last settled non-empty draft, by the renderer's fingerprint (Desktop's saved
+  // draft, composer.preload L1707-1722): a settled draft equal to it bumps nothing. Known chats
+  // only; cleared by an empty draft or a send, and with the session.
+  const composingLast = new Map<string, number>();
   let composingTimer: ReturnType<typeof setTimeout> | null = null;
   let composingTrailing: ReturnType<typeof setTimeout> | null = null;
   let composingTrailingConv: string | null = null;
@@ -366,6 +370,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     composingAt = Number.NEGATIVE_INFINITY;
     composingText.clear();
     composingDraft = null;
+    composingLast.clear();
     if (composingTimer !== null) clearTimeout(composingTimer);
     composingTimer = null;
     if (composingTrailing !== null) clearTimeout(composingTrailing);
@@ -1324,6 +1329,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           cmd.token = token;
           textTokens.set(token, a.convId);
         }
+        // A send clears the draft (Desktop): the same text typed again is a change.
+        composingLast.delete(a.convId);
         toWorker(cmd);
         return;
       }
@@ -1331,6 +1338,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "edit":
       case "delete":
       case "retry":
+        if (a.t === "edit") composingLast.delete(a.convId);
         forwardAction(a);
         return;
       case "members":
@@ -1417,6 +1425,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         toWorker({ t: a.t });
         return;
       case "sendAttachment":
+        composingLast.delete(a.convId);
         forwardSend(a);
         return;
       case "cancelAttachmentSend":
@@ -1439,7 +1448,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // path (facts 11.2): each report restarts the debounce; see composingSettled. The core
         // owns every timer and send: this only bounds what a renderer can make the worker do.
         if (!composingOpen(a.convId)) return;
-        composingDraft = { convId: a.convId, hasText: a.hasText };
+        composingDraft = { convId: a.convId, hasText: a.hasText, fp: a.fp };
         if (composingTimer !== null) clearTimeout(composingTimer);
         composingTimer = setTimeout(composingSettled, COMPOSING_DEBOUNCE_MS);
         return;
@@ -1540,7 +1549,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
 
   /**
    * The draft settled (Desktop's `debounce(saveDraft, 100)`, composer.preload L1331, L1682): no
-   * report for COMPOSING_DEBOUNCE_MS. A non-empty draft bumps (L1720-1722) through the
+   * report for COMPOSING_DEBOUNCE_MS. A non-empty draft that differs from the chat's last settled
+   * one (`composingLast`, by fingerprint) bumps (L1707-1722) through the
    * COMPOSING_MS throttle (`throttle(bumpTyping, 300)`, conv L555, lodash's: leading and
    * trailing); an empty one goes once after a forwarded "has text" (the core does nothing for it).
    * Only while its chat is still the open one: a draft of a chat just left is dropped.
@@ -1551,9 +1561,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     composingDraft = null;
     if (d === null || !composingOpen(d.convId)) return;
     if (!d.hasText) {
+      composingLast.delete(d.convId);
       if (composingText.delete(d.convId)) toWorker({ t: "composing", convId: d.convId, hasText: false });
       return;
     }
+    // Unchanged since the last settled draft: no bump (Desktop bumps only for a changed one).
+    if (composingLast.get(d.convId) === d.fp) return;
+    composingLast.set(d.convId, d.fp);
     const wait = composingAt + COMPOSING_MS - now();
     if (wait <= 0) {
       composingForward(d.convId);

@@ -2374,25 +2374,45 @@ test("typing_view_update_and_composing_action_are_strict", () => {
   // Never in the other direction.
   assert.equal(parseRendererAction(upd), null);
   assert.equal(parseShellCommand(upd), null);
-  const act = { t: "composing", convId: "g:abc", hasText: true };
+  // The renderer's action carries the draft's fingerprint `fp` (a uint32, never the text); the
+  // shell's command to the worker does not (final re-review: Desktop's draft check).
+  const act = { t: "composing", convId: "g:abc", hasText: true, fp: 0xdeadbeef };
+  const cmd = { t: "composing", convId: "g:abc", hasText: true };
   assert.deepEqual(parseRendererAction(act), act);
-  assert.deepEqual(parseShellCommand(act), act);
-  assert.deepEqual(parseRendererAction({ ...act, hasText: false }), { ...act, hasText: false });
-  const inherited = Object.assign(Object.create({ hasText: true }), { t: "composing", convId: "g:abc" });
-  const getter = Object.defineProperty({ t: "composing", convId: "g:abc" }, "hasText", { get: () => true, enumerable: true });
+  assert.deepEqual(parseShellCommand(cmd), cmd);
+  assert.deepEqual(parseRendererAction({ ...act, hasText: false, fp: 0 }), { ...act, hasText: false, fp: 0 });
+  assert.equal(parseShellCommand(act), null, "shell: no fp to the worker");
+  assert.equal(parseRendererAction(cmd), null, "renderer: fp is required");
+  const inherited = Object.assign(Object.create({ hasText: true }), { t: "composing", convId: "g:abc", fp: 1 });
+  const getter = Object.defineProperty({ t: "composing", convId: "g:abc", fp: 1 }, "hasText", { get: () => true, enumerable: true });
+  const fpGetter = Object.defineProperty({ t: "composing", convId: "g:abc", hasText: true }, "fp", { get: () => 1, enumerable: true });
   for (const [label, bad] of [
     ["hasText: \"yes\"", { ...act, hasText: "yes" }],
     ["hasText: 1", { ...act, hasText: 1 }],
     ["extra key", { ...act, extra: 1 }],
     ["sender", { ...act, sender: ACI }],
+    ["text", { ...act, text: "hi" }],
     ["empty convId", { ...act, convId: "" }],
     ["over-long convId", { ...act, convId: "a".repeat(LIMITS.id + 1) }],
-    ["missing hasText", { t: "composing", convId: "g:abc" }],
-    ["missing convId", { t: "composing", hasText: true }],
+    ["missing hasText", { t: "composing", convId: "g:abc", fp: 1 }],
+    ["missing convId", { t: "composing", hasText: true, fp: 1 }],
     ["inherited hasText", inherited],
     ["getter hasText", getter],
+    ["getter fp", fpGetter],
+    ["fp: string", { ...act, fp: "1" }],
+    ["fp: negative", { ...act, fp: -1 }],
+    ["fp: fraction", { ...act, fp: 1.5 }],
+    ["fp: over uint32", { ...act, fp: 2 ** 32 }],
+    ["fp: NaN", { ...act, fp: NaN }],
   ]) {
     assert.equal(parseRendererAction(bad), null, "renderer: " + label);
+  }
+  for (const [label, bad] of [
+    ["hasText: \"yes\"", { ...cmd, hasText: "yes" }],
+    ["extra key", { ...cmd, extra: 1 }],
+    ["missing hasText", { t: "composing", convId: "g:abc" }],
+    ["missing convId", { t: "composing", hasText: true }],
+  ]) {
     assert.equal(parseShellCommand(bad), null, "shell: " + label);
   }
   assert.equal(parseViewUpdate(act), null);

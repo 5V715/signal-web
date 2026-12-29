@@ -10313,20 +10313,19 @@ test("typing_dom_has_no_html_sinks", () => {
   assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML/.test(src));
 });
 
-/** The open chat of a renderer with a fake port and clock; `sent` collects its actions. */
+/** The open chat of a renderer with a fake port; `sent` collects its actions. */
 function typingRenderer(convs, open) {
   const { document, window } = installDom();
   const parent = {};
   let onMsg = null;
-  const clock = { t: 10_000 };
-  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document, { now: () => clock.t });
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document);
   const sent = [];
   onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
   h.apply({ t: "screen", screen: "chats" });
   h.apply({ t: "conversations", items: convs });
   const click = (e) => e.dispatchEvent(new window.Event("click"));
   const rowOf = (title) => [...document.querySelectorAll(".conv")].find((e) => e.querySelector(".name")?.textContent === title);
-  const r = { h, document, sent, clock, click, rowOf, open: (title) => click(rowOf(title)) };
+  const r = { h, document, sent, click, rowOf, open: (title) => click(rowOf(title)) };
   if (open) r.open(open);
   return r;
 }
@@ -10454,28 +10453,29 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   const INVITE = { id: "g:inv", kind: "group", title: "Invite", lastTs: 0, unread: 0, autoKeep: false, sendState: "pending" };
   const SELF = { id: "aci:self", kind: "direct", title: "x", lastTs: 0, unread: 0, autoKeep: false, noteToSelf: true };
   const r = typingRenderer([ANA, CREW, INVITE, SELF], "Ana");
-  const comp = () => r.sent.filter((a) => a.t === "composing");
-  const type = (text, dt = 0) => { r.clock.t += dt; typeIn(r.document, text); };
+  // The draft's fingerprint is checked in composer_fingerprints_the_draft_never_its_text.
+  const comp = () => r.sent.filter((a) => a.t === "composing").map(({ fp: _fp, ...a }) => a);
+  const type = (text) => typeIn(r.document, text);
   const has = { t: "composing", convId: ANA.id, hasText: true };
   const empty = { t: "composing", convId: ANA.id, hasText: false };
   type("h");
-  type("he", 10);
-  type("hel", 100);
+  type("he");
+  type("hel");
   assert.deepEqual(comp(), [has, has, has], "each change, no time throttle here");
-  type("", 10);
-  type("", 10);
+  type("");
+  type("");
   assert.deepEqual(comp().slice(3), [empty], "empty once per change to empty");
-  type("x", 1000);
+  type("x");
   assert.equal(comp().length, 5);
   // While editing our message: reported too (Desktop passes onEditorStateChange while editing,
   // CompositionArea L1415, and its draft path never checks draftEditMessage).
   r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [mine({ convId: ANA.id })] });
-  type("", 1000);
+  type("");
   const n = comp().length;
   key(r.document, ta(r.document), "ArrowUp");
   assert.ok(r.document.querySelector(".compose-bar").hidden === false, "the edit bar shows");
   assert.ok(ta(r.document).value === "my text", "editing our message");
-  type("my text!", 10);
+  type("my text!");
   assert.deepEqual(comp().slice(n), [has], "reported while editing");
   // A chat that may not send, and Note to Self: nothing.
   r.open("Invite");
@@ -10483,9 +10483,40 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   r.open("Note to Self");
   assert.ok(ta(r.document) !== null, "Note to Self has a composer");
   const m = comp().length;
-  type("hi", 1000);
-  type("", 1000);
+  type("hi");
+  type("");
   assert.equal(comp().length, m, "nothing for Note to Self");
+});
+
+test("composer_fingerprints_the_draft_never_its_text", () => {
+  // Final re-review (Desktop's draft check, composer.preload L1697-1722): each report carries a
+  // fingerprint of the draft (a uint32, salted per renderer) so the shell can tell an unchanged
+  // settled draft; whitespace-only counts as empty. The text itself never leaves the renderer.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "  ");
+  assert.equal(comp().length, 0, "whitespace only: no text, nothing reported");
+  typeIn(r.document, "hi");
+  typeIn(r.document, "hi!");
+  typeIn(r.document, "hi");
+  const [a, b, c] = comp();
+  for (const x of [a, b, c]) {
+    assert.deepEqual(Object.keys(x).sort(), ["convId", "fp", "hasText", "t"]);
+    assert.ok(Number.isInteger(x.fp) && x.fp >= 0 && x.fp <= 0xffffffff, String(x.fp));
+    assert.equal(x.hasText, true);
+  }
+  assert.notEqual(a.fp, b.fp, "another text, another fingerprint");
+  assert.equal(a.fp, c.fp, "the same text, the same fingerprint");
+  assert.ok(!JSON.stringify(comp()).includes("hi"), "never the text");
+  typeIn(r.document, " \n\t ");
+  assert.deepEqual({ ...comp()[3], fp: 0 }, { t: "composing", convId: ANA.id, hasText: false, fp: 0 }, "whitespace only is empty");
+  typeIn(r.document, "   ");
+  assert.equal(comp().length, 4, "empty once");
+  // Another renderer salts differently: the fingerprint says nothing across sessions.
+  const r2 = typingRenderer([ANA, CREW], "Ana");
+  typeIn(r2.document, "hi");
+  const d = r2.sent.filter((x) => x.t === "composing")[0];
+  assert.ok(Number.isInteger(d.fp));
 });
 
 test("typing_redraw_keeps_a_focused_row_focused", () => {
