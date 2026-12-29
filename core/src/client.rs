@@ -2160,6 +2160,9 @@ struct Inner<B: KvBackend + Clone, F: TransportFactory, C: Clock + Clone> {
     kept_cap: Cell<u64>,
     /// [`KEPT_CHUNK_BYTES`] (tests lower it).
     kept_chunk: Cell<usize>,
+    /// The server day whose expired call tombstones the sweep removed
+    /// last (`expiry::sweep_with`: once per server day).
+    tombstone_day: Cell<Option<u64>>,
     /// The history job running now (inside the connection future).
     history: RefCell<Option<HistoryJob>>,
     /// The last history progress of this session.
@@ -2807,6 +2810,7 @@ where
             keep_lock: futures::lock::Mutex::new(()),
             kept_cap: Cell::new(KEPT_CAP_BYTES),
             kept_chunk: Cell::new(KEPT_CHUNK_BYTES),
+            tombstone_day: Cell::new(None),
             history: RefCell::new(None),
             history_progress: Cell::new(None),
             attachment_cancels: RefCell::default(),
@@ -6303,7 +6307,14 @@ where
                 return Ok(false);
             };
             let own = s.receiver.our_aci_str();
-            let swept = expiry::sweep_with(&s.store, now, self.kept_chunk.get(), &own).await;
+            let swept = expiry::sweep_with(
+                &s.store,
+                now,
+                self.kept_chunk.get(),
+                &own,
+                &self.tombstone_day,
+            )
+            .await;
             // Kept media of deleted messages may have gone.
             if swept.as_ref().map_or(true, |w| !w.is_empty()) {
                 self.kept_total.set(None);

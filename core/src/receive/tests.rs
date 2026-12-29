@@ -8639,9 +8639,10 @@ fn an_expired_original_wipes_the_copied_quotes_of_its_replies() {
         orig.expires_at = Some(T0 + 10);
         put_message(&us.store, &orig).await.unwrap();
         crate::expiry::track(&us.store, &orig).await.unwrap();
-        let out = crate::expiry::sweep_with(&us.store, T0 + 20, 1024, "")
-            .await
-            .unwrap();
+        let out =
+            crate::expiry::sweep_with(&us.store, T0 + 20, 1024, "", &std::cell::Cell::default())
+                .await
+                .unwrap();
         assert_eq!(out.removed, vec![orig.id.clone()]);
         for (author, ts) in [(a.aci(), T0 + 1), (us.aci_str(), T0 + 2)] {
             let m = stored(&us, &a.aci(), &author, ts).await;
@@ -13648,6 +13649,107 @@ fn call_syncs_count_only_from_our_other_devices() {
             .unwrap();
         assert_eq!(added(&evs).len(), 1);
         assert_eq!(us.messages(&aid).await.len(), 1);
+    });
+}
+
+/// Review N1: a tombstone is dated only by a real server time. A DELETE
+/// or CLEAR whose envelope has no server timestamp (`received_ms` is then
+/// the header's time or the browser clock) removes the line and writes no
+/// tombstone; with one, the tombstone expires 45 days after its day.
+#[test]
+fn a_delete_without_a_server_time_writes_no_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        let aid = a.service_id_string();
+        let c = Conversation {
+            id: aid.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        use sp::sync_message::call_event::{Direction, Event as E, Type};
+        let ev = |call_id: u64, e: E| sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallEvent(
+                sp::sync_message::CallEvent {
+                    conversation_id: Some(uuid::Uuid::from(a).into_bytes().to_vec()),
+                    call_id: Some(call_id),
+                    timestamp: Some(T0 + call_id),
+                    r#type: Some(Type::AudioCall as i32),
+                    direction: Some(Direction::Outgoing as i32),
+                    event: Some(e as i32),
+                },
+            )),
+            ..Default::default()
+        };
+        let clear = sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallLogEvent(
+                sp::sync_message::CallLogEvent {
+                    r#type: Some(sp::sync_message::call_log_event::Type::Clear as i32),
+                    timestamp: Some(T0 + 2),
+                    conversation_id: None,
+                    call_id: None,
+                },
+            )),
+            ..Default::default()
+        };
+        let me = us.aci.service_id_string();
+        let index = |id: u64| {
+            let key = crate::model::call_index_key(&aid, id);
+            let store = us.store.clone();
+            async move {
+                store
+                    .get_with(
+                        crate::model::NS_CALLIDX,
+                        &key,
+                        crate::model::CallIndexRecord::decode,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let with_ts = decrypted_from(&me);
+        let mut no_ts = decrypted_from(&me);
+        no_ts.has_server_ts = false;
+        for id in [1, 2, 3] {
+            rx.on_sync_message(&with_ts, T0, ev(id, E::Accepted))
+                .await
+                .unwrap();
+        }
+        assert_eq!(us.messages(&aid).await.len(), 3);
+        // DELETE without a server time: the line goes, no tombstone.
+        let evs = rx
+            .on_sync_message(&no_ts, T0, ev(1, E::Delete))
+            .await
+            .unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::MessageRemoved { .. }))
+        );
+        assert_eq!(index(1).await, None);
+        // CLEAR without one (up to call 2): its lines go, no tombstones.
+        rx.on_sync_message(&no_ts, T0, clear.clone()).await.unwrap();
+        assert_eq!(us.messages(&aid).await.len(), 1);
+        assert_eq!(index(2).await, None);
+        // With a server time: a tombstone dated by it.
+        rx.on_sync_message(&with_ts, T0, ev(3, E::Delete))
+            .await
+            .unwrap();
+        assert_eq!(
+            index(3).await,
+            crate::model::CallIndexRecord::tombstone_for(with_ts.received_ms)
+        );
+        assert!(us.messages(&aid).await.is_empty());
     });
 }
 

@@ -5669,8 +5669,10 @@ from this device (Desktop accepts sync messages only from our own account). Test
 `call_events_from_others_or_for_unknown_peers_are_dropped`,
 `a_call_event_for_a_known_contact_without_a_chat_creates_it`,
 `a_tombstone_blocks_its_call_until_it_expires`), `core/src/receive/tests.rs`
-(`call_syncs_count_only_from_our_other_devices`) and `core/src/model.rs`
-(`call_index_record_is_strict`).
+(`call_syncs_count_only_from_our_other_devices`,
+`a_delete_without_a_server_time_writes_no_tombstone`), `core/src/expiry/tests.rs`
+(`a_tombstone_only_sweep_is_not_empty`, `tombstones_expire_once_per_server_day`) and
+`core/src/model.rs` (`call_index_record_is_strict`).
 
 - **Parsing, CONFIRMED** (CD `getCallEventForProto` L207-279; `ts/types/CallDisposition.std.ts`
   `callEventNormalizeSchema` L285-307, `conversationPeerIdInBytesSchema` L262-275): types
@@ -5717,7 +5719,12 @@ from this device (Desktop accepts sync messages only from our own account). Test
   1..=`MAX_TOMBSTONE_DAY`) and the live shape (`call_index_record_is_strict`), and `Debug`
   shows only that it is one. The sweep (`expiry::sweep_with`) removes a tombstone once its
   expiry day is over, so each is kept at least 45 days and then forgotten (test
-  `a_tombstone_blocks_its_call_until_it_expires`); a sync without a server time writes none.
+  `a_tombstone_blocks_its_call_until_it_expires`). It looks at the tombstones at most once per
+  server day, on that day's first sweep, not every 60 s (`expire_tombstones_daily`, test
+  `tombstones_expire_once_per_server_day`). Only a real server time dates a tombstone: a DELETE
+  or CLEAR whose envelope has no server timestamp (its time is then the request header's or the
+  browser clock) still removes the lines but writes none, as `receive/delete.rs` asserts a
+  server timestamp (test `a_delete_without_a_server_time_writes_no_tombstone`).
   Only a DELETE or a CLEAR writes one; a wipe drops a chat's tombstones with its other entries
   (§12.5). DIFFERS: Desktop keeps the whole history row with the status Deleted for good (a
   CLEAR sets its timestamp to `Date.now()`, `Server.node.ts` L4877-4887; `markCallHistoryDeleted`

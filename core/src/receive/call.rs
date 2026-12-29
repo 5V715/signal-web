@@ -203,6 +203,14 @@ pub(super) fn group_gate(s: &StoredGroupState, sender: &Aci) -> bool {
         && (!s.announcements_only || admin)
 }
 
+/// The envelope's Signal server time, which alone dates a tombstone
+/// (review N1; as `receive/delete.rs` asserts a server timestamp): 0
+/// without one (its `received_ms` is then the request header's time or
+/// the browser clock), so no tombstone is written.
+fn server_time(d: &Decrypted) -> u64 {
+    if d.has_server_ts { d.received_ms } else { 0 }
+}
+
 /// Delete the `callidx` entry of call line `m` (buffered), when it names
 /// `m`: every removal of a line ([`expiry::remove`]: the disappearing
 /// timer's sweep, a wipe, a later delete) takes its entry too, so no call
@@ -1196,7 +1204,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         let conv_id = conv.id.clone();
         let done = match event {
-            None => self.delete_call(conv, &key, d.received_ms).await?,
+            None => self.delete_call(conv, &key, server_time(d)).await?,
             Some(ev) => {
                 // R7: the peer for an incoming 1:1 call, else us.
                 let sender = if incoming && !group {
@@ -1391,9 +1399,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
 
     /// Mark call `call_id` of `conv_id` deleted (buffered): a tombstone,
     /// nothing but its key and its expiry day, [`TOMBSTONE_DAYS`] after the
-    /// day of `deleted_ms` (server time; plan R4, owner ruling). With no
-    /// server time (0) none is written: the call is then forgotten as a
-    /// line gone by its timer is.
+    /// day of `deleted_ms` (the envelope's server time, [`server_time`];
+    /// plan R4, owner ruling). With none (0: the envelope had no server
+    /// timestamp) none is written, never one dated by the browser clock:
+    /// the line still goes, and the call is forgotten as a line gone by
+    /// its timer is.
     ///
     /// [`TOMBSTONE_DAYS`]: crate::model::TOMBSTONE_DAYS
     async fn put_tombstone(
@@ -1493,7 +1503,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Ok(_) | Err(CoreError::Decode(_)) => {}
                 Err(e) => return Err(e),
             }
-            self.put_tombstone(&conv_id, call_id, d.received_ms).await?;
+            self.put_tombstone(&conv_id, call_id, server_time(d))
+                .await?;
         }
         for conv_id in convs {
             if let Some(c) = get_conversation(&self.store, &conv_id).await? {

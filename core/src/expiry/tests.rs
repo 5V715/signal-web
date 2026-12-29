@@ -190,7 +190,9 @@ fn sweep_update_of_our_own_conversation_is_note_to_self() {
         let gone = message(NOW - DAY, MessageStatus::Read, Some((DAY, Some(NOW - 1))));
         put(&s, &gone).await;
         // `PEER` is our own ACI here.
-        let out = sweep_with(&s, NOW, CHUNK, PEER).await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, PEER, &Cell::default())
+            .await
+            .unwrap();
         let Some(Event::ConversationUpdated { conversation }) = out.events.last() else {
             panic!("{:?}", out.events);
         };
@@ -222,7 +224,9 @@ fn sweep_deletes_expired_with_index_and_kept_media() {
         put(&s, &unread).await;
         assert_eq!(expiry_keys(&s).await.len(), 2, "only started timers");
 
-        let out = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(out.removed, vec![gone.id.clone()]);
         assert_eq!(out.events.len(), 2);
         assert_eq!(
@@ -262,7 +266,9 @@ fn sweep_deletes_expired_with_index_and_kept_media() {
             assert!(has(&s, NS_MSGIDX, &m.id).await);
         }
         // Idempotent.
-        let again = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let again = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert!(again.is_empty() && again.events.is_empty());
         // Its time comes: the last one goes.
         let out = sweep(&s, NOW + 1).await.unwrap().events;
@@ -303,7 +309,9 @@ fn sweep_counts_unread_and_drops_stale_entries() {
             .await
             .unwrap();
 
-        let out = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(out.removed, vec![m.id.clone()]);
         let conv = get_conversation(&s, PEER).await.unwrap().unwrap();
         assert_eq!(conv.unread, 1);
@@ -326,7 +334,9 @@ fn sweep_starts_pending_timers_at_server_time() {
         put(&s, &sent).await;
         assert_eq!(expiry_keys(&s).await, vec![pending_key(&sent.id)]);
 
-        let out = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert_eq!((out.started, out.removed.len()), (1, 0));
         let stored = get_message(&s, PEER, &sent.id).await.unwrap().unwrap();
         assert_eq!(stored.expires_at, Some(NOW + 60_000));
@@ -334,7 +344,9 @@ fn sweep_starts_pending_timers_at_server_time() {
             expiry_keys(&s).await,
             vec![timed_key(NOW + 60_000, &sent.id)]
         );
-        let out = sweep_with(&s, NOW + 60_000, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW + 60_000, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(out.removed, vec![sent.id.clone()]);
     });
 }
@@ -406,7 +418,9 @@ fn sweep_title_outage_keeps_events_and_unread_fixups() {
         fk.capture_next_put();
         crate::receive::put_contact(&s, PEER, &names).await.unwrap();
 
-        let out = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert!(
             matches!(out.title_error, Some(CoreError::Storage(_))),
             "{:?}",
@@ -456,7 +470,9 @@ fn sweep_deletes_media_index_entries_with_the_message() {
             put(&s, m).await;
         }
         let flushes = backend.flush_count();
-        let out = sweep_with(&s, NOW, CHUNK, "").await.unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
         assert_eq!(out.removed, vec![gone.id.clone()]);
         assert_eq!(backend.flush_count(), flushes, "the caller commits");
         let entries = media::list_entries(&s).await.unwrap();
@@ -468,5 +484,83 @@ fn sweep_deletes_media_index_entries_with_the_message() {
             )]
         );
         assert_eq!(get_message(&s, PEER, &gone.id).await.unwrap(), None);
+    });
+}
+
+/// A call tombstone (`CallIndexRecord::Tombstone`) at `key` expiring on
+/// day `expires_day`.
+async fn tombstone(s: &EncryptedStore<MemoryBackend>, key: &str, expires_day: u32) {
+    let t = CallIndexRecord::Tombstone { expires_day };
+    s.put_encoded(NS_CALLIDX, key, &t.encode().unwrap())
+        .await
+        .unwrap();
+}
+
+async fn callidx_keys(s: &EncryptedStore<MemoryBackend>) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .list_with_lenient(NS_CALLIDX, |_| Ok(()))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, ())| k)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Review N2: a sweep that only removes expired tombstones reports them
+/// (`tombstones`) and is not empty, so the client commits it; an
+/// unexpired tombstone and a live line stay.
+#[test]
+fn a_tombstone_only_sweep_is_not_empty() {
+    block_on(async {
+        let s = store().await;
+        let today = u32::try_from(NOW / DAY).unwrap();
+        tombstone(&s, "c/1", today - 1).await;
+        tombstone(&s, "c/2", today).await;
+        let line = CallIndexRecord::Line {
+            line_id: "a.1".into(),
+            ts: 1,
+        };
+        s.put_encoded(NS_CALLIDX, "c/3", &line.encode().unwrap())
+            .await
+            .unwrap();
+        let out = sweep_with(&s, NOW, CHUNK, "", &Cell::default())
+            .await
+            .unwrap();
+        assert_eq!(out.tombstones, 1);
+        assert!(!out.is_empty(), "a tombstone-only sweep commits");
+        assert_eq!(callidx_keys(&s).await, vec!["c/2", "c/3"]);
+    });
+}
+
+/// Review N3: tombstones are expired at most once per server day (the
+/// first sweep of a day; `day` keeps the last day done), not on every
+/// 60 s sweep.
+#[test]
+fn tombstones_expire_once_per_server_day() {
+    block_on(async {
+        let s = store().await;
+        let today = u32::try_from(NOW / DAY).unwrap();
+        let day = Cell::default();
+        tombstone(&s, "c/1", today - 1).await;
+        let out = sweep_with(&s, NOW, CHUNK, "", &day).await.unwrap();
+        assert_eq!(out.tombstones, 1);
+        assert_eq!(day.get(), Some(NOW / DAY));
+        // Another expired one the same day: left until the next day.
+        tombstone(&s, "c/2", today - 1).await;
+        let out = sweep_with(&s, NOW + 60_000, CHUNK, "", &day).await.unwrap();
+        assert_eq!(out.tombstones, 0);
+        assert!(out.is_empty());
+        assert_eq!(callidx_keys(&s).await, vec!["c/2"]);
+        // An earlier server time (a clock step back) does not run it
+        // again, even for one expired by then.
+        tombstone(&s, "c/3", today - 3).await;
+        let out = sweep_with(&s, NOW - DAY, CHUNK, "", &day).await.unwrap();
+        assert_eq!(out.tombstones, 0);
+        assert_eq!(day.get(), Some(NOW / DAY));
+        let out = sweep_with(&s, NOW + DAY, CHUNK, "", &day).await.unwrap();
+        assert_eq!(out.tombstones, 2);
+        assert!(callidx_keys(&s).await.is_empty());
     });
 }

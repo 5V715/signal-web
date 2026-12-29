@@ -4202,8 +4202,10 @@ const DAY_MS: u64 = 86_400_000;
 ///   event recreates it until it expires. It holds nothing but its key
 ///   and its expiry day (days since the Unix epoch, server time:
 ///   the deletion's day + [`TOMBSTONE_DAYS`], 1..=[`MAX_TOMBSTONE_DAY`]);
-///   never the call's time. The sweep removes it once that day is over
-///   ([`Self::tombstone_expired`]).
+///   never the call's time. Only a real server time dates it (an
+///   envelope without a server timestamp writes none). The sweep removes
+///   it once that day is over ([`Self::tombstone_expired`]; looked at once
+///   per server day).
 ///
 /// Both are version `V1`: postcard discriminant 1 followed by
 /// `(Option<line id>, u64, deleted (bool byte 0/1))`, a line as
