@@ -572,3 +572,192 @@ fn call_timestamps_follow_transition_timestamp() {
         }
     }
 }
+
+fn ring(conv: &str, call_id: u64, kind: RingKind) -> Ring {
+    Ring {
+        conv_id: conv.into(),
+        call_id,
+        kind,
+        peer: None,
+        group: (kind == RingKind::Group).then_some((G, call_id as i64)),
+        view: RingView {
+            kind: "audio".into(),
+            ringer_name: Some("Secret Name".into()),
+            others: vec!["Other Name".into()],
+            others_count: 3,
+        },
+        deadline_ms: 0,
+    }
+}
+
+fn ringing(conv: &str) -> Event {
+    Event::CallRinging {
+        conv_id: conv.into(),
+        ring: ring(conv, 0, RingKind::Audio).view,
+    }
+}
+
+fn ended(conv: &str) -> Event {
+    Event::CallRingEnded {
+        conv_id: conv.into(),
+    }
+}
+
+#[test]
+fn rings_start_once_end_and_time_out() {
+    let mut r = Rings::default();
+    assert_eq!(
+        r.apply(RingOp::Start(ring("a", 1, RingKind::Video)), 1000),
+        vec![ringing("a")]
+    );
+    // The same call again: nothing.
+    assert!(
+        r.apply(RingOp::Start(ring("a", 1, RingKind::Video)), 2000)
+            .is_empty()
+    );
+    assert_eq!(r.next_due(), Some(1000 + RING_TIMEOUT_MS));
+    // An end of a call that does not ring: nothing.
+    assert!(
+        r.apply(
+            RingOp::End {
+                conv_id: "a".into(),
+                call_id: 2
+            },
+            0
+        )
+        .is_empty()
+    );
+    assert!(
+        r.apply(
+            RingOp::End {
+                conv_id: "b".into(),
+                call_id: 1
+            },
+            0
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        r.apply(
+            RingOp::End {
+                conv_id: "a".into(),
+                call_id: 1
+            },
+            0
+        ),
+        vec![ended("a")]
+    );
+    assert_eq!(r.next_due(), None);
+    // Deadlines on the local clock, RingRTC's timeouts.
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("g", 2, RingKind::Group)), 10);
+    assert!(r.due(RING_TIMEOUT_MS - 1).is_empty());
+    let due = r.due(RING_TIMEOUT_MS);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].call_id, 1);
+    assert_eq!(due[0].deadline_ms, RING_TIMEOUT_MS);
+    assert_eq!(r.ended("a"), ended("a"));
+    assert_eq!(r.next_due(), Some(10 + GROUP_RING_TIMEOUT_MS));
+    assert_eq!(
+        r.ringing(),
+        vec![("g".to_owned(), None, Some(G))],
+        "conversation, peer, group identifier"
+    );
+    assert_eq!(r.clear_all(), vec![ended("g")]);
+    assert_eq!(r.len(), 0);
+}
+
+#[test]
+fn a_chat_with_two_rings_ends_with_its_last() {
+    let mut r = Rings::default();
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
+    assert_eq!(r.len(), 2);
+    // One ends: the other still rings in the chat.
+    assert_eq!(
+        r.apply(
+            RingOp::End {
+                conv_id: "a".into(),
+                call_id: 1
+            },
+            0
+        ),
+        vec![ringing("a")]
+    );
+    assert_eq!(r.take("a").map(|x| x.call_id), Some(2));
+    assert_eq!(r.take("a"), None);
+    // A block hides every ring of the chat, once.
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("b", 3, RingKind::Audio)), 0);
+    let gone: std::collections::BTreeSet<String> = ["a".to_owned()].into();
+    assert_eq!(r.drop_convs(&gone), vec![ended("a")]);
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn rings_are_bounded_oldest_first() {
+    let mut r = Rings::default();
+    for i in 0..MAX_RINGS as u64 {
+        r.apply(RingOp::Start(ring(&format!("c{i}"), i, RingKind::Audio)), 0);
+    }
+    let evs = r.apply(RingOp::Start(ring("new", 99, RingKind::Audio)), 0);
+    assert_eq!(evs, vec![ended("c0"), ringing("new")]);
+    assert_eq!(r.len(), MAX_RINGS);
+}
+
+#[test]
+fn batch_applies_in_envelope_order() {
+    let mut r = Rings::default();
+    let mut b = Batch::default();
+    assert!(b.is_empty());
+    b.extend(vec![RingOp::Start(ring("a", 1, RingKind::Audio))]);
+    b.extend(vec![
+        RingOp::End {
+            conv_id: "a".into(),
+            call_id: 1,
+        },
+        RingOp::Start(ring("b", 2, RingKind::Audio)),
+    ]);
+    assert_eq!(
+        b.apply(&mut r, 0),
+        vec![ringing("a"), ended("a"), ringing("b")]
+    );
+    assert_eq!(r.len(), 1);
+}
+
+#[test]
+fn cancelled_ring_ids_keep_the_newest() {
+    let mut c = Cancelled::default();
+    for i in 0..MAX_CANCELLED_RINGS as i64 {
+        c.note(i);
+    }
+    c.note(5);
+    assert!(c.contains(0));
+    c.note(-1);
+    assert!(!c.contains(0), "the oldest went");
+    assert!(c.contains(1) && c.contains(-1));
+    c.clear();
+    assert!(!c.contains(1));
+}
+
+#[test]
+fn ring_debug_shows_no_ids_or_names() {
+    let r = ring("conv-secret", 0x1234_5678, RingKind::Group);
+    let s = format!(
+        "{:?} {:?} {:?} {:?}",
+        r,
+        RingOp::Start(r.clone()),
+        RingOp::End {
+            conv_id: "conv-secret".into(),
+            call_id: 0x1234_5678
+        },
+        r.view
+    );
+    for leak in ["conv-secret", "305419896", "Secret Name", "Other Name"] {
+        assert!(!s.contains(leak), "{leak}: {s}");
+    }
+    let mut rings = Rings::default();
+    rings.apply(RingOp::Start(r), 0);
+    assert!(!format!("{rings:?}").contains("conv-secret"));
+}

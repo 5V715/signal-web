@@ -1631,6 +1631,12 @@ struct Session<B: KvBackend + Clone> {
     /// The typing setting `apply_typing_setting` last saw (`None`: not
     /// yet): an "off" it already applied is not applied again.
     typing_applied: Cell<Option<bool>>,
+    /// The calls ringing now ([`crate::calls::Rings`], signal-facts §12):
+    /// memory only, dropped with the session; never borrowed across an
+    /// `.await`.
+    rings: RefCell<crate::calls::Rings>,
+    /// Bumped when `rings` changed (wakes the ring worker).
+    rings_wake: Pulse,
 }
 
 impl<B: KvBackend + Clone + 'static> Session<B> {
@@ -1717,6 +1723,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             typing_out: RefCell::default(),
             typing_applied: Cell::new(None),
             typing_wake: Pulse::default(),
+            rings: RefCell::default(),
+            rings_wake: Pulse::default(),
         })
     }
 }
@@ -6581,8 +6589,9 @@ where
                 SyncOutcome::Done => {
                     s.storage_stop.set(None);
                     self.apply_typing_setting(s, sink).await;
-                    // Its records may have blocked a typer.
+                    // Its records may have blocked a typer or a caller.
                     Box::pin(self.drop_blocked_typers(s, sink)).await;
+                    Box::pin(self.drop_blocked_rings(s, sink)).await;
                 }
                 // Cut off by the connection's end: the next one tries again.
                 SyncOutcome::Failed if ended.is_set() => {
@@ -7358,7 +7367,11 @@ where
                 futures::future::join5(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
-                    self.typing_worker(s, sink, &served),
+                    futures::future::join(
+                        self.typing_worker(s, sink, &served),
+                        // Boxed: it holds the ring timeout's write path.
+                        Box::pin(self.ring_worker(s, sink, &served)),
+                    ),
                     // Boxed: it holds the send paths, a large future.
                     Box::pin(self.action_worker(s, &served)),
                     // Boxed: kept off the connection future's stack.
@@ -7465,6 +7478,9 @@ where
             // This batch's typing work, in envelope order; applied after
             // the commit.
             let mut typing = crate::typing::Batch::default();
+            // This batch's ring changes, in envelope order; applied after
+            // the commit too.
+            let mut rings = crate::calls::Batch::default();
             let mut ended = false;
             let mut cur = req;
             loop {
@@ -7473,10 +7489,14 @@ where
                 // Server time (the envelope's own `serverTimestamp` comes
                 // first in the receiver); the local clock only as the last
                 // resort for sealed-sender validation.
-                let ts = header_value(&cur.headers, "x-signal-timestamp")
-                    .and_then(|v| v.parse().ok())
+                let header: Option<u64> =
+                    header_value(&cur.headers, "x-signal-timestamp").and_then(|v| v.parse().ok());
+                let ts = header
                     .or_else(|| self.server_offset_ms.now_ms(local))
                     .unwrap_or(local);
+                // The message age of call messages: the delivery's own
+                // header only (Desktop `#calculateMessageAge`).
+                s.receiver.set_delivery_header_ms(header);
                 // Err: not persisted; no ack, so the server redelivers.
                 s.receiver.set_kept_chunk(self.kept_chunk.get());
                 // The expiry sweep's clock: a reaction's target whose timer
@@ -7485,11 +7505,14 @@ where
                     .set_server_now(self.server_offset_ms.fresh_now_ms(self.clock.now_ms()));
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     note_typing(&mut typing, &evs, s.receiver.take_typing_seen());
+                    rings.extend(s.receiver.take_call_ops());
                     events.extend(evs);
                     acks.push(cur.id);
                 } else {
-                    // Not acked: redelivered (a typing message is not).
+                    // Not acked: redelivered (a typing or call message is
+                    // not).
                     s.receiver.take_typing_seen();
+                    s.receiver.take_call_ops();
                 }
                 if acks.len() >= BATCH_MAX
                     || self.clock.now_ms().saturating_sub(started) >= BATCH_WINDOW_MS
@@ -7557,11 +7580,20 @@ where
                 if !typing.is_empty() {
                     s.typing_wake.bump();
                 }
-                // A block of this batch hides its typers at once, as
-                // Desktop's row turns "Blocked" (a STARTED before it in the
-                // batch too).
+                // The rings, after the commit that recorded their lines.
+                if !rings.is_empty() {
+                    let evs = rings.apply(&mut s.rings.borrow_mut(), self.clock.now_ms());
+                    for e in &evs {
+                        emit(sink, e);
+                    }
+                    s.rings_wake.bump();
+                }
+                // A block of this batch hides its typers and ends its rings
+                // at once, as Desktop's row turns "Blocked" (a STARTED or an
+                // offer before it in the batch too).
                 if s.receiver.take_blocked_changed() {
                     Box::pin(self.drop_blocked_typers(s, sink)).await;
+                    Box::pin(self.drop_blocked_rings(s, sink)).await;
                 }
                 // A new profile key: the view is looked at again now, so
                 // the new profile's picture is fetched (rate-limited).
@@ -7678,6 +7710,12 @@ where
         seen: u64,
         ended: &Signal,
     ) -> bool {
+        self.pulse_wait(&s.typing_wake, due, seen, ended).await
+    }
+
+    /// Sleep until `due` (`None`: forever) or a change of `pulse` from
+    /// `seen`; `false` once `ended` fired.
+    async fn pulse_wait(&self, pulse: &Pulse, due: Option<u64>, seen: u64, ended: &Signal) -> bool {
         let sleep = async {
             match due {
                 Some(t) => {
@@ -7688,7 +7726,7 @@ where
                 None => futures::future::pending::<()>().await,
             }
         };
-        let wake = s.typing_wake.after(seen);
+        let wake = pulse.after(seen);
         pin_mut!(sleep, wake);
         unless_stopped(select(sleep, wake), ended).await.is_some()
     }
@@ -7712,6 +7750,99 @@ where
             if !up {
                 return;
             }
+        }
+    }
+
+    /// Drop the rings the stored block lists now hide (signal-facts §12.5):
+    /// a ring whose caller or ringer is blocked, or in a blocked group, ends
+    /// at once (`CallRingEnded` to `sink`); its line stays as it is. Reads
+    /// only; a ring whose check fails to read ends too (never shown
+    /// wrongly).
+    async fn drop_blocked_rings(&self, s: &Session<B>, sink: &EventSink) {
+        let ringing = s.rings.borrow().ringing();
+        if ringing.is_empty() {
+            return;
+        }
+        let blocked = crate::accept::load_blocked(&s.store).await;
+        let mut gone = std::collections::BTreeSet::new();
+        for (conv, peer, group) in ringing {
+            let hidden = match &blocked {
+                Err(_) => true,
+                Ok(b) => {
+                    let by_peer = match peer {
+                        Some(aci) => crate::accept::is_sender_blocked(&s.store, b, &aci)
+                            .await
+                            .unwrap_or(true),
+                        None => false,
+                    };
+                    by_peer || group.is_some_and(|g| b.group_blocked(&g))
+                }
+            };
+            if hidden {
+                gone.insert(conv);
+            }
+        }
+        let ended = s.rings.borrow_mut().drop_convs(&gone);
+        for e in &ended {
+            emit(sink, e);
+        }
+        if !ended.is_empty() {
+            s.rings_wake.bump();
+        }
+    }
+
+    /// While the connection is up (`ended` not fired): rings time out at
+    /// their deadlines (RingRTC's 60 s), as `typing_expiry` expires typers.
+    /// Each due ring's line goes Missed under the ACI and the persist lock
+    /// ([`Receiver::ring_timed_out`], as `sweep_once`), committed, then its
+    /// `MessageUpdated`, `ConversationUpdated` and `CallRingEnded` go to
+    /// `sink` (the ring ends even when the write fails: its line stays as
+    /// it was). At the end of the connection (lock included) every ring
+    /// ends at once and the lines stay as they are; nothing is sent.
+    async fn ring_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
+        let mut seen = s.rings_wake.count();
+        loop {
+            let due = s.rings.borrow().next_due();
+            let up = self.pulse_wait(&s.rings_wake, due, seen, ended).await;
+            seen = s.rings_wake.count();
+            if !up {
+                let off = s.rings.borrow_mut().clear_all();
+                for e in &off {
+                    emit(sink, e);
+                }
+                return;
+            }
+            let due = s.rings.borrow_mut().due(self.clock.now_ms());
+            for ring in due {
+                let events = Box::pin(self.time_out_ring(s, &ring)).await;
+                for e in &events {
+                    emit(sink, e);
+                }
+                let end = s.rings.borrow().ended(&ring.conv_id);
+                emit(sink, &end);
+            }
+        }
+    }
+
+    /// Record `ring`'s timeout (its line goes Missed) and commit; the
+    /// events to emit (none when it failed: the line stays as it was).
+    async fn time_out_ring(&self, s: &Session<B>, ring: &crate::calls::Ring) -> Vec<Event> {
+        let events = {
+            // The ACI lock, then the persist lock (`ring_timed_out`), as the
+            // expiry sweep.
+            let _aci = s.receiver.aci_lock().lock().await;
+            let server_now = self.server_offset_ms.fresh_now_ms(self.clock.now_ms());
+            match s.receiver.ring_timed_out(ring, server_now).await {
+                Ok(e) => e,
+                Err(_) => return vec![],
+            }
+        };
+        if events.is_empty() {
+            return events;
+        }
+        match s.receiver.commit_then(|| {}).await {
+            Ok(()) => events,
+            Err(_) => vec![],
         }
     }
 
@@ -7809,8 +7940,11 @@ fn note_typing(
     seen: Vec<crate::typing::TypingSeen>,
 ) {
     for e in evs {
+        // A call line has no source: it clears no typer (Desktop
+        // `saveCallHistory` sets none, CD L1344-1360; conv L1606-1624).
         if let Event::MessageAdded { message } = e
             && !message.outgoing
+            && message.call.is_none()
         {
             batch.message_from(&message.conv_id, &message.sender);
         }

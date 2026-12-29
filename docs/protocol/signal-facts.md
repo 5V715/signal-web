@@ -5541,6 +5541,87 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   active; with no name, title "Signal", body "Incoming voice call" or "Incoming video call",
   `silent: true`. signal-web's own body is "Incoming call" (spec).
 
+### 12.5 Receiving calls in signal-web: rings and lines
+
+The receiver's part is `core/src/receive/call.rs`; the rings are `calls::Rings` in the
+session, applied by the client's `serve` after the batch's commit (as typing, §11). Tests:
+`core/src/client/tests/calls.rs`, `core/src/receive/tests.rs`
+(`a_request_offer_to_our_pni_leaves_nothing`, `call_plaintext_never_reaches_unprocessed`),
+`core/src/accept/tests.rs` (`empty_direct_chat_is_not_accepted_for_calls`),
+`core/src/calls/tests.rs`.
+
+- **Acceptance for calls, CONFIRMED** (`ts/util/isConversationAccepted.dom.ts` L64-67; asked
+  with `ignoreEmptyConvo: true` at CS L3465, L3722 and `handleDataMessage.preload.ts` L891): an
+  empty direct chat is not accepted for that alone; an empty whitelisted group still is
+  (`accept::is_accepted_with`, `receive::conversation_accepted_for_calls`).
+- **Cache, CONFIRMED** (MR L2851): call messages never reach `unprocessed`; one lost to a
+  failure before its commit is not redelivered (as typing).
+- **Message requests, CONFIRMED** (CS `handleCallingMessage` L3463-3526): Desktop acts on the
+  raw proto offer, before RingRTC sees the message: in a chat not accepted for calls, an offer
+  that came to our PNI is ignored (L3467-3473); any other offer, whatever its opaque, its
+  `destinationDeviceId` or its id's value, records one Missed line (`LocalCallEvent.Missed`,
+  L3507) dated `envelope.timestamp`, the sent time (L3499), and the message ends there (L3526:
+  nothing else of it, a hangup beside the offer included, is read). Desktop also sends
+  `NeedPermission` here; signal-web does not (R5). signal-web mirrors this for a stored direct
+  chat (test `a_message_request_gets_a_missed_line_and_no_ring`); the chat stays a request (its
+  line is now a message: no longer empty). DIFFERS: an offer without an id, or an envelope
+  without a timestamp, leaves nothing (Desktop asserts the id, `assertDev`, L3481, and records
+  a call without them).
+- **Offers.** A contact's offer goes to its stored chat, or (R10) to a new one. A call already
+  indexed (a line or a tombstone) leaves nothing (one line per call). Older than 60 s (§12.2):
+  a Missed line, no ring. Otherwise a `Pending` line at the envelope's server time and a ring
+  for 60 s. From our own ACI, only a group ring response counts (offers, hangups and rings
+  are ignored).
+- **Hangups (R8).** One naming our own device id with a type other than `NORMAL` is ignored
+  (RR `call_fsm.rs` L640-646: propagated back to us); otherwise the line of (the sender's chat,
+  call id) follows `NORMAL`/`NEED_PERMISSION` → `LocalRemoteHangup`, `ACCEPTED` →
+  `LocalAccepted`, `DECLINED`/`BUSY` → `LocalMissed`, and its ring ends. With no index entry
+  it is ignored. A hangup from anyone else names their own chat, never another's ring.
+  INFERRED: in a chat not accepted for calls a hangup is ignored, so a request's Missed line
+  stays Missed (Desktop handled the offer raw and never gave it to RingRTC, which ignores a
+  hangup for a call it does not know).
+- **Group rings** follow §12.2 (checks, outcomes). The cancelled ring ids are memory only (the
+  newest 64, cleared on lock and wipe; Desktop keeps them in its database: INFERRED, no effect
+  within a session). A ring rings once: the same ring id again leaves nothing. The ringer's
+  cancel, an expired ring and our own device's response note the id as cancelled and end the
+  ring; a response from no line creates one only when it gives Missed (Accepted would be
+  `Joined` from none). DIFFERS: such a Missed line has no creator; Desktop names the
+  responding account (us) as the ringer (RR L2076-2082 passes the sender), and a line here
+  never names us. The bar's names: the ringer's, then the first two other members in member
+  order (not the ringer, not us), and the count of the others (Desktop `IncomingCallBar`
+  L105-200).
+- **`groupCallUpdate`** (§12.4): checked as a message (timestamp, first delivery), in a group
+  whose state is stored, that has not ended, with us and the sender as members
+  (`handleDataMessage.preload.ts` L336-349, L866-871); creating needs the full group gate and
+  acceptance for calls. Its line's id is the sender's sent timestamp.
+- **Lines are never targets** (plan R4, a signal-web rule). A reaction, an edit or a delete
+  for everyone naming a line, a delivery or read receipt for one and a read sync for one are
+  skipped without an error or a write (`locate_target`, the edit lookup, `apply_receipts`,
+  `read_one`), so no failed write makes the server redeliver; a reply quoting a line is stored
+  with its quote not found. Test `call_lines_are_never_targets`, with a hostile group member
+  aiming at its own `groupCallUpdate` line (its id is the member's sent timestamp).
+- **Wipes.** A chat wiped on the phone (§7.3) loses its lines with its messages and its
+  `callidx` entries: a later event for one of its calls finds nothing (test
+  `wiping_a_chat_forgets_its_calls`).
+- **Rings end** by a hangup, the ringer's cancel, our own device's response or a `CallEvent`
+  (Task 4), a block (a Blocked sync, a message request response or a storage sync: the ring of a
+  blocked caller or ringer, or in a blocked group, ends after that commit, its line stays), the
+  60 s timeout (the line goes Missed under the ACI and persist locks, committed before
+  `callRingEnded`), or the end of the connection (lock included: every ring ends, lines stay,
+  nothing is sent). At most 16 rings are kept; the oldest goes first.
+- **DIFFERS, calls in chats not stored yet (R10, owner 2026-12-29).** Desktop drops a call when
+  it has no conversation (CS L3457-3461, L3697-3701, L3883-3889; `onCallEventSync` L25-31), but
+  it has a conversation for every contact it learned of (contact sync, storage service);
+  signal-web stores one only for a chat with messages, the history import or a pin
+  placeholder. So an offer from a known contact (accepted for calls: a system contact, profile
+  sharing or an accepted request) or a group ring or `groupCallUpdate` in a group whose record
+  and state are stored creates the conversation as an incoming message does (a new group chat
+  takes the group's timer). A stranger (direct, not accepted for calls, no stored chat) gets
+  nothing: no conversation, no line, no event.
+- **Lines and timers (R6, UNCONFIRMED in Desktop: remote config).** A new line takes its chat's
+  timer, started at its creation (server time). A line gone when its timer ran out leaves its
+  `callidx` entry as a tombstone (R4): nothing recreates it.
+
 ---
 
 ## Design deltas

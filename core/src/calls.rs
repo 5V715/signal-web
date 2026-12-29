@@ -19,10 +19,11 @@
 //! L744-982), with Desktop's throws as `None`. Deletes are handled apart
 //! (plan R4), so no `Deleted` status exists here.
 
-// The receiver and the client use this module from call notices Task 3 on.
-#![cfg_attr(not(test), expect(dead_code))]
-
 use std::fmt;
+
+use libsignal_core::Aci;
+
+use crate::model::{Event, RingView};
 
 use prost::Message as _;
 use sha2::{Digest, Sha256};
@@ -310,13 +311,18 @@ pub enum CallStatus {
 pub(crate) enum CallEv {
     LocalAccepted,
     LocalMissed,
+    // A decline here and our own hangup (Task 5).
+    #[cfg_attr(not(test), expect(dead_code))]
     LocalDeclined,
+    #[cfg_attr(not(test), expect(dead_code))]
     LocalHangup,
     LocalRemoteHangup,
     LocalStarted,
     LocalRinging,
     RemoteAccepted,
     RemoteNotAccepted,
+    // `CallEvent` syncs (Task 4).
+    #[cfg_attr(not(test), expect(dead_code))]
     RemoteObserved,
 }
 
@@ -402,6 +408,290 @@ pub(crate) fn transition_ts(prev: Option<(CallStatus, u64)>, ev: CallEv, ts: u64
         Declined if ev == CallEv::RemoteNotAccepted => latest,
         Accepted | Joined | OutgoingRing | Declined => prev_ts,
         Pending | GenericGroupCall | Ringing | Missed => latest,
+    }
+}
+
+/// Most rings kept at once ([`Rings`]); the oldest is dropped (and
+/// reported ended) first (signal-web bound).
+pub(crate) const MAX_RINGS: usize = 16;
+
+/// Most ring ids noted as cancelled ([`Cancelled`]); the oldest goes
+/// first (Desktop keeps them in its database; signal-web bound).
+pub(crate) const MAX_CANCELLED_RINGS: usize = 64;
+
+/// What rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingKind {
+    Audio,
+    Video,
+    Group,
+}
+
+/// One ringing call (memory only). `peer`: the caller (1:1) or the
+/// ringer (group); `group`: the group's identifier and the ring id.
+/// `deadline_ms` is on the local clock. `Debug` prints the kind only.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Ring {
+    pub conv_id: String,
+    pub call_id: u64,
+    pub kind: RingKind,
+    pub peer: Option<Aci>,
+    pub group: Option<([u8; 32], i64)>,
+    pub view: RingView,
+    pub deadline_ms: u64,
+}
+
+impl fmt::Debug for Ring {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ring")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ring {
+    /// How long it rings (RingRTC's timeouts).
+    fn timeout_ms(&self) -> u64 {
+        match self.kind {
+            RingKind::Group => GROUP_RING_TIMEOUT_MS,
+            RingKind::Audio | RingKind::Video => RING_TIMEOUT_MS,
+        }
+    }
+}
+
+/// A change of the rings, queued by the receiver and applied after the
+/// batch's commit. `Debug` prints the variant only.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum RingOp {
+    /// Ring (its `deadline_ms` is set when applied).
+    Start(Ring),
+    /// The call ended (hung up, answered or declined elsewhere, cancelled).
+    End { conv_id: String, call_id: u64 },
+}
+
+impl fmt::Debug for RingOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start(r) => f.debug_tuple("Start").field(r).finish(),
+            Self::End { .. } => f.debug_struct("End").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// The calls ringing now, oldest first (memory only, in the session).
+/// At most [`MAX_RINGS`]. A chat can ring for more than one call; its
+/// `CallRingEnded` goes when its last ring ends, and until then it shows
+/// its newest ring. `Debug` prints the count only.
+#[derive(Default)]
+pub(crate) struct Rings {
+    rings: Vec<Ring>,
+}
+
+impl fmt::Debug for Rings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rings")
+            .field("count", &self.rings.len())
+            .finish()
+    }
+}
+
+impl Rings {
+    /// The event for `conv_id` once `gone` left: `CallRingEnded` if no
+    /// ring of it is left, else `CallRinging` with its newest one.
+    fn after_end(&self, conv_id: &str) -> Event {
+        match self.rings.iter().rev().find(|r| r.conv_id == conv_id) {
+            Some(r) => Event::CallRinging {
+                conv_id: r.conv_id.clone(),
+                ring: r.view.clone(),
+            },
+            None => Event::CallRingEnded {
+                conv_id: conv_id.to_owned(),
+            },
+        }
+    }
+
+    /// Apply `op` at `now_ms` (local clock): a start rings (`CallRinging`)
+    /// unless that call rings already (dropping the oldest ring past
+    /// [`MAX_RINGS`], reported ended); an end of a ringing call ends it.
+    pub(crate) fn apply(&mut self, op: RingOp, now_ms: u64) -> Vec<Event> {
+        let mut out = vec![];
+        match op {
+            RingOp::Start(mut ring) => {
+                if self
+                    .rings
+                    .iter()
+                    .any(|r| r.conv_id == ring.conv_id && r.call_id == ring.call_id)
+                {
+                    return out;
+                }
+                if self.rings.len() >= MAX_RINGS {
+                    let old = self.rings.remove(0);
+                    if old.conv_id != ring.conv_id {
+                        out.push(self.after_end(&old.conv_id));
+                    }
+                }
+                ring.deadline_ms = now_ms.saturating_add(ring.timeout_ms());
+                out.push(Event::CallRinging {
+                    conv_id: ring.conv_id.clone(),
+                    ring: ring.view.clone(),
+                });
+                self.rings.push(ring);
+            }
+            RingOp::End { conv_id, call_id } => {
+                let before = self.rings.len();
+                self.rings
+                    .retain(|r| !(r.conv_id == conv_id && r.call_id == call_id));
+                if self.rings.len() != before {
+                    out.push(self.after_end(&conv_id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Take the rings due at `now_ms` (oldest first). The caller records
+    /// each as Missed and reports it ended ([`Self::ended`]).
+    pub(crate) fn due(&mut self, now_ms: u64) -> Vec<Ring> {
+        let (due, keep) = std::mem::take(&mut self.rings)
+            .into_iter()
+            .partition(|r| r.deadline_ms <= now_ms);
+        self.rings = keep;
+        due
+    }
+
+    /// The event for a chat one of whose rings was taken ([`Self::due`],
+    /// [`Self::take`]).
+    pub(crate) fn ended(&self, conv_id: &str) -> Event {
+        self.after_end(conv_id)
+    }
+
+    /// The earliest deadline, if anything rings.
+    pub(crate) fn next_due(&self) -> Option<u64> {
+        self.rings.iter().map(|r| r.deadline_ms).min()
+    }
+
+    /// Take the newest ring of `conv_id` (a Decline, Task 5).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn take(&mut self, conv_id: &str) -> Option<Ring> {
+        let at = self.rings.iter().rposition(|r| r.conv_id == conv_id)?;
+        Some(self.rings.remove(at))
+    }
+
+    /// (conversation, peer, group identifier) of every ring, for the block
+    /// check.
+    pub(crate) fn ringing(&self) -> Vec<(String, Option<Aci>, Option<[u8; 32]>)> {
+        self.rings
+            .iter()
+            .map(|r| (r.conv_id.clone(), r.peer, r.group.map(|(g, _)| g)))
+            .collect()
+    }
+
+    /// End every ring of the chats in `convs` (a block hides them); one
+    /// `CallRingEnded` per chat that rang.
+    pub(crate) fn drop_convs(&mut self, convs: &std::collections::BTreeSet<String>) -> Vec<Event> {
+        let mut gone: Vec<String> = vec![];
+        self.rings.retain(|r| {
+            if convs.contains(&r.conv_id) {
+                if !gone.contains(&r.conv_id) {
+                    gone.push(r.conv_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        gone.into_iter()
+            .map(|conv_id| Event::CallRingEnded { conv_id })
+            .collect()
+    }
+
+    /// End every ring (the connection ended); one `CallRingEnded` per chat.
+    pub(crate) fn clear_all(&mut self) -> Vec<Event> {
+        let all: std::collections::BTreeSet<String> =
+            self.rings.iter().map(|r| r.conv_id.clone()).collect();
+        self.drop_convs(&all)
+    }
+
+    /// Rings kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.rings.len()
+    }
+}
+
+/// One receive batch's ring ops, in envelope order, applied after the
+/// batch's commit ([`Self::apply`]); bounded by the batch's envelopes
+/// (each queues at most a few). `Debug` prints the count only.
+#[derive(Default)]
+pub(crate) struct Batch {
+    ops: Vec<RingOp>,
+}
+
+impl fmt::Debug for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batch")
+            .field("ops", &self.ops.len())
+            .finish()
+    }
+}
+
+impl Batch {
+    /// One handled envelope's ops, next in the batch.
+    pub(crate) fn extend(&mut self, ops: Vec<RingOp>) {
+        self.ops.extend(ops);
+    }
+
+    /// Whether nothing was queued.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Apply the ops in order at `now_ms`; the ring events, in order.
+    pub(crate) fn apply(self, rings: &mut Rings, now_ms: u64) -> Vec<Event> {
+        self.ops
+            .into_iter()
+            .flat_map(|op| rings.apply(op, now_ms))
+            .collect()
+    }
+}
+
+/// The group ring ids noted as cancelled (Desktop
+/// `wasGroupCallRingPreviouslyCanceled`, `processGroupCallRingCancellation`):
+/// the newest [`MAX_CANCELLED_RINGS`], memory only. `Debug` prints the
+/// count only.
+#[derive(Default)]
+pub(crate) struct Cancelled {
+    ids: std::collections::VecDeque<i64>,
+}
+
+impl fmt::Debug for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cancelled")
+            .field("count", &self.ids.len())
+            .finish()
+    }
+}
+
+impl Cancelled {
+    /// Note `ring_id` as cancelled.
+    pub(crate) fn note(&mut self, ring_id: i64) {
+        if self.ids.contains(&ring_id) {
+            return;
+        }
+        if self.ids.len() >= MAX_CANCELLED_RINGS {
+            self.ids.pop_front();
+        }
+        self.ids.push_back(ring_id);
+    }
+
+    /// Whether `ring_id` was noted.
+    pub(crate) fn contains(&self, ring_id: i64) -> bool {
+        self.ids.contains(&ring_id)
+    }
+
+    /// Forget all (lock, wipe).
+    pub(crate) fn clear(&mut self) {
+        self.ids.clear();
     }
 }
 

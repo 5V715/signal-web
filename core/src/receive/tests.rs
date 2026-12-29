@@ -2104,6 +2104,8 @@ fn decrypted_plaintext_is_zeroized_on_drop() {
         was_encrypted: true,
         received_ms: 0,
         has_server_ts: false,
+        age_ms: 0,
+        to_pni: false,
         replay: false,
     };
     zeroizing(&d.plaintext);
@@ -9627,6 +9629,8 @@ fn decrypted_from(sender: &str) -> Decrypted {
         was_encrypted: true,
         received_ms: T0,
         has_server_ts: true,
+        age_ms: 0,
+        to_pni: false,
         replay: false,
     }
 }
@@ -13535,5 +13539,100 @@ fn configuration_off_gates_typing_later_in_the_batch() {
         assert!(rx.take_typing_seen().is_empty());
         rx.commit().await.unwrap();
         assert!(rx.take_typing_changed());
+    });
+}
+
+/// Plan R5, Desktop `handleCallingMessage` L3463-3474: an offer in a
+/// request chat that came to our PNI leaves nothing at all (the same offer
+/// to our ACI leaves a Missed line).
+#[test]
+fn a_request_offer_to_our_pni_leaves_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci().service_id_string();
+        let c = Conversation {
+            id: a.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        let cm = sp::CallMessage {
+            offer: Some(sp::call_message::Offer {
+                id: Some(3),
+                r#type: Some(0),
+                opaque: Some(vec![1]),
+            }),
+            ..Default::default()
+        };
+        let mut d = decrypted_from(&a);
+        d.to_pni = true;
+        assert!(rx.on_call_message(&d, T0, &cm).await.unwrap().is_empty());
+        assert!(rx.take_call_ops().is_empty());
+        assert!(us.messages(&a).await.is_empty());
+        d.to_pni = false;
+        let evs = rx.on_call_message(&d, T0, &cm).await.unwrap();
+        assert_eq!(added(&evs).len(), 1);
+        assert!(rx.take_call_ops().is_empty(), "no ring");
+        let m = us.messages(&a).await;
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            m[0].call.as_ref().unwrap().status,
+            crate::calls::CallStatus::Missed
+        );
+    });
+}
+
+/// Desktop removes a call message from its cache before handling it
+/// (`MessageReceiver` L2851): its plaintext never reaches `unprocessed`.
+#[test]
+fn call_plaintext_never_reaches_unprocessed() {
+    block_on(async {
+        let us = us().await;
+        let log = PutLog {
+            inner: us.backend.clone(),
+            puts: Rc::default(),
+        };
+        let lstore = Rc::new(EncryptedStore::unlock(log.clone(), "pw").await.unwrap());
+        let lstores = ProtocolStores::new(lstore.clone(), IdentityScope::Aci, us.identity, 1234);
+        let rx = Receiver::new(lstore.clone(), us.aci, OUR_DEVICE, lstores, None)
+            .unwrap()
+            .with_trust_roots(vec![us.root.public_key]);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take_from(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&lstore, &a.aci(), &acc)
+            .await
+            .unwrap();
+        let from = log.puts.borrow().len();
+        let offer = sp::Content {
+            content: Some(sp::content::Content::CallMessage(sp::CallMessage {
+                offer: Some(sp::call_message::Offer {
+                    id: Some(4),
+                    r#type: Some(0),
+                    opaque: Some(vec![1]),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ev = take_from(&rx, &a, &us, offer, T0).await;
+        assert_eq!(added(&ev).len(), 1, "{ev:?}");
+        assert_eq!(rx.take_call_ops().len(), 1, "a ring queued");
+        let key = lstore.physical_key_for_test(NS_UNPROCESSED, &format!("{}.1.{T0}", a.aci()));
+        assert!(!log.puts.borrow()[from..].contains(&key), "never written");
     });
 }

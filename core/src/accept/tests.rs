@@ -63,6 +63,7 @@ fn desktop_rule_table() {
         sent: false,
         empty: false,
         profile_sharing: false,
+        ignore_empty_convo: false,
     };
     assert!(desktop_rule(&RuleInput {
         is_me: true,
@@ -210,6 +211,77 @@ fn an_empty_or_cleared_direct_chat_is_accepted() {
         };
         put_acceptance(&s, BOB, &a).await.unwrap();
         assert!(accepted(&s, BOB, ConversationKind::Direct, false).await);
+    });
+}
+
+/// Desktop `isConversationAccepted` L64-67: calls ask with
+/// `ignoreEmptyConvo`, so an empty direct chat is no reason to ring; an
+/// empty whitelisted group still is.
+#[test]
+fn empty_direct_chat_is_not_accepted_for_calls() {
+    block_on(async {
+        let s = store();
+        let calls = |s, id, kind| async move {
+            is_accepted_with(s, ME, id, kind, false, true)
+                .await
+                .unwrap()
+        };
+        // No record, then one without a message time: empty.
+        assert!(accepted(&s, BOB, ConversationKind::Direct, false).await);
+        assert!(!calls(&s, BOB, ConversationKind::Direct).await);
+        chat(&s, BOB, ConversationKind::Direct).await;
+        let mut c = crate::receive::get_conversation(&s, BOB)
+            .await
+            .unwrap()
+            .unwrap();
+        c.last_ts = 0;
+        put_conversation(&s, &c).await.unwrap();
+        assert!(accepted(&s, BOB, ConversationKind::Direct, false).await);
+        assert!(!calls(&s, BOB, ConversationKind::Direct).await);
+        // A known contact, a sent message or an accepted request still is.
+        system_contact(&s, BOB).await;
+        assert!(calls(&s, BOB, ConversationKind::Direct).await);
+        assert!(
+            is_accepted_with(&s, ME, CAROL, ConversationKind::Direct, true, true)
+                .await
+                .unwrap()
+        );
+        let a = Acceptance {
+            response: Some(MrrType::Accept),
+            ..Default::default()
+        };
+        put_acceptance(&s, CAROL, &a).await.unwrap();
+        assert!(calls(&s, CAROL, ConversationKind::Direct).await);
+        // Note to Self.
+        assert!(calls(&s, ME, ConversationKind::Direct).await);
+        // An empty group with profile sharing: accepted both ways; without
+        // it, neither.
+        assert!(!accepted(&s, GROUP, ConversationKind::Group, false).await);
+        assert!(!calls(&s, GROUP, ConversationKind::Group).await);
+        let a = Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        put_acceptance(&s, GROUP, &a).await.unwrap();
+        assert!(accepted(&s, GROUP, ConversationKind::Group, false).await);
+        assert!(calls(&s, GROUP, ConversationKind::Group).await);
+        // The rule itself.
+        let d = RuleInput {
+            is_me: false,
+            direct: true,
+            removed: false,
+            response_accept: false,
+            trusted: false,
+            sent: false,
+            empty: true,
+            profile_sharing: false,
+            ignore_empty_convo: true,
+        };
+        assert!(!desktop_rule(&d));
+        assert!(desktop_rule(&RuleInput {
+            ignore_empty_convo: false,
+            ..d
+        }));
     });
 }
 

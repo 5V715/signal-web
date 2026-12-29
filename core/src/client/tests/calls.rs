@@ -1,0 +1,1811 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Call notices through the client (signal-facts §12.5): a `CallMessage`
+//! leaves call-history lines in the batch's commit and rings that the
+//! session keeps in memory, applied after that commit; rings end by a
+//! hangup, a cancel, our own device's response, a block, RingRTC's 60 s
+//! timeout or the end of the connection. Nothing is ever sent.
+
+use super::actions::{Chat, offline};
+use super::*;
+use crate::calls::rtc;
+use crate::calls::{GROUP_RING_TIMEOUT_MS, RING_TIMEOUT_MS};
+use crate::model::CallStatus;
+
+/// Run `f` on a thread with 8 MiB of stack: the debug build's receive
+/// futures need more than the test thread's 2 MiB.
+fn on_big_stack(f: fn()) {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+type Push = mpsc::UnboundedSender<WebSocketRequestMessage>;
+
+/// The delivery header of envelope `id` (`X-Signal-Timestamp`).
+fn header(id: u64) -> u64 {
+    SERVER_NOW + id
+}
+
+/// A sent timestamp for envelope `id` that makes it `age_ms` old on
+/// arrival (the envelope's server time is the sent one + 5).
+fn aged(id: u64, age_ms: u64) -> u64 {
+    header(id) - age_ms - 5
+}
+
+/// A fresh sent timestamp for envelope `id` (1 s old).
+fn fresh(id: u64) -> u64 {
+    aged(id, 995)
+}
+
+/// The envelope's server time (its line's `ts`) for a sent `ts`.
+fn server(ts: u64) -> u64 {
+    ts + 5
+}
+
+fn call(cm: sp::CallMessage) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::CallMessage(cm)),
+        ..Default::default()
+    }
+}
+
+fn offer(id: u64, video: bool) -> sp::Content {
+    call(sp::CallMessage {
+        offer: Some(sp::call_message::Offer {
+            id: Some(id),
+            r#type: Some(i32::from(video)),
+            opaque: Some(vec![1, 2, 3]),
+        }),
+        ..Default::default()
+    })
+}
+
+fn hangup(id: u64, ty: i32, device: Option<u32>) -> sp::Content {
+    call(sp::CallMessage {
+        hangup: Some(sp::call_message::Hangup {
+            id: Some(id),
+            r#type: Some(ty),
+            device_id: device,
+        }),
+        ..Default::default()
+    })
+}
+
+fn opaque(data: Vec<u8>) -> sp::Content {
+    call(sp::CallMessage {
+        opaque: Some(sp::call_message::Opaque {
+            data: Some(data),
+            urgency: None,
+        }),
+        ..Default::default()
+    })
+}
+
+/// A group ring (`cancel`: the ringer's cancel) for group identifier `g`.
+fn ring(g: &[u8], ring_id: i64, cancel: bool) -> sp::Content {
+    opaque(
+        rtc::CallMessage {
+            ring_intention: Some(rtc::call_message::RingIntention {
+                group_id: Some(g.to_vec()),
+                r#type: Some(i32::from(cancel)),
+                ring_id: Some(ring_id),
+            }),
+            ring_response: None,
+        }
+        .encode_to_vec(),
+    )
+}
+
+/// A ring response (1 accepted, 2 declined, 3 busy).
+fn response(g: &[u8], ring_id: i64, ty: i32) -> sp::Content {
+    opaque(
+        rtc::CallMessage {
+            ring_intention: None,
+            ring_response: Some(rtc::call_message::RingResponse {
+                group_id: Some(g.to_vec()),
+                r#type: Some(ty),
+                ring_id: Some(ring_id),
+            }),
+        }
+        .encode_to_vec(),
+    )
+}
+
+fn text(body: &str, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            body: Some(body.into()),
+            timestamp: Some(ts),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn group_ctx(key: [u8; 32]) -> Option<sp::GroupContextV2> {
+    Some(sp::GroupContextV2 {
+        master_key: Some(key.to_vec()),
+        revision: Some(7),
+        group_change: None,
+    })
+}
+
+fn group_call_update(key: [u8; 32], era: &str, ts: u64) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(sp::DataMessage {
+            group_call_update: Some(sp::data_message::GroupCallUpdate {
+                era_id: Some(era.into()),
+            }),
+            body: Some("hidden".into()),
+            timestamp: Some(ts),
+            group_v2: group_ctx(key),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn ringing_json(conv: &str, kind: &str) -> Value {
+    json!({"type": "callRinging", "convId": conv,
+           "ring": {"kind": kind, "ringerName": null, "others": [], "othersCount": 0}})
+}
+
+fn ended_json(conv: &str) -> Value {
+    json!({"type": "callRingEnded", "convId": conv})
+}
+
+/// The ring events among `evs`.
+fn ring_events(evs: &[Value]) -> Vec<Value> {
+    evs.iter()
+        .filter(|e| e["type"] == "callRinging" || e["type"] == "callRingEnded")
+        .cloned()
+        .collect()
+}
+
+/// The events among `evs` about a message with a `call`.
+fn line_events(evs: &[Value]) -> Vec<Value> {
+    evs.iter()
+        .filter(|e| !e["message"]["call"].is_null())
+        .cloned()
+        .collect()
+}
+
+fn conversation(id: &str, kind: ConversationKind, last_ts: u64) -> Conversation {
+    Conversation {
+        id: id.into(),
+        kind,
+        title: "t".into(),
+        last_ts,
+        unread: 0,
+        auto_keep: false,
+        expire_timer_s: None,
+        expire_timer_version: 0,
+        send_state: None,
+        hidden: None,
+        note_to_self: None,
+        pinned: None,
+    }
+}
+
+/// The group key of the tests' groups.
+const KEY: [u8; 32] = [0x5c; 32];
+
+struct Calls {
+    c: Chat,
+    tx: Push,
+    /// The vault commits done when each event was emitted.
+    commits: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Calls {
+    /// Connected, with the push channel kept open; the events so far
+    /// taken.
+    fn new() -> Self {
+        let c = offline();
+        let (tx, _) = mpsc::unbounded();
+        let mut s = Self {
+            c,
+            tx,
+            commits: Rc::default(),
+        };
+        s.connect();
+        s
+    }
+
+    /// Connect (again) with a new push channel and sink.
+    fn connect(&mut self) {
+        let (tx, rx) = mpsc::unbounded();
+        *self.c.e.world.pushes.borrow_mut() = Some(rx);
+        let (inner, events) = events_sink();
+        self.c.events = events;
+        let (seen, flushes) = (self.commits.clone(), self.c.e.backend.flushes.clone());
+        let sink: EventSink = Rc::new(move |s: String| {
+            seen.borrow_mut().push(flushes.get());
+            inner(s);
+        });
+        let _done = spawn_run(&self.c.pool, self.c.client.connect(sink).unwrap());
+        self.c.pool.run_until_stalled();
+        push_timestamp(&tx, SERVER_NOW);
+        self.c.pool.run_until_stalled();
+        self.tx = tx;
+        self.take();
+    }
+
+    /// Lock, unlock and connect again.
+    fn relock(&mut self) {
+        self.c.relock_and_connect();
+        self.connect();
+    }
+
+    fn store(&self) -> Rc<EncryptedStore<TestBackend>> {
+        self.c.client.store().unwrap()
+    }
+
+    /// Run `f` on the store, then flush.
+    fn with_store<F, Fut>(&mut self, f: F)
+    where
+        F: FnOnce(Rc<EncryptedStore<TestBackend>>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let store = self.store();
+        self.c.pool.run_until(async {
+            f(store.clone()).await;
+            store.flush().await.unwrap();
+        });
+    }
+
+    /// The events since the last call.
+    fn take(&mut self) -> Vec<Value> {
+        self.commits.borrow_mut().clear();
+        std::mem::take(&mut *self.c.events.borrow_mut())
+    }
+
+    fn alice(&mut self) -> Alice {
+        self.c.pool.run_until(Alice::new())
+    }
+
+    fn own_phone(&mut self) -> Alice {
+        self.c.pool.run_until(Alice::own_phone(&self.c.phone))
+    }
+
+    /// `content` from `from` (one-time pre-keys at `at`) sent at `ts`, not
+    /// pushed.
+    fn envelope(&mut self, from: &Alice, at: usize, content: &sp::Content, ts: u64) -> Vec<u8> {
+        self.c
+            .pool
+            .run_until(from.content_to_at(&self.c.e.world, &self.c.phone, content, ts, at))
+    }
+
+    /// Push `bytes` as envelope `id` (with its delivery header) and run
+    /// until it is acked.
+    fn push(&mut self, id: u64, bytes: Vec<u8>) {
+        self.push_batch(vec![(id, bytes)]);
+    }
+
+    /// Push `envs` (id, bytes) together, so `serve` takes them in one
+    /// batch, and run until all are acked.
+    fn push_batch(&mut self, envs: Vec<(u64, Vec<u8>)>) {
+        let ids: Vec<u64> = envs.iter().map(|(id, _)| *id).collect();
+        for (id, bytes) in envs {
+            self.tx
+                .unbounded_send(WebSocketRequestMessage {
+                    verb: Some("PUT".into()),
+                    path: Some("/api/v1/message".into()),
+                    body: Some(bytes),
+                    headers: vec![format!("X-Signal-Timestamp:{}", header(id))],
+                    id: Some(id),
+                })
+                .unwrap();
+        }
+        self.c.pool.run_until_stalled();
+        for id in ids {
+            assert!(
+                self.c.e.world.acks.borrow().contains(&(id, 200)),
+                "acked {id}"
+            );
+        }
+    }
+
+    /// `content` from `from` as envelope `id`, sent at `ts`.
+    fn send(&mut self, from: &Alice, at: usize, id: u64, content: &sp::Content, ts: u64) {
+        let bytes = self.envelope(from, at, content, ts);
+        self.push(id, bytes);
+    }
+
+    /// `content` as a sync message from our phone `own` (envelope `id`,
+    /// its one-time pre-keys at [`PHONE_AT`]).
+    fn sync(&mut self, own: &Alice, id: u64, content: sp::sync_message::Content) {
+        let c = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(content),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        self.send(own, PHONE_AT, id, &c, fresh(id));
+    }
+
+    /// A stored chat `id` (last message at `last_ts`), accepted when
+    /// `accepted`.
+    fn chat(&mut self, id: &str, kind: ConversationKind, last_ts: u64, accepted: bool) {
+        let c = conversation(id, kind, last_ts);
+        let id = id.to_owned();
+        self.with_store(|store| async move {
+            crate::receive::put_conversation(&store, &c).await.unwrap();
+            if accepted {
+                let a = crate::accept::Acceptance {
+                    response: Some(crate::accept::MrrType::Accept),
+                    ..Default::default()
+                };
+                crate::accept::put_acceptance(&store, &id, &a)
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+
+    /// A contact with a stored, accepted direct chat.
+    fn contact(&mut self) -> (Alice, String) {
+        let a = self.alice();
+        let id = a.aci.service_id_string();
+        self.chat(&id, ConversationKind::Direct, T0 - 1000, true);
+        (a, id)
+    }
+
+    /// Name `aci` as a system contact `given`.
+    fn name(&mut self, aci: &Aci, given: &str) {
+        let (id, given) = (aci.service_id_string(), given.to_owned());
+        self.with_store(|store| async move {
+            let mut n = crate::model::ContactNames::default();
+            n.system_given = Some(given);
+            crate::receive::put_contact(&store, &id, &n).await.unwrap();
+        });
+    }
+
+    /// The group of [`KEY`] with `members` (ACI, admin) after us, its state
+    /// as `edit` leaves it; its conversation stored and accepted when
+    /// `stored`. Its conversation id.
+    fn group(
+        &mut self,
+        members: &[(Aci, bool)],
+        stored: bool,
+        edit: impl FnOnce(&mut crate::model::StoredGroupState),
+    ) -> String {
+        let me = self.c.phone.aci;
+        let mut s = crate::testutil::sample_group_state();
+        s.announcements_only = false;
+        s.timer_secs = None;
+        s.our_status = crate::groups::state::MembershipStatus::Member { admin: false };
+        s.members = std::iter::once((me, false))
+            .chain(members.iter().copied())
+            .collect();
+        s.endorsements = None;
+        edit(&mut s);
+        self.with_store(|store| async move {
+            crate::receive::put_group(
+                &store,
+                &crate::model::GroupInfo {
+                    title: Some("Hikers".into()),
+                    master_key: KEY,
+                    state: Some(s),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let gid = crate::receive::group_conversation_id(&KEY);
+        if stored {
+            self.chat(&gid, ConversationKind::Group, T0 - 1000, true);
+        }
+        gid
+    }
+
+    fn conv(&mut self, id: &str) -> Option<Conversation> {
+        let store = self.store();
+        self.c
+            .pool
+            .run_until(crate::receive::get_conversation(&store, id))
+            .unwrap()
+    }
+
+    /// Every stored message of `conv`, oldest first.
+    fn messages(&mut self, conv: &str) -> Vec<Message> {
+        let store = self.store();
+        let mut v = self
+            .c
+            .pool
+            .run_until(crate::receive::list_messages(&store, conv))
+            .unwrap();
+        v.sort_by_key(|m| m.ts);
+        v
+    }
+
+    /// The call lines of `conv`, oldest first.
+    fn lines(&mut self, conv: &str) -> Vec<Message> {
+        self.messages(conv)
+            .into_iter()
+            .filter(|m| m.call.is_some())
+            .collect()
+    }
+
+    /// The statuses of `conv`'s lines, oldest first.
+    fn statuses(&mut self, conv: &str) -> Vec<CallStatus> {
+        self.lines(conv)
+            .iter()
+            .map(|m| m.call.as_ref().unwrap().status)
+            .collect()
+    }
+
+    /// The status of call `call_id`'s line in `conv`.
+    fn status_of(&mut self, conv: &str, call_id: u64) -> Option<CallStatus> {
+        self.lines(conv)
+            .iter()
+            .filter_map(|m| m.call.as_ref())
+            .find(|l| l.call_id == call_id)
+            .map(|l| l.status)
+    }
+
+    /// The index entry of `call_id` in `conv`.
+    fn index(&mut self, conv: &str, call_id: u64) -> Option<crate::model::CallIndexRecord> {
+        let store = self.store();
+        let key = crate::model::call_index_key(conv, call_id);
+        self.c
+            .pool
+            .run_until(store.get_with(
+                crate::model::NS_CALLIDX,
+                &key,
+                crate::model::CallIndexRecord::decode,
+            ))
+            .unwrap()
+    }
+
+    /// Whether `conv` counts as accepted (the message rule).
+    fn accepted(&mut self, conv: &str) -> bool {
+        let store = self.store();
+        let me = self.c.phone.aci.service_id_string();
+        let c = self.conv(conv).unwrap();
+        self.c
+            .pool
+            .run_until(crate::receive::conversation_accepted(
+                &store,
+                Some(&me),
+                &c,
+                None,
+            ))
+            .unwrap()
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.c.e.clock.advance(ms);
+        self.c.pool.run_until_stalled();
+    }
+
+    /// Chat sends of messages so far.
+    fn puts(&self) -> usize {
+        message_puts(&self.c.e.world)
+    }
+
+    fn lock(&mut self) {
+        self.c.pool.run_until(self.c.client.lock());
+    }
+}
+
+/// Our phone's first envelope takes the one-time pre-keys here, apart
+/// from the contacts'.
+const PHONE_AT: usize = 20;
+
+// ---- 1:1 calls ----
+
+/// Facts §12.5: an offer from a contact gives a `Pending` line in the
+/// envelope's commit and a ring after it; the line is read, raises the
+/// chat's `last_ts` and leaves `unread` alone. Nothing is sent or cached.
+#[test]
+fn an_offer_rings_and_records_a_pending_line() {
+    on_big_stack(an_offer_rings_and_records_a_pending_line_run);
+}
+
+fn an_offer_rings_and_records_a_pending_line_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    let before = k.c.e.backend.flushes.get();
+    let ts = fresh(1);
+    k.send(&a, 0, 1, &offer(77, true), ts);
+    let commits = k.commits.borrow().clone();
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ringing_json(&id, "video")]);
+    let added = evs
+        .iter()
+        .position(|e| e["type"] == "messageAdded")
+        .expect("messageAdded");
+    let rang = evs.iter().position(|e| e["type"] == "callRinging").unwrap();
+    assert!(added < rang, "{evs:?}");
+    assert!(commits[rang] > before, "the ring follows the commit");
+    assert_eq!(
+        evs[added]["message"]["call"],
+        json!({"group": false, "video": true, "incoming": true, "status": "pending"})
+    );
+    let lines = k.lines(&id);
+    assert_eq!(lines.len(), 1);
+    let m = &lines[0];
+    assert_eq!(m.id, format!("{id}.{}", server(ts)));
+    assert_eq!(
+        (m.ts, m.status, m.outgoing),
+        (server(ts), MessageStatus::Read, false)
+    );
+    let line = m.call.as_ref().unwrap();
+    assert_eq!((line.call_id, line.status), (77, CallStatus::Pending));
+    assert!(line.video && line.incoming && !line.group && line.creator.is_none());
+    let conv = k.conv(&id).unwrap();
+    assert_eq!((conv.last_ts, conv.unread), (server(ts), 0));
+    assert_eq!(
+        k.index(&id, 77),
+        Some(crate::model::CallIndexRecord::V1 {
+            line_id: Some(m.id.clone()),
+            ts: server(ts),
+            deleted: false
+        })
+    );
+    // An audio offer rings as audio; in a chat deleted on the phone, its
+    // line brings the chat back as a message does (R2).
+    let cid = id.clone();
+    k.with_store(|store| async move {
+        let a = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            cleared: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &cid, &a)
+            .await
+            .unwrap();
+    });
+    k.send(&a, 0, 2, &offer(78, false), fresh(2));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    let store = k.store();
+    let acc =
+        k.c.pool
+            .run_until(crate::accept::get_acceptance(&store, &id))
+            .unwrap()
+            .unwrap();
+    assert!(!acc.cleared, "no longer cleared");
+    // Nothing went out; nothing waits in the unprocessed cache.
+    assert_eq!(k.puts(), 0);
+    let store = k.store();
+    let cached =
+        k.c.pool
+            .run_until(store.list::<Vec<u8>>(crate::receive::NS_UNPROCESSED))
+            .unwrap();
+    assert!(cached.is_empty());
+    k.lock();
+}
+
+/// Review Focus 5: offers that waited on the server over 60 s (the
+/// delivery header against the envelope's server time, whole seconds) are
+/// Missed and do not ring; their later hangup keeps Missed. A `Pending`
+/// line's hangup in a later batch, even after a relock ended its ring,
+/// turns it Missed.
+#[test]
+fn a_burst_after_unlock_gives_missed_lines_and_no_ring() {
+    on_big_stack(a_burst_after_unlock_gives_missed_lines_and_no_ring_run);
+}
+
+fn a_burst_after_unlock_gives_missed_lines_and_no_ring_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    let old = k.envelope(&a, 0, &offer(1, false), aged(1, 61_000));
+    let edge = k.envelope(&a, 0, &offer(2, false), aged(2, 60_999));
+    let gone = k.envelope(&a, 0, &hangup(1, 0, None), aged(3, 61_000));
+    k.push_batch(vec![(1, old), (2, edge), (3, gone)]);
+    let evs = k.take();
+    assert_eq!(
+        ring_events(&evs),
+        vec![ringing_json(&id, "audio")],
+        "only the 60.999 s one"
+    );
+    assert_eq!(
+        k.statuses(&id),
+        vec![CallStatus::Missed, CallStatus::Pending]
+    );
+    // The hangup in a later batch: its ring ends, Missed.
+    k.send(&a, 0, 4, &hangup(2, 0, None), fresh(4));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&id)]);
+    assert_eq!(
+        k.statuses(&id),
+        vec![CallStatus::Missed, CallStatus::Missed]
+    );
+    let updated = line_events(&evs);
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0]["type"], "messageUpdated");
+    assert_eq!(updated[0]["message"]["call"]["status"], "missed");
+    // Rings, then a relock: the ring ends, the line stays Pending; its
+    // hangup after the unlock turns it Missed.
+    k.send(&a, 0, 5, &offer(3, false), fresh(5));
+    k.take();
+    k.relock();
+    assert_eq!(k.statuses(&id)[2], CallStatus::Pending);
+    k.send(&a, 0, 6, &hangup(3, 0, None), fresh(6));
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(line_events(&evs).len(), 1);
+    assert_eq!(k.statuses(&id), vec![CallStatus::Missed; 3]);
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// RingRTC `handle_received_hangup` (`call_fsm.rs` L636-709) and Desktop
+/// `endedReasonToEvent`: Normal → Missed; Accepted (another device) →
+/// Accepted; Declined → Missed; Busy → Missed; NeedPermission is "mostly
+/// like normal" → Missed; one naming our own device is ignored (the ring
+/// goes on).
+#[test]
+fn hangups_end_the_ring_as_ringrtc_reports_them() {
+    on_big_stack(hangups_end_the_ring_as_ringrtc_reports_them_run);
+}
+
+fn hangups_end_the_ring_as_ringrtc_reports_them_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    let cases: [(i32, Option<u32>, CallStatus); 5] = [
+        (0, None, CallStatus::Missed),
+        (1, Some(2 + 1), CallStatus::Accepted),
+        (2, Some(3), CallStatus::Missed),
+        (3, Some(3), CallStatus::Missed),
+        (4, Some(3), CallStatus::Missed),
+    ];
+    let mut env = 1;
+    for (n, (ty, device, want)) in cases.into_iter().enumerate() {
+        let call_id = 100 + n as u64;
+        k.send(&a, 0, env, &offer(call_id, false), fresh(env));
+        k.send(&a, 0, env + 1, &hangup(call_id, ty, device), fresh(env + 1));
+        env += 2;
+        let evs = k.take();
+        assert_eq!(
+            ring_events(&evs),
+            vec![ringing_json(&id, "audio"), ended_json(&id)],
+            "type {ty}"
+        );
+        assert_eq!(*k.statuses(&id).last().unwrap(), want, "type {ty}");
+    }
+    // Declined (or any typed hangup) naming our own device: it was ours,
+    // propagated back by the caller. Ignored: still ringing, Pending.
+    for ty in [1, 2, 3, 4] {
+        let call_id = 200 + ty as u64;
+        k.send(&a, 0, env, &offer(call_id, false), fresh(env));
+        k.send(
+            &a,
+            0,
+            env + 1,
+            &hangup(call_id, ty, Some(OUR_DEVICE)),
+            fresh(env + 1),
+        );
+        env += 2;
+        let evs = k.take();
+        assert_eq!(
+            ring_events(&evs),
+            vec![ringing_json(&id, "audio")],
+            "type {ty}"
+        );
+        assert_eq!(*k.statuses(&id).last().unwrap(), CallStatus::Pending);
+    }
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// Review Focus 1: one line per call whatever the order; Desktop's final
+/// status (an Accepted line never turns Missed).
+#[test]
+fn replays_and_reordering_keep_one_line_with_desktops_status() {
+    on_big_stack(replays_and_reordering_keep_one_line_with_desktops_status_run);
+}
+
+fn replays_and_reordering_keep_one_line_with_desktops_status_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    // The offer twice: one line, one ring.
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&a, 0, 2, &offer(1, false), fresh(2));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ringing_json(&id, "audio")]);
+    assert_eq!(line_events(&evs).len(), 1);
+    // The hangup twice: Missed once.
+    k.send(&a, 0, 3, &hangup(1, 0, None), fresh(3));
+    k.send(&a, 0, 4, &hangup(1, 0, None), fresh(4));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&id)]);
+    assert_eq!(line_events(&evs).len(), 1, "{evs:?}");
+    assert_eq!(k.statuses(&id), vec![CallStatus::Missed]);
+    // The hangup first: ignored (no line); the late offer then rings.
+    k.send(&a, 0, 5, &hangup(2, 0, None), fresh(5));
+    assert!(k.take().is_empty());
+    assert_eq!(k.lines(&id).len(), 1);
+    k.send(&a, 0, 6, &offer(2, false), fresh(6));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    // Accepted elsewhere, then the caller's Normal hangup: still Accepted.
+    k.send(&a, 0, 7, &hangup(2, 1, Some(3)), fresh(7));
+    k.send(&a, 0, 8, &hangup(2, 0, None), fresh(8));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&id)]);
+    assert_eq!(
+        k.statuses(&id),
+        vec![CallStatus::Missed, CallStatus::Accepted]
+    );
+    // And a replayed offer for it changes nothing.
+    k.send(&a, 0, 9, &offer(2, false), fresh(9));
+    assert!(k.take().is_empty());
+    assert_eq!(k.lines(&id).len(), 2);
+    k.lock();
+}
+
+/// Review Focus 1: hostile call messages leave no line, no ring and no
+/// error event.
+#[test]
+fn forged_call_signals_are_ignored() {
+    on_big_stack(forged_call_signals_are_ignored_run);
+}
+
+fn forged_call_signals_are_ignored_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let (m, mid) = k.contact();
+    let own = k.own_phone();
+    let me = k.c.phone.aci.service_id_string();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (m.aci, false)], true, |_| {});
+    k.send(&a, 0, 1, &offer(5, false), fresh(1));
+    k.send(&a, 0, 2, &ring(&g, 9, false), fresh(2));
+    assert_eq!(ring_events(&k.take()).len(), 2);
+    let quiet = |k: &mut Calls, what: &str| {
+        let evs = k.take();
+        assert!(evs.is_empty(), "{what}: {evs:?}");
+    };
+    // A hangup for the ringing call id from another contact.
+    k.send(&m, 1, 3, &hangup(5, 0, None), fresh(3));
+    quiet(&mut k, "another contact's hangup");
+    // A ring response from someone else's ACI.
+    k.send(&m, 1, 4, &response(&g, 9, 1), fresh(4));
+    quiet(&mut k, "another ACI's response");
+    // An offer, a hangup and a ring from our own ACI.
+    k.sync_raw(&own, 5, &offer(6, false));
+    k.sync_raw(&own, 6, &hangup(5, 0, None));
+    k.sync_raw(&own, 7, &ring(&g, 10, false));
+    quiet(&mut k, "our own ACI");
+    // Call id 0.
+    k.send(&m, 1, 8, &offer(0, false), fresh(8));
+    k.send(&a, 0, 9, &hangup(0, 0, None), fresh(9));
+    quiet(&mut k, "call id 0");
+    // Another device's message.
+    let mut cm = offer(7, false);
+    if let Some(sp::content::Content::CallMessage(c)) = cm.content.as_mut() {
+        c.destination_device_id = Some(OUR_DEVICE + 1);
+    }
+    k.send(&m, 1, 10, &cm, fresh(10));
+    quiet(&mut k, "destination device");
+    // A 1 MB and a garbage opaque payload, a 31-byte group id.
+    k.send(&m, 1, 11, &opaque(vec![0x0a; 1 << 20]), fresh(11));
+    k.send(&m, 1, 12, &opaque(vec![0xff, 0x01, 0x07]), fresh(12));
+    k.send(&m, 1, 13, &ring(&g[..31], 11, false), fresh(13));
+    quiet(&mut k, "bad opaque");
+    // An era id over the bound.
+    let era = "e".repeat(crate::calls::MAX_ERA_ID_BYTES + 1);
+    k.send(
+        &m,
+        1,
+        14,
+        &group_call_update(KEY, &era, fresh(14)),
+        fresh(14),
+    );
+    quiet(&mut k, "long era id");
+    assert!(k.lines(&mid).is_empty());
+    assert!(k.lines(&me).is_empty());
+    assert_eq!(k.statuses(&aid), vec![CallStatus::Pending]);
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    // Both still ring: nothing above ended them.
+    k.pass(RING_TIMEOUT_MS - 1);
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+impl Calls {
+    /// `content` from our own phone `own` as envelope `id` (not a sync).
+    fn sync_raw(&mut self, own: &Alice, id: u64, content: &sp::Content) {
+        self.send(own, PHONE_AT, id, content, fresh(id));
+    }
+}
+
+// ---- Message requests, known contacts and strangers (R5, R10) ----
+
+/// Review Focus 2 and Desktop's message-request branch (`calling.preload.ts`
+/// L3463-3526): an offer in a stored chat not accepted for calls (also an
+/// empty one the message rule accepts) is read raw: one Missed line dated
+/// by the envelope's timestamp, whatever its opaque, no ring, nothing
+/// sent; the chat stays a request. To our PNI: nothing at all.
+#[test]
+fn a_message_request_gets_a_missed_line_and_no_ring() {
+    on_big_stack(a_message_request_gets_a_missed_line_and_no_ring_run);
+}
+
+fn a_message_request_gets_a_missed_line_and_no_ring_run() {
+    let mut k = Calls::new();
+    // A stored request (a message, not accepted).
+    let r = k.alice();
+    let rid = r.aci.service_id_string();
+    k.chat(&rid, ConversationKind::Direct, T0 - 1000, false);
+    assert!(!k.accepted(&rid));
+    let ts = fresh(1);
+    k.send(&r, 0, 1, &offer(3, true), ts);
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty(), "{evs:?}");
+    let lines = k.lines(&rid);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].ts, ts, "the envelope's (sent) timestamp");
+    assert_eq!(lines[0].id, format!("{rid}.{ts}"));
+    let line = lines[0].call.as_ref().unwrap();
+    assert_eq!((line.status, line.video), (CallStatus::Missed, true));
+    assert!(!k.accepted(&rid), "still a request");
+    assert_eq!(k.conv(&rid).unwrap().unread, 0);
+    // Raw: an offer without an opaque, with call id 0, for another device,
+    // with a hangup beside it: Missed lines, and the hangup is not read.
+    let mut cm = offer(0, false);
+    if let Some(sp::content::Content::CallMessage(c)) = cm.content.as_mut() {
+        c.offer.as_mut().unwrap().opaque = None;
+        c.destination_device_id = Some(OUR_DEVICE + 1);
+        c.hangup = Some(sp::call_message::Hangup {
+            id: Some(3),
+            r#type: Some(1),
+            device_id: Some(3),
+        });
+    }
+    k.send(&r, 0, 2, &cm, fresh(2));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(
+        k.statuses(&rid),
+        vec![CallStatus::Missed, CallStatus::Missed]
+    );
+    // A hangup alone: RingRTC never saw these calls; the lines stay Missed.
+    k.send(&r, 0, 3, &hangup(3, 1, Some(3)), fresh(3));
+    assert!(k.take().is_empty());
+    assert_eq!(
+        k.statuses(&rid),
+        vec![CallStatus::Missed, CallStatus::Missed]
+    );
+    // An empty stored chat that the message rule accepts: a request for
+    // calls (`ignoreEmptyConvo`).
+    let e = k.alice();
+    let eid = e.aci.service_id_string();
+    k.chat(&eid, ConversationKind::Direct, 0, false);
+    assert!(k.accepted(&eid));
+    k.send(&e, 1, 4, &offer(4, false), fresh(4));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.statuses(&eid), vec![CallStatus::Missed]);
+    assert!(!k.accepted(&eid), "a request now");
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// R10: a known contact (a system contact, or profile sharing) with no
+/// stored chat rings, and the chat is stored with its title.
+#[test]
+fn a_known_contact_without_a_chat_rings_and_gets_the_chat() {
+    on_big_stack(a_known_contact_without_a_chat_rings_and_gets_the_chat_run);
+}
+
+fn a_known_contact_without_a_chat_rings_and_gets_the_chat_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let aid = a.aci.service_id_string();
+    k.name(&a.aci, "Ada");
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    let evs = k.take();
+    let conv = evs
+        .iter()
+        .find(|e| e["type"] == "conversationUpdated")
+        .expect("conversationUpdated");
+    assert_eq!(conv["conversation"]["id"], aid);
+    assert_eq!(conv["conversation"]["title"], "Ada");
+    assert_eq!(ring_events(&evs), vec![ringing_json(&aid, "audio")]);
+    assert_eq!(k.statuses(&aid), vec![CallStatus::Pending]);
+    assert!(k.conv(&aid).is_some());
+    // Profile sharing.
+    let b = k.alice();
+    let bid = b.aci.service_id_string();
+    let id = bid.clone();
+    k.with_store(|store| async move {
+        let a = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &id, &a)
+            .await
+            .unwrap();
+    });
+    k.send(&b, 1, 2, &offer(2, true), fresh(2));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&bid, "video")]);
+    assert!(k.conv(&bid).is_some());
+    k.lock();
+}
+
+/// R10: a stranger with no stored chat leaves nothing: no chat, no line,
+/// no event.
+#[test]
+fn a_stranger_without_a_chat_leaves_nothing() {
+    on_big_stack(a_stranger_without_a_chat_leaves_nothing_run);
+}
+
+fn a_stranger_without_a_chat_leaves_nothing_run() {
+    let mut k = Calls::new();
+    let s = k.alice();
+    let sid = s.aci.service_id_string();
+    k.send(&s, 0, 1, &offer(1, false), fresh(1));
+    k.send(&s, 0, 2, &hangup(1, 0, None), fresh(2));
+    assert!(k.take().is_empty());
+    assert!(k.conv(&sid).is_none());
+    assert!(k.messages(&sid).is_empty());
+    assert!(k.index(&sid, 1).is_none());
+    k.lock();
+}
+
+// ---- Groups ----
+
+/// R10: a group with its record and state but no stored chat rings and
+/// gets its chat; without the group record nothing comes of a ring.
+#[test]
+fn a_group_ring_needs_the_group_record() {
+    on_big_stack(a_group_ring_needs_the_group_record_run);
+}
+
+fn a_group_ring_needs_the_group_record_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let g = crate::receive::group_identifier(&KEY);
+    // No group record: nothing.
+    k.send(&a, 0, 1, &ring(&g, 1, false), fresh(1));
+    assert!(k.take().is_empty());
+    // The record and state, no chat; accepted (profile sharing, as the
+    // phone whitelists a group).
+    let gid = k.group(&[(a.aci, false)], false, |_| {});
+    let id = gid.clone();
+    k.with_store(|store| async move {
+        let a = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &id, &a)
+            .await
+            .unwrap();
+    });
+    assert!(k.conv(&gid).is_none());
+    k.send(&a, 0, 2, &ring(&g, 2, false), fresh(2));
+    let evs = k.take();
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "conversationUpdated" && e["conversation"]["id"] == gid)
+    );
+    assert_eq!(ring_events(&evs).len(), 1);
+    assert!(k.conv(&gid).is_some());
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    k.lock();
+}
+
+/// Review Focus 3: a blocked caller or group leaves nothing; a block in a
+/// later envelope of the same batch, in a later batch or by a storage
+/// sync ends the ring at once and leaves the line.
+#[test]
+fn blocked_callers_leave_nothing_and_a_block_ends_their_ring() {
+    on_big_stack(blocked_callers_leave_nothing_and_a_block_ends_their_ring_run);
+}
+
+/// A Blocked sync naming `acis` and the groups `groups` (identifiers).
+fn blocked_sync(acis: &[Aci], groups: &[[u8; 32]]) -> sp::sync_message::Content {
+    use sp::sync_message::blocked::{BlockedAci, BlockedGroup};
+    sp::sync_message::Content::Blocked(sp::sync_message::Blocked {
+        blocked_acis: acis
+            .iter()
+            .map(|a| BlockedAci {
+                aci_binary: Some(a.service_id_binary()),
+                timestamp: Some(T0),
+            })
+            .collect(),
+        blocked_groups: groups
+            .iter()
+            .map(|g| BlockedGroup {
+                group_id: Some(g.to_vec()),
+                timestamp: Some(T0),
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+fn blocked_callers_leave_nothing_and_a_block_ends_their_ring_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (b.aci, false)], true, |_| {});
+    // A blocked sender: nothing, in the 1:1 chat or the group.
+    k.sync(&own, 1, blocked_sync(&[a.aci], &[]));
+    k.take();
+    k.send(&a, 0, 2, &offer(1, false), fresh(2));
+    k.send(&a, 0, 3, &ring(&g, 1, false), fresh(3));
+    assert!(k.take().is_empty());
+    assert!(k.lines(&aid).is_empty() && k.lines(&gid).is_empty());
+    // A blocked group: nothing from anyone in it; Bob's own chat rings.
+    k.sync(&own, 4, blocked_sync(&[], &[g]));
+    k.take();
+    k.send(&b, 1, 5, &ring(&g, 2, false), fresh(5));
+    assert!(k.take().is_empty());
+    assert!(k.lines(&gid).is_empty());
+    // Unblock all; Bob's offer, then his block in the same batch: the ring
+    // ends at once, the line stays Pending.
+    k.sync(&own, 6, blocked_sync(&[], &[]));
+    k.take();
+    let offer_env = k.envelope(&b, 1, &offer(3, false), fresh(7));
+    let block_env = k.sync_envelope(&own, 8, blocked_sync(&[b.aci], &[]));
+    k.push_batch(vec![(7, offer_env), (8, block_env)]);
+    assert_eq!(
+        ring_events(&k.take()),
+        vec![ringing_json(&bid, "audio"), ended_json(&bid)]
+    );
+    assert_eq!(k.statuses(&bid), vec![CallStatus::Pending]);
+    // A group ring, then the group's block in a later batch.
+    k.sync(&own, 9, blocked_sync(&[], &[]));
+    k.take();
+    k.send(&b, 1, 10, &ring(&g, 3, false), fresh(10));
+    assert_eq!(ring_events(&k.take()).len(), 1);
+    k.sync(&own, 11, blocked_sync(&[], &[g]));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    // Ended for good: the timeout finds nothing.
+    k.pass(GROUP_RING_TIMEOUT_MS);
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    // A group on the block list whose chat is still accepted (a block list
+    // written apart from the acceptance record): still nothing (Desktop
+    // checks `isBlocked` first, L3717-3720).
+    k.sync(&own, 12, blocked_sync(&[], &[]));
+    k.chat(&gid, ConversationKind::Group, T0 - 1000, true);
+    k.with_store(|store| async move {
+        let mut b = crate::accept::load_blocked(&store).await.unwrap();
+        b.block_group(g, Some(T0));
+        crate::accept::store_blocked(&store, &b).await.unwrap();
+    });
+    k.take();
+    k.send(&b, 1, 13, &ring(&g, 4, false), fresh(13));
+    assert!(k.take().is_empty());
+    assert_eq!(k.lines(&gid).len(), 1);
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// A contact blocked by a storage sync: its ring ends after the sync's
+/// commit (as its typers do).
+#[test]
+fn a_storage_sync_block_ends_that_callers_ring() {
+    on_big_stack(a_storage_sync_block_ends_that_callers_ring_run);
+}
+
+fn a_storage_sync_block_ends_that_callers_ring_run() {
+    use super::storage::{MASTER, Rec, fetch_latest, publish};
+    let c = offline();
+    c.e.world.storage.on.set(true);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: false,
+            pins: vec![],
+        }],
+    );
+    let (tx, _) = mpsc::unbounded();
+    let mut k = Calls {
+        c,
+        tx,
+        commits: Rc::default(),
+    };
+    k.connect();
+    k.c.sync();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&aid, "audio")]);
+    publish(
+        &k.c.e.world,
+        &MASTER,
+        4,
+        &[
+            Rec::Account {
+                typing: false,
+                pins: vec![],
+            },
+            Rec::Contact {
+                aci: a.aci,
+                blocked: true,
+                whitelisted: true,
+                hidden: false,
+                blocked_at: T0,
+            },
+        ],
+    );
+    k.sync(&own, 2, fetch_latest());
+    k.c.sync();
+    assert!(k.c.blocked().sender_blocked(&a.aci, None), "stored");
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)], "at once");
+    assert_eq!(k.statuses(&aid), vec![CallStatus::Pending]);
+    k.lock();
+}
+
+impl Calls {
+    /// The envelope of [`Self::sync`], not pushed.
+    fn sync_envelope(
+        &mut self,
+        own: &Alice,
+        id: u64,
+        content: sp::sync_message::Content,
+    ) -> Vec<u8> {
+        let c = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(content),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        self.envelope(own, PHONE_AT, &c, fresh(id))
+    }
+}
+
+/// Review Focus 4 (Desktop `#handleGroupCallRingUpdate` L3680-3824):
+/// a ring rings once with the ringer's and the first two others' names;
+/// the ringer's cancel, our own device's response or the 60 s timeout end
+/// it; another ACI's response is ignored; Desktop's group checks leave
+/// nothing.
+#[test]
+fn group_rings_ring_once_and_end_by_cancel_response_or_timeout() {
+    on_big_stack(group_rings_ring_once_and_end_by_cancel_response_or_timeout_run);
+}
+
+fn group_rings_ring_once_and_end_by_cancel_response_or_timeout_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let a = k.alice();
+    let b = k.alice();
+    let c = k.alice();
+    let d = k.alice();
+    k.name(&a.aci, "Ada");
+    k.name(&b.aci, "Bea");
+    k.name(&c.aci, "Cy");
+    let g = crate::receive::group_identifier(&KEY);
+    let members = [
+        (b.aci, false),
+        (a.aci, false),
+        (c.aci, false),
+        (d.aci, false),
+    ];
+    let gid = k.group(&members, true, |_| {});
+    let aid = a.aci.service_id_string();
+    // A ring: Ringing line (creator Ada), the bar's names.
+    k.send(&a, 0, 1, &ring(&g, 1, false), fresh(1));
+    let evs = k.take();
+    let ring_json = json!({"type": "callRinging", "convId": gid,
+        "ring": {"kind": "group", "ringerName": "Ada", "others": ["Bea", "Cy"], "othersCount": 3}});
+    assert_eq!(ring_events(&evs), vec![ring_json.clone()]);
+    let lines = k.lines(&gid);
+    let line = lines[0].call.as_ref().unwrap();
+    assert_eq!(line.status, CallStatus::Ringing);
+    assert!(line.group && line.video && line.incoming);
+    assert_eq!(line.creator.as_deref(), Some(aid.as_str()));
+    assert_eq!(line.call_id, 1);
+    // Once: the same ring again rings no more.
+    k.send(&a, 0, 2, &ring(&g, 1, false), fresh(2));
+    assert!(k.take().is_empty());
+    // Another ACI's response: ignored.
+    k.send(&b, 1, 3, &response(&g, 1, 1), fresh(3));
+    assert!(k.take().is_empty());
+    // The ringer's cancel: ended, Missed.
+    k.send(&a, 0, 4, &ring(&g, 1, true), fresh(4));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Missed]);
+    // Our own device accepts: ended, Accepted.
+    k.send(&a, 0, 5, &ring(&g, 2, false), fresh(5));
+    k.take();
+    k.sync_raw(&own, 6, &response(&g, 2, 1));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
+    assert_eq!(k.statuses(&gid)[1], CallStatus::Accepted);
+    // Our own device declines (busy alike): Missed.
+    k.send(&a, 0, 7, &ring(&g, 3, false), fresh(7));
+    k.take();
+    k.sync_raw(&own, 8, &response(&g, 3, 2));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
+    assert_eq!(k.statuses(&gid)[2], CallStatus::Missed);
+    // The 60 s timeout (fake clock): Missed, ended.
+    k.send(&a, 0, 9, &ring(&g, 4, false), fresh(9));
+    k.take();
+    k.pass(GROUP_RING_TIMEOUT_MS - 1);
+    assert!(ring_events(&k.take()).is_empty());
+    k.pass(1);
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
+    assert_eq!(line_events(&evs).len(), 1);
+    assert_eq!(k.statuses(&gid)[3], CallStatus::Missed);
+    let before = k.lines(&gid).len();
+    // Desktop's checks: each leaves nothing.
+    type Edit = fn(&mut crate::model::StoredGroupState, Aci);
+    let checks: [(&str, Edit); 5] = [
+        ("not a member", |s, a| s.members.retain(|(m, _)| *m != a)),
+        ("we left", |s, _| {
+            s.our_status = crate::groups::state::MembershipStatus::NotMember
+        }),
+        ("terminated", |s, _| s.terminated = true),
+        ("announcements, no admin", |s, _| {
+            s.announcements_only = true
+        }),
+        ("pending", |s, _| {
+            s.our_status = crate::groups::state::MembershipStatus::Pending
+        }),
+    ];
+    let mut env = 10;
+    for (what, edit) in checks {
+        let ringer = a.aci;
+        k.group(&members, true, |s| edit(s, ringer));
+        k.send(&a, 0, env, &ring(&g, 100 + env as i64, false), fresh(env));
+        env += 1;
+        assert!(k.take().is_empty(), "{what}");
+    }
+    // An admin rings in an announcement-only group.
+    let admins = [
+        (b.aci, false),
+        (a.aci, true),
+        (c.aci, false),
+        (d.aci, false),
+    ];
+    k.group(&admins, true, |s| s.announcements_only = true);
+    k.send(&a, 0, env, &ring(&g, 200, false), fresh(env));
+    env += 1;
+    assert_eq!(ring_events(&k.take()).len(), 1);
+    // Not accepted (a request: no response, no trusted adder).
+    k.group(&members, true, |_| {});
+    let gid3 = gid.clone();
+    k.with_store(|store| async move {
+        crate::accept::put_acceptance(&store, &gid3, &crate::accept::Acceptance::default())
+            .await
+            .unwrap();
+    });
+    k.send(&a, 0, env, &ring(&g, 300, false), fresh(env));
+    assert!(ring_events(&k.take()).is_empty(), "unaccepted");
+    assert_eq!(k.lines(&gid).len(), before + 1, "only the admin's ring");
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// Review Focus 4 (Desktop `wasGroupCallRingPreviouslyCanceled`, L3757-3814):
+/// a ring whose id was cancelled before (here by an expired ring) records a
+/// "started" line and never rings.
+#[test]
+fn a_cancelled_ring_id_records_a_started_line_and_never_rings() {
+    on_big_stack(a_cancelled_ring_id_records_a_started_line_and_never_rings_run);
+}
+
+fn a_cancelled_ring_id_records_a_started_line_and_never_rings_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let own = k.own_phone();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let started = |k: &mut Calls, evs: &[Value], call_id: u64| {
+        assert!(ring_events(evs).is_empty(), "{evs:?}");
+        let lines = line_events(evs);
+        assert_eq!(lines.len(), 1, "{evs:?}");
+        assert_eq!(lines[0]["message"]["call"]["status"], "started");
+        assert_eq!(
+            k.status_of(&gid, call_id),
+            Some(CallStatus::GenericGroupCall)
+        );
+    };
+    // The ringer's cancel before its ring: a Missed line, the id noted;
+    // the ring then does not ring, its line turns "started" (Desktop's
+    // `LocalCallEvent.Started`, `transitionGroupCallStatus`).
+    k.send(&a, 0, 1, &ring(&g, 7, true), fresh(1));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Missed]);
+    k.send(&a, 0, 2, &ring(&g, 7, false), fresh(2));
+    let evs = k.take();
+    started(&mut k, &evs, 7);
+    // An expired ring (RingRTC `ExpiredRequest`): Missed and noted; the
+    // same id fresh again does not ring.
+    k.send(&a, 0, 3, &ring(&g, 8, false), aged(3, 61_000));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.status_of(&gid, 8), Some(CallStatus::Missed));
+    k.send(&a, 0, 4, &ring(&g, 8, false), fresh(4));
+    let evs = k.take();
+    started(&mut k, &evs, 8);
+    // Our own device's accept with no line yet: no line (an accept from
+    // none is no Missed), the id noted; its ring is a "started" line.
+    k.sync_raw(&own, 5, &response(&g, 9, 1));
+    assert!(k.take().is_empty());
+    assert_eq!(k.lines(&gid).len(), 2);
+    k.send(&a, 0, 6, &ring(&g, 9, false), fresh(6));
+    let evs = k.take();
+    started(&mut k, &evs, 9);
+    assert_eq!(k.lines(&gid).len(), 3);
+    let line = k.lines(&gid)[2].call.clone().unwrap();
+    assert_eq!(line.call_id, 9);
+    assert_eq!(line.creator, Some(a.aci.service_id_string()));
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// Desktop `handleGroupCallUpdateMessage` (L842-903) and
+/// `updateLocalHistoryFromGroupCallUpdateMessage` (CD L1719-1793): a
+/// "started" line once, with no creator, never a stored message; a later
+/// timestamp changes nothing, an earlier one moves the call-history
+/// timestamp only; an unaccepted group gets none.
+#[test]
+fn group_call_update_creates_a_started_line_once() {
+    on_big_stack(group_call_update_creates_a_started_line_once_run);
+}
+
+fn group_call_update_creates_a_started_line_once_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let aid = a.aci.service_id_string();
+    let era = "0123456789abcdef";
+    let call_id = crate::calls::call_id_from_era(era).unwrap();
+    let ts = fresh(1);
+    k.send(&a, 0, 1, &group_call_update(KEY, era, ts), ts);
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty());
+    let msgs = k.messages(&gid);
+    assert_eq!(msgs.len(), 1, "the line only, never the message");
+    let m = &msgs[0];
+    assert_eq!(
+        (m.id.clone(), m.ts, m.body.as_str()),
+        (format!("{aid}.{ts}"), ts, "")
+    );
+    let line = m.call.as_ref().unwrap();
+    assert_eq!(line.status, CallStatus::GenericGroupCall);
+    assert!(line.group && line.incoming && line.creator.is_none());
+    assert_eq!(line.call_id, call_id);
+    let idx_ts = |k: &mut Calls| match k.index(&gid, call_id) {
+        Some(crate::model::CallIndexRecord::V1 { ts, .. }) => ts,
+        None => panic!("no entry"),
+    };
+    assert_eq!(idx_ts(&mut k), ts);
+    // A later one: nothing.
+    k.send(&a, 0, 2, &group_call_update(KEY, era, ts + 50), ts + 50);
+    assert!(k.take().is_empty());
+    assert_eq!(idx_ts(&mut k), ts);
+    // An earlier one: the call-history timestamp moves, the line stays.
+    k.send(&a, 0, 3, &group_call_update(KEY, era, ts - 50), ts - 50);
+    assert!(k.take().is_empty());
+    assert_eq!(idx_ts(&mut k), ts - 50);
+    let msgs = k.messages(&gid);
+    assert_eq!(
+        (msgs.len(), msgs[0].id.clone(), msgs[0].ts),
+        (1, m.id.clone(), ts)
+    );
+    // Unaccepted: none for a new call.
+    let id = gid.clone();
+    k.with_store(|store| async move {
+        crate::accept::put_acceptance(&store, &id, &crate::accept::Acceptance::default())
+            .await
+            .unwrap();
+    });
+    k.send(
+        &a,
+        0,
+        4,
+        &group_call_update(KEY, "another era", fresh(4)),
+        fresh(4),
+    );
+    assert!(k.take().is_empty());
+    assert_eq!(k.messages(&gid).len(), 1);
+    k.lock();
+}
+
+// ---- Typers, timeouts, lock ----
+
+/// A call line has no source: a typer's dots stay (Desktop
+/// `saveCallHistory`, conv L1606-1624).
+#[test]
+fn call_lines_clear_no_typer() {
+    on_big_stack(call_lines_clear_no_typer_run);
+}
+
+fn call_lines_clear_no_typer_run() {
+    let mut k = Calls::new();
+    let store = k.store();
+    k.c.pool.run_until(async {
+        crate::storage_service::typing::store_typing(&store, true)
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    let (a, aid) = k.contact();
+    let started = sp::Content {
+        content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
+            timestamp: Some(fresh(1)),
+            action: Some(0),
+            group_id: None,
+        })),
+        ..Default::default()
+    };
+    let typing_env = k.envelope(&a, 0, &started, fresh(1));
+    let missed = k.envelope(&a, 0, &offer(1, false), aged(2, 61_000));
+    k.push_batch(vec![(1, typing_env), (2, missed)]);
+    let evs = k.take();
+    let typing: Vec<&Value> = evs.iter().filter(|e| e["type"] == "typing").collect();
+    assert_eq!(
+        typing,
+        vec![&json!({"type": "typing", "convId": aid, "sender": aid, "on": true})]
+    );
+    assert_eq!(k.statuses(&aid), vec![CallStatus::Missed]);
+    // A text from the typer still clears it.
+    k.send(&a, 0, 3, &text("hi", fresh(3)), fresh(3));
+    let evs = k.take();
+    assert!(
+        evs.iter()
+            .any(|e| e["type"] == "typing" && e["on"] == false)
+    );
+    k.lock();
+}
+
+/// RingRTC `TIME_OUT_PERIOD`: a 1:1 ring ends Missed after 60 s on the
+/// fake clock, its line written and committed before `callRingEnded`.
+#[test]
+fn a_direct_ring_times_out_after_sixty_seconds() {
+    on_big_stack(a_direct_ring_times_out_after_sixty_seconds_run);
+}
+
+fn a_direct_ring_times_out_after_sixty_seconds_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    k.send(&a, 0, 1, &offer(1, true), fresh(1));
+    k.take();
+    k.pass(RING_TIMEOUT_MS - 1);
+    assert!(k.take().is_empty());
+    let before = k.c.e.backend.flushes.get();
+    k.pass(1);
+    let commits = k.commits.borrow().clone();
+    let evs = k.take();
+    let kinds: Vec<&str> = evs.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        vec!["messageUpdated", "conversationUpdated", "callRingEnded"]
+    );
+    assert!(commits[0] > before, "after the commit");
+    assert_eq!(evs[0]["message"]["call"]["status"], "missed");
+    assert_eq!(k.statuses(&id), vec![CallStatus::Missed]);
+    // Once.
+    k.pass(RING_TIMEOUT_MS);
+    assert!(k.take().is_empty());
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// Review Focus 5: a lock while ringing ends every ring, the lines stay
+/// as they are, and nothing is sent.
+#[test]
+fn lock_drops_rings_and_keeps_lines() {
+    on_big_stack(lock_drops_rings_and_keeps_lines_run);
+}
+
+fn lock_drops_rings_and_keeps_lines_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let b = k.alice();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (b.aci, false)], true, |_| {});
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&b, 1, 2, &ring(&g, 1, false), fresh(2));
+    assert_eq!(ring_events(&k.take()).len(), 2);
+    k.lock();
+    let evs = k.take();
+    let mut ended = ring_events(&evs);
+    ended.sort_by_key(|e| e["convId"].as_str().unwrap().to_owned());
+    let mut want = vec![ended_json(&aid), ended_json(&gid)];
+    want.sort_by_key(|e| e["convId"].as_str().unwrap().to_owned());
+    assert_eq!(ended, want);
+    assert!(line_events(&evs).is_empty());
+    assert_eq!(k.puts(), 0);
+    k.c.relock_and_connect();
+    assert_eq!(k.statuses(&aid), vec![CallStatus::Pending]);
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    k.lock();
+}
+
+// ---- Call lines are never targets (plan R4; Task 2 review) ----
+
+fn group_data(key: [u8; 32], ts: u64, f: impl FnOnce(&mut sp::DataMessage)) -> sp::Content {
+    let mut dm = sp::DataMessage {
+        timestamp: Some(ts),
+        group_v2: group_ctx(key),
+        ..Default::default()
+    };
+    f(&mut dm);
+    sp::Content {
+        content: Some(sp::content::Content::DataMessage(dm)),
+        ..Default::default()
+    }
+}
+
+/// A hostile group member aims at the line its own `groupCallUpdate`
+/// made (its id is the member's sent timestamp) with a reaction, an edit,
+/// a delete for everyone and a quote; a contact sends delivery and read
+/// receipts for an outgoing line; our phone a read sync for the line.
+/// Each is skipped without an error, a failed write or a redelivery: the
+/// envelope is acked and the line stays as it was.
+#[test]
+fn call_lines_are_never_targets() {
+    on_big_stack(call_lines_are_never_targets_run);
+}
+
+fn call_lines_are_never_targets_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (b, bid) = k.contact();
+    let m = k.alice();
+    let mid = m.aci.service_id_string();
+    let gid = k.group(&[(m.aci, false), (b.aci, false)], true, |_| {});
+    let t = fresh(1);
+    k.send(&m, 0, 1, &group_call_update(KEY, "0123456789abcdef", t), t);
+    k.take();
+    let line_id = format!("{mid}.{t}");
+    let before = k.messages(&gid);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, line_id);
+    // A reaction to it.
+    let reaction = group_data(KEY, fresh(2), |dm| {
+        dm.reaction = Some(sp::data_message::Reaction {
+            emoji: Some("\u{1f44d}".into()),
+            remove: Some(false),
+            target_author_aci: Some(mid.clone()),
+            target_sent_timestamp: Some(t),
+            ..Default::default()
+        });
+    });
+    // An edit of it.
+    let edit = sp::Content {
+        content: Some(sp::content::Content::EditMessage(sp::EditMessage {
+            target_sent_timestamp: Some(t),
+            data_message: Some(sp::DataMessage {
+                body: Some("edited".into()),
+                timestamp: Some(fresh(3)),
+                group_v2: group_ctx(KEY),
+                ..Default::default()
+            }),
+        })),
+        ..Default::default()
+    };
+    // A delete for everyone of it.
+    let delete = group_data(KEY, fresh(4), |dm| {
+        dm.delete = Some(sp::data_message::Delete {
+            target_sent_timestamp: Some(t),
+        });
+    });
+    // A reply quoting it.
+    let quote = group_data(KEY, fresh(5), |dm| {
+        dm.body = Some("re".into());
+        dm.quote = Some(sp::data_message::Quote {
+            id: Some(t),
+            author_aci: Some(mid.clone()),
+            text: Some("forged".into()),
+            ..Default::default()
+        });
+    });
+    k.send(&m, 0, 2, &reaction, fresh(2));
+    k.send(&m, 0, 3, &edit, fresh(3));
+    k.send(&m, 0, 4, &delete, fresh(4));
+    k.send(&m, 0, 5, &quote, fresh(5));
+    let evs = k.take();
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    for e in &evs {
+        assert_ne!(e["type"], "decryptionError", "{evs:?}");
+        assert_ne!(e["type"], "reactionNotify", "{evs:?}");
+        assert_ne!(e["message"]["id"], line_id, "{evs:?}");
+    }
+    let after = k.messages(&gid);
+    assert_eq!(after[0], before[0], "the line is untouched");
+    let reply = after
+        .iter()
+        .find(|x| x.body == "re")
+        .expect("the reply is stored");
+    let q = reply.quote.as_ref().expect("its quote");
+    assert!(q.referenced_not_found, "never matched with the line");
+    assert!(q.text.is_empty() || q.text == "forged");
+    // Receipts for an outgoing line of ours (a line our phone placed, as a
+    // `CallEvent` sync will write it): delivery and read from its peer.
+    let me = k.c.phone.aci.service_id_string();
+    let ts = fresh(6);
+    let ours = Message {
+        id: format!("{me}.{ts}"),
+        conv_id: bid.clone(),
+        sender: me.clone(),
+        ts,
+        body: String::new(),
+        outgoing: false,
+        status: MessageStatus::Read,
+        received_ts: ts,
+        attachments: vec![],
+        expires_in_ms: None,
+        expires_at: None,
+        not_delivered: vec![],
+        not_kept: None,
+        revisions: vec![],
+        edited_at: None,
+        index_ts: vec![],
+        quote: None,
+        ranges: vec![],
+        reactions: vec![],
+        deleted: false,
+        delete_failed: None,
+        delivered_some: None,
+        call: Some(crate::model::CallLine {
+            call_id: 9,
+            group: false,
+            video: false,
+            incoming: false,
+            status: CallStatus::Missed,
+            creator: None,
+        }),
+        edit_failed: None,
+    };
+    let stored = ours.clone();
+    k.with_store(|store| async move {
+        store
+            .put(crate::receive::NS_MSGIDX, &stored.id, &stored.conv_id)
+            .await
+            .unwrap();
+        crate::receive::put_message(&store, &stored).await.unwrap();
+    });
+    let receipt = |ty: sp::receipt_message::Type| sp::Content {
+        content: Some(sp::content::Content::ReceiptMessage(sp::ReceiptMessage {
+            r#type: Some(ty as i32),
+            timestamp: vec![ts],
+        })),
+        ..Default::default()
+    };
+    k.send(
+        &b,
+        1,
+        7,
+        &receipt(sp::receipt_message::Type::Delivery),
+        fresh(7),
+    );
+    k.send(
+        &b,
+        1,
+        8,
+        &receipt(sp::receipt_message::Type::Read),
+        fresh(8),
+    );
+    // A read sync for the group line, and one for our line.
+    let read = |sender: &str, ts: u64| sp::sync_message::Read {
+        sender_aci: Some(sender.to_owned()),
+        timestamp: Some(ts),
+        ..Default::default()
+    };
+    let sync = sp::Content {
+        content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+            read: vec![read(&mid, t), read(&me, ts)],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    k.send(&own, PHONE_AT, 9, &sync, fresh(9));
+    let evs = k.take();
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert!(
+        !evs.iter().any(|e| e["type"] == "decryptionError"),
+        "{evs:?}"
+    );
+    assert_eq!(k.messages(&gid)[0], before[0]);
+    let mine = k
+        .messages(&bid)
+        .into_iter()
+        .find(|x| x.id == ours.id)
+        .unwrap();
+    assert_eq!(mine, ours, "no receipt changed it");
+    assert_eq!(k.puts(), 0, "no receipt or sync went out");
+    k.lock();
+}
+
+/// A chat wiped on the phone (signal-facts 7.3) forgets its calls: the
+/// lines and their index entries go, so a later hangup finds nothing.
+#[test]
+fn wiping_a_chat_forgets_its_calls() {
+    on_big_stack(wiping_a_chat_forgets_its_calls_run);
+}
+
+fn wiping_a_chat_forgets_its_calls_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&b, 1, 2, &offer(2, false), fresh(2));
+    k.take();
+    assert!(k.index(&aid, 1).is_some());
+    use sp::sync_message::message_request_response::Type;
+    k.sync(
+        &own,
+        3,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: Some(aid.clone()),
+                r#type: Some(Type::Delete as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    k.take();
+    assert!(k.lines(&aid).is_empty());
+    assert!(k.index(&aid, 1).is_none(), "its index entry went");
+    assert!(k.index(&bid, 2).is_some(), "another chat's stays");
+    k.send(&a, 0, 4, &hangup(1, 0, None), fresh(4));
+    let evs = k.take();
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    k.lock();
+}
+
+/// Plan R6: a new line takes its chat's timer, started at its creation
+/// (server time); a group chat stored only now takes the group's.
+#[test]
+fn call_lines_take_the_chats_timer() {
+    on_big_stack(call_lines_take_the_chats_timer_run);
+}
+
+fn call_lines_take_the_chats_timer_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let id = aid.clone();
+    k.with_store(|store| async move {
+        let mut c = crate::receive::get_conversation(&store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        c.expire_timer_s = Some(300);
+        crate::receive::put_conversation(&store, &c).await.unwrap();
+    });
+    let ts = fresh(1);
+    k.send(&a, 0, 1, &offer(1, false), ts);
+    let m = &k.lines(&aid)[0];
+    assert_eq!(m.expires_in_ms, Some(300_000));
+    assert_eq!(m.expires_at, Some(server(ts) + 300_000));
+    // A group with a timer and no stored chat, accepted by profile
+    // sharing.
+    let gid = k.group(&[(a.aci, false)], false, |s| s.timer_secs = Some(60));
+    let id = gid.clone();
+    k.with_store(|store| async move {
+        let a = crate::accept::Acceptance {
+            profile_sharing: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &id, &a)
+            .await
+            .unwrap();
+    });
+    let g = crate::receive::group_identifier(&KEY);
+    let ts = fresh(2);
+    k.send(&a, 0, 2, &ring(&g, 5, false), ts);
+    let m = &k.lines(&gid)[0];
+    assert_eq!(m.expires_at, Some(server(ts) + 60_000));
+    assert_eq!(k.conv(&gid).unwrap().expire_timer_s, Some(60));
+    // Its timer runs out: the line goes, its index entry stays a
+    // tombstone (R4): a later cancel recreates nothing.
+    k.pass(GROUP_RING_TIMEOUT_MS + 1000);
+    k.pass(1000);
+    assert!(k.lines(&gid).is_empty(), "swept");
+    assert!(k.index(&gid, 5).is_some());
+    k.take();
+    k.send(&a, 0, 3, &ring(&g, 5, true), fresh(3));
+    assert!(line_events(&k.take()).is_empty());
+    assert!(k.lines(&gid).is_empty());
+    k.lock();
+}

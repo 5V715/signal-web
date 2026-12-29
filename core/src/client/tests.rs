@@ -40,6 +40,7 @@ const CDN0_HOST: &str = "cdn.signal.org";
 const SERVER_NOW: u64 = 1_800_000_123_456;
 
 mod actions;
+mod calls;
 mod compose;
 mod emoji;
 mod notify;

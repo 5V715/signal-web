@@ -317,6 +317,31 @@ pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
     conv: &Conversation,
     listed: Option<&SentListed>,
 ) -> Result<bool, CoreError> {
+    accepted_as(store, me, conv, listed, false).await
+}
+
+/// [`conversation_accepted`] as calls ask it: Desktop's
+/// `getAccepted({ ignoreEmptyConvo: true })` (`calling.preload.ts` L3465,
+/// L3722; `handleDataMessage.preload.ts` L891): an empty direct chat is not
+/// accepted for that alone.
+pub(crate) async fn conversation_accepted_for_calls<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: Option<&str>,
+    conv: &Conversation,
+    listed: Option<&SentListed>,
+) -> Result<bool, CoreError> {
+    accepted_as(store, me, conv, listed, true).await
+}
+
+/// [`conversation_accepted`], with Desktop's `ignoreEmptyConvo` when
+/// `ignore_empty_convo` ([`accept::is_accepted_with`]).
+async fn accepted_as<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: Option<&str>,
+    conv: &Conversation,
+    listed: Option<&SentListed>,
+    ignore_empty_convo: bool,
+) -> Result<bool, CoreError> {
     if me == Some(conv.id.as_str()) {
         return Ok(true);
     }
@@ -334,7 +359,15 @@ pub(crate) async fn conversation_accepted<B: KvBackend + Clone>(
             }
         },
     };
-    accept::is_accepted(store, me.unwrap_or_default(), &conv.id, conv.kind, sent).await
+    accept::is_accepted_with(
+        store,
+        me.unwrap_or_default(),
+        &conv.id,
+        conv.kind,
+        sent,
+        ignore_empty_convo,
+    )
+    .await
 }
 
 /// Whether we sent in each chat without a `sentin` flag, as one listing
@@ -1624,6 +1657,12 @@ struct Decrypted {
     /// The envelope carried a `serverTimestamp` (else `received_ms` is the
     /// request header's time or the local clock).
     has_server_ts: bool,
+    /// How long it waited on the server (ms; [`crate::calls::message_age_ms`]
+    /// of the delivery's `X-Signal-Timestamp` and the envelope's
+    /// `serverTimestamp`; 0 when either is missing).
+    age_ms: u64,
+    /// It came to our PNI.
+    to_pni: bool,
     /// Processing a cached plaintext after a failed attempt: the dedupe
     /// entry may already exist and must not block it.
     replay: bool,
@@ -1778,6 +1817,17 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// the block lists since the last [`Self::take_blocked_changed`]; the
     /// client then drops the typers it hides.
     blocked_changed: Cell<bool>,
+    /// The ring changes of the envelope being handled
+    /// ([`crate::calls::RingOp`]); drained per envelope by the client's
+    /// `serve` ([`Self::take_call_ops`]), which applies them after the
+    /// batch's commit. Memory only.
+    call_ops: RefCell<Vec<crate::calls::RingOp>>,
+    /// Group ring ids noted as cancelled ([`crate::calls::Cancelled`]).
+    /// Memory only, cleared on lock and wipe.
+    cancelled_rings: RefCell<crate::calls::Cancelled>,
+    /// The `X-Signal-Timestamp` of the delivery being handled (set by the
+    /// client before each envelope; `None`: none), for the message age.
+    delivery_header_ms: Cell<Option<u64>>,
 }
 
 /// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
@@ -1832,6 +1882,8 @@ fn finish(
                 was_encrypted,
                 received_ms: 0,
                 has_server_ts: false,
+                age_ms: 0,
+                to_pni: false,
                 replay: false,
             }),
             None => Decrypt::Failed(Some(sender)),
@@ -1890,6 +1942,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             typing_seen: RefCell::new(vec![]),
             typing_changed: Cell::new(false),
             blocked_changed: Cell::new(false),
+            call_ops: RefCell::new(vec![]),
+            cancelled_rings: RefCell::default(),
+            delivery_header_ms: Cell::new(None),
         })
     }
 
@@ -2083,6 +2138,19 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// it after each envelope and applies the batch after its commit.
     pub(crate) fn take_typing_seen(&self) -> Vec<crate::typing::TypingSeen> {
         std::mem::take(&mut *self.typing_seen.borrow_mut())
+    }
+
+    /// The ring changes queued since the last call (cleared). `serve`
+    /// drains them after each envelope (and drops them when it failed) and
+    /// applies the batch's after its commit.
+    pub(crate) fn take_call_ops(&self) -> Vec<crate::calls::RingOp> {
+        std::mem::take(&mut *self.call_ops.borrow_mut())
+    }
+
+    /// The `X-Signal-Timestamp` of the next delivery (`None`: it had none),
+    /// for the message age of call messages ([`crate::calls::message_age_ms`]).
+    pub(crate) fn set_delivery_header_ms(&self, header_ms: Option<u64>) {
+        self.delivery_header_ms.set(header_ms);
     }
 
     /// Whether a Configuration sync staged the typing setting since the
@@ -2363,6 +2431,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             was_encrypted: true,
             received_ms: server_ms,
             has_server_ts: true,
+            age_ms: 0,
+            to_pni: false,
             replay: false,
         };
         self.on_sent(&d, ts, sent).await
@@ -2820,6 +2890,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     was_encrypted: true,
                     received_ms: now_ms,
                     has_server_ts: false,
+                    age_ms: 0,
+                    to_pni: false,
                     replay: true,
                 }
             }
@@ -2831,6 +2903,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         d.received_ms = now_ms;
         d.has_server_ts = env.server_timestamp.is_some_and(|t| t > 0);
+        d.age_ms =
+            crate::calls::message_age_ms(self.delivery_header_ms.get(), env.server_timestamp);
+        d.to_pni = scope == Scope::Pni;
         let key = d.key(client_ts);
         let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
             if d.replay {
@@ -2841,11 +2916,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
             });
             return Ok(events);
         };
-        // Typing is never stored, not even here (signal-facts §11.1): a
-        // typing message lost to a failure below is not redelivered.
+        // Typing and calls are never stored here (signal-facts §11.1,
+        // §12.5; Desktop removes call messages from its cache before
+        // handling them, `MessageReceiver` L2851): one lost to a failure
+        // below is not redelivered.
         let typing = matches!(
             content.content,
-            Some(sp::content::Content::TypingMessage(_))
+            Some(sp::content::Content::TypingMessage(_) | sp::content::Content::CallMessage(_))
         );
         if d.was_encrypted && !d.replay && !typing {
             // Before anything else: the ratchet has advanced, so this is the
@@ -2871,8 +2948,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let _p = self.persist_lock.lock().await;
         events.extend(self.process_content(&d, client_ts, content).await?);
-        // A replay deletes its record, typing too: an older build stored
-        // every plaintext here before processing it.
+        // A replay deletes its record, typing and calls too: an older build
+        // stored every plaintext here before processing it.
         if !typing || d.replay {
             self.store.delete(NS_UNPROCESSED, &key).await?;
         }
@@ -3044,8 +3121,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 self.on_typing(d, client_ts, &tm).await?;
                 Ok(vec![])
             }
-            // Calls, null, stories, decryption-error receipts: ignored in
-            // M1 (acked, no events).
+            // Boxed: kept off the stack of every envelope's future.
+            Some(C::CallMessage(cm)) => Box::pin(self.on_call_message(d, client_ts, &cm)).await,
+            // Null, stories, decryption-error receipts: ignored in M1
+            // (acked, no events).
             _ => Ok(vec![]),
         }
     }
@@ -3114,7 +3193,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         client_ts: u64,
         tm: &sp::TypingMessage,
     ) -> Result<(), CoreError> {
-        use crate::groups::state::MembershipStatus;
         use sp::typing_message::Action;
         if !self.typing_enabled().await? {
             return Ok(());
@@ -3163,13 +3241,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 let Some(s) = state else {
                     return Ok(());
                 };
-                let Some(&(_, admin)) = s.members.iter().find(|(m, _)| *m == sender) else {
-                    return Ok(());
-                };
-                if s.terminated
-                    || !matches!(s.our_status, MembershipStatus::Member { .. })
-                    || (s.announcements_only && !admin)
-                {
+                if !call::group_gate(&s, &sender) {
                     return Ok(());
                 }
                 // Its stored chat, or (none stored yet) the bare group id:
@@ -3373,6 +3445,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         if dm.delete.is_some() {
             return self.on_delete(d, client_ts, dm).await;
+        }
+        // Handled instead of the message (signal-facts §12.5). Boxed: rare,
+        // kept off the stack of every envelope's future.
+        if dm.group_call_update.is_some() {
+            return Box::pin(self.on_group_call_update(d, client_ts, &mut dm)).await;
         }
         if is_timer_update(&dm) {
             // No content is stored from it (this also wipes any pointer key).
@@ -3707,6 +3784,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
             self.drop_held_edits_of(&m);
             self.drop_held_reactions_of(&m);
         }
+        // Its calls are forgotten: a later hangup or ring finds no line.
+        self.drop_call_index(conv_id).await?;
         self.store.delete(NS_SENTIN, conv_id).await?;
         // The session's listed answer goes with the flag.
         self.sent_listed.forget(conv_id);
@@ -4081,8 +4160,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             };
             // A tombstone has no send state left to show (and a failed
             // delete lives apart, in `delete_failed`).
+            // A call line takes no receipt (plan R2).
             if !msg.outgoing
                 || msg.deleted
+                || msg.call.is_some()
                 || (conv.kind == ConversationKind::Direct && conv.id != from)
                 || !msg.status.is_upgrade(status)
             {
@@ -4347,7 +4428,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some((mut conv, mut msg)) = self.load(id).await? else {
             return Ok((vec![], None));
         };
-        if msg.outgoing || !msg.status.is_upgrade(MessageStatus::Read) {
+        // A call line is read already and is never marked (plan R2).
+        if msg.outgoing || msg.call.is_some() || !msg.status.is_upgrade(MessageStatus::Read) {
             return Ok((vec![], None));
         }
         msg.status = MessageStatus::Read;
@@ -4643,6 +4725,7 @@ fn wipes_quote(old: &Message, new: &Message) -> bool {
             .is_some_and(|q| q.kind == crate::model::QuoteKind::Removed)
 }
 
+mod call;
 mod delete;
 mod edit;
 mod quote;

@@ -1131,6 +1131,10 @@ pub(crate) struct RuleInput {
     /// The chat has no messages.
     pub empty: bool,
     pub profile_sharing: bool,
+    /// Desktop's `ignoreEmptyConvo` (asked for calls: offers, group rings
+    /// and `groupCallUpdate`): an empty direct chat does not count as
+    /// accepted.
+    pub ignore_empty_convo: bool,
 }
 
 /// Desktop `isConversationAccepted` (`util/isConversationAccepted.dom.ts`
@@ -1146,8 +1150,9 @@ pub(crate) fn desktop_rule(i: &RuleInput) -> bool {
     i.response_accept
         || i.trusted
         || i.sent
-        // `isEmptyPrivateConvo`, `isEmptyWhitelistedGroup`.
-        || (i.empty && (i.direct || i.profile_sharing))
+        // `isEmptyPrivateConvo` (unless `ignoreEmptyConvo`, L64-67),
+        // `isEmptyWhitelistedGroup`.
+        || (i.empty && ((i.direct && !i.ignore_empty_convo) || (!i.direct && i.profile_sharing)))
 }
 
 /// Desktop `isInSystemContacts`: the contact sync gave `sid` a system
@@ -1192,6 +1197,21 @@ pub(crate) async fn is_accepted<B: KvBackend + Clone>(
     kind: ConversationKind,
     sent: bool,
 ) -> Result<bool, CoreError> {
+    is_accepted_with(store, me, conv_id, kind, sent, false).await
+}
+
+/// [`is_accepted`] with Desktop's `ignoreEmptyConvo`
+/// (`isConversationAccepted.dom.ts` L64-67): with it, an empty direct chat
+/// is not accepted for that reason alone (calls ask it so: `calling.preload.ts`
+/// L3465, L3722; `handleDataMessage.preload.ts` L891). Reads only.
+pub(crate) async fn is_accepted_with<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &str,
+    conv_id: &str,
+    kind: ConversationKind,
+    sent: bool,
+    ignore_empty_convo: bool,
+) -> Result<bool, CoreError> {
     if conv_id == me {
         return Ok(true);
     }
@@ -1226,6 +1246,7 @@ pub(crate) async fn is_accepted<B: KvBackend + Clone>(
         sent,
         empty,
         profile_sharing: a.profile_sharing,
+        ignore_empty_convo,
     }))
 }
 

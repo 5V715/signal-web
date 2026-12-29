@@ -4166,8 +4166,6 @@ impl SenderCertRecord {
 
 /// The call index (plan R7): key [`call_index_key`] (conversation id,
 /// call id), value a [`CallIndexRecord`].
-// The receiver writes and reads it from call notices Task 3 on.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) const NS_CALLIDX: &str = "callidx";
 
 /// Longest line id a [`CallIndexRecord`] names (ours are `<aci>.<ts>`, as
@@ -4176,7 +4174,6 @@ pub const MAX_CALL_LINE_ID: usize = 128;
 
 /// The [`NS_CALLIDX`] key of call `call_id` in conversation `conv_id`:
 /// `<conv id>/<call id in decimal>`.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn call_index_key(conv_id: &str, call_id: u64) -> String {
     format!("{conv_id}/{call_id}")
 }
@@ -4415,6 +4412,34 @@ impl GroupSenderKeyRecord {
     }
 }
 
+/// What a ringing call shows ([`Event::CallRinging`], signal-facts §12):
+/// fixed fields only, never a call id, ring id or ACI. `kind` is `"audio"`,
+/// `"video"` or `"group"`. For a group ring, the ringer's display name,
+/// the first two other members' names in member order (not the ringer, not
+/// us; [`crate::names::member_name`]) and how many other members there are
+/// in all (Desktop `IncomingCallBar` `GroupCallMessage` L105-200); empty
+/// for a 1:1 call (the UI shows the chat's title). `Debug` redacts the
+/// names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RingView {
+    pub kind: String,
+    pub ringer_name: Option<String>,
+    pub others: Vec<String>,
+    pub others_count: u32,
+}
+
+impl fmt::Debug for RingView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RingView")
+            .field("kind", &self.kind)
+            .field("ringer_name", &presence(&self.ringer_name))
+            .field("others", &self.others.len())
+            .field("others_count", &self.others_count)
+            .finish()
+    }
+}
+
 /// [`Event::Typing`]: `sender` (a canonical ACI; equal to `conv_id` in a
 /// direct chat) started (`on`) or stopped typing in conversation
 /// `conv_id`. Serialized flat into the event (`convId`, `sender`, `on`);
@@ -4533,6 +4558,18 @@ pub enum Event {
     /// A typer started or stopped ([`TypingChange`], [`crate::typing`]).
     /// Memory only: never stored, never notifies. `Debug` shows no id.
     Typing(TypingChange),
+    /// A call rings in `conv_id` (signal-facts §12): emitted after the
+    /// commit of the batch that recorded its line. Memory only; the ring
+    /// ends with [`Event::CallRingEnded`].
+    CallRinging {
+        conv_id: String,
+        ring: RingView,
+    },
+    /// The ring in `conv_id` ended (answered or declined elsewhere, hung
+    /// up, timed out, blocked, or the connection ended).
+    CallRingEnded {
+        conv_id: String,
+    },
     /// Someone else added a reaction to our outgoing message in `conv_id`
     /// (facts 5.11: live, or held and replayed in this session; never a
     /// removal, our own, a sync transcript or the history import), after
