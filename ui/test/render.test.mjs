@@ -2083,6 +2083,93 @@ test("pin_toggle_waits_for_the_answer", () => {
   assert.equal(pinsSent(r).filter((a) => a.t === "unpinChat").length, 2);
 });
 
+test("pin_pending_waits_for_the_target_state", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  const pinEntry = () => menuItem(d, "Pin chat") ?? menuItem(d, "Unpin chat");
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  r.click(chatOverflow(d));
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true");
+  // An item with the same pin state (a new message) is no answer.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50 }] });
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true", "a same-state item keeps it disabled");
+  r.click(pinEntry());
+  assert.equal(pinsSent(r).length, 1, "nothing more sent");
+  // Reaching the target (pinned) answers it.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 1 }] });
+  assert.equal(pinEntry().textContent, "Unpin chat");
+  assert.equal(pinEntry().hasAttribute("aria-disabled"), false, "the target clears it");
+  r.click(pinEntry());
+  assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  // An index-only change (1 -> 0, another chat unpinned) is no answer to the unpin.
+  r.click(chatOverflow(d));
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 0 }] });
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true", "an index-only change keeps it disabled");
+  // A wipe (lock) clears it: nothing answers after a lock.
+  r.h.apply({ t: "wipe" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 0 }, CONV2] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(pinEntry().hasAttribute("aria-disabled"), false, "the wipe cleared it");
+  r.click(pinEntry());
+  assert.equal(pinsSent(r).filter((a) => a.t === "unpinChat").length, 2);
+});
+
+test("removed_open_chat_offers_unpin_but_not_pin", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  // Lena (open, unpinned) is deleted on the phone: not listed, so no Pin.
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically"]);
+  key(d, overflowMenu(d), "Escape");
+  // On desktop the menu would be empty: it does not open.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  r.click(chatOverflow(d));
+  assert.ok(overflowMenu(d) === null, "no empty menu");
+  // A pinned chat removed while open can still be unpinned (the account may hold its pin).
+  const p = phoneChat({ layout: "desktop" });
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  p.click(chatOverflow(p.document));
+  assert.deepEqual(menuLabels(p.document), ["Unpin chat"]);
+  p.click(menuItem(p.document, "Unpin chat"));
+  assert.deepEqual(pinsSent(p), [{ t: "unpinChat", convId: CONV.id }]);
+});
+
+test("desktop_header_menu_keyboard", () => {
+  const r = phoneChat({ layout: "desktop", focus: true });
+  const d = r.document;
+  try {
+    const more = chatOverflow(d);
+    r.click(more);
+    assert.ok(r.f.last === menuItem(d, "Pin chat"), "focus on the first entry");
+    assert.equal(more.getAttribute("aria-expanded"), "true");
+    key(d, menuItem(d, "Pin chat"), "Escape");
+    assert.ok(overflowMenu(d) === null, "Escape closes it");
+    assert.ok(r.f.last === more, "focus back on More Info");
+    assert.equal(more.getAttribute("aria-label"), "More Info");
+    assert.equal(more.getAttribute("aria-expanded"), "false");
+    assert.equal(d.querySelector(".app").inert, false);
+    assert.deepEqual(pinsSent(r), []);
+  } finally { r.f.restore(); }
+});
+
+test("pin_entry_label_update_keeps_an_icon", () => {
+  // The menu updates the label's text node (an ActionEntry icon, Task 6, survives).
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  const item = menuItem(d, "Pin chat");
+  const svg = d.createElementNS("http://www.w3.org/2000/svg", "svg");
+  item.prepend(svg);
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  assert.ok(item.firstChild === svg, "the icon stays");
+  assert.equal(item.textContent, "Unpin chat");
+});
+
 test("pin_menu_is_built_without_sinks", () => {
   for (const layout of ["desktop", "tablet"]) {
     const r = phoneChat({ layout });

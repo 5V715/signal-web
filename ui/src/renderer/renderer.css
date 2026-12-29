@@ -792,6 +792,9 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   background: var(--surface); color: var(--text);
 }
 .action-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* An entry waiting for its answer (the chat menu's Pin while the pin is in flight): muted, does
+   nothing. One rule for the desktop dialog and the phone and tablet sheet (no layout overrides it). */
+.action-item[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .react-picker {
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
   padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;

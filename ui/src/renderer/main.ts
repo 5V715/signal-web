@@ -523,11 +523,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     kind: "list" | "chat"; node: HTMLElement; opener: HTMLElement; mode: Layout; pin: HTMLElement | null;
   } | null = null;
   /**
-   * The chats whose pin or unpin is in flight: the worker drops a second request for them, so
-   * the toggle waits for the core's conversation update or the pinFailed answer. A lock or a
-   * screen change answers nothing, so it clears this (memory only).
+   * The chats whose pin or unpin is in flight, with the pin state asked for (true: pinned): the
+   * worker drops a second request for them, so the toggle waits until the chat's pin state (the
+   * boolean, not its index) reaches the target in a core update, or pinFailed answers. A lock,
+   * a wipe or a screen change answers nothing, so it clears this (memory only).
    */
-  const pinsPending = new Set<string>();
+  const pinsPending = new Map<string, boolean>();
 
   // ---- the back chain (phone and tablet) --------------------------------------------------
   // The shell owns the history; this renderer only says which levels it has open (navPush,
@@ -2636,9 +2637,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const item = overflow?.kind === "chat" ? overflow.pin : null;
     const convId = st.current;
     if (!item || convId === null) return;
-    item.textContent = isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin;
+    setEntryLabel(item, isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin);
     if (pinsPending.has(convId)) item.setAttribute("aria-disabled", "true");
     else item.removeAttribute("aria-disabled");
+  }
+
+  /** Set a menu entry's label in its own text node (an ActionEntry icon before it stays). */
+  function setEntryLabel(item: HTMLElement, label: string): void {
+    const t = [...item.childNodes].find((n) => n.nodeType === 3);
+    if (t) t.nodeValue = label;
+    else item.appendChild(doc.createTextNode(label));
   }
 
   /**
@@ -2649,15 +2657,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   function requestPin(convId: string): void {
     if (pinsPending.has(convId)) return;
     if (isPinned(convId)) {
-      pinsPending.add(convId);
+      pinsPending.set(convId, false);
       send({ t: "unpinChat", convId });
       return;
     }
-    if (splitPinned([...st.convs.values()]).pinned.length >= PIN_LIMIT) {
+    // Only listed pins count (spec): the removed chat that stays open is not listed.
+    if (splitPinned(orderedConvs()).pinned.length >= PIN_LIMIT) {
       setCallStatus(PIN_TEXT.full);
       return;
     }
-    pinsPending.add(convId);
+    pinsPending.set(convId, true);
     send({ t: "pinChat", convId });
   }
 
@@ -3412,14 +3421,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (cur && st.current === convId) send({ t: "setAutoKeep", convId, on: !cur.autoKeep });
         } });
       }
-      // Desktop's header menu (ConversationHeader L906-917), every listed chat (facts 7.9 DIFFERS).
-      if (layout.mode !== "phone") {
+      // Desktop's header menu (ConversationHeader L906-917), every listed chat (facts 7.9 DIFFERS):
+      // the removed chat that stays open is not listed, so it may only be unpinned (the worker
+      // refuses to pin it; the account may still hold its pin).
+      if (layout.mode !== "phone" && (convId !== st.removedOpen || isPinned(convId))) {
         entries.push({ label: isPinned(convId) ? PIN_TEXT.unpin : PIN_TEXT.pin, act: () => {
           if (pinsPending.has(convId)) return; // disabled until its answer comes
           closeOverflow(true);
           if (st.current === convId) requestPin(convId);
         } });
       }
+      if (entries.length === 0) return; // nothing to offer (desktop, a removed unpinned chat)
     }
     const box = renderActionMenu(entries, doc);
     box.setAttribute("aria-label", kind === "chat" && layout.mode === "desktop" ? PIN_TEXT.moreInfo : LAYOUT_TEXT.moreOptions);
@@ -4990,8 +5002,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         return;
       case "conversations":
         for (const c of u.items) {
-          // The core's conversationUpdated answers a pin or unpin in flight.
-          pinsPending.delete(c.id);
+          // The core's conversationUpdated answers a pin or unpin in flight once the chat's pin
+          // state reaches the target (an index-only change, another chat's unpin, does not).
+          if (pinsPending.get(c.id) === Number.isInteger(c.pinned)) pinsPending.delete(c.id);
           if (c.id === st.removedOpen) st.removedOpen = null; // a new message brought it back
           const prev = st.convs.get(c.id);
           st.convs.set(c.id, c.id === st.current ? { ...c, unread: 0 } : c);

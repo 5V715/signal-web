@@ -4309,8 +4309,10 @@ The header menu (renderer `main.ts` `openOverflow`, `requestPin`, `PIN_TEXT`):
   region; the core checks again (`full`, same text).
 - **After it's saved** (the owner's choice): the menu sends the request and the chat shows
   pinned only when the core's conversation update comes. While a request of a chat is in flight
-  its entry is disabled (the worker drops a second one); its update or `pinFailed` ends that,
-  and a lock or a screen change clears it (no answer comes after a lock). `pinFailed` says the
+  its entry is disabled and muted (the worker drops a second one); a core update whose pin
+  state (pinned or not, not the index) is the one asked for, or `pinFailed`, ends that, and a
+  lock, a wipe or a screen change clears it (no answer comes after a lock). The limit counts
+  listed chats only; the removed chat that stays open is offered Unpin chat but not Pin chat. `pinFailed` says the
   limit text for `full` and "An error has occurred" (`icu:Toast--error`, L3415-3418) for
   `failed`, `unavailable` and `locked`.
 
