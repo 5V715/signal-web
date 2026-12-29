@@ -17,6 +17,7 @@ const PROTOS: &[&str] = &[
     "proto/DeviceMessages.proto",
     "proto/DeviceName.proto",
     "proto/Groups.proto",
+    "proto/RingRtcSignaling.proto",
     "proto/SignalService.proto",
     "proto/SignalStorage.proto",
 ];

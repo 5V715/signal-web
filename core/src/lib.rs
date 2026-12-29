@@ -4,6 +4,7 @@ pub(crate) mod accept;
 pub mod account;
 pub mod attachment;
 pub mod backup;
+pub(crate) mod calls;
 pub mod cdn;
 pub mod chat;
 pub mod client;

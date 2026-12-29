@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use prost::Message as _;
+
+use super::*;
+use crate::provision::proto as sp;
+
+const G: [u8; 32] = [7; 32];
+
+fn offer(id: Option<u64>, video: bool, opaque: Option<Vec<u8>>) -> sp::call_message::Offer {
+    sp::call_message::Offer {
+        id,
+        r#type: Some(if video { 1 } else { 0 }),
+        opaque,
+    }
+}
+
+fn hangup(id: Option<u64>, ty: Option<i32>, device: Option<u32>) -> sp::call_message::Hangup {
+    sp::call_message::Hangup {
+        id,
+        r#type: ty,
+        device_id: device,
+    }
+}
+
+fn with_opaque(data: Vec<u8>) -> sp::CallMessage {
+    sp::CallMessage {
+        opaque: Some(sp::call_message::Opaque {
+            data: Some(data),
+            urgency: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn intention(group_id: &[u8], ty: i32, ring_id: Option<i64>) -> Vec<u8> {
+    rtc::CallMessage {
+        ring_intention: Some(rtc::call_message::RingIntention {
+            group_id: Some(group_id.to_vec()),
+            r#type: Some(ty),
+            ring_id,
+        }),
+        ring_response: None,
+    }
+    .encode_to_vec()
+}
+
+fn response(group_id: &[u8], ty: i32, ring_id: Option<i64>) -> Vec<u8> {
+    rtc::CallMessage {
+        ring_intention: None,
+        ring_response: Some(rtc::call_message::RingResponse {
+            group_id: Some(group_id.to_vec()),
+            r#type: Some(ty),
+            ring_id,
+        }),
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn bounds_are_ringrtcs() {
+    assert_eq!(MAX_MESSAGE_AGE_MS, 60_000);
+    assert_eq!(RING_TIMEOUT_MS, 60_000);
+    assert_eq!(GROUP_RING_TIMEOUT_MS, 60_000);
+    assert_eq!(MAX_OPAQUE_BYTES, 4096);
+    assert_eq!(MAX_ERA_ID_BYTES, 128);
+}
+
+#[test]
+fn age_follows_desktop() {
+    assert_eq!(message_age_ms(Some(100_000), Some(39_000)), 61_000);
+    assert_eq!(message_age_ms(Some(1), Some(2)), 0);
+    assert_eq!(message_age_ms(Some(5), Some(5)), 0);
+    assert_eq!(message_age_ms(None, Some(5)), 0);
+    assert_eq!(message_age_ms(Some(5), None), 0);
+    assert_eq!(message_age_ms(Some(5), Some(0)), 0);
+    assert_eq!(message_age_ms(Some(0), Some(0)), 0);
+    assert!(!expired(0));
+    assert!(!expired(60_000));
+    assert!(!expired(60_999));
+    assert!(expired(61_000));
+}
+
+#[test]
+fn classify_reads_offers_hangups_and_group_rings() {
+    let cm = |f: fn(&mut sp::CallMessage)| {
+        let mut m = sp::CallMessage::default();
+        f(&mut m);
+        classify(&m, 1)
+    };
+    // Offers.
+    assert_eq!(
+        cm(|m| m.offer = Some(offer(Some(7), true, Some(vec![1])))),
+        vec![CallSignal::Offer {
+            call_id: 7,
+            video: true
+        }]
+    );
+    assert_eq!(
+        cm(|m| m.offer = Some(offer(Some(7), false, Some(vec![1])))),
+        vec![CallSignal::Offer {
+            call_id: 7,
+            video: false
+        }]
+    );
+    // No type is audio (`type || AudioCall`); an unknown type is not video.
+    assert_eq!(
+        cm(|m| {
+            let mut o = offer(Some(7), false, Some(vec![1]));
+            o.r#type = None;
+            m.offer = Some(o);
+        }),
+        vec![CallSignal::Offer {
+            call_id: 7,
+            video: false
+        }]
+    );
+    assert_eq!(
+        cm(|m| {
+            let mut o = offer(Some(7), false, Some(vec![1]));
+            o.r#type = Some(2);
+            m.offer = Some(o);
+        }),
+        vec![CallSignal::Offer {
+            call_id: 7,
+            video: false
+        }]
+    );
+    assert_eq!(
+        cm(|m| m.offer = Some(offer(Some(0), true, Some(vec![1])))),
+        vec![]
+    );
+    assert_eq!(
+        cm(|m| m.offer = Some(offer(None, true, Some(vec![1])))),
+        vec![]
+    );
+    assert_eq!(cm(|m| m.offer = Some(offer(Some(7), true, None))), vec![]);
+    assert_eq!(
+        cm(|m| m.offer = Some(offer(Some(7), true, Some(vec![])))),
+        vec![]
+    );
+
+    // Hangups.
+    assert_eq!(
+        cm(|m| m.hangup = Some(hangup(Some(7), None, None))),
+        vec![CallSignal::Hangup {
+            call_id: 7,
+            kind: HangupKind::Normal,
+            device_id: 0
+        }]
+    );
+    assert_eq!(cm(|m| m.hangup = Some(hangup(Some(0), None, None))), vec![]);
+    assert_eq!(
+        cm(|m| m.hangup = Some(hangup(None, Some(1), Some(3)))),
+        vec![]
+    );
+    assert_eq!(
+        cm(|m| m.hangup = Some(hangup(Some(7), Some(1), Some(3)))),
+        vec![CallSignal::Hangup {
+            call_id: 7,
+            kind: HangupKind::Accepted,
+            device_id: 3
+        }]
+    );
+    for (ty, kind) in [
+        (0, HangupKind::Normal),
+        (2, HangupKind::Declined),
+        (3, HangupKind::Busy),
+        (4, HangupKind::NeedPermission),
+        (99, HangupKind::Normal),
+    ] {
+        let m = sp::CallMessage {
+            hangup: Some(hangup(Some(8), Some(ty), Some(2))),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(&m, 1),
+            vec![CallSignal::Hangup {
+                call_id: 8,
+                kind,
+                device_id: 2
+            }],
+            "hangup type {ty}"
+        );
+    }
+
+    // Both in one message, in RingRTC's order.
+    assert_eq!(
+        cm(|m| {
+            m.hangup = Some(hangup(Some(8), None, None));
+            m.offer = Some(offer(Some(7), false, Some(vec![1])));
+        }),
+        vec![
+            CallSignal::Offer {
+                call_id: 7,
+                video: false
+            },
+            CallSignal::Hangup {
+                call_id: 8,
+                kind: HangupKind::Normal,
+                device_id: 0
+            }
+        ]
+    );
+
+    // RingRTC returns early: an offer without opaque, an answer without
+    // opaque and an ICE update without candidates or id stop the rest.
+    assert_eq!(
+        cm(|m| {
+            m.offer = Some(offer(Some(7), false, None));
+            m.hangup = Some(hangup(Some(8), None, None));
+        }),
+        vec![]
+    );
+    assert_eq!(
+        cm(|m| {
+            m.offer = Some(offer(Some(7), false, Some(vec![1])));
+            m.answer = Some(sp::call_message::Answer {
+                id: Some(7),
+                opaque: None,
+            });
+            m.hangup = Some(hangup(Some(8), None, None));
+        }),
+        vec![CallSignal::Offer {
+            call_id: 7,
+            video: false
+        }]
+    );
+    assert_eq!(
+        cm(|m| {
+            m.ice_update = vec![sp::call_message::IceUpdate {
+                id: Some(7),
+                opaque: None,
+            }];
+            m.hangup = Some(hangup(Some(8), None, None));
+        }),
+        vec![]
+    );
+    assert_eq!(
+        cm(|m| {
+            m.ice_update = vec![sp::call_message::IceUpdate {
+                id: Some(0),
+                opaque: Some(vec![1]),
+            }];
+            m.hangup = Some(hangup(Some(8), None, None));
+        }),
+        vec![]
+    );
+    // An empty offer opaque is dropped on its own; the hangup still counts.
+    assert_eq!(
+        cm(|m| {
+            m.offer = Some(offer(Some(7), false, Some(vec![])));
+            m.hangup = Some(hangup(Some(8), None, None));
+        }),
+        vec![CallSignal::Hangup {
+            call_id: 8,
+            kind: HangupKind::Normal,
+            device_id: 0
+        }]
+    );
+    // Answer, ICE and busy produce nothing.
+    assert_eq!(
+        cm(|m| {
+            m.answer = Some(sp::call_message::Answer {
+                id: Some(7),
+                opaque: Some(vec![1]),
+            });
+            m.ice_update = vec![sp::call_message::IceUpdate {
+                id: Some(7),
+                opaque: Some(vec![1]),
+            }];
+            m.busy = Some(sp::call_message::Busy { id: Some(7) });
+        }),
+        vec![]
+    );
+
+    // Destination device.
+    let mut m = sp::CallMessage {
+        offer: Some(offer(Some(7), false, Some(vec![1]))),
+        destination_device_id: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(classify(&m, 1), vec![]);
+    m.destination_device_id = Some(1);
+    assert_eq!(classify(&m, 1).len(), 1);
+    m.destination_device_id = Some(0);
+    assert_eq!(classify(&m, 1).len(), 1);
+
+    // Group rings.
+    assert_eq!(
+        classify(&with_opaque(intention(&G, 0, Some(9))), 1),
+        vec![CallSignal::GroupRing {
+            group_id: G,
+            ring_id: 9,
+            cancelled: false
+        }]
+    );
+    assert_eq!(
+        classify(&with_opaque(intention(&G, 1, Some(-9))), 1),
+        vec![CallSignal::GroupRing {
+            group_id: G,
+            ring_id: -9,
+            cancelled: true
+        }]
+    );
+    for (ty, kind) in [
+        (1, RingResponseKind::Accepted),
+        (2, RingResponseKind::Declined),
+        (3, RingResponseKind::Busy),
+    ] {
+        assert_eq!(
+            classify(&with_opaque(response(&G, ty, Some(9))), 1),
+            vec![CallSignal::GroupResponse {
+                group_id: G,
+                ring_id: 9,
+                kind
+            }]
+        );
+    }
+    assert_eq!(classify(&with_opaque(response(&G, 0, Some(9))), 1), vec![]);
+    assert_eq!(classify(&with_opaque(response(&G, 9, Some(9))), 1), vec![]);
+    assert_eq!(classify(&with_opaque(intention(&G, 9, Some(9))), 1), vec![]);
+    assert_eq!(classify(&with_opaque(intention(&G, 0, None)), 1), vec![]);
+    assert_eq!(classify(&with_opaque(response(&G, 2, None)), 1), vec![]);
+    assert_eq!(
+        classify(&with_opaque(intention(&[7; 31], 0, Some(9))), 1),
+        vec![]
+    );
+    assert_eq!(
+        classify(&with_opaque(intention(&[7; 33], 0, Some(9))), 1),
+        vec![]
+    );
+    assert_eq!(
+        classify(&with_opaque(response(&[7; 31], 2, Some(9))), 1),
+        vec![]
+    );
+    // A ring intention is matched first: a malformed one hides the response.
+    let both = rtc::CallMessage {
+        ring_intention: Some(rtc::call_message::RingIntention {
+            group_id: Some(G.to_vec()),
+            r#type: Some(0),
+            ring_id: None,
+        }),
+        ring_response: Some(rtc::call_message::RingResponse {
+            group_id: Some(G.to_vec()),
+            r#type: Some(2),
+            ring_id: Some(9),
+        }),
+    }
+    .encode_to_vec();
+    assert_eq!(classify(&with_opaque(both), 1), vec![]);
+    // Oversized, garbage, empty and missing payloads.
+    let mut big = intention(&G, 0, Some(9));
+    big.extend(std::iter::repeat_n(0u8, MAX_OPAQUE_BYTES + 1 - big.len()));
+    assert_eq!(big.len(), 4097);
+    assert_eq!(classify(&with_opaque(big), 1), vec![]);
+    assert_eq!(classify(&with_opaque(vec![0xff; 40]), 1), vec![]);
+    assert_eq!(classify(&with_opaque(vec![]), 1), vec![]);
+    let no_data = sp::CallMessage {
+        opaque: Some(sp::call_message::Opaque {
+            data: None,
+            urgency: Some(1),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(classify(&no_data, 1), vec![]);
+    // A group ring and a hangup in one message: both, in order.
+    let mut m = with_opaque(intention(&G, 0, Some(9)));
+    m.hangup = Some(hangup(Some(8), None, None));
+    assert_eq!(classify(&m, 1).len(), 2);
+    assert!(matches!(classify(&m, 1)[1], CallSignal::GroupRing { .. }));
+}
+
+#[test]
+fn signals_debug_hides_ids() {
+    let all = [
+        CallSignal::Offer {
+            call_id: 123_456_789,
+            video: true,
+        },
+        CallSignal::Hangup {
+            call_id: 123_456_789,
+            kind: HangupKind::Declined,
+            device_id: 987_654,
+        },
+        CallSignal::GroupRing {
+            group_id: [0xab; 32],
+            ring_id: 123_456_789,
+            cancelled: false,
+        },
+        CallSignal::GroupResponse {
+            group_id: [0xab; 32],
+            ring_id: 123_456_789,
+            kind: RingResponseKind::Busy,
+        },
+    ];
+    for s in all {
+        let d = format!("{s:?}");
+        assert!(!d.contains("123456789"), "{d}");
+        assert!(!d.contains("987654"), "{d}");
+        assert!(!d.contains("171"), "{d}");
+        assert!(!d.contains("ab"), "{d}");
+    }
+}
+
+#[test]
+fn era_and_ring_ids_match_ringrtc() {
+    assert_eq!(call_id_from_era("0000000000000001"), Some(1));
+    assert_eq!(call_id_from_era("0000000000000000"), Some(u64::MAX));
+    assert_eq!(call_id_from_era("ffffffffffffffff"), Some(u64::MAX));
+    assert_eq!(call_id_from_era("8000000000000000"), Some(1 << 63));
+    // Not 16 hex digits: the first 8 bytes of SHA-256, little-endian.
+    assert_eq!(call_id_from_era("not-hex"), Some(408_688_274_761_594_005));
+    assert_eq!(
+        call_id_from_era("000000000000001"),
+        Some(16_179_877_156_096_096_679)
+    );
+    let long = "a".repeat(MAX_ERA_ID_BYTES);
+    assert_eq!(call_id_from_era(&long), Some(16_789_635_714_312_517_224));
+    assert_eq!(call_id_from_era(&"a".repeat(MAX_ERA_ID_BYTES + 1)), None);
+    assert_eq!(call_id_from_ring(-1), u64::MAX);
+    assert_eq!(call_id_from_ring(9), 9);
+    assert_eq!(call_id_from_ring(i64::MIN), 1 << 63);
+}
+
+#[test]
+fn transitions_are_desktops() {
+    use CallEv::*;
+    use CallStatus::*;
+    const IN: bool = true;
+    const OUT: bool = false;
+    // (prev, event, incoming, expected) for direct calls (CD L825-895).
+    let direct: &[(Option<CallStatus>, CallEv, bool, Option<CallStatus>)] = &[
+        (None, LocalRinging, IN, Some(Pending)),
+        (None, LocalStarted, OUT, Some(Pending)),
+        (None, LocalAccepted, IN, Some(Accepted)),
+        (Some(Missed), RemoteAccepted, IN, Some(Accepted)),
+        (Some(Declined), LocalAccepted, IN, Some(Accepted)),
+        (Some(Pending), LocalHangup, IN, Some(Declined)),
+        (Some(Pending), LocalHangup, OUT, Some(Missed)),
+        (Some(Pending), LocalRemoteHangup, IN, Some(Missed)),
+        (Some(Pending), LocalRemoteHangup, OUT, Some(Declined)),
+        (Some(Accepted), RemoteNotAccepted, IN, Some(Accepted)),
+        (Some(Accepted), LocalMissed, IN, Some(Accepted)),
+        (Some(Accepted), LocalDeclined, IN, Some(Accepted)),
+        (Some(Accepted), LocalHangup, IN, Some(Accepted)),
+        (Some(Accepted), LocalRemoteHangup, IN, Some(Accepted)),
+        (Some(Accepted), LocalRinging, IN, Some(Accepted)),
+        (Some(Accepted), RemoteObserved, IN, Some(Accepted)),
+        (Some(Declined), RemoteNotAccepted, IN, Some(Declined)),
+        (Some(Pending), RemoteNotAccepted, IN, Some(Missed)),
+        (None, RemoteNotAccepted, IN, Some(Missed)),
+        (Some(Missed), RemoteNotAccepted, IN, Some(Missed)),
+        (Some(Declined), LocalMissed, IN, Some(Missed)),
+        (Some(Missed), LocalDeclined, IN, Some(Declined)),
+        (Some(Missed), LocalRinging, IN, Some(Pending)),
+        (None, RemoteObserved, IN, None),
+        (Some(Pending), RemoteObserved, OUT, None),
+    ];
+    for &(prev, ev, incoming, want) in direct {
+        assert_eq!(
+            transition(prev, ev, false, incoming),
+            want,
+            "direct {prev:?} {ev:?} incoming {incoming}"
+        );
+    }
+    // Group calls (CD L897-982).
+    let group: &[(Option<CallStatus>, CallEv, bool, Option<CallStatus>)] = &[
+        (None, LocalStarted, IN, Some(GenericGroupCall)),
+        (Some(Missed), LocalStarted, IN, Some(GenericGroupCall)),
+        (Some(Ringing), LocalStarted, IN, Some(GenericGroupCall)),
+        (None, LocalRinging, IN, Some(Ringing)),
+        (None, LocalRinging, OUT, Some(OutgoingRing)),
+        (Some(GenericGroupCall), LocalRinging, IN, Some(Ringing)),
+        (None, RemoteAccepted, IN, Some(Joined)),
+        (None, LocalAccepted, OUT, Some(Joined)),
+        (Some(Ringing), RemoteAccepted, IN, Some(Accepted)),
+        (Some(Missed), LocalAccepted, IN, Some(Accepted)),
+        (Some(Declined), RemoteAccepted, IN, Some(Accepted)),
+        (Some(GenericGroupCall), RemoteAccepted, IN, Some(Joined)),
+        (Some(Joined), RemoteAccepted, IN, Some(Joined)),
+        (Some(OutgoingRing), LocalAccepted, OUT, Some(OutgoingRing)),
+        (Some(Pending), RemoteAccepted, IN, None),
+        (Some(Ringing), LocalMissed, IN, Some(Missed)),
+        (Some(Ringing), LocalDeclined, IN, Some(Declined)),
+        (Some(Ringing), LocalHangup, IN, Some(Declined)),
+        (Some(OutgoingRing), LocalHangup, OUT, Some(Missed)),
+        (Some(Ringing), LocalRemoteHangup, IN, Some(Missed)),
+        (Some(OutgoingRing), LocalRemoteHangup, OUT, Some(Declined)),
+        (Some(Joined), LocalMissed, IN, Some(Missed)),
+        (None, RemoteNotAccepted, IN, None),
+        (Some(Ringing), RemoteNotAccepted, IN, None),
+        (None, RemoteObserved, IN, None),
+    ];
+    for &(prev, ev, incoming, want) in group {
+        assert_eq!(
+            transition(prev, ev, true, incoming),
+            want,
+            "group {prev:?} {ev:?} incoming {incoming}"
+        );
+    }
+    // An accepted group call stays accepted, whatever comes (even the
+    // events that would otherwise be refused).
+    for ev in ALL_EVENTS {
+        for incoming in [IN, OUT] {
+            assert_eq!(
+                transition(Some(Accepted), ev, true, incoming),
+                Some(Accepted),
+                "{ev:?}"
+            );
+        }
+    }
+}
+
+const ALL_EVENTS: [CallEv; 10] = [
+    CallEv::LocalAccepted,
+    CallEv::LocalMissed,
+    CallEv::LocalDeclined,
+    CallEv::LocalHangup,
+    CallEv::LocalRemoteHangup,
+    CallEv::LocalStarted,
+    CallEv::LocalRinging,
+    CallEv::RemoteAccepted,
+    CallEv::RemoteNotAccepted,
+    CallEv::RemoteObserved,
+];
+
+#[test]
+fn call_timestamps_follow_transition_timestamp() {
+    use CallEv::*;
+    use CallStatus::*;
+    // No history: the event's timestamp, earlier or later.
+    assert_eq!(transition_ts(None, LocalRinging, 50), 50);
+    // Accepted, Joined and OutgoingRing move only for a remote accept.
+    for s in [Accepted, Joined, OutgoingRing] {
+        assert_eq!(transition_ts(Some((s, 100)), RemoteAccepted, 200), 200);
+        assert_eq!(transition_ts(Some((s, 100)), RemoteAccepted, 50), 100);
+        for ev in ALL_EVENTS.into_iter().filter(|e| *e != RemoteAccepted) {
+            assert_eq!(transition_ts(Some((s, 100)), ev, 200), 100, "{s:?} {ev:?}");
+        }
+    }
+    // Declined moves only for a remote not-accepted.
+    assert_eq!(
+        transition_ts(Some((Declined, 100)), RemoteNotAccepted, 200),
+        200
+    );
+    assert_eq!(
+        transition_ts(Some((Declined, 100)), RemoteNotAccepted, 50),
+        100
+    );
+    for ev in ALL_EVENTS.into_iter().filter(|e| *e != RemoteNotAccepted) {
+        assert_eq!(transition_ts(Some((Declined, 100)), ev, 200), 100, "{ev:?}");
+    }
+    // Pending, GenericGroupCall, Ringing and Missed take the later one.
+    for s in [Pending, GenericGroupCall, Ringing, Missed] {
+        for ev in ALL_EVENTS {
+            assert_eq!(transition_ts(Some((s, 100)), ev, 200), 200, "{s:?} {ev:?}");
+            assert_eq!(transition_ts(Some((s, 100)), ev, 50), 100, "{s:?} {ev:?}");
+        }
+    }
+}
