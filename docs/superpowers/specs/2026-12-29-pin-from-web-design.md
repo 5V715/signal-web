@@ -81,7 +81,7 @@ storage sync) is overwritten by the older list copy until that chat's next updat
    shape). Rejected for now: it needs a new persisted queue in the vault and a retry loop; the
    synchronous write is simpler and never shows a pin the account doesn't have. **DIFFERS** from
    Desktop's optimistic update: the pin appears once the write succeeds (a short delay), and a
-   failed write shows an error toast instead of a later retry. Owner flag.
+   failed write shows an error toast instead of a later retry. **Owner chose this on 2026-12-29 ("After it's saved").**
 
 ## Decided how
 - Wire-level rewrite as in approach 1; the rest of the manifest (all other ids, `recordIkm`,
