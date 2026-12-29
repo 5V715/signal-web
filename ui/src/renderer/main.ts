@@ -375,7 +375,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     unwatchMirror();
     // The reply, edit and mentions of the composer, and the open group's member names, go too.
     forgetCompose();
-    if (ui.composerText) ui.composerText.value = "";
+    if (ui.composerText) writeComposer(ui.composerText, "");
     refreshMirror();
     queue.clearAll();
     drafts.clearAll();
@@ -1832,12 +1832,23 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * chats screen (a lock) and with a removed chat. `typingEl`: the open chat's bubble, if drawn.
    */
   const typing = new Map<string, string[]>();
-  // The draft revision (Desktop's saveDraft check, facts 11.2): raised with each composing
-  // report, and only then (a report goes when the raw draft changed and has text, or on its
-  // change to empty); the shell bumps when a settled revision differs from the last one. One
-  // counter for all chats, so a revision never repeats. Nothing of the text leaves the renderer:
-  // the shell learns only how many reports there were.
-  let draftRev = 0;
+  // Typing indicators, Desktop's saveDraft check (composer.preload L1697-1722 @2ad75a9, facts
+  // 11.2): the open composer's draft as last seen (`composingSeen`: reported, or written by the
+  // renderer itself) and whether its last report was "has text". A report goes only when the
+  // raw draft differs from it; nothing of the text leaves the renderer.
+  let composingSeen = "";
+  let composingHasText = false;
+  /**
+   * Write `value` to the composer programmatically (a send's clear, an edit, an emoji or a
+   * mention): the last-seen draft follows, so the next keystroke is compared with what the
+   * composer shows. `sent`: a send cleared it (no "empty" report is owed; Desktop sends no STOPPED
+   * for a send).
+   */
+  function writeComposer(ta: HTMLTextAreaElement, value: string, sent = false): void {
+    ta.value = value;
+    if (ta === ui.composerText) composingSeen = value;
+    if (sent) composingHasText = false;
+  }
   let typingEl: HTMLElement | null = null;
   const typersOf = (convId: string): readonly string[] =>
     st.convs.get(convId)?.noteToSelf === true ? [] : typing.get(convId) ?? [];
@@ -2128,7 +2139,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         ranges.push(...styles.map((x) => ({ start: x.start, length: x.length, kind: x.style })));
       }
       if (ranges.length > 0) p.ranges = ranges;
-      ta.value = "";
+      writeComposer(ta, "", true);
       mentions.reset("");
       refreshMirror();
       closePicker();
@@ -2188,24 +2199,24 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // 100 ms draft debounce and 300 ms throttle on it, and the core owns every timer and send.
     // A send clears the textarea without an input event, so it reports no "empty": on purpose,
     // the core clears its timers on a send (Desktop sends no STOPPED for it).
-    // A report goes when the raw draft changed (Desktop compares the untrimmed text,
-    // composer.preload L1707-1722); whitespace only counts as empty (L1697-1705) and is reported
-    // once, on the change to empty. Each report carries a new draft revision (draftRev), never
-    // anything of the text, so the shell learns only how many reports there were.
-    let composingText = false;
-    let composingLastText = "";
+    // Desktop's saveDraft check (composer.preload L1697-1722 @2ad75a9): a report goes when the
+    // raw (untrimmed) draft differs from the last seen one (L1707-1708); whitespace only counts as
+    // empty (L1697-1705) and is reported once, on the change to empty. The report is exactly
+    // {t, convId, hasText}: nothing derived from the text.
+    composingSeen = ta.value;
+    composingHasText = false;
     const reportComposing = (): void => {
       const cur = st.convs.get(convId);
       if (st.current !== convId || sendStateOf(cur) !== "ok" || cur?.noteToSelf === true) return;
       const raw = ta.value;
-      if (raw === composingLastText) return;
-      composingLastText = raw;
+      if (raw === composingSeen) return;
+      composingSeen = raw;
       if (raw.trim() !== "") {
-        composingText = true;
-        send({ t: "composing", convId, hasText: true, rev: ++draftRev });
-      } else if (composingText) {
-        composingText = false;
-        send({ t: "composing", convId, hasText: false, rev: ++draftRev });
+        composingHasText = true;
+        send({ t: "composing", convId, hasText: true });
+      } else if (composingHasText) {
+        composingHasText = false;
+        send({ t: "composing", convId, hasText: false });
       }
     };
     ta.addEventListener("input", (e) => {
@@ -2333,7 +2344,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     if (replyTo !== null) stopReply();
     mentions.reset("");
     closePicker();
-    ta.value = "";
+    writeComposer(ta, "", true);
     refreshMirror();
     draftStatus(convId, "");
     refreshDrafts();
@@ -3711,7 +3722,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       pos = start + length;
     }
     value += m.body.slice(pos);
-    ta.value = value;
+    writeComposer(ta, value);
     mentions.edit(value, m.body, er, shown);
     refreshMirror();
   }
@@ -3731,7 +3742,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         closeAction("compose");
         const convId = st.current;
         if (convId !== null) drafts.clear(convId);
-        if (ui.composerText) ui.composerText.value = "";
+        if (ui.composerText) writeComposer(ui.composerText, "");
         mentions.reset("");
         refreshMirror();
         replyTo = null;
@@ -3790,7 +3801,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     editing = null;
     editPending = false;
     closePicker();
-    if (ui.composerText) ui.composerText.value = "";
+    if (ui.composerText) writeComposer(ui.composerText, "");
     mentions.reset("");
     refreshMirror();
     refreshBars();
@@ -4162,7 +4173,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const m = p?.items[i];
     if (!ta || !p || !m) return;
     const r = mentions.insert(ta.value, p.at, p.end, m);
-    ta.value = r.value;
+    writeComposer(ta, r.value);
     refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     closePicker();
@@ -4266,7 +4277,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   /** Put `emoji` in place of [at, end) of the composer (mentions follow), then the caret after it. */
   function putEmoji(ta: HTMLTextAreaElement, at: number, end: number, emoji: string, space: boolean): void {
     const r = mentions.replace(ta.value, at, end, space ? emoji + " " : emoji);
-    ta.value = r.value;
+    writeComposer(ta, r.value);
     refreshMirror();
     ta.setSelectionRange?.(r.caret, r.caret);
     emojiComp = null;
@@ -4333,7 +4344,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       onSelect: (emoji, close) => {
         if (emojiDialog?.node !== overlay || st.current !== convId || ui.composerText !== ta) { closeEmojiDialog(false); return; }
         const r = mentions.replace(ta.value, at, end, emoji);
-        ta.value = r.value;
+        writeComposer(ta, r.value);
         refreshMirror();
         at = end = r.caret;
         ta.setSelectionRange?.(r.caret, r.caret);

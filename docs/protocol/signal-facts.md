@@ -4969,31 +4969,29 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
     draft and is not empty (L1707-1722). A draft that settles empty bumps nothing (L1697-1705).
   - So Desktop's STARTED goes 100 ms after the typing pauses, and continuous typing with gaps
     under 100 ms postpones it.
-  - signal-web: the renderer reports each change of the draft (`{t: "composing", convId,
-    hasText, rev}`, "empty" once after "has text"). Whitespace-only text counts as empty
-    (`hasText: false`) and is reported only once, on the change to empty. A report goes when
-    the raw (untrimmed) draft differs from the last one the renderer saw, as Desktop compares
-    the untrimmed text (L1707-1722). The comparison happens in the renderer. `rev` is the
-    renderer's draft revision: one counter for all chats, raised with each report and only
-    then, so every report carries a new value. No hash, salt or anything else derived from the
-    text is sent, so the shell learns only how many reports there were. (A first version
-    compared the trimmed text, which showed the shell which keystrokes were whitespace, and so
-    word lengths: final re-review 3.)
-  - The boundary: renderer → shell is exactly `{t: "composing", convId, hasText, rev}`, with
-    `rev` a safe non-negative integer, own data properties only (`exactKeys`, strictly
-    validated). `rev` stays in the shell's memory: it is never forwarded, stored or logged.
-    Shell → worker stays exactly `{t: "composing", convId, hasText}`, and a command carrying
-    `rev` is rejected.
-  - A fingerprint (salted FNV-1a) was tried first and dropped. The shell could invert it:
-    from two consecutive reports it recovered each typed character (final re-review 2).
+  - **The renderer's raw compare is Desktop's saveDraft check, CONFIRMED**
+    (`composer.preload.ts` @2ad75a9 L1697-1722).
+    - A report goes when the raw (untrimmed) draft differs from the last one the renderer saw,
+      as `messageText !== conversation.get('draft')` (L1707-1708).
+    - Whitespace-only text counts as empty (`hasText: false`, L1697-1705) and is reported only
+      once, on the change to empty.
+    - The renderer's last-seen draft follows every programmatic write to the composer: a send's
+      clear, an edit's text, an emoji or a mention. So the next keystroke is compared with what
+      the composer shows, and the same short text typed again after a send is reported.
+    - The comparison happens in the renderer; nothing derived from the text leaves it.
+  - **The boundary:** renderer → shell and shell → worker are both exactly `{t: "composing",
+    convId, hasText}`, own data properties only (`exactKeys`); a `rev`, `fp` or `text` key is
+    rejected. Earlier versions in this review that sent more were dropped:
+    - a salted FNV-1a fingerprint, which the shell could invert character by character (final
+      re-review 2);
+    - a revision counter, whose trimmed compare showed which keystrokes were whitespace and so
+      word lengths (final re-review 3), and which added nothing once the renderer compared the
+      raw text (final re-review 4).
   - The shell restarts a `COMPOSING_DEBOUNCE_MS` (100 ms) timer on each report. When the draft
     settles:
-    - A non-empty one whose `rev` differs from the chat's last settled one (Desktop's saved
-      draft check) goes to the worker through the shell's `COMPOSING_MS` (300 ms) throttle,
-      which is also lodash-style with a trailing call. An unchanged one bumps nothing.
-    - An empty one clears the last settled draft and goes once after a forwarded "has text".
-    - A forwarded text, edit or attachment send clears the last settled draft, as Desktop
-      clears its draft.
+    - A non-empty one goes to the worker through the shell's `COMPOSING_MS` (300 ms) throttle,
+      which is also lodash-style with a trailing call.
+    - An empty one goes once after a forwarded "has text".
   - The core's throttle then sees forwards at least 300 ms apart, as Desktop's
     `throttledBumpTyping` would pass them.
   - DIFFERS (timing only): three exact Desktop details are not copied.
@@ -5001,15 +4999,15 @@ setting (`client/storage-typing`, a `V1`-tagged `bool`).
       style-only change fires no input event here.
     - Desktop bumps for a first whitespace-only draft when none was saved (L1707-1722); the
       ruling counts whitespace as empty.
-    - Desktop compares the settled text with the saved draft. signal-web's reports carry a new
-      `rev` each, so after a burst that returns to the saved text (typing a letter and deleting
-      it) signal-web bumps where Desktop would not.
+    - Desktop compares the settled text with the saved draft; signal-web compares each change
+      with the previous one. So after a burst that returns to the saved text (typing a letter
+      and deleting it), signal-web bumps where Desktop would not.
   - Tests: `composer_reports_each_change_and_only_where_it_may_send`,
-    `composer_reports_a_revision_never_the_text`,
-    `every_composing_report_carries_a_new_revision`,
+    `composer_reports_raw_changes_as_desktops_draft_check`,
+    `the_same_text_after_a_send_is_reported_again`,
+    `a_change_after_an_emoji_insert_is_reported`,
     `composing_reports_carry_nothing_derived_from_the_text`,
     `shell_forwards_composing_after_desktops_draft_debounce_and_throttle`,
-    `shell_bumps_only_for_a_changed_settled_draft`,
     `shell_bounds_composing_to_one_has_text_per_300ms`,
     `typing_view_update_and_composing_action_are_strict`.
 - **signal-web rule: only the open chat's draft goes.** The shell checks its gates (the open,
@@ -5303,10 +5301,9 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   passes it on for known chats on the chats screen only. The renderer keeps at most 32 typers
   in each of at most 64 chats (`MAX_TYPERS_PER_CHAT`, `MAX_TYPING_CHATS`; a new one past that
   is dropped) and clears them on leaving the chats screen (a lock) and with a removed chat. The
-  composer reports `{t: "composing", convId, hasText, rev}` on each change of the draft ("empty"
-  once after a reported "has text"; whitespace only is empty; `rev` a new revision with each
-  report, with nothing derived from the text, 11.2), while editing too. The shell's command to the worker stays
-  `{t: "composing", convId, hasText}`. The shell takes it only for the open, known
+  composer reports exactly `{t: "composing", convId, hasText}` on each change of the raw draft
+  ("empty" once after a reported "has text"; whitespace only is empty; Desktop's saveDraft check,
+  11.2), while editing too. The shell's command to the worker is the same shape. The shell takes it only for the open, known
   chat on the chats screen, where the composer may send (a group "ok"). It runs Desktop's
   100 ms draft debounce, then forwards at most one "has text" per 300 ms (`COMPOSING_MS`, with a
   trailing call) (11.2). The worker calls `composing` only for the chat the shell opened in this

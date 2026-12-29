@@ -2374,53 +2374,31 @@ test("typing_view_update_and_composing_action_are_strict", () => {
   // Never in the other direction.
   assert.equal(parseRendererAction(upd), null);
   assert.equal(parseShellCommand(upd), null);
-  // The renderer's action carries `rev`, its draft revision counter (a safe non-negative integer,
-  // nothing derived from the text); the shell's command to the worker does not.
-  const act = { t: "composing", convId: "g:abc", hasText: true, rev: 7 };
-  const cmd = { t: "composing", convId: "g:abc", hasText: true };
+  // Both directions are exactly {t, convId, hasText}: the renderer's report carries nothing
+  // else (no revision, no fingerprint, no text), and so does the shell's command to the worker.
+  const act = { t: "composing", convId: "g:abc", hasText: true };
   assert.deepEqual(parseRendererAction(act), act);
-  assert.deepEqual(parseShellCommand(cmd), cmd);
-  assert.deepEqual(parseRendererAction({ ...act, hasText: false, rev: 0 }), { ...act, hasText: false, rev: 0 });
-  assert.deepEqual(parseRendererAction({ ...act, rev: Number.MAX_SAFE_INTEGER }), { ...act, rev: Number.MAX_SAFE_INTEGER });
-  assert.equal(parseShellCommand(act), null, "shell: no rev to the worker");
-  assert.equal(parseRendererAction(cmd), null, "renderer: rev is required");
-  const inherited = Object.assign(Object.create({ hasText: true }), { t: "composing", convId: "g:abc", rev: 1 });
-  const getter = Object.defineProperty({ t: "composing", convId: "g:abc", rev: 1 }, "hasText", { get: () => true, enumerable: true });
-  const revGetter = Object.defineProperty({ t: "composing", convId: "g:abc", hasText: true }, "rev", { get: () => 1, enumerable: true });
-  const revInherited = Object.assign(Object.create({ rev: 1 }), { t: "composing", convId: "g:abc", hasText: true });
+  assert.deepEqual(parseShellCommand(act), act);
+  assert.deepEqual(parseRendererAction({ ...act, hasText: false }), { ...act, hasText: false });
+  const inherited = Object.assign(Object.create({ hasText: true }), { t: "composing", convId: "g:abc" });
+  const getter = Object.defineProperty({ t: "composing", convId: "g:abc" }, "hasText", { get: () => true, enumerable: true });
   for (const [label, bad] of [
     ["hasText: \"yes\"", { ...act, hasText: "yes" }],
     ["hasText: 1", { ...act, hasText: 1 }],
     ["extra key", { ...act, extra: 1 }],
     ["sender", { ...act, sender: ACI }],
     ["text", { ...act, text: "hi" }],
+    ["rev", { ...act, rev: 1 }],
+    ["rev: 0", { ...act, rev: 0 }],
     ["fp", { ...act, fp: 1 }],
     ["empty convId", { ...act, convId: "" }],
     ["over-long convId", { ...act, convId: "a".repeat(LIMITS.id + 1) }],
-    ["missing hasText", { t: "composing", convId: "g:abc", rev: 1 }],
-    ["missing convId", { t: "composing", hasText: true, rev: 1 }],
-    ["inherited hasText", inherited],
-    ["getter hasText", getter],
-    ["getter rev", revGetter],
-    ["inherited rev", revInherited],
-    ["rev: string", { ...act, rev: "1" }],
-    ["rev: negative", { ...act, rev: -1 }],
-    ["rev: fraction", { ...act, rev: 1.5 }],
-    ["rev: over safe", { ...act, rev: 2 ** 53 }],
-    ["rev: NaN", { ...act, rev: NaN }],
-    ["rev: Infinity", { ...act, rev: Infinity }],
-    ["rev: bigint", { ...act, rev: 1n }],
-    ["rev: null", { ...act, rev: null }],
-  ]) {
-    assert.equal(parseRendererAction(bad), null, "renderer: " + label);
-  }
-  for (const [label, bad] of [
-    ["hasText: \"yes\"", { ...cmd, hasText: "yes" }],
-    ["extra key", { ...cmd, extra: 1 }],
     ["missing hasText", { t: "composing", convId: "g:abc" }],
     ["missing convId", { t: "composing", hasText: true }],
-    ["rev", { ...cmd, rev: 1 }],
+    ["inherited hasText", inherited],
+    ["getter hasText", getter],
   ]) {
+    assert.equal(parseRendererAction(bad), null, "renderer: " + label);
     assert.equal(parseShellCommand(bad), null, "shell: " + label);
   }
   assert.equal(parseViewUpdate(act), null);

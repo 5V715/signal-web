@@ -429,7 +429,7 @@ git commit -m "core: read the typing indicators setting from storage and the con
   - `export function parseCoreTyping(x: unknown): { convId: string; sender: string; on: boolean } | null`: exactly the keys `type`, `convId`, `sender` and `on`, all own data properties. `convId` is 1..`LIMITS.id`. `sender` is a lowercase canonical UUID (`/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/`). `on` is a boolean.
   - `ViewUpdate` and `Forwarded` gain `{ t: "typing"; convId: string; sender: string; on: boolean }`, validated the same way in `parseWorkerEvent` and `parseViewUpdate`.
   - `RendererAction` and `ShellCommand` gain `{ t: "composing"; convId: string; hasText: boolean }`: `exactKeys(o, ["convId", "hasText"])` in `parseRendererAction` and `parseShellCommand`.
-    (Superseded in the final review: the renderer's action is `{ t: "composing"; convId; hasText; rev }`; see `docs/protocol/signal-facts.md` §11.2.)
+    (The final review changed how the renderer reports, but the shape stays `{ t: "composing"; convId; hasText }`; see `docs/protocol/signal-facts.md` §11.2.)
   - `export const COMPOSING_MS = 300;`, `export const MAX_TYPERS_PER_CHAT = 32;`, `export const MAX_TYPING_CHATS = 64;`
 - Produces (`render.ts`):
   - `export function renderTypingAnimation(variant: "bubble" | "row", doc?: Document): HTMLDivElement`: `div.typing-anim` (`typing-anim row` for the row), with `title` and `aria-label` set to the typingAlt text. Children: `.dot`, `.spacer`, `.dot.second`, `.spacer`, `.dot.third`.

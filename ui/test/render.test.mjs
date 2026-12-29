@@ -10453,8 +10453,7 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   const INVITE = { id: "g:inv", kind: "group", title: "Invite", lastTs: 0, unread: 0, autoKeep: false, sendState: "pending" };
   const SELF = { id: "aci:self", kind: "direct", title: "x", lastTs: 0, unread: 0, autoKeep: false, noteToSelf: true };
   const r = typingRenderer([ANA, CREW, INVITE, SELF], "Ana");
-  // The draft revision is checked in composer_reports_a_revision_never_the_text.
-  const comp = () => r.sent.filter((a) => a.t === "composing").map(({ rev: _rev, ...a }) => a);
+  const comp = () => r.sent.filter((a) => a.t === "composing");
   const type = (text) => typeIn(r.document, text);
   const has = { t: "composing", convId: ANA.id, hasText: true };
   const empty = { t: "composing", convId: ANA.id, hasText: false };
@@ -10488,52 +10487,58 @@ test("composer_reports_each_change_and_only_where_it_may_send", () => {
   assert.equal(comp().length, m, "nothing for Note to Self");
 });
 
-test("composer_reports_a_revision_never_the_text", () => {
-  // Final re-review 3 (Desktop compares the raw draft, composer.preload L1707-1722): `rev` rises
-  // only together with a report, so the shell learns only how many reports there were.
-  // Whitespace only counts as empty and is not reported while the draft is empty.
+test("composer_reports_raw_changes_as_desktops_draft_check", () => {
+  // Desktop's saveDraft (composer.preload L1697-1722 @2ad75a9): a change of the raw (untrimmed)
+  // draft counts; whitespace only counts as empty and is reported once, on the change to empty.
+  // The report is exactly {t, convId, hasText}.
   const r = typingRenderer([ANA, CREW], "Ana");
   const comp = () => r.sent.filter((a) => a.t === "composing");
   typeIn(r.document, "  ");
   assert.equal(comp().length, 0, "whitespace only: no text, nothing reported");
   typeIn(r.document, "hi");
   typeIn(r.document, "hi ");
+  typeIn(r.document, "hi ");
   typeIn(r.document, "hi!");
-  const [a, b, c] = comp();
-  for (const x of [a, b, c]) {
-    assert.deepEqual(Object.keys(x).sort(), ["convId", "hasText", "rev", "t"]);
-    assert.ok(Number.isSafeInteger(x.rev) && x.rev >= 0, String(x.rev));
-    assert.equal(x.hasText, true);
-  }
-  assert.ok(b.rev > a.rev, "a trailing space changes the raw draft: a new revision");
-  assert.ok(c.rev > b.rev, "changed: a new revision");
+  assert.equal(comp().length, 3, "a trailing space is a change; the same value again is none");
+  for (const x of comp()) assert.deepEqual(x, { t: "composing", convId: ANA.id, hasText: true });
   typeIn(r.document, " \n\t ");
-  const e = comp()[3];
-  assert.equal(e.hasText, false, "whitespace only is empty");
-  assert.ok(e.rev > c.rev, "emptied: a new revision");
+  assert.deepEqual(comp()[3], { t: "composing", convId: ANA.id, hasText: false }, "whitespace only is empty");
   typeIn(r.document, "   ");
   assert.equal(comp().length, 4, "empty once");
 });
 
-test("every_composing_report_carries_a_new_revision", () => {
-  // Final re-review 3: no report repeats a revision and none is skipped, whatever was typed
-  // (whitespace edits while empty, an unchanged value), so the revisions say only how many
-  // reports there were.
+test("the_same_text_after_a_send_is_reported_again", () => {
+  // Re-review 4: a send empties the composer without an input event; the renderer's last-seen
+  // draft follows it, so typing the same short text again is a change.
   const r = typingRenderer([ANA, CREW], "Ana");
-  for (const t of ["a", "a ", "a  ", "a b", "", " ", "  ", "x", "x", "x\n", "\t", "y"]) typeIn(r.document, t);
-  r.open("Crew");
-  for (const t of ["g", "g ", ""]) typeIn(r.document, t);
-  const revs = r.sent.filter((a) => a.t === "composing").map((a) => a.rev);
-  assert.deepEqual(revs, revs.map((_, i) => revs[0] + i), `consecutive, no repeats or gaps: ${revs}`);
-  // "a" "a " "a  " "a b" "" | "x" "x\n" "\t" "y" | "g" "g " "": whitespace while empty and the
-  // repeated "x" are not reported.
-  assert.equal(revs.length, 12);
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "k");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(r.sent.filter((a) => a.t === "sendText").length, 1, "sent");
+  assert.equal(ta(r.document).value, "");
+  const n = comp().length;
+  typeIn(r.document, "k");
+  assert.deepEqual(comp().slice(n), [{ t: "composing", convId: ANA.id, hasText: true }], "reported again");
+});
+
+test("a_change_after_an_emoji_insert_is_reported", () => {
+  // Re-review 4: an emoji written by the picker is the renderer's last-seen draft, so a Backspace
+  // back to the text before it is a change.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "hi");
+  click(r.document, emojiButton(r.document));
+  click(r.document, cellOf(r.document, FIRE));
+  assert.equal(ta(r.document).value, "hi" + FIRE, "inserted");
+  const n = comp().length;
+  typeIn(r.document, "hi");
+  assert.deepEqual(comp().slice(n), [{ t: "composing", convId: ANA.id, hasText: true }], "the Backspace is reported");
 });
 
 test("composing_reports_carry_nothing_derived_from_the_text", () => {
-  // Regression (final re-review 2: a hash of the draft let the shell recover it): the reports
-  // depend only on how often the trimmed draft changed, never on what it says. The same text in
-  // two renderers, and two different texts with the same edits, give identical reports.
+  // Regression (re-review 2: a hash of the draft let the shell recover it): the reports depend
+  // only on the edit pattern, never on what the draft says. The same text in two renderers, and
+  // two different texts with the same edits, give identical reports.
   const run = (texts) => {
     const r = typingRenderer([ANA, CREW], "Ana");
     for (const t of texts) typeIn(r.document, t);

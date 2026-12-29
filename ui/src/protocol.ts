@@ -506,14 +506,12 @@ export type RendererAction =
    */
   | { t: "voiceSlot"; convId: string; show: boolean; replyTo?: string }
   /**
-   * Typing indicators: the open chat's draft changed and has text (`hasText`; whitespace only
-   * counts as empty), or became empty (once). `rev`: the renderer's draft revision, a counter it
-   * raises with each report and only then (the raw draft changed, compared in the renderer), so
-   * the shell can tell an unchanged settled draft (Desktop's saveDraft check). Nothing derived
-   * from the text: the shell learns only how many reports there were. Shell memory only, never
-   * forwarded, stored or logged. Only a report: the shell debounces and bounds it, the core decides what is sent.
+   * Typing indicators: the open chat's raw draft changed and has text (`hasText`; whitespace only
+   * counts as empty), or became empty (once): Desktop's saveDraft check (composer.preload
+   * L1697-1722 @2ad75a9), compared in the renderer. Exactly {t, convId, hasText}: nothing derived
+   * from the text. Only a report: the shell debounces and bounds it, the core decides what is sent.
    */
-  | { t: "composing"; convId: string; hasText: boolean; rev: number }
+  | { t: "composing"; convId: string; hasText: boolean }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -2419,19 +2417,9 @@ function typingOf(o: Rec): { convId: string; sender: string; on: boolean } | nul
 }
 
 /**
- * The renderer's `composing`: exactly "t", `convId` (1..LIMITS.id), `hasText` (a boolean) and `rev`
- * (a safe non-negative integer), own data properties only.
+ * `composing`, the renderer's report and the shell's command to the worker alike: exactly "t",
+ * `convId` (1..LIMITS.id) and `hasText` (a boolean), own data properties only.
  */
-function composingActionOf(o: Rec): { t: "composing"; convId: string; hasText: boolean; rev: number } | null {
-  if (!exactKeys(o, ["convId", "hasText", "rev"])) return null;
-  const convId = str(o, "convId", LIMITS.id);
-  const hasText = bool(o, "hasText");
-  const rev = own(o, "rev");
-  if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 0) return null;
-  return convId !== null && hasText !== null ? { t: "composing", convId, hasText, rev } : null;
-}
-
-/** The shell's `composing` to the worker: exactly "t", `convId` (1..LIMITS.id) and `hasText`. */
 function composingOf(o: Rec): { t: "composing"; convId: string; hasText: boolean } | null {
   if (!exactKeys(o, ["convId", "hasText"])) return null;
   const convId = str(o, "convId", LIMITS.id);
@@ -2607,7 +2595,7 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "pictures":
       return parsePictures(o);
     case "composing":
-      return composingActionOf(o);
+      return composingOf(o);
     default:
       return null;
   }
