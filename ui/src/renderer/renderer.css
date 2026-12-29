@@ -215,6 +215,16 @@ h1 { margin: 0; font-size: 24px; font-weight: 600; }
 .pane-head .col { display: flex; flex-direction: column; min-width: 0; }
 /* The phone's ← (shown only in the phone layout, below). */
 .nav-back { display: none; }
+/* The header's menu button: Desktop's "More Info" ⋯, icon only (the name is its aria-label).
+   Its menu is a dialog like the message menu (phone and tablet: a bottom sheet, below). */
+.pane-head .overflow {
+  flex: none; width: 44px; padding: 0; justify-content: center; font-size: 20px; line-height: 1; color: var(--text-2);
+}
+.pane-head .overflow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.overflow-menu {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
+}
 .pane-head .title { font-weight: 600; font-size: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .banner {
   margin: 16px 24px 0; padding: 12px 16px; border-radius: 10px; background: var(--warn-bg); color: var(--warn-text);
@@ -782,6 +792,22 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   background: var(--surface); color: var(--text);
 }
 .action-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* An entry waiting for its answer (the chat menu's Pin while the pin is in flight): muted, does
+   nothing. One rule for the desktop dialog and the phone and tablet sheet (no layout overrides it). */
+.action-item[aria-disabled="true"] { color: var(--muted); cursor: default; }
+/* The chat list's row menu (Desktop's context menu, main.ts openRowMenu): a transparent layer
+   over the window that takes the outside click (a context menu dims nothing), the box at the
+   pointer by CSSOM --x / --y, clamped inside the window. Its items are .action-item. */
+.row-menu { position: fixed; inset: 0; z-index: 100; outline: none; }
+.row-menu .action-box {
+  position: fixed; left: var(--x, 0px); top: var(--y, 0px); width: auto; min-width: 160px; max-width: calc(100% - 16px);
+  padding: 6px; border-radius: 12px; background: var(--menu-surface); box-shadow: var(--menu-shadow);
+}
+.row-menu .action-item { background: var(--menu-surface); }
+/* An entry with Desktop's menu symbol (AxoBaseMenu.ItemSymbol, 16 px) before its label: the row
+   menu's and the header menu's Pin chat / Unpin chat. */
+.action-item:has(> svg) { display: flex; align-items: center; gap: 8px; }
+.action-item > svg { flex: none; width: 16px; height: 16px; }
 .react-picker {
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
   padding: 16px; box-sizing: border-box; background: var(--overlay); outline: none;
@@ -1036,8 +1062,9 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
   font-size: 13px; line-height: 16px; color: #fff; overflow: hidden; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
-/* A failed Decline (signal-web's own; Desktop has none): a toast at the chats level, bottom centre,
-   in the bar's colours; visually hidden while empty (the live region stays in place). */
+/* A failed Decline or pin (signal-web's own; Desktop has none): a toast, bottom centre, in the bar's
+   colours; visually hidden while empty (the live region stays in place). A body child after the app
+   root, outside what a dialog makes inert (final review 3); fixed, so placed as before. */
 .call-status {
   position: fixed; left: 0; right: 0; bottom: 24px; z-index: 99; width: max-content; max-width: calc(100% - 32px);
   margin: 0 auto; box-sizing: border-box; padding: 8px 14px; border-radius: 10px; background: #3b3b3b; color: #fff;
@@ -1154,6 +1181,23 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout] .emoji-picker,
 :root[data-layout] .reactions-box { width: 100%; max-width: none; border-radius: 16px 16px 0 0; }
 :root[data-layout] .media-box { width: 100%; max-width: 600px; border-radius: 16px 16px 0 0; }
+/* The row menu is no bottom sheet: tablet keeps Desktop's box at the pointer. */
+:root[data-layout] .row-menu .action-box { width: auto; max-width: calc(100% - 16px); border-radius: 12px; }
+/* Phone: Android's long-press popup (SignalContextMenu at c05596c6: signal_context_menu.xml
+   minWidth 200dp; signal_context_menu_background.xml corner radius 18dp on signal_colorSurface2;
+   signal_context_menu_item.xml padding 16dp / 13dp, a 24dp icon, the title 16dp after it in
+   Signal.Text.BodyLarge, 16sp). 13 + 24 + 13 = 50 px rows, over Android's 48 dp target. Its
+   20dp elevation becomes the palette's menu shadow and surface. */
+:root[data-layout="phone"] .row-menu .action-box {
+  min-width: 200px; padding: 0; gap: 0; border-radius: 18px; border: 1px solid var(--border); background: var(--menu-surface);
+  box-shadow: var(--menu-shadow); overflow: hidden;
+}
+:root[data-layout="phone"] .row-menu .action-item {
+  display: flex; align-items: center; gap: 16px; min-height: 50px; padding: 13px 16px; border-radius: 0; font-size: 16px; line-height: 24px;
+}
+:root[data-layout="phone"] .row-menu .action-item > svg { flex: none; width: 24px; height: 24px; }
+/* The row whose popup shows is drawn selected (Android's view.setSelected, L1438). */
+:root[data-layout="phone"] .conv[data-menu-open] { background: var(--subtle); }
 /* Touch (a coarse pointer in phone or tablet, main.ts "layout"): a long press opens the action
    sheet and a swipe right replies, so the "…" is visually hidden (still a tab stop and named for
    screen readers, shown while keyboard-focused). Vertical panning and pinch-zoom stay the browser's; the bubble follows the finger by --swipe (CSSOM, main.ts) and snaps back. */

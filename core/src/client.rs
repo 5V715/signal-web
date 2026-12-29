@@ -636,6 +636,57 @@ pub fn decline_error_text(e: &CoreError) -> &'static str {
     }
 }
 
+/// The fixed strings a failed [`Client::set_pinned`] may show (the wasm
+/// API rejects with exactly these).
+pub const PIN_ERRORS: [&str; 4] = ["full", "unavailable", "locked", "failed"];
+
+/// Fixed internal messages of [`Client::set_pinned`]'s errors.
+const PIN_FULL: &str = "pin: full";
+const PIN_UNAVAILABLE: &str = "pin: unavailable";
+const PIN_FAILED: &str = "pin: failed";
+/// A chat that cannot be pinned (not an ACI or `g:` id Desktop's pins can
+/// name, or a group without its stored record): refused before anything
+/// is queued, as the job's [`crate::storage_service::write::WriteError::Malformed`]
+/// would be (shown as `failed`).
+const PIN_INVALID: &str = "pin: invalid chat";
+
+/// The UI's text for a failed [`Client::set_pinned`], one of
+/// [`PIN_ERRORS`]: `full` (the limit, [`crate::storage_service::write::PIN_LIMIT`]
+/// listed pins); `unavailable` (no storage key, no manifest or ACCOUNT
+/// record, not connected); `locked` for a locked, unlinked or wiped client
+/// (or rejected credentials); else `failed` (a chat that cannot be
+/// pinned, a network or storage error, a record not read exactly, the
+/// conflicts given up). Never anything taken from the error beyond picking
+/// one of them.
+pub fn pin_error_text(e: &CoreError) -> &'static str {
+    match e {
+        CoreError::Protocol(m) if m == PIN_FULL => "full",
+        CoreError::Protocol(m) if m == PIN_UNAVAILABLE => "unavailable",
+        CoreError::Protocol(m) if m == "not linked" => "locked",
+        CoreError::Storage(m) if m == "locked" || m == "store wiped (unlinked)" => "locked",
+        CoreError::AuthFailed(_) => "locked",
+        _ => "failed",
+    }
+}
+
+/// Most pin jobs queued in a session (the UI sends one per chat at a time).
+const PIN_QUEUE_MAX: usize = 8;
+
+/// One queued [`Client::set_pinned`]: the change and where its answer
+/// goes. `Debug` prints the change's variant only.
+struct PinJob {
+    change: crate::storage_service::write::PinChange,
+    reply: futures::channel::oneshot::Sender<Result<(), CoreError>>,
+}
+
+impl fmt::Debug for PinJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinJob")
+            .field("change", &self.change)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The fixed strings a failed [`Client::refresh_group`] may show (the wasm
 /// API rejects with exactly these).
 pub const REFRESH_ERRORS: [&str; 7] = [
@@ -1639,6 +1690,14 @@ struct Session<B: KvBackend + Clone> {
     /// After a decrypt failure: when the stop is due (clock ms) and the
     /// `storage_keys_seen` it was set at (a newer `Keys` sync cancels it).
     storage_stop: Cell<Option<(u64, u64)>>,
+    /// [`Inner::after_done`] runs (each applied sync is handled once).
+    #[cfg(test)]
+    after_done_runs: Cell<u32>,
+    /// Pin changes waiting for the storage worker, in the order asked (at
+    /// most [`PIN_QUEUE_MAX`]). Memory only.
+    pin_jobs: RefCell<VecDeque<PinJob>>,
+    /// The storage worker runs (a connection is up): pin jobs can run.
+    storage_up: Cell<bool>,
     /// Who is typing where ([`crate::typing::Incoming`]): memory only,
     /// dropped with the session; never borrowed across an `.await`.
     typing_in: RefCell<crate::typing::Incoming>,
@@ -1740,6 +1799,10 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_wake: Pulse::default(),
             storage_keys_seen: Cell::new(0),
             storage_stop: Cell::new(None),
+            #[cfg(test)]
+            after_done_runs: Cell::new(0),
+            pin_jobs: RefCell::default(),
+            storage_up: Cell::new(false),
             typing_in: RefCell::default(),
             typing_out: RefCell::default(),
             typing_applied: Cell::new(None),
@@ -1890,6 +1953,27 @@ enum Conn {
 struct Running {
     stop: Rc<Signal>,
     done: Rc<Signal>,
+}
+
+/// The storage worker of a session runs: [`Session::storage_up`] while it
+/// lives; on drop, every queued pin job is answered `unavailable`.
+struct StorageUp<'a, B: KvBackend + Clone>(&'a Session<B>);
+
+impl<'a, B: KvBackend + Clone> StorageUp<'a, B> {
+    fn new(s: &'a Session<B>) -> Self {
+        s.storage_up.set(true);
+        Self(s)
+    }
+}
+
+impl<B: KvBackend + Clone> Drop for StorageUp<'_, B> {
+    fn drop(&mut self) {
+        self.0.storage_up.set(false);
+        let jobs = std::mem::take(&mut *self.0.pin_jobs.borrow_mut());
+        for job in jobs {
+            let _ = job.reply.send(Err(perr(PIN_UNAVAILABLE)));
+        }
+    }
 }
 
 /// The history transfer job of the current connection (see
@@ -4823,6 +4907,64 @@ where
         s.groups.refresh(conv_id, RefreshReason::Opened).await
     }
 
+    /// Pin (`pinned`) or unpin the chat `conv_id`, written to the storage
+    /// service, so the phone and every linked device follow (signal-facts
+    /// §7.9). Resolves once the job ended: `Ok` when the account says so
+    /// (written, or it already did); the UI shows the pin only after the
+    /// core's `conversationUpdated` (pin-after-save).
+    ///
+    /// - A pin takes a canonical ACI that Desktop's pins can name
+    ///   ([`crate::storage_service::pinned::is_pin_id`]) or a `g:` id whose
+    ///   group record is stored (its master key is the pin); an unpin any
+    ///   such id. Anything else is refused at once (`failed`), nothing
+    ///   queued.
+    /// - Not connected (no storage worker): `unavailable`. More than
+    ///   [`PIN_QUEUE_MAX`] queued: `failed`.
+    /// - Otherwise the job queues for the storage worker, which runs the
+    ///   jobs one at a time in the order asked
+    ///   ([`crate::storage_service::sync::run_pin`]): `full`, `unavailable`
+    ///   or `failed` as it ends; `locked` when the session ends meanwhile.
+    ///
+    /// Errors are only [`PIN_ERRORS`] ([`pin_error_text`]).
+    pub async fn set_pinned(&self, conv_id: &str, pinned: bool) -> Result<(), CoreError> {
+        use crate::storage_service::pinned::is_pin_id;
+        use crate::storage_service::write::{PinChange, PinTarget};
+        let s = self.session()?;
+        if !is_pin_id(conv_id) {
+            return Err(perr(PIN_INVALID));
+        }
+        let change = if !pinned {
+            PinChange::Unpin(conv_id.to_owned())
+        } else if conv_id.starts_with("g:") {
+            let group = crate::receive::get_group(&s.store, conv_id)
+                .await
+                .map_err(|_| perr(PIN_FAILED))?
+                .ok_or_else(|| perr(PIN_INVALID))?;
+            let key = Zeroizing::new(group.master_key);
+            drop(group);
+            if crate::receive::group_conversation_id(&key) != conv_id {
+                return Err(perr(PIN_INVALID));
+            }
+            PinChange::Pin(PinTarget::Group(key))
+        } else {
+            let aci =
+                Aci::parse_from_service_id_string(conv_id).ok_or_else(|| perr(PIN_INVALID))?;
+            PinChange::Pin(PinTarget::Contact(aci))
+        };
+        if !s.storage_up.get() {
+            return Err(perr(PIN_UNAVAILABLE));
+        }
+        if s.pin_jobs.borrow().len() >= PIN_QUEUE_MAX {
+            return Err(perr(PIN_FAILED));
+        }
+        let (reply, answer) = futures::channel::oneshot::channel();
+        s.pin_jobs.borrow_mut().push_back(PinJob { change, reply });
+        s.want_storage();
+        drop(s);
+        // Dropped unanswered: the worker went with the session.
+        answer.await.unwrap_or_else(|_| Err(locked()))
+    }
+
     /// The user declined the call ringing in chat `conv_id`, as a linked
     /// Desktop declines it (signal-facts §12.7). Its newest ring is taken
     /// ([`crate::calls::Rings::take`]) and ends at once (`CallRingEnded`,
@@ -6700,8 +6842,22 @@ where
     /// - anything else: nothing (the next trigger tries again), except a
     ///   sync cut off by the connection's end, which the next connection
     ///   runs again.
+    ///
+    /// A queued pin job ([`Client::set_pinned`]) runs at the next turn,
+    /// without the debounce, in the same serialized order
+    /// ([`crate::storage_service::sync::run_pin`]; Desktop's upload job runs
+    /// in `storageJobQueue` with the syncs, L3264-3289). Its last sync's
+    /// outcome is handled as above. After a write the backoff is reset and
+    /// our other devices get `FetchLatest{STORAGE_MANIFEST}` (Desktop
+    /// `uploadManifest` L1345-1351). A job cut off by the connection's end
+    /// (the server may have taken its write) leaves a sync wanted for the
+    /// next connection. When the worker ends, every job still queued is
+    /// answered `unavailable`.
     async fn storage_worker(&self, s: &Session<B>, chat: &Chat, sink: &EventSink, ended: &Signal) {
-        use crate::storage_service::sync::SyncOutcome;
+        use crate::storage_service::sync::PinResult;
+        // Pin jobs run while this is up; the queued ones are answered when
+        // it ends (also when this future is dropped).
+        let _up = StorageUp::new(s);
         loop {
             // A stop that is due, or moot after a `Keys` sync.
             if let Some((due, keys_seen)) = s.storage_stop.get() {
@@ -6715,6 +6871,43 @@ where
                     }
                     continue;
                 }
+            }
+            // A queued pin job runs now, without the debounce: its first
+            // step is a sync, which takes a wanted one along.
+            // Not once the connection ended: the queued ones are answered
+            // when the worker ends.
+            let job = if ended.is_set() {
+                None
+            } else {
+                s.pin_jobs.borrow_mut().pop_front()
+            };
+            if let Some(job) = job {
+                s.storage_pending.set(false);
+                let keys_seen = s.storage_keys_seen.get();
+                // Boxed: the job's future (TLS calls) stays off the
+                // connection future's stack.
+                let run = Box::pin(self.storage_pin(s, chat, sink, ended, &job.change)).await;
+                let cut = Box::pin(self.after_sync(s, sink, run.sync, keys_seen, ended)).await;
+                let written = run.result == PinResult::Written;
+                if written {
+                    // Desktop `uploadManifest` L1345-1347.
+                    let mut b = s.storage_backoff.get();
+                    b.reset();
+                    s.storage_backoff.set(b);
+                }
+                let _ = job.reply.send(self.pin_answer(s, run.result, ended));
+                // Cut off by the connection's end, maybe after the server
+                // took the write: the next connection syncs.
+                if run.result == PinResult::Failed && ended.is_set() {
+                    s.storage_pending.set(true);
+                }
+                if written {
+                    self.send_fetch_latest(s).await;
+                }
+                if cut {
+                    return;
+                }
+                continue;
             }
             let seen = s.storage_wake.count();
             let stop_in = s
@@ -6748,46 +6941,111 @@ where
             let keys_seen = s.storage_keys_seen.get();
             // Boxed: the sync's future (TLS calls) stays off the
             // connection future's stack.
-            match Box::pin(self.storage_sync(s, chat, ended)).await {
-                SyncOutcome::NoKey => {
-                    let mut b = s.storage_backoff.get();
-                    b.reset();
-                    s.storage_backoff.set(b);
-                    self.request_keys(s).await;
-                }
-                // A stop in progress takes it (Desktop deduplicates); new
-                // keys during the run make it moot.
-                SyncOutcome::Undecryptable
-                    if s.storage_stop.get().is_some() || s.storage_keys_seen.get() != keys_seen => {
-                }
-                SyncOutcome::Undecryptable => {
-                    let mut b = s.storage_backoff.get();
-                    let wait = b.delay_and_increment();
-                    s.storage_backoff.set(b);
-                    let due = self.clock.now_ms().saturating_add(wait);
-                    s.storage_stop.set(Some((due, keys_seen)));
-                }
-                // The key works. The setting it may have changed applies
-                // now, after its commit and its `conversationUpdated`s.
-                SyncOutcome::Done => {
-                    s.storage_stop.set(None);
-                    self.apply_typing_setting(s, sink).await;
-                    // Its records may have blocked a typer or a caller.
-                    Box::pin(self.drop_blocked_typers(s, sink)).await;
-                    Box::pin(self.drop_blocked_rings(s, sink)).await;
-                }
-                // Cut off by the connection's end: the next one tries again.
-                SyncOutcome::Failed if ended.is_set() => {
-                    s.typing_applied.set(None);
-                    s.storage_pending.set(true);
-                    return;
-                }
-                // A failed commit may still leave its staged setting in the
-                // vault: the next `apply_typing_setting` does the full work.
-                SyncOutcome::Failed => s.typing_applied.set(None),
-                SyncOutcome::Same | SyncOutcome::NoManifest => {}
+            let outcome = Box::pin(self.storage_sync(s, chat, ended)).await;
+            if Box::pin(self.after_sync(s, sink, outcome, keys_seen, ended)).await {
+                return;
             }
         }
+    }
+
+    /// The storage worker's handling of a sync's `outcome` (a plain sync's,
+    /// or the last of a pin job's), `keys_seen` the `Keys` syncs seen when
+    /// it started (see [`Self::storage_worker`]). True: the worker ends
+    /// (the sync was cut off by the connection's end; the next connection
+    /// runs it again).
+    async fn after_sync(
+        &self,
+        s: &Session<B>,
+        sink: &EventSink,
+        outcome: crate::storage_service::sync::SyncOutcome,
+        keys_seen: u64,
+        ended: &Signal,
+    ) -> bool {
+        use crate::storage_service::sync::SyncOutcome;
+        match outcome {
+            SyncOutcome::NoKey => {
+                let mut b = s.storage_backoff.get();
+                b.reset();
+                s.storage_backoff.set(b);
+                self.request_keys(s).await;
+            }
+            // A stop in progress takes it (Desktop deduplicates); new
+            // keys during the run make it moot.
+            SyncOutcome::Undecryptable
+                if s.storage_stop.get().is_some() || s.storage_keys_seen.get() != keys_seen => {}
+            SyncOutcome::Undecryptable => {
+                let mut b = s.storage_backoff.get();
+                let wait = b.delay_and_increment();
+                s.storage_backoff.set(b);
+                let due = self.clock.now_ms().saturating_add(wait);
+                s.storage_stop.set(Some((due, keys_seen)));
+            }
+            // The key works ([`Self::after_done`]).
+            SyncOutcome::Done => self.after_done(s, sink).await,
+            // Cut off by the connection's end: the next one tries again.
+            SyncOutcome::Failed if ended.is_set() => {
+                s.typing_applied.set(None);
+                s.storage_pending.set(true);
+                return true;
+            }
+            // A failed commit may still leave its staged setting in the
+            // vault: the next `apply_typing_setting` does the full work.
+            SyncOutcome::Failed => s.typing_applied.set(None),
+            SyncOutcome::Same | SyncOutcome::NoManifest => {}
+        }
+        false
+    }
+
+    /// The handling of a sync that applied a manifest: a stop in progress
+    /// is cancelled (the key works) and the typing setting it may have
+    /// changed applies now, after its commit and its
+    /// `conversationUpdated`s; its records may have blocked a typer or a
+    /// caller.
+    async fn after_done(&self, s: &Session<B>, sink: &EventSink) {
+        #[cfg(test)]
+        s.after_done_runs.set(s.after_done_runs.get() + 1);
+        s.storage_stop.set(None);
+        self.apply_typing_setting(s, sink).await;
+        Box::pin(self.drop_blocked_typers(s, sink)).await;
+        Box::pin(self.drop_blocked_rings(s, sink)).await;
+    }
+
+    /// What [`Client::set_pinned`] answers for a pin job that ended with
+    /// `result`: `Written` and `Unchanged` are done; a job cut off by a
+    /// lock, or by the session's end (uncommitted, wiped), is `locked`;
+    /// `Full`, `Unavailable` and `Failed` their fixed errors
+    /// ([`pin_error_text`]).
+    fn pin_answer(
+        &self,
+        s: &Session<B>,
+        result: crate::storage_service::sync::PinResult,
+        ended: &Signal,
+    ) -> Result<(), CoreError> {
+        use crate::storage_service::sync::PinResult;
+        // `Client::lock` takes `running` before it stops the loop.
+        let locking = ended.is_set()
+            && (self.running.borrow().is_none()
+                || s.receiver.is_uncommitted()
+                || s.receiver.is_wiped());
+        match result {
+            PinResult::Written | PinResult::Unchanged => Ok(()),
+            PinResult::Full => Err(perr(PIN_FULL)),
+            _ if locking => Err(locked()),
+            PinResult::Unavailable => Err(perr(PIN_UNAVAILABLE)),
+            PinResult::Failed => Err(perr(PIN_FAILED)),
+        }
+    }
+
+    /// Tell our other devices that the storage service has a new manifest
+    /// (`FetchLatest{STORAGE_MANIFEST}`, Desktop `uploadManifest`
+    /// L1349-1351); a failure is dropped (the phone also syncs on its
+    /// own). Boxed: a send is a large future.
+    async fn send_fetch_latest(&self, s: &Session<B>) {
+        use sp::sync_message::fetch_latest::Type;
+        let send = s
+            .sender
+            .send_fetch_latest(Type::StorageManifest, self.clock.now_ms());
+        let _ = Box::pin(send).await;
     }
 
     /// Ask our phone for its keys (`Request{KEYS}`); a failure is dropped
@@ -6819,6 +7077,7 @@ where
             }
         };
         let end = || self.end_uncommitted(s);
+        let want = || s.storage_pending.set(true);
         let env = crate::storage_service::sync::SyncEnv {
             store: &s.store,
             receiver: &s.receiver,
@@ -6830,9 +7089,51 @@ where
             storage_key_dropped: &s.storage_key_dropped,
             emit: &emit_to,
             end_uncommitted: &end,
+            want_sync: &want,
             ended,
         };
         crate::storage_service::sync::run_sync(&env).await
+    }
+
+    /// One pin job of session `s` ([`crate::storage_service::sync::run_pin`]),
+    /// written from our device id, in [`Self::storage_sync`]'s setting.
+    async fn storage_pin(
+        &self,
+        s: &Session<B>,
+        chat: &Chat,
+        out: &EventSink,
+        ended: &Signal,
+        change: &crate::storage_service::write::PinChange,
+    ) -> crate::storage_service::sync::PinRun {
+        #[cfg(test)]
+        let roots = self.roots.borrow().clone();
+        #[cfg(not(test))]
+        let roots = None;
+        let sink = self.sink.borrow().clone();
+        let emit_to = |e: &Event| {
+            if let Some(sink) = &sink {
+                emit(sink, e);
+            }
+        };
+        let end = || self.end_uncommitted(s);
+        let want = || s.storage_pending.set(true);
+        let env = crate::storage_service::sync::SyncEnv {
+            store: &s.store,
+            receiver: &s.receiver,
+            factory: &self.factory,
+            clock: &self.clock,
+            roots,
+            chat,
+            account: &s.account,
+            storage_key_dropped: &s.storage_key_dropped,
+            emit: &emit_to,
+            end_uncommitted: &end,
+            want_sync: &want,
+            ended,
+        };
+        // A sync that applied a manifest before a retry: its handling now.
+        let on_done = || Box::pin(self.after_done(s, out));
+        crate::storage_service::sync::run_pin(&env, change, s.account.device_id, on_done).await
     }
 
     /// Send the queued read syncs while the connection is up (`ended` not

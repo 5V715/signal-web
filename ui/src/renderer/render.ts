@@ -68,6 +68,23 @@ export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGEl
 }
 
 /**
+ * The Pin / Unpin entries' icon (Desktop's menu symbols "pin" / "pin-slash", Android's
+ * symbol_pin_24 / symbol_pin_slash_24; this is our own drawing): a line pushpin in currentColor
+ * on a 24 px grid, "unpin" crossed by a slash. The CSS sizes it: 16 px in Desktop's menus (row and
+ * header, desktop and tablet), 24 px in the phone's popup. Decorative (the label names the entry).
+ * Built element by element.
+ */
+export function pinIcon(kind: "pin" | "unpin", doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "24", height: "24", fill: "none", stroke: "currentColor",
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": kind,
+  }, doc);
+  svg.appendChild(svgEl("path", { d: "M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 14v7" + (kind === "unpin" ? "M3 3l18 18" : "") }, doc));
+  return svg;
+}
+
+/**
  * The notification bell's icon, 20 px, currentColor, one path: the bell, plus a slash
  * ("bell-off"), a dot for the person ("bell-name") or two text lines ("bell-message"); kept
  * this simple so they stay apart at 20 px. Built element by element.
@@ -1041,8 +1058,8 @@ export interface MessageActionsView {
   deleteFailed?: (button: HTMLElement) => void;
 }
 
-/** A menu entry: its fixed label and what it does. */
-export interface ActionEntry { label: string; act(): void }
+/** A menu entry: its fixed label, what it does and an optional icon drawn before the label. */
+export interface ActionEntry { label: string; act(): void; icon?: () => SVGElement }
 
 /** The per-message "More actions" button (icu:messageContextMenuButton), a 44 px target. */
 export function renderActionsButton(onOpen: (button: HTMLElement) => void, doc: Document = document): HTMLButtonElement {
@@ -1078,6 +1095,11 @@ export function renderActionMenu(entries: readonly ActionEntry[], doc: Document 
     const b = el("button", "action-item", e.label, doc);
     b.setAttribute("type", "button");
     b.setAttribute("role", "menuitem");
+    if (e.icon) {
+      const icon = e.icon();
+      icon.setAttribute("aria-hidden", "true"); // the label names the entry
+      b.prepend(icon);
+    }
     b.addEventListener("click", (ev) => {
       ev.stopPropagation();
       e.act();

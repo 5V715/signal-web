@@ -6,7 +6,7 @@ import {
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
   parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation, MAX_PINNED,
   parseCoreTyping, COMPOSING_MS, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
-  parseMessage, parseCoreCallRinging, parseCoreCallRingEnded, MAX_RINGS,
+  parseMessage, parseCoreCallRinging, parseCoreCallRingEnded, MAX_RINGS, PIN_ERRORS, PIN_LIMIT,
 } from "../build/protocol.js";
 import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 import { readFileSync } from "node:fs";
@@ -2579,4 +2579,72 @@ test("loadNewBuild_is_a_fixed_action_without_fields", () => {
     assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
   }
   assert.equal(parseShellCommand({ t: "loadNewBuild" }), null, "never a worker command");
+});
+
+test("pin_actions_and_answers_are_strict", () => {
+  // The core's four fixed codes (core client::PIN_ERRORS) and Desktop's default limit.
+  assert.deepEqual([...PIN_ERRORS], ["full", "unavailable", "locked", "failed"]);
+  assert.equal(PIN_LIMIT, 4);
+  // pinChat / unpinChat: exactly t and convId, renderer to shell and shell to worker.
+  for (const t of ["pinChat", "unpinChat"]) {
+    assert.deepEqual(parseRendererAction({ t, convId: "a" }), { t, convId: "a" }, t);
+    assert.deepEqual(parseShellCommand({ t, convId: "a" }), { t, convId: "a" }, t);
+    assert.deepEqual(parseRendererAction({ t, convId: "x".repeat(LIMITS.id) }), { t, convId: "x".repeat(LIMITS.id) }, t);
+    for (const [label, bad] of [
+      ["an extra key", { t, convId: "a", extra: 1 }],
+      ["pinned on an action", { t, convId: "a", pinned: true }],
+      ["no convId", { t }],
+      ["an empty convId", { t, convId: "" }],
+      ["an over-long convId", { t, convId: "x".repeat(LIMITS.id + 1) }],
+      ["a non-string convId", { t, convId: 1 }],
+      ["an accessor convId", Object.defineProperty({ t }, "convId", { get: () => "a", enumerable: true })],
+    ]) {
+      assert.equal(parseRendererAction(bad), null, `${t}: ${label}`);
+      assert.equal(parseShellCommand(bad), null, `${t}: ${label}`);
+    }
+  }
+  // pinFailed: pinned a boolean, code one of PIN_ERRORS, exactly these keys, both hops.
+  for (const code of PIN_ERRORS) {
+    for (const pinned of [true, false]) {
+      const v = { t: "pinFailed", convId: "a", pinned, code };
+      assert.deepEqual(parseWorkerEvent(v), v);
+      assert.deepEqual(parseViewUpdate(v), v);
+    }
+  }
+  for (const [label, bad] of [
+    ["code busy", { t: "pinFailed", convId: "a", pinned: true, code: "busy" }],
+    ["pinned 1", { t: "pinFailed", convId: "a", pinned: 1, code: "full" }],
+    ["pinned a string", { t: "pinFailed", convId: "a", pinned: "true", code: "full" }],
+    ["no pinned", { t: "pinFailed", convId: "a", code: "full" }],
+    ["no code", { t: "pinFailed", convId: "a", pinned: true }],
+    ["an extra key", { t: "pinFailed", convId: "a", pinned: true, code: "full", why: "x" }],
+    ["an empty convId", { t: "pinFailed", convId: "", pinned: true, code: "full" }],
+    ["an over-long convId", { t: "pinFailed", convId: "x".repeat(LIMITS.id + 1), pinned: true, code: "full" }],
+  ]) {
+    assert.equal(parseWorkerEvent(bad), null, label);
+    assert.equal(parseViewUpdate(bad), null, label);
+  }
+  // pinDone (final review 9): exactly "t" and a convId, both hops; never a pin state.
+  assert.deepEqual(parseWorkerEvent({ t: "pinDone", convId: "a" }), { t: "pinDone", convId: "a" });
+  assert.deepEqual(parseViewUpdate({ t: "pinDone", convId: "a" }), { t: "pinDone", convId: "a" });
+  for (const [label, bad] of [
+    ["with pinned", { t: "pinDone", convId: "a", pinned: true }],
+    ["with pinned false", { t: "pinDone", convId: "a", pinned: false }],
+    ["with an index", { t: "pinDone", convId: "a", index: 0 }],
+    ["no convId", { t: "pinDone" }],
+    ["an empty convId", { t: "pinDone", convId: "" }],
+    ["a numeric convId", { t: "pinDone", convId: 1 }],
+    ["an over-long convId", { t: "pinDone", convId: "x".repeat(LIMITS.id + 1) }],
+    ["an accessor convId", Object.defineProperty({ t: "pinDone" }, "convId", { get: () => "a", enumerable: true })],
+  ]) {
+    assert.equal(parseWorkerEvent(bad), null, label);
+    assert.equal(parseViewUpdate(bad), null, label);
+  }
+  assert.equal(parseRendererAction({ t: "pinDone", convId: "a" }), null);
+  assert.equal(parseShellCommand({ t: "pinDone", convId: "a" }), null);
+  // The answer never crosses the other way, nor an action as an answer.
+  assert.equal(parseRendererAction({ t: "pinFailed", convId: "a", pinned: true, code: "full" }), null);
+  assert.equal(parseShellCommand({ t: "pinFailed", convId: "a", pinned: true, code: "full" }), null);
+  assert.equal(parseWorkerEvent({ t: "pinChat", convId: "a" }), null);
+  assert.equal(parseViewUpdate({ t: "pinChat", convId: "a" }), null);
 });

@@ -13,6 +13,9 @@
 //!                  when the manifest has a non-empty recordIkm, else
 //!                  HMAC-SHA256(storage key, "Item_" ‖ base64(raw id))
 //! plaintext      = AES-256-GCM-open(value = iv(12) ‖ ct ‖ tag(16))
+//! value          = random iv(12) ‖ AES-256-GCM(key, plaintext) ‖ tag(16)
+//!                  ([`seal`], the pin write: Desktop `encryptProfile`,
+//!                  Crypto.node.ts L613-626)
 //! ```
 //!
 //! Every key is a `Zeroizing` array. HMAC and HKDF are the zeroizing
@@ -161,6 +164,33 @@ pub(crate) fn open(key: &[u8; 32], value: &[u8]) -> Result<Zeroizing<Vec<u8>>, U
         .decrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf, Tag::from_slice(tag))
         .map_err(|_| Undecryptable)?;
     Ok(buf)
+}
+
+/// AES-256-GCM-seal `plain` with `key` under a random 12-byte iv
+/// (`getrandom03::fill`), no associated data: `iv ‖ ciphertext ‖ tag(16)`,
+/// what [`open`] opens (Desktop `encryptProfile`, Crypto.node.ts L613-626).
+/// The result is a ciphertext, so a plain `Vec`.
+pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+    let mut iv = [0u8; IV_LEN];
+    getrandom03::fill(&mut iv).expect("system RNG unavailable");
+    seal_with_iv(key, &iv, plain)
+}
+
+/// [`seal`] with the iv given (its body, and the vector test). The
+/// plaintext is copied only into a `Zeroizing` buffer allocated at its
+/// final size and encrypted there in place; the buffer is moved out (not
+/// copied) once it holds only the ciphertext, and wiped if anything panics
+/// before.
+pub(super) fn seal_with_iv(key: &[u8; 32], iv: &[u8; IV_LEN], plain: &[u8]) -> Vec<u8> {
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 takes a 32-byte key");
+    let mut buf = Zeroizing::new(Vec::with_capacity(IV_LEN + plain.len() + TAG_LEN));
+    buf.extend_from_slice(iv);
+    buf.extend_from_slice(plain);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf[IV_LEN..])
+        .expect("a storage record is far below AES-GCM's length limit");
+    buf.extend_from_slice(&tag);
+    std::mem::take(&mut *buf)
 }
 
 const KEYS_WHAT: &str = "account keys";

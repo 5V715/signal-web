@@ -43,12 +43,17 @@ const TEXT = [
   ["text", "warn-bg", "warning card text"], ["muted", "danger-bg", "danger card fine print"],
   ["muted", "warn-bg", "warning card fine print"], ["text", "subtle", "text on subtle fills"],
   ["text", "draft-spoiler", "spoiler text in the composer"],
+  ["text", "menu-surface", "the chat list's row menu (raised)"],
+  // The phone's selected row draws its time and kind in muted on subtle (final review 10).
+  ["muted", "subtle", "selected row's time"],
 ];
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],
   ["primary", "surface", "send button"], ["primary", "bg", "send button on the page"],
   // Boundaries of inputs, the search field (on bg) and toggles.
   ["border-strong", "surface", "input, textarea, toggle"], ["border-strong", "bg", "search field"],
+  // The row menu's in-flight entry (muted, exempt from 4.5:1) and its focus ring.
+  ["muted", "menu-surface", "row menu entry in flight"], ["accent", "menu-surface", "row menu focus ring"],
 ];
 
 const PALETTES = [["dark", ":root"], ["light", ':root[data-theme="light"]']];
@@ -458,6 +463,12 @@ const ACTION_PAIRS = [
   [".action-item", "background", "surface", null, null],
   [".action-item", "color", "text", "surface", 4.5],
   [".action-item:focus-visible", "outline", "accent", "surface", 3],
+  // A disabled entry (exempt from 4.5:1) stays legible: at least 3:1.
+  [".action-item[aria-disabled=\"true\"]", "color", "muted", "surface", 3],
+  // The chat header's menu button (desktop "More Info" ⋯, a ghost on --surface) and its dialog.
+  [".pane-head .overflow", "color", "text-2", "surface", 4.5],
+  [".pane-head .overflow:focus-visible", "outline", "accent", "surface", 3],
+  [".overflow-menu", "background", "overlay", null, null],
   [".react-picker", "background", "overlay", null, null],
   [".react-box", "background", "surface", null, null],
   [".react-box", "border", "border", null, null],

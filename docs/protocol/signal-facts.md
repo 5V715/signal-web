@@ -3762,10 +3762,11 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   the DELETE lands while their batch is staged (asked again under the persist lock; the staged
   items move from `messages` to `skipped_expired`).
 
-### 7.4 The storage service reader (read-only)
+### 7.4 The storage service reader
 
 Research §1.1-§1.5, §1.8; signal-web: `core/src/storage_service/` (`keys`, `http`, `records`),
-proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy).
+proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy). The reader's
+one write, the pin list, is §7.9.
 
 - **Credentials, CONFIRMED** (`textsecure/WebAPI.preload.ts` L857, L1468-1471, L2067-2075):
   `GET /v1/storage/auth` on the chat service answers JSON `{username, password}`; the storage
@@ -3774,7 +3775,7 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   sync, memory only, zeroized (`http::Credentials`). **INFERRED:** a username with `:` or an
   empty field is rejected (Basic auth could not carry it).
 - **Host and headers, CONFIRMED** (`config/production.json` L3; WebAPI.preload.ts L2219-2262):
-  `storage.signal.org`, `application/x-protobuf` for all three calls. signal-web sends it as
+  `storage.signal.org`, `application/x-protobuf` for all its calls. signal-web sends it as
   `Content-Type` and `Accept`, one TLS connection per call with `Connection: close`, and the
   timeouts of the group state fetch.
 - **`x-signal-timestamp` is required, CONFIRMED** (WebAPI.preload.ts L544-567): an answer from
@@ -3786,7 +3787,8 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
 - **Manifest, CONFIRMED** (WebAPI.preload.ts L2219-2245; storage.preload.ts L1652-1666):
   `GET /v1/storage/manifest` for the latest, `.../version/{v}` for one newer than `v`; 204 = no
   newer one. **DIFFERS: 404** (no manifest): Desktop creates and uploads one; signal-web does
-  nothing (`ManifestAnswer::NoManifest`) and never writes to the storage service.
+  nothing (`ManifestAnswer::NoManifest`): it never creates a manifest, and a pin from
+  signal-web is refused without one (§7.9).
 - **Version check, CONFIRMED** (storage.preload.ts L2940-2953): a version `<=` the local one is
   rejected, except 0/0 (`ManifestError::Stale`). **INFERRED:** a plaintext `ManifestRecord`
   whose version differs from the answer's, or listing more than 50 000 identifiers, is
@@ -3809,7 +3811,9 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   setting (11.3) only: of `AccountRecord` the trimmed proto declares only `typingIndicators` (8,
   Desktop `protos/SignalStorage.proto` L280) and `pinnedConversations` (14), so the profile
   key, payment entropy, e164 and every other account field are skipped by prost and never
-  become fields in memory.
+  become fields in memory. A pin job (§7.9) also reads the ACCOUNT record of the latest
+  manifest by itself, as raw `StorageRecord` bytes that it rewrites at the wire level (only
+  `pinnedConversations` changes); those bytes are `Zeroizing` and dropped after the write.
 - **Reading, CONFIRMED** (research §1.5): `PUT /v1/storage/read` takes at most
   2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
   (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
@@ -3905,9 +3909,11 @@ the client's storage worker.
   after its debounce) or when a sync meanwhile applied a manifest (the key works).
 - **No key, CONFIRMED** (storage.preload.ts L2888-2897): a sync without a storage key resets the
   backoff and sends one `Request{KEYS}`.
-- **Never written, CONFIRMED read-only (DIFFERS from Desktop's uploads):** no `PUT /v1/storage/`,
-  no manifest created on 404, no re-key; the backoff is never reset by an upload (Desktop's
-  `uploadManifest` L1346-1347), only by a sync without a key.
+- **One write kind, the pin list (DIFFERS from Desktop's uploads of every record type):** the
+  only `PUT /v1/storage/` is a pin job's (§7.9), which changes `pinnedConversations` of the
+  ACCOUNT record only; no manifest is created on 404, nothing is re-keyed. The backoff is reset
+  by a sync without a key and, **CONFIRMED** (`uploadManifest` L1345-1347), by a successful
+  write.
 
 ### 7.6 Who added us to a group
 
@@ -4006,8 +4012,9 @@ frame's batch.
 
 Spec: `docs/superpowers/specs/2026-12-28-pinned-chats-design.md`; signal-web:
 `storage_service::records::pinned_ids`, `storage_service::pinned` (`PinnedRecord`), the storage
-sync (7.5). Desktop at `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Storage part; read-only:
-signal-web never pins and never writes to the storage service.
+sync (7.5). Desktop at `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Storage part: how the
+phone's pins are read and stored. signal-web's own pins are written to the storage service and
+stored after the server took them: §7.9.
 
 - **The record, CONFIRMED** (`protos/SignalStorage.proto` L73-87 (L78), `AccountRecord`
   L198-338, L212-227, L286):
@@ -4137,6 +4144,263 @@ UI part. signal-web: `render.ts` `splitPinned` / `renderListHead`, `main.ts` `re
   `ts/models/conversations.preload.ts` `block` L1012-1081 does not unpin, only archiving does,
   `setArchived` L4919-4934). signal-web the same: blocking hides nothing, so a blocked pinned
   contact (with a chat or a placeholder) or group is listed under "Pinned".
+
+### 7.9 Pinning from signal-web
+
+Spec: `docs/superpowers/specs/2026-12-29-pin-from-web-design.md`; signal-web:
+`storage_service::wire`, `storage_service::write` (`rewrite_pins`, `rewrite_manifest`,
+`open_manifest`, `prepare_write`), `storage_service::keys::seal`. Desktop at
+`2ad75a9dd52da7ff64b042232400183c406ed4a3`. Write format part: the one write signal-web makes to
+the storage service, the pin list. (The storage job that sends it follows below; the UI and
+the copy follow in their own bullets.)
+
+- **The request, CONFIRMED** (`protos/SignalStorage.proto` L34-39, L67):
+  `WriteOperation { StorageManifest manifest = 1; repeated StorageItem insertItem = 2; repeated
+  bytes deleteKey = 3; bool clearAll = 4; }`; `ManifestRecord.sourceDevice = 3` (uint32),
+  declared between `version` 1 and `identifiers` 2. signal-web declares `WriteOperation`; it
+  still does not declare `sourceDevice`, which the write sets at the wire level (below).
+- **A changed record goes under a new id, CONFIRMED** (`ts/services/storage.preload.ts`
+  L262-285 (L282), `generateStorageID` L207-209): "create it under a new key and delete the
+  existing key"; ids are 16 random bytes. signal-web: the new ACCOUNT id is 16 bytes from
+  `getrandom03::fill`, drawn again while it equals any raw of the manifest; the request has
+  exactly one `insertItem` (the new ACCOUNT record), exactly one `deleteKey` (the old ACCOUNT
+  id) and `clearAll` false.
+- **Sealing, CONFIRMED** (`storage.preload.ts` `encryptRecord` L176-205; `ts/Crypto.node.ts`
+  `encryptProfile` L613-626): the record is sealed with the item key of its new id
+  (`deriveStorageItemKey`: storage key, `recordIkm` and id, the chain of 7.4), as random 12-byte
+  iv ‖ AES-256-GCM ciphertext ‖ tag. signal-web's `seal` matches the node vector of
+  `scripts/storage-vectors.mjs` (iv `[0x04; 12]`) byte for byte.
+- **`recordIkm` kept, CONFIRMED** (`storage.preload.ts` L1176-1188): the previous manifest's
+  `recordIkm` is kept; a new one is made only for a new manifest. signal-web never makes a
+  manifest (a 404 is not created, 7.4), so it never creates or changes a master key, storage key
+  or `recordIkm`; without a `recordIkm` the legacy item key is used, as when reading.
+- **The manifest, CONFIRMED** (`storage.preload.ts` `encryptManifest` L1244-1260 (L1246)):
+  `version`, `sourceDevice: itemStorage.user.getDeviceId() ?? 0`, the identifiers and
+  `recordIkm`, sealed with the manifest key of `version`. signal-web: version v+1 (the manifest
+  just read, plus one), `sourceDevice` our device id, sealed with the key of v+1.
+- **How Desktop writes pins, CONFIRMED** (`ts/services/storageRecordOps.preload.ts`
+  `toAccountRecord` L440, L498-557): a contact is `{serviceIdBinary, serviceId: null, e164}`, a
+  GV2 group `groupMasterKey`, a GV1 group `legacyGroupId`, the Signal chat `releaseNotes: {}`;
+  ids it cannot resolve are dropped.
+- **DIFFERS: a new contact pin is `serviceIdBinary` only.** Desktop also writes the contact's
+  `e164` (L515-527), which signal-web never knows. The new entry is
+  `pinnedConversations { contact { serviceIdBinary = uuid16 } }`; a group's is
+  `pinnedConversations { groupMasterKey = key32 }`. Desktop reads the binary form first
+  (`fromServiceIdBinaryOrString`, 7.8).
+- **DIFFERS: pins signal-web cannot resolve are kept.** Desktop rebuilds the list from its
+  resolved ids (L498-557); signal-web cannot resolve e164-only, PNI, `legacyGroupId` and
+  `releaseNotes` pins or a key of another length (7.8), so it never touches them: an unpin
+  removes only the entries that resolve to the chat, and a pin adds one entry.
+- **DIFFERS: the limit is a constant 4** (`PIN_LIMIT`, Desktop's `getPinnedConversationLimit`
+  default, `ts/util/Conversation.preload.ts` L45-48): signal-web reads no remote config, so
+  `global.pinnedChatLimit` is not read.
+- **INFERRED: a wire-level rewrite, for byte fidelity** (signal-web's own rule). The trimmed proto
+  declares few fields (7.4), so a decode and re-encode would drop the rest of the account. The
+  write therefore never re-encodes a decoded record or manifest:
+  - ACCOUNT record: the `StorageRecord` must hold one field only, field 4 (LEN); inside the
+    `AccountRecord` every field but 14 is copied verbatim and in order (unknown fields, the
+    profile key, settings, unresolvable pins). An unpin removes, in place, every field-14 entry
+    that resolves to the chat (both ACI spellings, duplicates, also past the 32 bound); a pin
+    that is already there changes nothing; a new entry goes right after the last field-14 entry,
+    or at the end of the `AccountRecord` when there is none. Only the `AccountRecord`'s length
+    prefix and the `StorageRecord`'s account field around it are re-encoded.
+  - Manifest: the version (field 1, exactly once) is replaced in place; `sourceDevice` (field 3,
+    at most once) is replaced in place, or inserted right after field 1 (the order Desktop's
+    encoder writes); of the identifiers the ACCOUNT one whose raw is the record read gets its
+    raw swapped, its other inner fields kept. Every other identifier of every type,
+    `recordIkm` and unknown fields are copied byte for byte.
+- **INFERRED: what cannot be read exactly is refused, never "fixed"** (signal-web's own rule).
+  Wire types 3, 4, 6 and 7, a varint over 10 bytes or past `u64::MAX`, a field number outside
+  1..=536 870 911, a length past the end, two or no account fields, any other `StorageRecord`
+  field beside it, a pin entry that is not LEN or does not decode, two or no manifest versions,
+  two `sourceDevice`s, an identifier with two raws or two types, the old ACCOUNT raw named by
+  more than one identifier of any type (the new manifest would still name the id the write
+  deletes): nothing is written. A manifest without the ACCOUNT identifier read, or
+  without an ACCOUNT record, writes nothing either. A pin of a contact whose entry would not
+  read back as it (a reserved or not `isValidUuid` ACI, 7.8) is refused too: it could never be
+  found again, so each pin would add one more entry.
+- **Secrets:** every plaintext (record and manifest) and the encoded request are `Zeroizing`;
+  every decoded `groupMasterKey` is wiped (resolved, skipped or a duplicate, also when its entry
+  fails to decode); the sealing buffer is allocated at its final size and encrypted in place.
+  The write's types print no id, key or raw in `Debug`, and its errors carry nothing. The
+  prost `Bytes` residual of 7.4 applies to each decoded pin entry.
+
+The pin job (`storage_service::sync::run_pin`, `http::write_items`, the client's storage
+worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
+
+- **A sync first, CONFIRMED** (`storage.preload.ts` `upload` L3040-3056): the job runs a
+  normal sync (7.5), then reads the latest manifest. `version = manifestVersion + 1` (L3058).
+  signal-web: the latest manifest must be the version just applied; a newer one (the phone
+  wrote in between) counts as a conflict, an older one fails the job, nothing written.
+  **INFERRED:** Desktop rebuilds from its own merged state; signal-web rebuilds from the
+  server's ACCOUNT record of that manifest, so a write never carries an older copy of a field
+  the phone changed.
+- **The ACCOUNT record must read as an account** (signal-web's own rule): its bytes must
+  decode with prost as a `StorageRecord` holding `account`, else nothing is written; the wire
+  rewriter alone would accept a record whose account field prost cannot read. Desktop's
+  `StorageRecord` (`protos/SignalStorage.proto` L73-87 @ 2ad75a9d) is only a oneof of members
+  1-11, of which the trimmed proto declares 1, 3 and 4; a reader takes the last member present,
+  and prost skips a member it does not declare. So the wire rewriter also refuses any field but
+  the one field 4: with both checks, the record written is one that Desktop, Android and the
+  read path all read as this account.
+- **The request, CONFIRMED** (`WebAPI.preload.ts` L871, L2264-2280): `PUT /v1/storage/`
+  (trailing slash), `application/x-protobuf`, the storage credentials. Success is `_ajax`'s
+  `isSuccess`, `0 <= status < 400` (L394-396, L642-651), after fetch followed any redirect.
+  **DIFFERS:** signal-web follows no redirect, so it takes only 2xx as written; a 3xx took
+  nothing and fails the job (committing v+1 for it would hide the phone's v+1). 409 returns
+  the current manifest (L2276-2277), which signal-web reads up to the manifest cap and drops.
+  Every other status is a failure. `x-signal-timestamp` is required below 500, as for every
+  storage call.
+- **On success, CONFIRMED** (`uploadManifest` L1345-1351): `manifestVersion = version`, both
+  backoffs reset, then `FetchLatest{STORAGE_MANIFEST}` to our own devices
+  (`SendMessage.preload.ts` L1828-1850; signal-web sends it to our own ACI, where having no
+  other device is no error). signal-web commits v+1, the new ACCOUNT id and the new pins in one
+  commit, under the commit gate and the persist lock, then reports each chat whose pin index
+  changed (`ConversationUpdated`). When the store was wiped, the session ended or the effective
+  key changed meanwhile, nothing is committed locally; the next sync applies the write.
+- **Conflicts, CONFIRMED** (`storage.preload.ts` L3080-3090; `conflictBackOff` L170-174,
+  L1325-1338; `BackOff.std.ts` L66-73, L82-84): on 409 Desktop sleeps 1 s, 5 s, then gives up
+  when the backoff is full: at most 3 attempts. **DIFFERS:** signal-web's waits are per job
+  (`PIN_ATTEMPTS`, `CONFLICT_WAIT_MS`), where Desktop's `conflictBackOff` persists until a
+  success; and a job that gives up shows the error toast, where Desktop gives up silently.
+  Each attempt starts again from the sync.
+- **No key, CONFIRMED** (`upload` L3007-3018): no storage key → backoff reset and one
+  `Request{KEYS}`, nothing written (signal-web: the job's sync ends `NoKey`, the worker's usual
+  handling, and the pin answers `unavailable`).
+- **404, signal-web:** no manifest → nothing is created and the pin answers `unavailable`
+  (Desktop creates one, 7.4).
+- **Serialized, CONFIRMED** (`storage.preload.ts` L3264-3289: the upload runs in
+  `storageJobQueue` with the syncs). signal-web: pin jobs queue in the storage worker (at most
+  8), run one at a time in the order asked, without the 500 ms debounce. No lock is held across
+  the network; the connection's end cuts the job (nothing committed; the next connection
+  syncs, so a write the server took is picked up), and a lock answers `locked`; jobs still
+  queued then are answered `unavailable`. A sync inside the job that applied a manifest gets the
+  usual handling (7.5) at once, also before a retry. A write the server took but the vault did
+  not commit (key changed, stored version moved, a vault failure) leaves a sync wanted.
+- **The limit, signal-web:** only a pin of a chat not yet in the record's list is checked:
+  with `PIN_LIMIT` listed pins (every ACI, and a `g:` id only when its group record is stored)
+  the pin answers `full` and nothing is written. An unpin always runs.
+- **The target, signal-web:** a pin takes an ACI that the pins can name (`isValidUuid`, not
+  reserved, canonical) or a `g:` id whose group record is stored (its master key is written);
+  anything else is refused before anything is queued (`failed`). So the rewriter's refusal of a
+  target that would not read back (above) cannot come from the UI.
+- **DIFFERS: an e164-only pin of a chat survives our unpin.** signal-web never knows a contact's
+  e164, so an entry the phone wrote with only the e164 of X does not resolve to X and is kept
+  when signal-web unpins X; the phone may still show X pinned. Modern clients write the ACI, so
+  this is rare; unpinning X on the phone removes it.
+- **Errors, signal-web:** `Client::set_pinned` fails only with `full`, `unavailable`, `locked` or
+  `failed` (`PIN_ERRORS`, `pin_error_text`); none carries anything of the record, the manifest,
+  the credentials or the keys.
+
+The header menu (renderer `main.ts` `openOverflow`, `requestPin`, `PIN_TEXT`):
+
+- **Desktop's header menu, CONFIRMED** (`ts/components/conversation/ConversationHeader.dom.tsx`
+  L402-411, L906-917): the trigger is `AxoIconButton symbol="more"` labelled `icu:moreInfo`
+  "More Info" (`_locales/en/messages.json` L1597-1600); its menu holds "Pin chat"
+  (`icu:pinConversation`, L706-709) or "Unpin chat" (`icu:unpinConversation`, L710-713).
+  signal-web: on desktop the header's "⋯" button "More Info" opens a menu with exactly that
+  entry (Keep media stays a header button); on tablet the ⋮ "More options" menu holds Keep media
+  automatically, then the entry; on the phone it holds only Keep media (Android's
+  `ConversationOptionsMenu.kt` has no pin at `c05596c6`). **DIFFERS:** Desktop's menu is a
+  dropdown at the button; signal-web's is the message menu's dialog (desktop) or bottom sheet
+  (tablet).
+- **DIFFERS: the header offers pin for every listed chat.** Desktop shows it only in the
+  `acceptedMessageRequest` branch (ConversationHeader L793, L827). signal-web's UI has no
+  acceptance flag and no message-request UI, so the header offers it as the chat list does
+  (Note to Self and groups included).
+- **The limit toast, CONFIRMED** (`ts/state/ducks/conversations.preload.ts` L1831-1861;
+  `ToastManager.dom.tsx` L847-857): a pin with `PIN_LIMIT` listed pins says "You can only pin up
+  to 4 chats" (`icu:pinnedConversations--max`, L714-717) and sends nothing; an unpin always
+  runs. signal-web counts the renderer's listed pins and says it in the chats screen's status
+  region; the core checks again (`full`, same text).
+- **After it's saved** (the owner's choice): the menu sends the request and the chat shows
+  pinned only when the core's conversation update comes. While a request of a chat is in flight
+  its entry is disabled and muted (the worker drops a second one); a core update whose pin
+  state (pinned or not, not the index) is the one asked for, `pinFailed`, or `pinDone` ends that,
+  and a lock, a wipe or a screen change clears it (no answer comes after a lock). `pinDone`
+  (signal-web's own) is the worker's fixed `{t:"pinDone",convId}`, posted when `setPinned`
+  resolves in the same session: it carries no pin state and only ends the wait, because the
+  update may never come (the removed open chat's is dropped, as it stays removed; an account
+  that already said so sends none while the renderer's copy is stale). The limit counts
+  listed chats only; the removed chat that stays open is offered Unpin chat but not Pin chat,
+  and on desktop, where its menu would then be empty, an unpinned one shows no "More Info"
+  button. `pinFailed` says the limit text for `full` and "An error has occurred"
+  (`icu:Toast--error`, L3415-3418) for `failed`, `unavailable` and `locked`. The status
+  region is a body child after the app root, so a dialog that makes the root inert does not
+  take an answer out of the accessibility tree; it is drawn where it was (fixed, bottom
+  centre).
+
+The chat list's row menu (renderer `main.ts` `rowGestures`, `openRowMenu`, `closeRowMenu`,
+`refreshRowMenu`; `render.ts` `pinIcon`; `renderer.css` `.row-menu`). Android at
+`c05596c69b6af86bd7383ff32c30090f6d80d0d2`, paths under `app/src/main/`:
+
+- **Desktop's chat-list context menu, CONFIRMED**
+  (`ts/components/leftPane/LeftPaneConversationListItemContextMenu.dom.tsx` L161-191, an
+  `AxoContextMenu` around the row; `ts/state/smart/LeftPaneConversationListItemContextMenu.preload.tsx`
+  L49-61, L99-100; `BaseConversationListItem.dom.tsx` L313-318; `LeftPane.preload.tsx`
+  L139-142): mark read or unread, then "Pin chat" (`icu:pinConversation`, symbol `pin`) or
+  "Unpin chat" (`icu:unpinConversation`, symbol `pin-slash`), then mute, folders, archive and
+  delete. No acceptance or block check: every listed row has it. signal-web: on desktop and
+  tablet a `contextmenu` on a row (a right click, the ContextMenu key, Shift+F10) opens a menu
+  with that one entry at the pointer, clamped inside the window; a keyboard menu (no pointer:
+  (0, 0) or button −1) opens under the row (signal-web's own rule). A touch long press on tablet
+  opens the same menu at the finger.
+- **Android's long-press popup, CONFIRMED** (`conversationlist/ConversationListFragment.java`
+  L1418-1420, L1422-1455, L1492-1494): a long press on a row opens a `SignalContextMenu` anchored
+  to the row, offset 12 dp / 12 dp; it lists Mark read or unread, "Pin"
+  (`ConversationListFragment_pin`, `res/values/strings.xml` L762, `symbol_pin_24`) or "Unpin"
+  (`ConversationListFragment_unpin`, L763, `symbol_pin_slash_24`), Mute, Select, folder,
+  Archive, Delete; the selection bar comes only after Select. Search rows (L2020,
+  `isFromSearch`) omit only Select and the folder entries (L1468, L1478). signal-web: on the
+  phone the long press (`LONG_PRESS_MS`, cancelled by a move past `MOVE_SLOP_PX`, so a scroll
+  opens nothing) opens a popup with the one entry and our own 24 px pin or pin-slash drawing,
+  12 px in from the row's start and 12 px under it; the release's click is swallowed, so the
+  chat does not open. Android's own `contextmenu` during the press opens it at once (one popup).
+- **The popup's metrics, CONFIRMED** (`components/menu/SignalContextMenu.kt` L43, L52, L57-111;
+  `res/layout/signal_context_menu.xml` L9; `res/layout/signal_context_menu_item.xml` L11-14,
+  L18-19, L27-29; `res/drawable/signal_context_menu_background.xml`; `res/values/dimens.xml`
+  L200): at least 200 dp wide, corners 18 dp on `signal_colorSurface2`, elevation 20; each item
+  padded 16 dp sideways and 13 dp up and down, a 24 dp icon and the title 16 dp after it in
+  `Signal.Text.BodyLarge` (`core/ui/src/main/res/values/text_styles.xml` L36-38, parent
+  Material 3 BodyLarge: 16 sp, INFERRED from Material, not in the repo), so 13 + 24 + 13 = 50 dp tall. Below the row, else
+  above it, else centred on it (`show`). The row is drawn selected while the popup shows (L1438
+  `view.setSelected(true)`, cleared on dismiss). signal-web: the same numbers in px on the
+  palette's raised `--menu-surface` with `--menu-shadow` (both themes; Desktop's context menu box
+  uses them too) and a `--border` line; the row gets `data-menu-open`, drawn on `--subtle`, kept
+  across a redraw and removed when the popup closes. The shadow and surface colours are
+  signal-web's own (INFERRED stand-ins for `signal_colorSurface2` and elevation 20).
+- **The limit, CONFIRMED** (Desktop as for the header; Android `ConversationListFragment.java`
+  L1283-1300: `toPin.size() + pinnedCount > pinnedChatLimit` → the snackbar "You can only pin up
+  to %1$d chats", `conversation_list__you_can_only_pin_up_to_d_chats`, L4074, nothing pinned).
+  signal-web: the row menu runs the header's `requestPin`, so the same listed-pins count (a
+  pinned chat removed while open does not count), the same toast in the status region, and the
+  same in-flight map: while a request of the chat runs its entry is disabled and muted.
+- **Closing, signal-web:** Escape, a click outside (on desktop, without touch, a right click
+  outside too, as Desktop's Radix menu closes on an outside press; with touch the layer's
+  `contextmenu` closes nothing, since Android's own long-press event lands there right after the
+  popup opened), a back gesture on phone and tablet (`navLevel` below the sheet level), choosing
+  the entry, a lock, a wipe, a screen change, a layout change and a list redraw without the row
+  (the chat removed, or filtered out by the search) close it. A window resize places it again,
+  clamped to the new size. A user close puts focus back on the row (its current
+  node after a redraw); choosing the entry does too. A redraw that keeps the row keeps the menu
+  open and updates its entry (label, icon, disabled).
+- **DIFFERS: only the Pin entry.** Desktop's menu and Android's popup also hold read or unread,
+  mute, archive, delete (Android: Select, folders); signal-web offers none of those yet, so each
+  menu has the one entry.
+- **The entries' icons, CONFIRMED** (`LeftPaneConversationListItemContextMenu.dom.tsx` L180-189
+  `AxoContextMenu.Item symbol="pin"` / `"pin-slash"`; `ConversationHeader.dom.tsx` L906-917;
+  `packages/axo/src/menus/_AxoBaseMenu.dom.tsx` L191-192 `ItemSymbol`: `AxoSymbol.Icon
+  size={16}`): Desktop's row and header entries show a 16 px pin or pin-slash symbol before the
+  label. signal-web: `pinIcon` (our own drawing) at 16 px, 8 px before the label (the gap is
+  signal-web's own), on desktop and tablet in the row menu and the header menu; 24 px in the
+  phone's popup (Android's `symbol_pin_24` / `symbol_pin_slash_24`). The icon follows the pin
+  state while a menu is open.
+- **DIFFERS: the header offers Pin for chats Desktop calls unaccepted** (above): signal-web's UI
+  has no acceptance flag, so both menus offer it for every listed chat.
+- **DIFFERS: no optimistic pin** (the owner, 2026-12-29). Desktop and Android show a pin at
+  once; signal-web shows it after the write is saved, when the core's conversation update comes.
+- **DIFFERS: a constant limit of 4** (`PIN_LIMIT`): neither Desktop's `global.pinnedChatLimit` nor
+  Android's `RemoteConfig.pinnedChatLimit()` is read, as signal-web reads no remote config.
 
 ## 8. Phone layout and installed app
 

@@ -6249,3 +6249,37 @@ test("the_same_chats_next_ring_is_no_new_notification", async () => {
   assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [{ ...ringA, seq: 5 }] });
   assert.equal(notify.shown.length, 1);
 });
+
+test("pin_actions_only_for_known_chats_on_the_chats_screen", async () => {
+  const { LIMITS } = await import("../build/protocol.js");
+  const { w, r } = await chatsWith("a", "b");
+  const pins = () => w.sent.filter((c) => c.t === "pinChat" || c.t === "unpinChat");
+  r.act({ t: "pinChat", convId: "a" });
+  r.act({ t: "unpinChat", convId: "b" });
+  assert.deepEqual(pins(), [{ t: "pinChat", convId: "a" }, { t: "unpinChat", convId: "b" }]);
+  // A chat the renderer was never given, and malformed actions: nothing.
+  r.act({ t: "pinChat", convId: "stranger" });
+  r.act({ t: "unpinChat", convId: "stranger" });
+  r.act({ t: "pinChat", convId: "a", pinned: true });
+  r.act({ t: "pinChat" });
+  r.act({ t: "unpinChat", convId: "x".repeat(LIMITS.id + 1) });
+  assert.equal(pins().length, 2);
+  // pinFailed: to the renderer for a known chat only, exactly as sent.
+  w.emit({ t: "pinFailed", convId: "a", pinned: true, code: "full" });
+  w.emit({ t: "pinFailed", convId: "stranger", pinned: false, code: "failed" });
+  w.emit({ t: "pinFailed", convId: "b", pinned: false, code: "busy" });
+  assert.deepEqual(r.got.filter((u) => u.t === "pinFailed"), [{ t: "pinFailed", convId: "a", pinned: true, code: "full" }]);
+  // pinDone (final review 9): the same, a known chat only, exactly as sent.
+  w.emit({ t: "pinDone", convId: "b" });
+  w.emit({ t: "pinDone", convId: "stranger" });
+  w.emit({ t: "pinDone", convId: "a", pinned: true });
+  assert.deepEqual(r.got.filter((u) => u.t === "pinDone"), [{ t: "pinDone", convId: "b" }]);
+  // Off the chats screen: neither way.
+  w.emit({ t: "state", state: "link" });
+  r.act({ t: "pinChat", convId: "a" });
+  w.emit({ t: "pinFailed", convId: "a", pinned: true, code: "locked" });
+  w.emit({ t: "pinDone", convId: "a" });
+  assert.equal(pins().length, 2);
+  assert.equal(r.got.filter((u) => u.t === "pinFailed").length, 1);
+  assert.equal(r.got.filter((u) => u.t === "pinDone").length, 1);
+});

@@ -102,6 +102,13 @@ export class Client {
    */
   declineCall(convId: string): Promise<null>;
   /**
+   * Pin (`pinned` true) or unpin chat `convId` (core `Client::set_pinned`): written to the
+   * storage service, so the phone and every linked device follow. Resolves `null` once saved
+   * (the pin shows with a "conversationUpdated" event); rejects with an Error whose message is
+   * exactly "full", "unavailable", "locked" or "failed", never an id or name.
+   */
+  setPinned(convId: string, pinned: boolean): Promise<null>;
+  /**
    * Delete all signal-web data from the vault, then lock. Only proceeds when `confirm` is
    * exactly "RESET"; rejects otherwise (nothing changes) or when the wipe failed (locked anyway).
    */

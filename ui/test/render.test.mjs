@@ -1737,14 +1737,17 @@ test("desktop_chats_screen_is_unchanged_by_the_layout_code", () => {
     assert.equal(d.querySelector(".side-head h1").textContent, "Chats", tag);
     const overflows = [...d.querySelectorAll(".overflow")];
     assert.equal(overflows.length, 2, `${tag}: both ⋮ are in the DOM`);
-    assert.ok(overflows.every((b) => b.hidden === true), `${tag}: every ⋮ is hidden`);
+    assert.ok(listOverflow(d).hidden === true, `${tag}: the list's ⋮ is hidden`);
+    // The chat's menu (Pin chat) is Desktop's "More Info" ⋯ (pin from web Task 5).
+    assert.ok(chatOverflow(d).hidden === false, `${tag}: the chat's menu button is shown`);
+    assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info", tag);
     const shown = [...d.querySelector(".side-actions").children].filter((e) => e.tagName === "BUTTON" && !e.hidden);
     assert.deepEqual(shown.map((b) => b.className), ["ghost theme-toggle", "ghost notify-toggle", "ghost media-entry", "ghost reset-entry", "ghost"], tag);
     assert.deepEqual(shown.slice(2).map((b) => b.textContent), [R.MEDIA_TEXT.entry, "Reset", "Lock"], tag);
     const keep = button(d, "Keep media automatically");
     assert.ok(keep && !keep.hidden, `${tag}: the header toggle stays`);
     assert.equal(keep.parentElement.className, "pane-head");
-    // The ⋮ of the header comes after the toggle (shown only in phone and tablet).
+    // The header's menu button comes after the toggle.
     assert.ok(keep.nextElementSibling === chatOverflow(d), tag);
   }
 });
@@ -1824,7 +1827,7 @@ test("conversation_overflow_toggles_keep_media", () => {
   assert.equal(more.getAttribute("aria-haspopup"), "menu");
   r.click(more);
   const items = [...overflowMenu(d).querySelectorAll("button")];
-  assert.equal(items.length, 1);
+  assert.equal(items.length, 2, "Keep media, then Pin chat");
   assert.equal(items[0].textContent, "Keep media automatically");
   assert.equal(items[0].getAttribute("role"), "menuitemcheckbox");
   assert.equal(items[0].getAttribute("aria-checked"), "false");
@@ -1836,12 +1839,13 @@ test("conversation_overflow_toggles_keep_media", () => {
   assert.equal(overflowMenu(d).querySelector("button").getAttribute("aria-checked"), "true");
   r.click(overflowMenu(d).querySelector("button"));
   assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
-  // Back to desktop: the ⋮ hide, the title is "Chats" again, nothing else changes.
+  // Back to desktop: the list's ⋮ hides, the chat's becomes "More Info", the title is "Chats" again.
   r.h.apply({ t: "layout", mode: "desktop", touch: false });
   assert.equal(d.documentElement.hasAttribute("data-layout"), false);
   assert.equal(d.documentElement.hasAttribute("data-touch"), false);
   assert.equal(d.querySelector(".side-head h1").textContent, "Chats");
-  assert.ok([...d.querySelectorAll(".overflow")].every((b) => b.hidden));
+  assert.ok(listOverflow(d).hidden);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
   assert.equal([...button(d, "Lock").querySelectorAll("span")].at(-1).className, "", "the Lock text is shown again");
   // A touch-less phone layout (a narrow desktop window) keeps the ⋮ menus.
   r.h.apply({ t: "layout", mode: "phone", touch: false });
@@ -1893,6 +1897,400 @@ test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
   assert.ok(d.querySelector(".media-dialog"));
   r.click(listOverflow(d));
   assert.ok(overflowMenu(d) === null);
+});
+
+// ---- pin from signal-web: the header menu (Pin chat / Unpin chat), limit and error toasts ----
+
+const pinsSent = (r) => r.sent.filter((a) => a.t === "pinChat" || a.t === "unpinChat");
+/** The status region: a body child after the app root, outside what the dialogs make inert (final review 3). */
+const callStatusOf = (document) => document.querySelector("body > .call-status");
+/** Four pinned chats besides CONV and CONV2 (the limit, Desktop's 4). */
+const FOUR_PINNED = [0, 1, 2, 3].map((p) => ({ id: "aci:p" + p, kind: "direct", title: "P" + p, lastTs: 10 + p, unread: 0, autoKeep: false, pinned: p }));
+
+test("desktop_header_menu_pins_and_unpins", () => {
+  const r = phoneChat({ layout: "desktop", focus: true });
+  const d = r.document;
+  try {
+    const more = chatOverflow(d);
+    assert.ok(more.hidden === false, "shown on desktop");
+    assert.equal(more.getAttribute("aria-label"), "More Info");
+    assert.equal(more.textContent, "\u22EF");
+    assert.equal(more.getAttribute("aria-haspopup"), "menu");
+    assert.ok(button(d, "Keep media automatically").nextElementSibling === more, "after the Keep media button");
+    // The list's ⋮ stays hidden on desktop (its buttons are shown).
+    assert.ok(listOverflow(d).hidden === true);
+    r.click(more);
+    assert.ok(overflowMenu(d), "the menu opens");
+    assert.deepEqual(menuLabels(d), ["Pin chat"]);
+    assert.equal(overflowMenu(d).querySelector("[role=menu]").getAttribute("aria-label"), "More Info");
+    assert.equal(more.getAttribute("aria-expanded"), "true");
+    r.click(menuItem(d, "Pin chat"));
+    assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV.id }]);
+    assert.ok(overflowMenu(d) === null, "the menu closes");
+    assert.equal(more.getAttribute("aria-expanded"), "false");
+    assert.ok(r.f.last === more, "focus back on the button");
+    // Pinned once the core says so (pin-after-save): then the entry unpins.
+    r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+    r.click(chatOverflow(d));
+    assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+    r.click(menuItem(d, "Unpin chat"));
+    assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  } finally { r.f.restore(); }
+});
+
+test("tablet_header_menu_has_keep_media_then_pin", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  const more = chatOverflow(d);
+  assert.equal(more.getAttribute("aria-label"), "More options");
+  assert.equal(more.textContent, "\u22EE");
+  r.click(more);
+  assert.deepEqual(menuLabels(d), ["Keep media automatically", "Pin chat"]);
+  assert.equal(overflowMenu(d).querySelector("[role=menu]").getAttribute("aria-label"), "More options");
+  const keep = menuItem(d, "Keep media automatically");
+  assert.equal(keep.getAttribute("role"), "menuitemcheckbox");
+  assert.equal(keep.getAttribute("aria-checked"), "false");
+  assert.equal(menuItem(d, "Pin chat").getAttribute("role"), "menuitem");
+  // aria-checked follows autoKeep while the menu is open.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, autoKeep: true }] });
+  assert.equal(menuItem(d, "Keep media automatically").getAttribute("aria-checked"), "true");
+  assert.equal(menuItem(d, "Pin chat").hasAttribute("aria-checked"), false, "only Keep media is a checkbox");
+  r.click(menuItem(d, "Keep media automatically"));
+  assert.deepEqual(r.sent.at(-1), { t: "setAutoKeep", convId: CONV.id, on: false });
+  assert.ok(overflowMenu(d) === null);
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Keep media automatically").getAttribute("aria-checked"), "true");
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV.id }]);
+});
+
+test("phone_header_menu_has_no_pin", () => {
+  const r = phoneChat({ layout: "phone" });
+  const d = r.document;
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More options");
+  assert.equal(chatOverflow(d).textContent, "\u22EE");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically"]);
+  assert.deepEqual(pinsSent(r), []);
+});
+
+test("header_menu_follows_the_layout", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically", "Pin chat"]);
+  // To desktop: the open menu (its entries are the tablet's) goes; the button becomes "More Info".
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.ok(overflowMenu(d) === null);
+  assert.equal(d.querySelector(".app").inert, false);
+  assert.ok(chatOverflow(d).hidden === false);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
+  assert.equal(chatOverflow(d).textContent, "\u22EF");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Pin chat"]);
+  // Back to phone: closed again, ⋮ and "More options".
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.ok(overflowMenu(d) === null);
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More options");
+  assert.equal(chatOverflow(d).textContent, "\u22EE");
+  // A header drawn again keeps the layout's button.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  r.h.apply({ t: "identityChanged", convId: CONV.id });
+  assert.equal(chatOverflow(d).getAttribute("aria-label"), "More Info");
+  assert.ok(chatOverflow(d).hidden === false);
+});
+
+test("pin_limit_toast_sends_nothing", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.h.apply({ t: "conversations", items: FOUR_PINNED });
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r), [], "nothing sent");
+  assert.ok(callStatusOf(d).textContent === "", "said on the next tick");
+  r.run(0);
+  assert.ok(callStatusOf(d).textContent === "You can only pin up to 4 chats");
+  // Unpinning one of the four always works.
+  r.click(r.row("P2"));
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.deepEqual(pinsSent(r), [{ t: "unpinChat", convId: "aci:p2" }]);
+  // Three pinned: a fourth may be pinned.
+  const { pinned: _p, ...unpinned } = FOUR_PINNED[2];
+  r.h.apply({ t: "conversations", items: [unpinned] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "pinChat", convId: CONV.id });
+});
+
+test("pin_failed_shows_a_toast", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "full" });
+  r.run(0);
+  assert.ok(callStatusOf(d).textContent === "You can only pin up to 4 chats");
+  for (const code of ["failed", "unavailable", "locked"]) {
+    r.h.apply({ t: "pinFailed", convId: CONV2.id, pinned: false, code });
+    assert.ok(callStatusOf(d).textContent === "", code + ": emptied, then said");
+    r.run(0);
+    assert.ok(callStatusOf(d).textContent === "An error has occurred", code);
+  }
+  // An unknown chat: nothing is said (no tick queued, the region unchanged).
+  r.h.apply({ t: "pinFailed", convId: "aci:9", pinned: true, code: "failed" });
+  assert.equal(r.live(0), 0);
+  assert.ok(callStatusOf(d).textContent === "An error has occurred");
+});
+
+test("pin_toggle_waits_for_the_answer", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 1);
+  // In flight (the worker would drop a second request): the entry is disabled and sends nothing.
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 1, "nothing more sent");
+  // The failure answers it: the entry works again (updated in the open menu).
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "failed" });
+  assert.equal(menuItem(d, "Pin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Pin chat"));
+  assert.equal(pinsSent(r).length, 2);
+  // Another chat is not blocked by this one.
+  r.click(r.row("Max"));
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "pinChat", convId: CONV2.id });
+  // The core's update answers it; an open menu shows the new state.
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  assert.deepEqual(menuLabels(d), ["Unpin chat"]);
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  // A screen change (a lock) answers nothing: it clears what was in flight.
+  r.h.apply({ t: "screen", screen: "otherTab" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }, CONV2] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false);
+  r.click(menuItem(d, "Unpin chat"));
+  assert.equal(pinsSent(r).filter((a) => a.t === "unpinChat").length, 2);
+});
+
+test("pin_pending_waits_for_the_target_state", () => {
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  const pinEntry = () => menuItem(d, "Pin chat") ?? menuItem(d, "Unpin chat");
+  r.click(chatOverflow(d));
+  r.click(menuItem(d, "Pin chat"));
+  r.click(chatOverflow(d));
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true");
+  // An item with the same pin state (a new message) is no answer.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50 }] });
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true", "a same-state item keeps it disabled");
+  r.click(pinEntry());
+  assert.equal(pinsSent(r).length, 1, "nothing more sent");
+  // Reaching the target (pinned) answers it.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 1 }] });
+  assert.equal(pinEntry().textContent, "Unpin chat");
+  assert.equal(pinEntry().hasAttribute("aria-disabled"), false, "the target clears it");
+  r.click(pinEntry());
+  assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: CONV.id });
+  // An index-only change (1 -> 0, another chat unpinned) is no answer to the unpin.
+  r.click(chatOverflow(d));
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 0 }] });
+  assert.equal(pinEntry().getAttribute("aria-disabled"), "true", "an index-only change keeps it disabled");
+  // A wipe (lock) clears it: nothing answers after a lock.
+  r.h.apply({ t: "wipe" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 50, pinned: 0 }, CONV2] });
+  r.click(r.row("Lena"));
+  r.click(chatOverflow(d));
+  assert.equal(pinEntry().hasAttribute("aria-disabled"), false, "the wipe cleared it");
+  r.click(pinEntry());
+  assert.equal(pinsSent(r).filter((a) => a.t === "unpinChat").length, 2);
+});
+
+test("removed_open_chat_offers_unpin_but_not_pin", () => {
+  const r = phoneChat({ layout: "tablet" });
+  const d = r.document;
+  // Lena (open, unpinned) is deleted on the phone: not listed, so no Pin.
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Keep media automatically"]);
+  key(d, overflowMenu(d), "Escape");
+  // On desktop the menu would be empty: it does not open.
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  r.click(chatOverflow(d));
+  assert.ok(overflowMenu(d) === null, "no empty menu");
+  // A pinned chat removed while open can still be unpinned (the account may hold its pin).
+  const p = phoneChat({ layout: "desktop" });
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  p.click(chatOverflow(p.document));
+  assert.deepEqual(menuLabels(p.document), ["Unpin chat"]);
+  p.click(menuItem(p.document, "Unpin chat"));
+  assert.deepEqual(pinsSent(p), [{ t: "unpinChat", convId: CONV.id }]);
+});
+
+test("pin_failed_under_an_open_dialog_is_announced", () => {
+  // Final review 3: a pin answer while another dialog makes the app root inert is still in the
+  // accessibility tree: the region is outside the root, where it was drawn (bottom centre).
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  const region = callStatusOf(d);
+  assert.ok(region !== null && region.closest(".app") === null, "outside the inert root");
+  assert.ok(region.previousElementSibling === d.querySelector(".app"), "right after the app root");
+  r.click(chatOverflow(d));
+  assert.ok(d.querySelector(".app").inert, "a menu makes the root inert");
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "failed" });
+  r.run(0);
+  assert.ok(region.textContent === "An error has occurred");
+  assert.ok(region.closest("[inert]") === null, "not inside anything inert");
+  // Another screen empties it; the chats screen drawn again keeps the one region.
+  r.h.apply({ t: "screen", screen: "otherTab" });
+  assert.ok(region.textContent === "");
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.equal(d.querySelectorAll(".call-status").length, 1);
+  assert.ok(callStatusOf(d) === region);
+});
+
+test("desktop_more_info_is_hidden_with_nothing_to_offer", () => {
+  // Final review 8 (N1): on desktop the removed, unpinned open chat's ⋯ would open nothing.
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  assert.ok(chatOverflow(d).hidden === false);
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(chatOverflow(d).hidden === true, "hidden for the removed unpinned chat");
+  // Tablet and phone keep it (Keep media automatically).
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.ok(chatOverflow(d).hidden === false);
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.ok(chatOverflow(d).hidden === true);
+  // A new message brings it back: listed again, so Pin chat is offered.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 60 }] });
+  assert.ok(chatOverflow(d).hidden === false, "shown again");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Pin chat"]);
+  // A pinned chat removed while open keeps it: it may be unpinned.
+  const p = phoneChat({ layout: "desktop" });
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(chatOverflow(p.document).hidden === false);
+});
+
+test("pin_done_clears_pending_and_never_shows_a_pin", () => {
+  // Final review 9 (N2): the worker's pinDone answers a resolved setPinned whose update cannot
+  // come (the removed open chat; an Unchanged result while this view is stale). It only makes
+  // the toggle work again: the pin state shown stays what the core's updates said.
+  const p = phoneChat({ layout: "desktop" });
+  const d = p.document;
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  p.click(chatOverflow(d));
+  p.click(menuItem(d, "Unpin chat"));
+  p.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Unpin chat").getAttribute("aria-disabled"), "true", "in flight");
+  p.h.apply({ t: "pinDone", convId: CONV.id });
+  assert.deepEqual(menuLabels(d), ["Unpin chat"], "no pin state change shown");
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false, "works again");
+  assert.equal(p.live(0), 0, "nothing said");
+  // A pin answered Unchanged (the view was stale): enabled again, still shown unpinned.
+  const r = phoneChat({ layout: "desktop" });
+  const e = r.document;
+  r.click(chatOverflow(e));
+  r.click(menuItem(e, "Pin chat"));
+  r.click(chatOverflow(e));
+  assert.equal(menuItem(e, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.h.apply({ t: "pinDone", convId: CONV.id });
+  assert.deepEqual(menuLabels(e), ["Pin chat"], "pin-after-save: no pin shown");
+  assert.equal(menuItem(e, "Pin chat").hasAttribute("aria-disabled"), false);
+  assert.ok(e.querySelector(".list-head") === null, "no row listed pinned");
+  // Another chat's pinDone, or an unknown one, changes nothing.
+  r.click(menuItem(e, "Pin chat"));
+  r.click(chatOverflow(e));
+  r.h.apply({ t: "pinDone", convId: CONV2.id });
+  r.h.apply({ t: "pinDone", convId: "aci:9" });
+  assert.equal(menuItem(e, "Pin chat").getAttribute("aria-disabled"), "true");
+});
+
+test("desktop_header_menu_keyboard", () => {
+  const r = phoneChat({ layout: "desktop", focus: true });
+  const d = r.document;
+  try {
+    const more = chatOverflow(d);
+    r.click(more);
+    assert.ok(r.f.last === menuItem(d, "Pin chat"), "focus on the first entry");
+    assert.equal(more.getAttribute("aria-expanded"), "true");
+    key(d, menuItem(d, "Pin chat"), "Escape");
+    assert.ok(overflowMenu(d) === null, "Escape closes it");
+    assert.ok(r.f.last === more, "focus back on More Info");
+    assert.equal(more.getAttribute("aria-label"), "More Info");
+    assert.equal(more.getAttribute("aria-expanded"), "false");
+    assert.equal(d.querySelector(".app").inert, false);
+    assert.deepEqual(pinsSent(r), []);
+  } finally { r.f.restore(); }
+});
+
+test("pin_entry_label_update_keeps_an_icon", () => {
+  // The menu updates the label's text node (an ActionEntry icon, Task 6, survives).
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  r.click(chatOverflow(d));
+  const item = menuItem(d, "Pin chat");
+  assert.equal(item.firstChild.getAttribute("data-icon"), "pin");
+  r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  assert.equal(item.childNodes.length, 2, "one icon, one label");
+  assert.equal(item.firstChild.getAttribute("data-icon"), "unpin", "the icon stays, as pin-slash");
+  assert.equal(item.textContent, "Unpin chat");
+});
+
+test("pin_menu_is_built_without_sinks", () => {
+  for (const layout of ["desktop", "tablet"]) {
+    const r = phoneChat({ layout });
+    const d = r.document;
+    r.click(chatOverflow(d));
+    const items = [...overflowMenu(d).querySelectorAll("button")];
+    assert.ok(items.length > 0);
+    for (const b of items) {
+      // The Pin entry carries Desktop's pin symbol (an svgEl drawing) before its label.
+      const pin = b.textContent === "Pin chat";
+      assert.equal(b.childNodes.length, pin ? 2 : 1, layout);
+      if (pin) assert.equal(b.childNodes[0].nodeName.toLowerCase(), "svg", layout);
+      assert.equal(b.lastChild.nodeType, 3, layout + ": the label is a text node");
+    }
+    assert.equal(chatOverflow(d).childNodes.length, 1);
+    assert.equal(chatOverflow(d).childNodes[0].nodeType, 3);
+  }
+});
+
+test("action_entry_icon_is_drawn_before_the_label", () => {
+  const { document } = installDom();
+  const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const box = R.renderActionMenu([{ label: "Pin chat", icon, act() {} }, { label: "Plain", act() {} }], document);
+  const [a, b] = [...box.querySelectorAll("button")];
+  assert.equal(a.childNodes.length, 2);
+  assert.equal(a.childNodes[0].nodeName.toLowerCase(), "svg");
+  assert.equal(a.childNodes[1].nodeType, 3);
+  assert.equal(a.textContent, "Pin chat");
+  assert.equal(b.childNodes.length, 1);
+  assert.equal(b.childNodes[0].nodeType, 3);
+});
+
+test("pin_texts_are_desktops_and_androids", async () => {
+  const X = await import("../build/renderer/texts.js");
+  assert.deepEqual({ ...X.PIN_TEXT }, {
+    pin: "Pin chat", unpin: "Unpin chat", phonePin: "Pin", phoneUnpin: "Unpin",
+    full: "You can only pin up to 4 chats", moreInfo: "More Info",
+  });
+  assert.ok(Object.isFrozen(X.PIN_TEXT));
 });
 
 // ---- phone single pane, tablet two panes, closing a chat ----
@@ -7988,7 +8386,7 @@ test("fine_pointer_phone_keeps_menus_and_no_gestures", () => {
   assert.equal(cm3.defaultPrevented, true);
 });
 
-test("long_press_on_a_chat_row_does_nothing", () => {
+test("long_press_on_a_chat_row_opens_its_menu_not_the_chat", () => {
   const r = touchChat();
   const d = r.document;
   const row = r.row("Max");
@@ -7998,7 +8396,11 @@ test("long_press_on_a_chat_row_does_nothing", () => {
   click(d, row);
   assert.deepEqual(sentOf(r, "openConversation"), [], "the chat does not open");
   assert.ok(sheetOf(d) === null);
-  assert.ok(d.querySelector(".action-menu, .react-picker, .overflow-menu") === null, "no overlay");
+  assert.ok(d.querySelector(".action-menu, .react-picker, .overflow-menu") === null, "no other overlay");
+  // The row's menu opened instead (pin from web Task 6); Escape closes it.
+  assert.ok(d.querySelector(".row-menu"), "the row menu");
+  key(d, d.querySelector(".row-menu [role=menuitem]"), "Escape");
+  assert.ok(d.querySelector(".row-menu") === null);
   // A tap (up before the timer) opens it as always.
   pointer(row, "pointerdown", { x: 100, y: 10 });
   pointer(row, "pointerup", { x: 100, y: 10 });
@@ -10738,7 +11140,7 @@ test("one_bar_for_the_whole_app", () => {
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
   r.h.apply({ t: "declineFailed", convId: GROUP.id, code: "send failed" });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
-  assert.ok(d.querySelector(".chats > .call-status").textContent === "An error has occurred");
+  assert.ok(d.querySelector("body > .call-status").textContent === "An error has occurred");
   // Alt+Shift+D (not macOS) with the composer focused declines the shown ring (and is swallowed).
   r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
   const ta = d.querySelector(".composer textarea");
@@ -10935,12 +11337,13 @@ test("decline_error_shows_in_the_chats_status_region", () => {
     const label = `${mode}, ${open ?? "no chat"} open`;
     const r = callRenderer(mode);
     const d = r.document;
-    const region = d.querySelector(".chats > .call-status");
+    const region = d.querySelector("body > .call-status");
     assert.ok(region !== null, label + ": the region exists before any ring");
     assert.ok(region.getAttribute("aria-live") === "polite" && region.getAttribute("role") === "status", label);
     assert.ok(region.textContent === "", label);
     assert.ok(region.closest(".pane") === null && region.closest(".side") === null, label + ": outside the panes");
-    assert.ok(region.previousElementSibling?.getAttribute("class") === "call-slot", label + ": beside the call slot");
+    // Final review 3: outside the app root (inert under a dialog), right after it.
+    assert.ok(region.previousElementSibling === d.querySelector(".app"), label + ": after the app root");
     if (open) {
       r.open(open);
       r.h.apply({ t: "messages", convId: CONV2.id, append: true, first: true, items: [] });
@@ -10951,7 +11354,7 @@ test("decline_error_shows_in_the_chats_status_region", () => {
     r.h.apply({ t: "ringing", calls: [] });
     assert.ok(r.bar() === null, label + ": the bar is gone");
     r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
-    assert.ok(d.querySelector(".chats > .call-status") === region, label + ": the same node (announced, not inserted)");
+    assert.ok(d.querySelector("body > .call-status") === region, label + ": the same node (announced, not inserted)");
     assert.ok(region.textContent === "An error has occurred", label);
     assert.ok(region.children.length === 0, label + ": text only");
     // The next Decline clears it.
@@ -11045,7 +11448,7 @@ test("a_no_call_decline_failure_shows_nothing", () => {
   // Final review M4: the caller hung up between the list and the core's take; the call is over,
   // so nothing is said (Desktop shows nothing). The other codes still say "An error has occurred".
   const r = callRenderer();
-  const region = r.document.querySelector(".chats > .call-status");
+  const region = r.document.querySelector("body > .call-status");
   r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
   click(r.document, r.bar().querySelector(".call-decline"));
   r.h.apply({ t: "ringing", calls: [] });
@@ -11240,4 +11643,433 @@ test("desktop_and_tablet_bars_are_not_dismissed", () => {
   assert.ok(r.bar() !== null, "tablet shows the bar");
   r.h.apply({ t: "layout", mode: "phone", touch: true });
   assert.ok(r.bar() === null, "back on phone: still dismissed");
+});
+
+// ---- pin from signal-web Task 6: the chat list's row menu (Desktop's context menu; Android's
+// long-press popup on the phone) ----
+
+const rowMenuOf = (document) => document.querySelector(".row-menu");
+const rowMenuBox = (document) => rowMenuOf(document)?.querySelector("[role=menu]") ?? null;
+const rowMenuItem = (document) => rowMenuOf(document)?.querySelector("[role=menuitem]") ?? null;
+const rowMenuLabels = (document) => [...(rowMenuOf(document)?.querySelectorAll("[role=menuitem]") ?? [])].map((b) => b.textContent);
+const listRow = (document, title) => [...document.querySelectorAll("button.conv")].find((e) => e.textContent.includes(title));
+/** A contextmenu event on `node` (a right click at x,y; a keyboard one at 0,0 or button -1). */
+function contextMenu(node, { x = 0, y = 0, button = 2 } = {}) {
+  const ev = new node.ownerDocument.defaultView.Event("contextmenu", { bubbles: true, cancelable: true });
+  Object.assign(ev, { clientX: x, clientY: y, button });
+  node.dispatchEvent(ev);
+  return ev;
+}
+const rect = (left, top, width, height) => ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top });
+
+test("desktop_row_right_click_opens_pin_chat_at_the_pointer", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    r.h.apply({ t: "conversations", items: [CONV2, FOUR_PINNED[0]] });
+    const ev = contextMenu(listRow(d, "Lena"), { x: 40, y: 60 });
+    assert.equal(ev.defaultPrevented, true, "the browser's own menu is replaced");
+    assert.deepEqual(rowMenuLabels(d), ["Pin chat"]);
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "40px");
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "60px");
+    // Desktop's AxoContextMenu.Item symbol="pin" (pin-slash when pinned), before the label.
+    assert.equal(rowMenuItem(d).firstChild.nodeName.toLowerCase(), "svg", "Desktop's pin symbol");
+    assert.equal(rowMenuItem(d).firstChild.getAttribute("data-icon"), "pin");
+    assert.ok(!appOf(d).contains(rowMenuOf(d)) && appOf(d).inert, "a modal over the inert UI");
+    assert.ok(f.last === rowMenuItem(d), "focus on the entry");
+    assert.deepEqual(navOf(r.sent), [], "no history on desktop");
+    r.click(rowMenuItem(d));
+    assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV.id }]);
+    assert.ok(rowMenuOf(d) === null, "chosen: closed");
+    assert.equal(appOf(d).inert, false);
+    // Escape closes it and puts focus back on the row.
+    contextMenu(listRow(d, "Max"), { x: 40, y: 60 });
+    key(d, rowMenuItem(d), "Escape");
+    assert.ok(rowMenuOf(d) === null);
+    assert.ok(f.last === listRow(d, "Max"), "focus back on the row");
+    // A click outside closes it; nothing is sent.
+    contextMenu(listRow(d, "Max"), { x: 40, y: 60 });
+    r.click(rowMenuOf(d));
+    assert.ok(rowMenuOf(d) === null);
+    assert.equal(pinsSent(r).length, 1);
+    // A pinned row unpins.
+    contextMenu(listRow(d, "P0"), { x: 5, y: 5 });
+    assert.deepEqual(rowMenuLabels(d), ["Unpin chat"]);
+    assert.equal(rowMenuItem(d).firstChild.getAttribute("data-icon"), "unpin", "pin-slash");
+    r.click(rowMenuItem(d));
+    assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: "aci:p0" });
+    // Search results get it too (Desktop and Android offer pin there).
+    const search = d.querySelector("input.search");
+    search.value = "Ma";
+    search.dispatchEvent(new d.defaultView.Event("input"));
+    assert.deepEqual([...d.querySelectorAll("button.conv")].map((b) => b.querySelector(".name").textContent), ["Max"]);
+    contextMenu(listRow(d, "Max"), { x: 40, y: 60 });
+    assert.deepEqual(rowMenuLabels(d), ["Pin chat"]);
+    r.click(rowMenuItem(d));
+    assert.deepEqual(pinsSent(r).at(-1), { t: "pinChat", convId: CONV2.id });
+    // Outside a row: the browser's menu is left alone on desktop.
+    const off = contextMenu(d.querySelector(".side-head"), { x: 5, y: 5 });
+    assert.equal(off.defaultPrevented, false);
+    assert.ok(rowMenuOf(d) === null);
+  } finally { f.restore(); }
+});
+
+test("keyboard_context_menu_anchors_to_the_row", () => {
+  for (const mode of ["desktop", "tablet"]) {
+    const r = chatsOnly();
+    const d = r.document;
+    r.h.apply({ t: "layout", mode, touch: mode !== "desktop" });
+    const row = listRow(d, "Lena");
+    row.getBoundingClientRect = () => rect(16, 120, 344, 68);
+    // The ContextMenu key or Shift+F10: no pointer position.
+    const ev = contextMenu(row, { x: 0, y: 0 });
+    assert.equal(ev.defaultPrevented, true, mode);
+    assert.deepEqual(rowMenuLabels(d), ["Pin chat"], mode);
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "16px", mode);
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "188px", mode + ": under the row");
+    key(d, rowMenuItem(d), "Escape");
+    // button -1 (a synthetic keyboard menu) with a position: still the row's.
+    contextMenu(row, { x: 300, y: 300, button: -1 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "16px", mode);
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "188px", mode);
+    key(d, rowMenuItem(d), "Escape");
+  }
+});
+
+test("row_menu_is_clamped_inside_the_window", () => {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const win = { parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; }, innerWidth: 800, innerHeight: 600 };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  const proto = window.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () { return this.getAttribute("role") === "menu" ? rect(0, 0, 200, 50) : rect(0, 0, 0, 0); };
+  try {
+    contextMenu(listRow(document, "Lena"), { x: 790, y: 590 });
+    assert.equal(rowMenuBox(document).style.getPropertyValue("--x"), "592px", "800 - 200 - 8");
+    assert.equal(rowMenuBox(document).style.getPropertyValue("--y"), "542px", "600 - 50 - 8");
+  } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
+});
+
+test("phone_long_press_opens_androids_popup", () => {
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  r.sent.length = 0;
+  const row = r.row("Max");
+  row.getBoundingClientRect = () => rect(0, 100, 380, 72);
+  pointer(row, "pointerdown", { x: 100, y: 130 });
+  assert.ok(rowMenuOf(d) === null, "nothing before the timer");
+  r.fire();
+  assert.deepEqual(rowMenuLabels(d), ["Pin"], "Android's string");
+  const item = rowMenuItem(d);
+  assert.equal(item.childNodes.length, 2);
+  assert.equal(item.firstChild.nodeName.toLowerCase(), "svg", "the pin icon before the label");
+  assert.equal(item.firstChild.getAttribute("data-icon"), "pin");
+  assert.equal(item.firstChild.getAttribute("aria-hidden"), "true");
+  // Anchored to the row, 12 px in from its start and 12 px under it (SignalContextMenu offsets).
+  assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "12px");
+  assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "184px");
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }]);
+  // The release's click is swallowed: the chat does not open, the popup stays.
+  pointer(row, "pointerup", { x: 100, y: 130 });
+  click(d, row);
+  assert.deepEqual(sentOf(r, "openConversation"), [], "the chat does not open");
+  assert.ok(rowMenuOf(d), "still open after the release");
+  r.run(100);
+  click(d, rowMenuItem(d));
+  assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: CONV2.id }]);
+  assert.ok(rowMenuOf(d) === null);
+  assert.deepEqual(navOf(r.sent), [{ t: "navPush", level: "sheet" }, { t: "navBack" }]);
+  // A pinned row: Unpin with the pin-slash icon.
+  r.h.apply({ t: "conversations", items: [{ ...GROUP, pinned: 0 }] });
+  pointer(r.row("Team"), "pointerdown", { x: 100, y: 130, id: 2 });
+  r.fire();
+  assert.deepEqual(rowMenuLabels(d), ["Unpin"]);
+  assert.equal(rowMenuItem(d).firstChild.getAttribute("data-icon"), "unpin");
+  pointer(r.row("Team"), "pointerup", { x: 100, y: 130, id: 2 });
+  r.run(100);
+  click(d, rowMenuItem(d));
+  assert.deepEqual(pinsSent(r).at(-1), { t: "unpinChat", convId: GROUP.id });
+  // A move past MOVE_SLOP_PX before the timer (a scroll): no popup.
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130, id: 3 });
+  pointer(r.row("Max"), "pointermove", { x: 100, y: 141, id: 3 });
+  assert.equal(r.live(), 0, "the timer is gone");
+  r.fire();
+  assert.ok(rowMenuOf(d) === null, "no popup");
+  pointer(r.row("Max"), "pointerup", { x: 100, y: 141, id: 3 });
+  // Android's own contextmenu during the press (before our timer): one popup only.
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130, id: 4 });
+  const cm = contextMenu(r.row("Max"), { x: 100, y: 130 });
+  assert.equal(cm.defaultPrevented, true);
+  r.fire();
+  assert.equal(d.querySelectorAll(".row-menu").length, 1, "one popup");
+  pointer(r.row("Max"), "pointerup", { x: 100, y: 130, id: 4 });
+  click(d, r.row("Max"));
+  assert.deepEqual(sentOf(r, "openConversation"), [], "its release's click is swallowed too");
+});
+
+test("row_menu_limit_and_note_to_self", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  r.h.apply({ t: "conversations", items: [NTS, GROUP] });
+  for (const title of ["Note to Self", "Team"]) {
+    contextMenu(listRow(d, title), { x: 40, y: 60 });
+    assert.deepEqual(rowMenuLabels(d), ["Pin chat"], title);
+    key(d, rowMenuItem(d), "Escape");
+  }
+  // Four pinned: the limit toast, nothing sent.
+  r.h.apply({ t: "conversations", items: FOUR_PINNED });
+  contextMenu(listRow(d, "Team"), { x: 40, y: 60 });
+  r.click(rowMenuItem(d));
+  assert.deepEqual(pinsSent(r), [], "nothing sent");
+  assert.ok(rowMenuOf(d) === null);
+  assert.ok(callStatusOf(d).textContent === "You can only pin up to 4 chats");
+  // The limit counts listed pins only: a pinned chat removed on the phone while open (not
+  // listed) plus three listed pins still lets a fourth be pinned (Task 5 M1).
+  r.click(listRow(d, "P0"));
+  r.h.apply({ t: "conversationRemoved", convId: "aci:p0" });
+  assert.ok(listRow(d, "P0") === undefined, "not listed");
+  contextMenu(listRow(d, "Team"), { x: 40, y: 60 });
+  r.click(rowMenuItem(d));
+  assert.deepEqual(pinsSent(r), [{ t: "pinChat", convId: GROUP.id }]);
+  // In flight: the same pending map as the header; the entry is disabled and sends nothing.
+  contextMenu(listRow(d, "Team"), { x: 40, y: 60 });
+  assert.equal(rowMenuItem(d).getAttribute("aria-disabled"), "true");
+  r.click(rowMenuItem(d));
+  assert.equal(pinsSent(r).length, 1, "nothing more sent");
+  assert.ok(rowMenuOf(d), "a disabled entry leaves the menu open");
+  // The answer (pinned) comes while it is open: the entry follows.
+  r.h.apply({ t: "conversations", items: [{ ...GROUP, pinned: 3 }] });
+  assert.deepEqual(rowMenuLabels(d), ["Unpin chat"]);
+  assert.equal(rowMenuItem(d).hasAttribute("aria-disabled"), false);
+});
+
+test("row_menu_closes_on_lock_screen_change_and_row_removal", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    r.h.apply({ t: "conversations", items: [CONV2] });
+    const reopen = () => {
+      contextMenu(listRow(d, "Max"), { x: 40, y: 60 });
+      assert.ok(rowMenuOf(d), "open");
+    };
+    const closed = (why) => {
+      assert.ok(rowMenuOf(d) === null, why);
+      assert.equal(d.querySelectorAll(".row-menu").length, 0, why);
+    };
+    // Lock (revokeAll).
+    reopen();
+    r.h.apply({ t: "wipe" });
+    closed("wipe");
+    // A screen change.
+    r.h.apply({ t: "screen", screen: "chats" });
+    r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+    reopen();
+    r.h.apply({ t: "screen", screen: "pair" });
+    closed("screen change");
+    r.h.apply({ t: "screen", screen: "chats" });
+    r.h.apply({ t: "conversations", items: [CONV, CONV2] });
+    // A layout change.
+    reopen();
+    r.h.apply({ t: "layout", mode: "tablet", touch: true });
+    closed("layout change");
+    assert.equal(appOf(d).inert, false);
+    r.h.apply({ t: "layout", mode: "desktop", touch: false });
+    // A refresh that keeps the chat: open, on the redrawn row (Escape focuses its new node).
+    reopen();
+    const before = listRow(d, "Max");
+    r.h.apply({ t: "conversations", items: [{ ...CONV2, lastTs: 9 }] });
+    assert.ok(listRow(d, "Max") !== before, "redrawn");
+    assert.ok(rowMenuOf(d), "still open");
+    key(d, rowMenuItem(d), "Escape");
+    assert.ok(f.last === listRow(d, "Max"), "focus on the current row");
+    // The chat is deleted on the phone: closed, focus not restored.
+    reopen();
+    f.last = null;
+    r.h.apply({ t: "conversationRemoved", convId: CONV2.id });
+    closed("row removed");
+    assert.equal(appOf(d).inert, false);
+    assert.ok(f.last === null, "no focus moved");
+    assert.deepEqual(pinsSent(r), []);
+  } finally { f.restore(); }
+});
+
+test("android_contextmenu_after_the_long_press_keeps_the_popup", () => {
+  // Android's own long-press contextmenu can come right after our timer opened the popup: it hits
+  // the layer now under the finger, is prevented and closes nothing.
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+  r.fire();
+  assert.ok(rowMenuOf(d));
+  const cm = contextMenu(rowMenuOf(d), { x: 100, y: 130 });
+  assert.equal(cm.defaultPrevented, true);
+  assert.ok(rowMenuOf(d), "still open");
+  assert.equal(d.querySelectorAll(".row-menu").length, 1);
+});
+
+// ---- Task 6 fix round 1 ----
+
+/** A chats screen in `mode` with a window of `innerWidth` x `innerHeight`; `resize()` fires its resize listeners. */
+function sizedChats({ mode = "desktop", innerWidth = 800, innerHeight = 600, items = [CONV, CONV2] } = {}) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const resizers = [];
+  const win = {
+    parent, innerWidth, innerHeight,
+    addEventListener: (t, fn) => { if (t === "message") onMsg = fn; if (t === "resize") resizers.push(fn); },
+  };
+  const h = M.startRenderer(win, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "layout", mode, touch: mode !== "desktop" });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items });
+  return { h, document, window, win, sent, resize: () => resizers.forEach((fn) => fn(new window.Event("resize"))) };
+}
+/** Boxes by element: the menu box `menu`, any other element `other` (row rects are set per row). */
+function withRects(window, menu, run) {
+  const proto = window.HTMLElement.prototype;
+  const had = Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect");
+  const orig = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () { return this.getAttribute("role") === "menu" ? menu : rect(0, 0, 0, 0); };
+  try { run(); } finally { if (had) proto.getBoundingClientRect = orig; else delete proto.getBoundingClientRect; }
+}
+
+test("back_closes_the_row_menu", () => {
+  for (const mode of ["phone", "tablet"]) {
+    const r = touchChat(undefined, { mode });
+    const d = r.document;
+    const f = trackFocus(d);
+    try {
+      r.h.apply({ t: "navLevel", level: "list" });
+      pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+      r.fire();
+      pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+      assert.ok(rowMenuOf(d), mode);
+      r.sent.length = 0;
+      // Android's back: the shell's history already moved to the list.
+      r.h.apply({ t: "navLevel", level: "list" });
+      assert.ok(rowMenuOf(d) === null, mode + ": back closes it");
+      assert.equal(appOf(d).inert, false, mode);
+      assert.ok(f.last === r.row("Max"), mode + ": focus back on the row");
+      assert.deepEqual(navOf(r.sent), [], mode + ": nothing pushed again");
+    } finally { f.restore(); }
+  }
+});
+
+test("header_pin_entry_has_desktops_icon", () => {
+  for (const layout of ["desktop", "tablet"]) {
+    const r = phoneChat({ layout });
+    const d = r.document;
+    r.click(chatOverflow(d));
+    const item = menuItem(d, "Pin chat");
+    assert.equal(item.firstChild.nodeName.toLowerCase(), "svg", layout);
+    assert.equal(item.firstChild.getAttribute("data-icon"), "pin", layout);
+    assert.equal(item.firstChild.getAttribute("aria-hidden"), "true", layout);
+    // The core's pin while the menu is open: the label and the symbol follow.
+    r.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+    const un = menuItem(d, "Unpin chat");
+    assert.ok(un === item, layout + ": the same entry");
+    assert.equal(un.firstChild.getAttribute("data-icon"), "unpin", layout);
+    assert.equal(un.querySelectorAll("svg").length, 1, layout);
+  }
+});
+
+test("release_click_focuses_the_row_menus_entry", () => {
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+  r.fire();
+  const f = trackFocus(d);
+  try {
+    // Chrome's compat mousedown focuses the layer (tabindex -1); the release and its click put it back.
+    rowMenuOf(d).focus();
+    assert.ok(f.last === rowMenuOf(d));
+    pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+    click(d, rowMenuOf(d));
+    assert.ok(rowMenuOf(d), "the swallowed click closes nothing");
+    assert.ok(f.last === rowMenuItem(d), "focus on the entry");
+  } finally { f.restore(); }
+});
+
+test("desktop_right_click_outside_closes_the_row_menu", () => {
+  const r = chatsOnly();
+  const d = r.document;
+  const f = trackFocus(d);
+  try {
+    contextMenu(listRow(d, "Lena"), { x: 40, y: 60 });
+    const cm = contextMenu(rowMenuOf(d), { x: 400, y: 300 });
+    assert.equal(cm.defaultPrevented, true);
+    assert.ok(rowMenuOf(d) === null, "closed");
+    assert.ok(f.last === listRow(d, "Lena"), "focus back on the row");
+  } finally { f.restore(); }
+});
+
+test("resize_places_the_row_menu_again", () => {
+  const r = sizedChats();
+  withRects(r.window, rect(0, 0, 200, 50), () => {
+    contextMenu(listRow(r.document, "Lena"), { x: 790, y: 590 });
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--x"), "592px");
+    r.win.innerWidth = 400;
+    r.win.innerHeight = 300;
+    r.resize();
+    assert.ok(rowMenuOf(r.document), "still open");
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--x"), "192px", "400 - 200 - 8");
+    assert.equal(rowMenuBox(r.document).style.getPropertyValue("--y"), "242px", "300 - 50 - 8");
+  });
+});
+
+test("phone_popup_goes_above_the_row_or_centres_on_it", () => {
+  // SignalContextMenu.show: under the row; above it when the window has no room under it; else centred.
+  const r = sizedChats({ mode: "phone", innerWidth: 380, innerHeight: 600 });
+  const d = r.document;
+  withRects(r.window, rect(0, 0, 200, 50), () => {
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 100, 380, 72);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 130 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "184px", "under the row");
+    key(d, rowMenuItem(d), "Escape");
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 520, 380, 72);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 550 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "458px", "above: 520 - 50 - 12");
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--x"), "12px");
+    key(d, rowMenuItem(d), "Escape");
+    listRow(d, "Max").getBoundingClientRect = () => rect(0, 20, 380, 560);
+    contextMenu(listRow(d, "Max"), { x: 100, y: 300 });
+    assert.equal(rowMenuBox(d).style.getPropertyValue("--y"), "275px", "centred: (20 + 580) / 2 - 25");
+  });
+});
+
+test("phone_row_is_drawn_selected_while_its_popup_shows", () => {
+  const r = touchChat();
+  const d = r.document;
+  r.h.apply({ t: "navLevel", level: "list" });
+  pointer(r.row("Max"), "pointerdown", { x: 100, y: 130 });
+  r.fire();
+  pointer(r.row("Max"), "pointerup", { x: 100, y: 130 });
+  assert.ok(r.row("Max").hasAttribute("data-menu-open"), "Android's setSelected");
+  assert.equal(r.row("Lena").hasAttribute("data-menu-open"), false);
+  // A redraw draws a new row: still selected.
+  const before = r.row("Max");
+  r.h.apply({ t: "conversations", items: [{ ...CONV2, lastTs: 9 }] });
+  assert.ok(r.row("Max") !== before);
+  assert.ok(r.row("Max").hasAttribute("data-menu-open"), "re-applied after a redraw");
+  key(d, rowMenuItem(d), "Escape");
+  assert.equal(r.row("Max").hasAttribute("data-menu-open"), false, "cleared on close");
+  // Desktop draws no selection.
+  const t = chatsOnly();
+  contextMenu(listRow(t.document, "Lena"), { x: 40, y: 60 });
+  assert.equal(listRow(t.document, "Lena").hasAttribute("data-menu-open"), false);
 });

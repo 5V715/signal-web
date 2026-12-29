@@ -82,6 +82,9 @@ pub(super) enum Rec {
     /// An ACCOUNT identifier whose authenticated plaintext does not
     /// decode.
     GarbageAccount,
+    /// An ACCOUNT identifier with this `StorageRecord` plaintext, as it is
+    /// (the pin write's fixtures).
+    RawAccount(Vec<u8>),
 }
 
 /// One pin of [`Rec::Account`].
@@ -213,6 +216,7 @@ fn publish_as(
             Rec::Garbage => (Type::Contact, vec![0xff; 7]),
             Rec::Account { typing, pins } => (Type::Account, account_plaintext(*typing, pins)),
             Rec::GarbageAccount => (Type::Account, vec![0xff; 7]),
+            Rec::RawAccount(plain) => (Type::Account, plain.clone()),
         };
         let value = seal(&k.item_key(&raw, Some(&IKM)), &plain);
         out.plaintexts.push(plain);
@@ -2575,3 +2579,8 @@ fn manifest_without_account_stores_typing_off_run() {
     );
     c.pool.run_until(c.client.lock());
 }
+
+/// Pinning from signal-web (pin from web Task 2, signal-facts §7.9): a child
+/// module, so it shares this module's helpers.
+#[path = "storage_pin.rs"]
+mod pin;

@@ -4,10 +4,13 @@
  */
 
 // Trimmed copy of Signal Desktop's protos/SignalStorage.proto at 2ad75a9
-// (2026-12-17), read-only storage service (signal-facts §7.4): only what the
-// reader needs. Copied lines, field numbers unchanged:
+// (2026-12-17), storage service reader and its one write, the pin list
+// (signal-facts §7.4, §7.9): only what they need. Copied lines, field
+// numbers unchanged:
 //   StorageManifest L20-23, StorageItem L25-28, StorageItems L30-32,
-//   ReadOperation L41-43, ManifestRecord L45-71 (sourceDevice 3 left out),
+//   WriteOperation L34-39, ReadOperation L41-43,
+//   ManifestRecord L45-71 (sourceDevice 3 left out: the write sets it at
+//   the wire level, storage_service::write),
 //   StorageRecord L73-87 (contact 1, groupV2 3 and account 4 (L78) only),
 //   ContactRecord L113-156 (aci 1, blocked 9, whitelisted 10, pni 15,
 //   hidden 20, aciBinary 25, pniBinary 26, blockedAtTimestamp 27 only),
@@ -21,8 +24,11 @@
 //   field (profile key, payment entropy, e164, other settings) is left out.
 // Every other field (profile and identity keys, names, account data) is not
 // declared: prost skips it while decoding, so it never reaches memory as a
-// field. The package is `signalstorage` (not Desktop's `signalservice`) so its
-// names cannot clash with SignalService.proto.
+// field. The write never re-encodes a decoded record or manifest: it
+// rewrites their wire bytes (storage_service::write), so the fields left out
+// here are written back unchanged. The package is `signalstorage` (not
+// Desktop's `signalservice`) so its names cannot clash with
+// SignalService.proto.
 
 syntax = "proto3";
 
@@ -40,6 +46,13 @@ message StorageItem {
 
 message StorageItems {
   repeated StorageItem items = 1;
+}
+
+message WriteOperation {
+  StorageManifest manifest = 1;
+  repeated StorageItem insertItem = 2;
+  repeated bytes deleteKey = 3;
+  bool clearAll = 4;
 }
 
 message ReadOperation {

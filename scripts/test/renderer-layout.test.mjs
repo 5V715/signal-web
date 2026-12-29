@@ -177,7 +177,8 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 360
           if (g.sideInert || g.back) failures.push(`${label}: tablet has no inert list and no back button`);
         } else {
           if (g.sideInert || g.back) failures.push(`${label}: desktop has no inert list and no back button`);
-          if (g.overflow.some(Boolean)) failures.push(`${label}: a \u22ee button is shown on desktop`);
+          // Only the chat header's "More Info" (pin from web Task 5); the list's ⋮ stays hidden.
+          if (g.overflow.length !== 2 || g.overflow[0] || !g.overflow[1]) failures.push(`${label}: desktop ⋮ buttons ${JSON.stringify(g.overflow)}, expected only the chat's`);
           // 800: today's stacked layout (the conversation wraps under the list, the full width of
           // the chats screen, which then scrolls); 1600: side by side.
           const stacked = g.pane.top >= g.side.bottom - 1 && near(g.pane.left, 0) && near(g.pane.width, g.cw);
@@ -990,6 +991,225 @@ test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, asyn
       for (let i = 0; i < 100 && await b.ev(`document.querySelectorAll(".list-head").length`, true) > 0; i++) await sleep(50);
       const after = await b.ev(`({ heads: document.querySelectorAll(".list-head").length, rows: document.querySelectorAll(".conv").length })`, true);
       assert.deepEqual(after, { heads: 0, rows: 8 }, `${mode}: the headers go with the last pin`);
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});
+
+// Pin from signal-web (Task 5): the chat header's menu holds Pin chat on desktop ("More Info" ⋯,
+// a dialog) and tablet (⋮, a bottom sheet after Keep media). The button sits in the header, inside
+// the window; the menu is drawn inside the window and its entries are 44 px targets.
+// Screenshots of the open menu go to $PIN_MENU_SHOT/pin-menu-<mode>.png (if set).
+test("header_menu_pin_in_desktop_and_tablet", { skip, timeout: 120000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, height, mode, touch, entries, label, glyph } of [
+      { width: 1600, height: 775, mode: "desktop", touch: false, entries: ["Pin chat"], label: "More Info", glyph: "\u22ef" },
+      { width: 1024, height: 768, mode: "tablet", touch: true, entries: ["Keep media automatically", "Pin chat"], label: "More options", glyph: "\u22ee" },
+    ]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: CONVS, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      await b.ev(`document.querySelector(".conv").click()`, true);
+      await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".pane-head .overflow")`, true); i++) await sleep(50);
+      await sleep(300);
+      const head = await b.ev(`(() => {
+        const btn = document.querySelector(".pane-head .overflow"), h = document.querySelector(".pane-head");
+        const r = btn.getBoundingClientRect(), hr = h.getBoundingClientRect();
+        return { label: btn.getAttribute("aria-label"), text: btn.textContent, w: r.width, h: r.height,
+          inHead: r.top >= hr.top - 0.5 && r.bottom <= hr.bottom + 0.5 && r.right <= hr.right + 0.5, iw: innerWidth };
+      })()`, true);
+      assert.equal(head.label, label, mode);
+      assert.equal(head.text, glyph, mode);
+      assert.ok(head.w >= 44 && head.h >= 44, `${mode}: a 44 px target ${JSON.stringify(head)}`);
+      assert.ok(head.inHead && head.iw === width, `${mode}: in the header ${JSON.stringify(head)}`);
+      await b.ev(`document.querySelector(".pane-head .overflow").click()`, true);
+      await sleep(200);
+      const menu = await b.ev(`(() => {
+        const o = document.querySelector(".overflow-menu"), box = o?.querySelector(".action-box");
+        if (!box) return null;
+        const r = box.getBoundingClientRect(), cs = getComputedStyle(o);
+        const items = [...box.querySelectorAll("button")].map((i) => ({ text: i.textContent, h: i.getBoundingClientRect().height }));
+        return { position: cs.position, bg: cs.backgroundColor, box: [r.left, r.top, r.right, r.bottom], iw: innerWidth, ih: innerHeight,
+          items };
+      })()`, true);
+      assert.ok(menu, `${mode}: the menu opens`);
+      assert.equal(menu.position, "fixed", mode);
+      assert.notEqual(menu.bg, "rgba(0, 0, 0, 0)", `${mode}: the backdrop is drawn`);
+      assert.deepEqual(menu.items.map((i) => i.text), entries, mode);
+      assert.ok(menu.items.every((i) => i.h >= 44), `${mode}: 44 px entries ${JSON.stringify(menu.items)}`);
+      const [l, t, rr, bb] = menu.box;
+      assert.ok(l >= 0 && t >= 0 && rr <= menu.iw + 0.5 && bb <= menu.ih + 0.5, `${mode}: inside the window ${JSON.stringify(menu)}`);
+      if (process.env.PIN_MENU_SHOT) {
+        const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+        writeFileSync(join(process.env.PIN_MENU_SHOT, `pin-menu-${mode}.png`), Buffer.from(shot.data, "base64"));
+      }
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});
+
+// Pin from signal-web (Task 6): the chat list's row menu in every layout (Desktop's context menu
+// by a right click on desktop and tablet, Android's long-press popup on the phone) and the chat
+// header's menu (desktop and tablet). Each menu's box lies inside the window, its entries are
+// touch-size targets, and nothing scrolls sideways. A right click at the window's corner is
+// clamped inside it. Screenshots go to $PIN_ROW_SHOT/pin-row-<mode>.png and pin-head-<mode>.png.
+test("pin_menus_in_every_layout", { skip, timeout: 180000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  // c28 pinned: the list has its "Pinned" and "Chats" heads; the menu is opened on an unpinned row.
+  const convs = CONVS.map((c) => c.id === "c28" ? { ...c, pinned: 0 } : c);
+  const shot = async (b, name) => {
+    if (!process.env.PIN_ROW_SHOT) return;
+    const png = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+    writeFileSync(join(process.env.PIN_ROW_SHOT, `${name}.png`), Buffer.from(png.data, "base64"));
+  };
+  /** In the renderer: the open menu's box (selector of its layer), its entries, and the sideways scroll. */
+  const MENU = (layer) => `(() => {
+    const o = document.querySelector(${JSON.stringify(layer)}), box = o?.querySelector(".action-box");
+    const s = document.scrollingElement;
+    if (!box) return null;
+    const r = box.getBoundingClientRect();
+    const items = [...box.querySelectorAll("[role=menuitem]")].map((i) => ({ text: i.textContent, h: i.getBoundingClientRect().height,
+      icon: !!i.querySelector("svg"), iconW: i.querySelector("svg")?.getBoundingClientRect().width ?? 0 }));
+    return { box: [r.left, r.top, r.right, r.bottom], iw: innerWidth, ih: innerHeight, items, radius: getComputedStyle(box).borderTopLeftRadius,
+      sw: s.scrollWidth, sl: s.scrollLeft, appSw: document.querySelector(".app").scrollWidth, appCw: document.querySelector(".app").clientWidth,
+      open: document.querySelector(".chats").hasAttribute("data-open") };
+  })()`;
+  const inside = (m, what) => {
+    const [l, t, rr, bb] = m.box;
+    assert.ok(l >= 0 && t >= 0 && rr <= m.iw + 0.5 && bb <= m.ih + 0.5, `${what}: inside the window ${JSON.stringify(m)}`);
+    assert.ok(m.sw <= m.iw && m.sl === 0 && m.appSw <= m.appCw, `${what}: nothing scrolls sideways ${JSON.stringify(m)}`);
+  };
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, height, mode, touch } of [
+      { width: 1600, height: 775, mode: "desktop", touch: false },
+      { width: 1024, height: 768, mode: "tablet", touch: true },
+      { width: 380, height: 775, mode: "phone", touch: true },
+    ]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", items: convs, complete: true });
+      for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
+      if (mode !== "phone") {
+        // A chat open, for the header's menu (and the row menu over both panes).
+        await b.ev(`[...document.querySelectorAll(".conv")].find((r) => r.textContent.includes("Chat 29")).click()`, true);
+        await post({ t: "messages", convId: "c29", items: MSGS, append: true, first: true });
+        for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".pane-head .overflow")`, true); i++) await sleep(50);
+      }
+      await sleep(300);
+      const rowAt = await b.ev(`(() => { const r = [...document.querySelectorAll(".conv")].find((n) => n.textContent.includes("Chat 26")).getBoundingClientRect();
+        return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), r.left, r.bottom]; })()`, true);
+      const [x, y, rowLeft, rowBottom] = rowAt;
+      const pinLabel = mode === "phone" ? "Pin" : "Pin chat";
+      if (mode === "phone") {
+        // A real scroll from a row, past the slop and held past LONG_PRESS_MS: no popup, the list scrolled.
+        const tp = (type, px, py) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x: px, y: py }] }, b.sessionId);
+        const listTop = await b.ev(`document.querySelector(".list").scrollTop`, true);
+        await tp("touchStart", x, y);
+        for (let i = 1; i <= 15; i++) { await tp("touchMove", x + i * 0.5, y - i * 12); await sleep(30); }
+        await sleep(700);
+        const during = await b.ev(`({ menu: document.querySelectorAll(".row-menu").length, top: document.querySelector(".list").scrollTop })`, true);
+        await tp("touchEnd", x + 7, y - 180);
+        await sleep(300);
+        const after = await b.ev(`({ menu: document.querySelectorAll(".row-menu").length, open: document.querySelector(".chats").hasAttribute("data-open") })`, true);
+        assert.equal(during.menu, 0, "phone: a scroll held past the long-press time opens no popup");
+        assert.notEqual(during.top, listTop, "phone: the list scrolled");
+        assert.equal(after.menu, 0, "phone: none after the release");
+        assert.equal(after.open, false, "phone: the scroll opened no chat");
+        await b.ev(`document.querySelector(".list").scrollTop = 0`, true);
+        await sleep(200);
+        // Android's long press: the popup opens while the finger is down and stays after the release.
+        const t = (type) => b.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] }, b.sessionId);
+        await t("touchStart");
+        await sleep(700);
+        await t("touchEnd");
+        await sleep(300);
+        const m = await b.ev(MENU(".row-menu"), true);
+        assert.ok(m, "phone: the popup opens");
+        assert.deepEqual(m.items.map((i) => i.text), [pinLabel]);
+        assert.ok(m.items[0].icon && m.items[0].iconW === 24, `phone: the 24 px pin icon ${JSON.stringify(m.items)}`);
+        assert.ok(m.items[0].h >= 48, `phone: a 48 px target ${JSON.stringify(m.items)}`);
+        assert.equal(m.radius, "18px");
+        assert.ok(await b.ev(`[...document.querySelectorAll(".conv")].find((n) => n.textContent.includes("Chat 26")).hasAttribute("data-menu-open")`, true),
+          "phone: the row is drawn selected");
+        assert.equal(m.open, false, "phone: the release did not open the chat");
+        // SignalContextMenu: 12 px in from the row's start, 12 px under it.
+        assert.ok(Math.abs(m.box[0] - (rowLeft + 12)) <= 0.5 && Math.abs(m.box[1] - (rowBottom + 12)) <= 0.5, `phone: anchored to the row ${JSON.stringify({ m, rowLeft, rowBottom })}`);
+        inside(m, mode);
+        await shot(b, `pin-row-${mode}`);
+        continue;
+      }
+      const right = async (px, py) => {
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await b.send("Input.dispatchMouseEvent", { type, x: px, y: py, button: "right", buttons: type === "mousePressed" ? 2 : 0, clickCount: 1 }, b.sessionId);
+        }
+        await sleep(200);
+      };
+      await right(x, y);
+      let m = await b.ev(MENU(".row-menu"), true);
+      assert.ok(m, `${mode}: the row menu opens`);
+      assert.deepEqual(m.items.map((i) => i.text), [pinLabel], mode);
+      assert.ok(m.items.every((i) => i.h >= 44), `${mode}: 44 px entries ${JSON.stringify(m.items)}`);
+      assert.ok(m.items[0].icon && m.items[0].iconW === 16, `${mode}: Desktop's 16 px pin symbol ${JSON.stringify(m.items)}`);
+      assert.ok(Math.abs(m.box[0] - x) <= 0.5 && Math.abs(m.box[1] - y) <= 0.5, `${mode}: at the pointer ${JSON.stringify({ m, x, y })}`);
+      inside(m, mode);
+      await shot(b, `pin-row-${mode}`);
+      // Escape closes it; a right click at the window's corner opens it clamped inside.
+      await b.ev(`document.querySelector(".row-menu [role=menuitem]").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`, true);
+      assert.equal(await b.ev(`document.querySelectorAll(".row-menu").length`, true), 0, `${mode}: Escape closes it`);
+      const last = await b.ev(`(() => { const r = [...document.querySelectorAll(".conv")].at(-1); r.scrollIntoView(); const b = r.getBoundingClientRect();
+        return [Math.round(b.left + 20), Math.round(b.bottom - 4)]; })()`, true);
+      await sleep(100);
+      await right(last[0], Math.min(last[1], height - 2));
+      m = await b.ev(MENU(".row-menu"), true);
+      assert.ok(m, `${mode}: the row menu opens at the bottom`);
+      inside(m, `${mode} bottom`);
+      await b.ev(`document.querySelector(".row-menu [role=menuitem]").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`, true);
+      // The header's menu.
+      await b.ev(`document.querySelector(".pane-head .overflow").click()`, true);
+      await sleep(200);
+      m = await b.ev(MENU(".overflow-menu"), true);
+      assert.ok(m, `${mode}: the header menu opens`);
+      assert.ok(m.items.some((i) => i.text === "Pin chat" && i.icon && i.iconW === 16), `${mode}: Pin chat with its symbol ${JSON.stringify(m.items)}`);
+      assert.ok(m.items.every((i) => i.h >= 44), `${mode}: 44 px entries ${JSON.stringify(m.items)}`);
+      inside(m, `${mode} header`);
+      await shot(b, `pin-head-${mode}`);
     }
   } finally {
     await b?.close();

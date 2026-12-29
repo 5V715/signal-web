@@ -1577,6 +1577,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // the chats screen): a renderer cannot make the core send for any other chat.
         if (screen === "chats" && rings.some((r) => r.convId === a.convId)) toWorker({ t: "declineCall", convId: a.convId });
         return;
+      case "pinChat":
+      case "unpinChat":
+        // Pin from signal-web: only a chat the renderer was given, on the chats screen.
+        if (screen === "chats" && known.has(a.convId)) toWorker({ t: a.t, convId: a.convId });
+        return;
       case "composing": {
         // Typing indicators: the open chat only, on the chats screen, where its composer may send
         // (a group "ok"; the core refuses unknown chats and message requests too). Desktop's draft
@@ -1920,13 +1925,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         applyRings();
         return;
       case "declineFailed":
-        // A fixed code for a known chat, whether or not it still rings: the core ends the ring
-        // before it sends, so a send failure comes after the list without it.
-        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
-        return;
       case "actionDone":
       case "actionFailed":
-        // Ids the renderer was given and fixed codes only; for any known chat (open or not).
+      case "pinFailed":
+      case "pinDone":
+        // Ids the renderer was given and fixed codes only (a pin's also its direction); for any
+        // known chat (open or not). A Decline's failure too, whether or not the chat still rings:
+        // the core ends the ring before it sends, so a send failure comes after the list without it.
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "members": {

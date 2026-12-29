@@ -37,6 +37,10 @@
   --draft-spoiler: #686868;
   /* The composer's selection, see-through: the mirror's text shows under the textarea's (--accent at 28 %). */
   --draft-selection: rgba(120, 162, 245, 0.28);
+  /* Raised menus (the chat list's row menu): a lighter surface and a shadow, as Desktop's menu and
+     Android's popup (signal_colorSurface2, elevation 20) stand off the list. */
+  --menu-surface: #262a31;
+  --menu-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -71,4 +75,7 @@
   --draft-spoiler: #b9b9b9;
   /* The composer's selection, see-through (--accent at 25 %). */
   --draft-selection: rgba(31, 91, 214, 0.25);
+  /* Raised menus: white on the light list, set off by the shadow. */
+  --menu-surface: #ffffff;
+  --menu-shadow: 0 4px 16px rgba(27, 29, 34, 0.18);
 }

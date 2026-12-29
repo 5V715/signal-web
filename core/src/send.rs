@@ -957,6 +957,40 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         self.send_to(&own, &content, ts, now_ms, true).await
     }
 
+    /// Tell our other devices that the storage service holds something new
+    /// of `kind` (Desktop `getFetchManifestSyncMessage`,
+    /// SendMessage.preload.ts L1828-1850: a padded `SyncMessage.FetchLatest`
+    /// sent to our own ACI),
+    /// after a pin written to the storage service. The shape of
+    /// [`Self::request_sync`]: having no other device is not an error;
+    /// nothing is stored.
+    pub async fn send_fetch_latest(
+        &self,
+        kind: sp::sync_message::fetch_latest::Type,
+        now_ms: u64,
+    ) -> Result<(), CoreError> {
+        let content = sp::Content {
+            content: Some(sp::content::Content::SyncMessage(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::FetchLatest(
+                    sp::sync_message::FetchLatest {
+                        r#type: Some(kind as i32),
+                    },
+                )),
+                padding: Some(sync_padding()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let _guard = self.receiver.aci_lock().lock().await;
+        if self.receiver.is_wiped() {
+            return Err(CoreError::Storage("store wiped (unlinked)".into()));
+        }
+        let ts = now_ms.max(self.last_ts.get() + 1);
+        self.last_ts.set(ts);
+        let own = self.our_name();
+        self.send_to(&own, &content, ts, now_ms, true).await
+    }
+
     /// Tell our other devices (the primary) that the incoming messages
     /// `reads` (author service id, sent timestamp) were read here: padded
     /// `SyncMessage.Read` lists sent to our own ACI, at most

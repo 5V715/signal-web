@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Read-only storage service reader (signal-facts §7.4; research §1): the
-//! phone's contact and group flags (blocked, whitelisted, hidden) and,
-//! from the ACCOUNT record, the pinned chats (§7.8) and the typing
-//! indicators setting (§11.3) only, from `storage.signal.org`.
+//! Storage service reader (signal-facts §7.4; research §1) and its one
+//! write, the pin list (§7.9): the phone's contact and group flags
+//! (blocked, whitelisted, hidden) and, from the ACCOUNT record, the pinned
+//! chats (§7.8) and the typing indicators setting (§11.3) only, from
+//! `storage.signal.org`.
 //!
 //! - [`keys`]: the key chain (master key → storage key → manifest and item
 //!   keys), AES-256-GCM opening, and the [`keys::KeysRecord`] a `Keys` sync
@@ -17,9 +18,18 @@
 //! - [`sync`]: one sync (network outside every lock, then the records
 //!   applied in one commit) and Desktop's backoff for decrypt failures.
 //! - [`typing`]: the typing indicators setting's vault record.
+//! - [`wire`]: a strict protobuf wire reader, so the write copies every
+//!   field it does not change byte for byte.
+//! - [`write`]: the one write, the pin list: the ACCOUNT record's
+//!   `pinnedConversations` (14) and the manifest rewritten at the wire
+//!   level, sealed under a new ACCOUNT id into one `WriteOperation`.
 //!
-//! Nothing here writes to the storage service: there is no
-//! `PUT /v1/storage/`, and a missing manifest (404) is not created.
+//! One write: the pin list. Nothing else is written to the storage
+//! service: a pin write changes only `pinnedConversations` of the ACCOUNT
+//! record and, in the manifest, the version, `sourceDevice` and that
+//! record's id; it never creates or changes a master key, storage key or
+//! `recordIkm`, and a missing manifest (404) is not created.
+//!
 //! Plaintexts are `Zeroizing` and dropped right after decoding; keys are
 //! derived for each sync and zeroized on drop; credentials live in memory
 //! only. Errors are fixed strings with at most an HTTP status, and every
@@ -31,6 +41,8 @@ pub(crate) mod pinned;
 pub(crate) mod records;
 pub(crate) mod sync;
 pub(crate) mod typing;
+pub(crate) mod wire;
+pub(crate) mod write;
 
 /// The trimmed `SignalStorage.proto` (package `signalstorage`), with the
 /// redacted `Debug` of `build.rs`.

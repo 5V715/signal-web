@@ -100,9 +100,12 @@ test("phone_and_tablet_rules_are_scoped_to_the_layout_attributes", () => {
   assert.ok(after.length > 0, "the section has rules");
   const loose = after.flat().filter((s) => !s.startsWith(":root[data-layout") && !s.startsWith(":root[data-touch"));
   assert.deepEqual(loose, [], "a rule of the section without the layout prefix would apply on desktop");
-  const before = selectorsOf(raw.slice(0, at)).flat()
-    .filter((s) => /data-layout|data-touch|\.overflow\b/.test(s));
-  assert.deepEqual(before, [], "desktop rules never mention the layout");
+  const before = selectorsOf(raw.slice(0, at)).flat();
+  assert.deepEqual(before.filter((s) => /data-layout|data-touch/.test(s)), [], "desktop rules never mention the layout");
+  // Desktop has only the chat header's menu ("More Info", pin from web Task 5); the list's ⋮
+  // stays hidden there and unstyled.
+  assert.deepEqual(before.filter((s) => /\.overflow\b/.test(s)),
+    [".pane-head .overflow", ".pane-head .overflow:focus-visible", ".overflow-menu"], "desktop styles only the header's menu");
 });
 
 test("phone_and_tablet_top_bars_are_one_56px_line_without_the_moved_buttons", () => {
@@ -480,4 +483,54 @@ test("call_bar_stacks_and_reads_like_desktop", () => {
   assert.match(CSS, /@keyframes call-bar-in \{\s*from \{ transform: translateY\(-100px\);/);
   assert.equal(prop(".call-decline > svg", "width"), "24px");
   assert.equal(prop(".call-decline > svg", "height"), "24px");
+});
+
+test("row_menu_css_has_both_looks", () => {
+  // Desktop's context menu (and tablet's): a transparent full-window layer that catches the
+  // outside click, the box at --x / --y (main.ts openRowMenu, CSSOM only).
+  assert.equal(prop(".row-menu", "position"), "fixed");
+  assert.equal(prop(".row-menu", "inset"), "0");
+  assert.equal(prop(".row-menu", "background"), undefined, "a context menu dims nothing (no backdrop)");
+  assert.equal(prop(".row-menu .action-box", "position"), "fixed");
+  assert.equal(prop(".row-menu .action-box", "left"), "var(--x, 0px)");
+  assert.equal(prop(".row-menu .action-box", "top"), "var(--y, 0px)");
+  const rules = sectionRules();
+  // Tablet keeps the desktop box (the section's bottom-sheet .action-box rule would widen it).
+  assert.equal(valIn(rules, ":root[data-layout] .row-menu .action-box", "width"), "auto");
+  assert.equal(valIn(rules, ":root[data-layout] .row-menu .action-box", "border-radius"), prop(".row-menu .action-box", "border-radius"));
+  // The phone: Android's SignalContextMenu (signal_context_menu.xml minWidth 200dp, corner radius
+  // 18dp; signal_context_menu_item.xml padding 16/13dp, 24dp icon, 16dp gap, BodyLarge).
+  const P = ':root[data-layout="phone"] .row-menu';
+  assert.equal(valIn(rules, `${P} .action-box`, "min-width"), "200px");
+  assert.equal(valIn(rules, `${P} .action-box`, "border-radius"), "18px");
+  assert.equal(valIn(rules, `${P} .action-item`, "padding"), "13px 16px");
+  assert.equal(valIn(rules, `${P} .action-item`, "gap"), "16px");
+  assert.equal(valIn(rules, `${P} .action-item`, "font-size"), "16px");
+  assert.ok(parseFloat(valIn(rules, `${P} .action-item`, "min-height")) >= 48, "Android's 48 dp touch target");
+  assert.equal(valIn(rules, `${P} .action-item > svg`, "width"), "24px");
+  assert.equal(valIn(rules, `${P} .action-item > svg`, "height"), "24px");
+  // Raised above the list (Desktop's menu shadow; Android's signal_colorSurface2 and elevation 20):
+  // the palette's menu surface and shadow, on desktop and tablet and on the phone.
+  assert.equal(prop(".row-menu .action-box", "background"), "var(--menu-surface)");
+  assert.equal(prop(".row-menu .action-box", "box-shadow"), "var(--menu-shadow)");
+  assert.equal(prop(".row-menu .action-item", "background"), "var(--menu-surface)");
+  assert.equal(valIn(rules, `${P} .action-box`, "background"), "var(--menu-surface)");
+  assert.equal(valIn(rules, `${P} .action-box`, "box-shadow"), "var(--menu-shadow)");
+  // Desktop's menu item symbol: 16 px (AxoBaseMenu.ItemSymbol), before the label.
+  assert.equal(prop(".action-item > svg", "width"), "16px");
+  assert.equal(prop(".action-item > svg", "height"), "16px");
+  assert.equal(prop(".action-item:has(> svg)", "display"), "flex");
+  // The phone's row is drawn selected while its popup shows (Android's setSelected).
+  assert.equal(valIn(rules, ':root[data-layout="phone"] .conv[data-menu-open]', "background"), "var(--subtle)");
+  // Theme variables only: no colour literal in any row-menu rule.
+  const all = [...RULES, ...rules].filter(([sels]) => sels.some((s) => s.includes(".row-menu")));
+  assert.ok(all.length >= 5, "the rules are there");
+  for (const [sels, decls] of all) {
+    for (const [k, v] of decls) {
+      assert.doesNotMatch(v, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i, `${sels.join(",")} ${k}`);
+      if (/^(color|background|background-color|border|border-color|outline|box-shadow)$/.test(k)) {
+        assert.match(v, /var\(--|^(transparent|none|0|inherit)$/, `${sels.join(",")} ${k}: ${v}`);
+      }
+    }
+  }
 });

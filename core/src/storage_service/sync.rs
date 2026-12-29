@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! One read-only storage service sync (research §1.6-§1.8, signal-facts
-//! §7.5, §7.8): [`run_sync`] reads the phone's contact and group flags and
+//! One storage service sync (research §1.6-§1.8, signal-facts §7.5,
+//! §7.8) and the pin job (§7.9). [`run_sync`] reads the phone's contact
+//! and group flags and
 //! applies them to the acceptance records and the block lists, and stores
 //! the ACCOUNT record's pinned list ([`super::pinned`]) and typing
 //! indicators setting ([`super::typing`]). A pinned group
@@ -20,21 +21,38 @@
 //! emitted.
 //!
 //! [`Backoff`] is Desktop's `BackOff` of `stopStorageServiceSync`; the
-//! client's driver uses it after an [`SyncOutcome::Undecryptable`].
+//! client's driver uses it after an [`SyncOutcome::Undecryptable`], and
+//! resets it after a pin written.
+//!
+//! [`run_pin`] is the one write, the pin list (Desktop's `upload`): a sync
+//! first, then the latest manifest (the version just applied) and its
+//! ACCOUNT record, the one change ([`super::write`]), `PUT /v1/storage/`,
+//! at most [`PIN_ATTEMPTS`] times on a conflict, and the new version, the
+//! new ACCOUNT id and the new pins committed together. Like the sync, it
+//! holds no lock across the network, and the connection's end cuts it.
 
+use prost::Message;
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::http::{
-    Credentials, MAX_READ_KEYS, ManifestAnswer, credentials, fetch_manifest, fetch_manifest_with,
-    read_items, read_items_with,
+    Credentials, MAX_READ_KEYS, ManifestAnswer, WriteAnswer, credentials, fetch_manifest,
+    fetch_manifest_with, read_items, read_items_with, write_items, write_items_with,
 };
-use super::keys::{StorageKey, effective_master};
+use super::keys::{StorageKey, effective_master, open};
 use super::pinned::{K_PINNED, load_pinned, pin_index, store_pinned};
+use super::proto;
 use super::proto::manifest_record::identifier::Type;
-use super::records::{ItemsError, ManifestError, Remote, decode_items, decode_manifest};
+use super::proto::storage_record::Record;
+use super::records::{
+    ItemsError, ManifestError, Remote, decode_items, decode_manifest, wipe_pinned_keys,
+};
 use super::typing::{K_TYPING, load_typing, store_typing};
+use super::write::{
+    OpenedManifest, PIN_LIMIT, PinChange, PreparedWrite, WriteError, open_manifest, prepare_write,
+    record_pins, rewrite_pins,
+};
 use crate::CoreError;
 use crate::account::Account;
 use crate::chat::Clock;
@@ -44,8 +62,8 @@ use crate::model::{
 };
 use crate::net::tls::Roots;
 use crate::receive::{
-    NS_CONV, NS_GROUP, NS_GROUPIDX, Receiver, get_conversation, group_conversation_id, names_ns,
-    placeholder, titled, titled_or_placeholder,
+    NS_CONV, NS_GROUP, NS_GROUPIDX, Receiver, get_conversation, get_group, group_conversation_id,
+    names_ns, placeholder, titled, titled_or_placeholder,
 };
 use crate::send::Requester;
 use crate::store::{EncryptedStore, KvBackend};
@@ -286,6 +304,9 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
     pub emit: &'a dyn Fn(&Event),
     /// Ends the session uncommitted (a failure after staging).
     pub end_uncommitted: &'a dyn Fn(),
+    /// Wants another sync (a pin the server took but that was not
+    /// committed locally: the sync applies it).
+    pub want_sync: &'a dyn Fn(),
     /// The connection's end: it cancels the network part (a lock does not
     /// wait for the storage host).
     pub ended: &'a Signal,
@@ -697,4 +718,447 @@ async fn emit_changed<B: KvBackend + Clone, F, C, R>(
             (s.emit)(&Event::ConversationUpdated { conversation });
         }
     }
+}
+
+/// Most attempts of one pin job: Desktop's `conflictBackOff` (1 s, 5 s,
+/// 30 s; storage.preload.ts L170-174) gives up on a 409 once it is full
+/// (`uploadManifest` L1325-1338, `BackOff.isFull`, util/BackOff.std.ts
+/// L82-84), so at most 3 uploads, with waits of 1 s and 5 s between them.
+pub(crate) const PIN_ATTEMPTS: usize = 3;
+/// The waits after the first and the second conflict.
+pub(crate) const CONFLICT_WAIT_MS: [u64; 2] = [1_000, 5_000];
+
+/// How one pin job ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinResult {
+    /// The server took the write (whether or not it was also committed
+    /// locally: when not, the next sync applies it).
+    Written,
+    /// The account already says so: nothing written.
+    Unchanged,
+    /// A pin past [`PIN_LIMIT`]: nothing written.
+    Full,
+    /// No key, no manifest, no ACCOUNT record: nothing written.
+    Unavailable,
+    /// Anything else (network, a record or manifest not read exactly, the
+    /// conflicts given up, a failure after staging): nothing written, or
+    /// written but not committed locally.
+    Failed,
+}
+
+/// A pin job's end: `sync` is the last sync's outcome (the manifest or
+/// ACCOUNT record of the write that did not decrypt counts as
+/// [`SyncOutcome::Undecryptable`]), for the worker's bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinRun {
+    pub sync: SyncOutcome,
+    pub result: PinResult,
+}
+
+/// One attempt's end ([`attempt_pin`]).
+enum Attempt {
+    /// The job ends with this result.
+    End(PinResult),
+    /// The manifest or the ACCOUNT record does not decrypt.
+    Undecryptable,
+    /// The server holds a newer manifest: sync and try again.
+    Conflict,
+}
+
+/// One pin job (signal-facts §7.9), Desktop's `upload` (storage.preload.ts
+/// L2992-3100) for the one change `change`, written from `device_id`:
+///
+/// For each of at most [`PIN_ATTEMPTS`] attempts:
+/// 1. A sync ([`run_sync`]) first, as Desktop's upload: `Done` or `Same`
+///    go on; `NoKey` and `NoManifest` are [`PinResult::Unavailable`]
+///    (nothing is created); `Undecryptable` and `Failed` are
+///    [`PinResult::Failed`].
+/// 2. [`attempt_pin`]: the latest manifest (it must be the version just
+///    applied), its ACCOUNT record, the change, `PUT /v1/storage/`.
+/// 3. On a conflict (409, or a manifest newer than the one applied) the job
+///    waits [`CONFLICT_WAIT_MS`] and starts again from the sync, which
+///    reads the phone's newer record: the write is always rebuilt from it,
+///    never resent. After the last attempt: [`PinResult::Failed`]
+///    (DIFFERS: Desktop gives up silently; signal-web shows the error).
+///
+/// A sync that applied a manifest (`Done`) and is followed by a conflict
+/// (another attempt, the conflicts given up, or the connection's end in
+/// the wait), or ends the job undecryptable, gets its handling at once
+/// (`on_done`: the client cancels a stop in progress and applies the
+/// typing setting and blocks), and the job then returns
+/// [`SyncOutcome::Same`] (or `Undecryptable`) so it is handled once.
+/// Otherwise the last sync's outcome is returned for that handling
+/// ([`PinRun::sync`]).
+///
+/// No lock is held across the network; the connection's end
+/// (`SyncEnv::ended`) cuts every network step and wait:
+/// [`PinResult::Failed`], nothing committed.
+pub(crate) async fn run_pin<B, F, C, R, H, Fut>(
+    s: &SyncEnv<'_, B, F, C, R>,
+    change: &PinChange,
+    device_id: u32,
+    on_done: H,
+) -> PinRun
+where
+    B: KvBackend + Clone,
+    F: TransportFactory,
+    C: Clock,
+    R: Requester,
+    H: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for attempt in 0..PIN_ATTEMPTS {
+        let sync = Box::pin(run_sync(s)).await;
+        let end = |result| PinRun { sync, result };
+        match sync {
+            SyncOutcome::Done | SyncOutcome::Same => {}
+            SyncOutcome::NoKey | SyncOutcome::NoManifest => return end(PinResult::Unavailable),
+            SyncOutcome::Undecryptable | SyncOutcome::Failed => return end(PinResult::Failed),
+        }
+        let step = Box::pin(attempt_pin(s, change, device_id)).await;
+        // This sync's outcome is not the one returned: handled now.
+        if sync == SyncOutcome::Done && !matches!(step, Attempt::End(_)) {
+            on_done().await;
+        }
+        match step {
+            Attempt::End(result) => return end(result),
+            Attempt::Undecryptable => {
+                return PinRun {
+                    sync: SyncOutcome::Undecryptable,
+                    result: PinResult::Failed,
+                };
+            }
+            Attempt::Conflict => {
+                // This sync was handled above (`Done`) or needs nothing
+                // (`Same`): the job's end reports `Same`, so the worker
+                // does not handle it a second time (final review 4, M9).
+                let handled = PinRun {
+                    sync: SyncOutcome::Same,
+                    result: PinResult::Failed,
+                };
+                let Some(wait) = CONFLICT_WAIT_MS.get(attempt) else {
+                    return handled;
+                };
+                if unless_stopped(s.clock.sleep_ms(*wait), s.ended)
+                    .await
+                    .is_none()
+                {
+                    return handled;
+                }
+            }
+        }
+    }
+    // Not reached: the last attempt's conflict has no wait and returns.
+    PinRun {
+        sync: SyncOutcome::Same,
+        result: PinResult::Failed,
+    }
+}
+
+/// The latest manifest, opened, and the ACCOUNT record it names
+/// ([`fetch_account`]).
+struct ForPin {
+    key: StorageKey,
+    manifest: OpenedManifest,
+    record: Zeroizing<Vec<u8>>,
+}
+
+/// Step 2 of [`run_pin`], after a sync applied the server's manifest:
+///
+/// 1. The effective master key (none, or dropped: `Unavailable`) and the
+///    stored version; then ([`fetch_account`]) fresh credentials, the
+///    latest manifest (404: `Unavailable`), opened ([`open_manifest`]);
+///    newer than the stored version: a conflict; older: `Failed`. Its
+///    ACCOUNT identifier (none: `Unavailable`) and that one record (none
+///    read: `Unavailable`; one that does not open: undecryptable).
+/// 2. The record must decode as Desktop and the read path read it, a
+///    `StorageRecord` holding an `AccountRecord` (else `Failed`): the
+///    rewriter edits field 4 only when prost reads the record as the
+///    account too.
+/// 3. The limit: a pin of a chat not pinned yet, with [`PIN_LIMIT`]
+///    listed pins already (every ACI, and a `g:` id only when its group
+///    record is stored), is `Full`.
+/// 4. [`rewrite_pins`] (no change: `Unchanged`), [`prepare_write`],
+///    `PUT /v1/storage/` (409: a conflict).
+/// 5. Written: committed locally ([`commit_pin`]), then the changed chats
+///    reported ([`emit_changed`]).
+async fn attempt_pin<B, F, C, R>(
+    s: &SyncEnv<'_, B, F, C, R>,
+    change: &PinChange,
+    device_id: u32,
+) -> Attempt
+where
+    B: KvBackend + Clone,
+    F: TransportFactory,
+    C: Clock,
+    R: Requester,
+{
+    let failed = Attempt::End(PinResult::Failed);
+    let master = match effective_master(s.store, s.account).await {
+        Ok(Some(m)) if !s.storage_key_dropped.get() => m,
+        Ok(_) => return Attempt::End(PinResult::Unavailable),
+        Err(_) => return failed,
+    };
+    let Ok((stored, _)) = load_state(s.store).await else {
+        return failed;
+    };
+    let ForPin {
+        key,
+        manifest,
+        record,
+    } = match unless_stopped(fetch_account(s, &master, stored), s.ended).await {
+        Some(Ok(f)) => f,
+        Some(Err(a)) => return a,
+        None => return failed,
+    };
+    // As Desktop and the read path read it (prost; signal-facts §7.9):
+    // field 4 must be the record's account, else the rewriter's field 4
+    // could be what prost reads as another member.
+    match proto::StorageRecord::decode(&record[..]) {
+        Ok(proto::StorageRecord {
+            record: Some(Record::Account(mut a)),
+        }) => wipe_pinned_keys(&mut a),
+        Ok(proto::StorageRecord {
+            record: Some(Record::GroupV2(mut g)),
+        }) => {
+            g.master_key.zeroize();
+            return failed;
+        }
+        _ => return failed,
+    }
+    let Ok(pins) = record_pins(&record) else {
+        return failed;
+    };
+    if let PinChange::Pin(t) = change {
+        let id = t.conv_id();
+        if !pins.contains(&id) {
+            let mut listed = 0;
+            for p in &pins {
+                let shown = if p.starts_with("g:") {
+                    match get_group(s.store, p).await {
+                        Ok(g) => g.is_some(),
+                        Err(_) => return failed,
+                    }
+                } else {
+                    true
+                };
+                listed += usize::from(shown);
+            }
+            if listed >= PIN_LIMIT {
+                return Attempt::End(PinResult::Full);
+            }
+        }
+    }
+    let new_record = match rewrite_pins(&record, change) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Attempt::End(PinResult::Unchanged),
+        // A target that would not read back is refused before the job
+        // (`Client::set_pinned`): this is the record.
+        Err(_) => return failed,
+    };
+    drop(record);
+    let prepared = match prepare_write(&key, &manifest, new_record, device_id) {
+        Ok(p) => p,
+        Err(WriteError::NoAccount) => return Attempt::End(PinResult::Unavailable),
+        Err(WriteError::Malformed) => return failed,
+    };
+    drop(manifest);
+    drop(key);
+    let sent = unless_stopped(
+        async {
+            let creds = credentials(s.chat).await?;
+            match &s.roots {
+                Some(r) => {
+                    write_items_with(r.clone(), s.factory, s.clock, &creds, &prepared.body).await
+                }
+                None => write_items(s.factory, s.clock, &creds, &prepared.body).await,
+            }
+        },
+        s.ended,
+    )
+    .await;
+    match sent {
+        Some(Ok(WriteAnswer::Written)) => {}
+        Some(Ok(WriteAnswer::Conflict)) => return Attempt::Conflict,
+        Some(Err(_)) | None => return failed,
+    }
+    match commit_pin(s, &master, &prepared).await {
+        Committed::Yes(changed) => {
+            emit_changed(s, &changed).await;
+            Attempt::End(PinResult::Written)
+        }
+        // The server took it, the vault does not have it: a sync applies
+        // it (and its `conversationUpdated`s).
+        Committed::Skipped => {
+            (s.want_sync)();
+            Attempt::End(PinResult::Written)
+        }
+        Committed::Failed => {
+            (s.want_sync)();
+            failed
+        }
+    }
+}
+
+/// Step 1 of [`attempt_pin`]'s network part (the caller cancels it on the
+/// connection's end): credentials, the latest manifest, opened and checked
+/// against `stored`, and its ACCOUNT record, opened.
+async fn fetch_account<B, F, C, R>(
+    s: &SyncEnv<'_, B, F, C, R>,
+    master: &[u8; 32],
+    stored: u64,
+) -> Result<ForPin, Attempt>
+where
+    B: KvBackend + Clone,
+    F: TransportFactory,
+    C: Clock,
+    R: Requester,
+{
+    let failed = || Attempt::End(PinResult::Failed);
+    let unavailable = || Attempt::End(PinResult::Unavailable);
+    let key = StorageKey::from_master(master);
+    let creds = credentials(s.chat).await.map_err(|_| failed())?;
+    let answer = match &s.roots {
+        Some(r) => fetch_manifest_with(r.clone(), s.factory, s.clock, &creds, 0).await,
+        None => fetch_manifest(s.factory, s.clock, &creds, 0).await,
+    };
+    let sealed = match answer {
+        Ok(ManifestAnswer::Found(m)) => m,
+        Ok(ManifestAnswer::NoManifest) => return Err(unavailable()),
+        Ok(ManifestAnswer::Same) | Err(_) => return Err(failed()),
+    };
+    let manifest = match open_manifest(&key, &sealed) {
+        Ok(m) => m,
+        Err(ManifestError::Undecryptable) => return Err(Attempt::Undecryptable),
+        Err(ManifestError::Malformed | ManifestError::Stale) => return Err(failed()),
+    };
+    drop(sealed);
+    // The phone wrote after our sync: sync again. Older than what was
+    // applied: the server went back, nothing is written over it.
+    match manifest.version.cmp(&stored) {
+        std::cmp::Ordering::Greater => return Err(Attempt::Conflict),
+        std::cmp::Ordering::Less => return Err(failed()),
+        std::cmp::Ordering::Equal => {}
+    }
+    let Some(raw) = manifest.account.clone() else {
+        return Err(unavailable());
+    };
+    let items = read(s, &creds, std::slice::from_ref(&raw))
+        .await
+        .map_err(|_| failed())?;
+    drop(creds);
+    let mut found = None;
+    for item in items {
+        // As `decode_items`: an item without key or value, or that does
+        // not open, first; then one not asked for.
+        if item.key.is_empty() || item.value.is_empty() {
+            return Err(Attempt::Undecryptable);
+        }
+        let ikm = manifest.record_ikm.as_ref().map(|v| v.as_slice());
+        let Ok(plain) = open(&key.item_key(&item.key, ikm), &item.value) else {
+            return Err(Attempt::Undecryptable);
+        };
+        if item.key != raw || found.is_some() {
+            return Err(failed());
+        }
+        found = Some(plain);
+    }
+    let record = found.ok_or_else(unavailable)?;
+    Ok(ForPin {
+        key,
+        manifest,
+        record,
+    })
+}
+
+/// Whether [`commit_pin`] committed.
+enum Committed {
+    /// Committed: the chats to report.
+    Yes(Changed),
+    /// Nothing staged: the store was wiped, the session ended uncommitted,
+    /// the effective key changed (a `Keys` sync) or the stored version is
+    /// no longer the one the write follows. A sync applies the write.
+    Skipped,
+    /// A vault read under the locks, a staging (the session ends
+    /// uncommitted) or the commit failed.
+    Failed,
+}
+
+/// Step 5 of [`attempt_pin`]: under the commit gate and the persist lock
+/// (lock order keep → aci → gate → read-sync → persist), unless the
+/// effective key changed or the stored version is no longer the written
+/// version's predecessor, the new pins ([`record_pins`] of the written
+/// record, when they changed) and the new version with the new ACCOUNT id
+/// staged, then committed. What is read under the locks is prefetched
+/// before the gate.
+async fn commit_pin<B, F, C, R>(
+    s: &SyncEnv<'_, B, F, C, R>,
+    master: &[u8; 32],
+    prepared: &PreparedWrite,
+) -> Committed
+where
+    B: KvBackend + Clone,
+{
+    let Ok(new_pins) = record_pins(&prepared.record) else {
+        return Committed::Failed;
+    };
+    let extra = [
+        (crate::client::NS, K_PINNED),
+        (crate::client::NS, K_STORAGE_STATE),
+        (crate::client::NS, super::keys::K_ACCOUNT_KEYS),
+    ];
+    if s.store.prefetch(&extra).await.is_err() {
+        return Committed::Failed;
+    }
+    let gate = s.receiver.commit_gate().lock().await;
+    let changed = {
+        let _p = s.receiver.persist_lock().lock().await;
+        if s.receiver.is_wiped() || s.receiver.is_uncommitted() {
+            return Committed::Skipped;
+        }
+        // Read only so far: a failure ends nothing.
+        match effective_master(s.store, s.account).await {
+            Ok(Some(now)) if *now == *master => {}
+            Ok(_) => return Committed::Skipped,
+            Err(_) => return Committed::Failed,
+        }
+        match load_state(s.store).await {
+            Ok((v, _)) if v.checked_add(1) == Some(prepared.version) => {}
+            Ok(_) => return Committed::Skipped,
+            Err(_) => return Committed::Failed,
+        }
+        let Ok(old_pins) = load_pinned(s.store).await else {
+            return Committed::Failed;
+        };
+        let written = async {
+            let mut ids = BTreeSet::new();
+            if old_pins.as_ref() != Some(&new_pins) {
+                store_pinned(s.store, &new_pins).await?;
+                let old = old_pins.as_deref().unwrap_or_default();
+                for id in old.iter().chain(&new_pins) {
+                    if pin_index(old, id) != pin_index(&new_pins, id) {
+                        ids.insert(id.clone());
+                    }
+                }
+            }
+            store_state(s.store, prepared.version, Some(&prepared.new_account)).await?;
+            Ok::<_, CoreError>(ids)
+        }
+        .await;
+        match written {
+            Ok(ids) => Changed {
+                ids,
+                old_pins: old_pins.unwrap_or_default(),
+            },
+            Err(_) => {
+                // Staged writes cannot be taken back.
+                (s.end_uncommitted)();
+                return Committed::Failed;
+            }
+        }
+    };
+    if s.receiver.commit_held(&gate).await.is_err() {
+        return Committed::Failed;
+    }
+    Committed::Yes(changed)
 }

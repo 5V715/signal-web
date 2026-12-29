@@ -275,6 +275,16 @@ export interface RingView extends CoreRing {
 export const DECLINE_ERRORS = ["no call", "locked", "send failed"] as const;
 export type DeclineError = typeof DECLINE_ERRORS[number];
 
+/**
+ * The fixed reasons a pin or unpin fails (core `client::PIN_ERRORS`): "full" (PIN_LIMIT listed
+ * pins), "unavailable" (no storage key, manifest or ACCOUNT record, or not connected), "locked"
+ * (locked, unlinked or wiped), else "failed".
+ */
+export const PIN_ERRORS = ["full", "unavailable", "locked", "failed"] as const;
+export type PinError = typeof PIN_ERRORS[number];
+/** Most listed pins (core `storage_service::write::PIN_LIMIT`; Desktop's getPinnedConversationLimit default). */
+export const PIN_LIMIT = 4;
+
 /** A stored range of the newest body (see Message.editRanges). */
 export interface EditRangeView {
   start: number;
@@ -581,6 +591,12 @@ export type RendererAction =
    * Ctrl/Alt+Shift+D). The shell passes it on only for a chat of its last `ringing` list.
    */
   | { t: "declineCall"; convId: string }
+  /**
+   * Pin or unpin `convId` (written to the storage service; the pin shows once the core's
+   * conversation update arrives). The shell passes it on only for a known chat.
+   */
+  | { t: "pinChat"; convId: string }
+  | { t: "unpinChat"; convId: string }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -954,7 +970,16 @@ export type ViewUpdate =
    */
   | { t: "ringing"; calls: RingView[] }
   /** The Decline of `convId` failed with a fixed code; the renderer shows its error toast. */
-  | { t: "declineFailed"; convId: string; code: DeclineError };
+  | { t: "declineFailed"; convId: string; code: DeclineError }
+  /** Pinning (`pinned` true) or unpinning `convId` failed with a fixed code; the renderer shows a toast. */
+  | { t: "pinFailed"; convId: string; pinned: boolean; code: PinError }
+  /**
+   * The pin or unpin of `convId` resolved (written, or already so). It only lets the renderer's
+   * toggle work again: it carries no pin state and never shows a pin (the core's
+   * conversationUpdated does, after the save). Sent because that update may not come: the
+   * removed open chat's is dropped, and an unchanged account sends none.
+   */
+  | { t: "pinDone"; convId: string };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -972,7 +997,8 @@ type Forwarded = Extract<ViewUpdate, {
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "conversationRemoved" | "historyAction" |
     "historyHalted" | "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
-    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing" | "ringing" | "declineFailed";
+    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing" | "ringing" | "declineFailed" |
+    "pinFailed" | "pinDone";
 }>;
 
 export type WorkerEvent =
@@ -1092,7 +1118,10 @@ export type ShellCommand =
   /** The open chat's composer has text or became empty (the core's typing throttle decides what is sent). */
   | { t: "composing"; convId: string; hasText: boolean }
   /** Decline the call ringing in `convId` (only one the shell knows rings); a failure answers "declineFailed". */
-  | { t: "declineCall"; convId: string };
+  | { t: "declineCall"; convId: string }
+  /** Pin or unpin `convId` (only a known chat); a failure answers "pinFailed", success a conversation update and "pinDone". */
+  | { t: "pinChat"; convId: string }
+  | { t: "unpinChat"; convId: string };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -2376,6 +2405,13 @@ function declineOf(o: Rec): { t: "declineCall"; convId: string } | null {
   return convId ? { t: "declineCall", convId } : null;
 }
 
+/** `pinChat` / `unpinChat`, the renderer's action and the shell's command alike: exactly "t" and `convId`. */
+function pinOf(o: Rec, t: "pinChat" | "unpinChat"): { t: "pinChat" | "unpinChat"; convId: string } | null {
+  if (!exactKeys(o, ["convId"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  return convId ? { t, convId } : null;
+}
+
 /** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */
 export function isSas(v: string): boolean {
   return v.length === LIMITS.sas && /^[0-9]+$/.test(v);
@@ -2617,6 +2653,18 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const code = oneOf(o, "code", DECLINE_ERRORS);
       return convId && code ? { t, convId, code } : null;
     }
+    case "pinFailed": {
+      if (!exactKeys(o, ["convId", "pinned", "code"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const pinned = bool(o, "pinned");
+      const code = oneOf(o, "code", PIN_ERRORS);
+      return convId && pinned !== null && code ? { t, convId, pinned, code } : null;
+    }
+    case "pinDone": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
+    }
     default:
       return null;
   }
@@ -2813,6 +2861,9 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       return composingOf(o);
     case "declineCall":
       return declineOf(o);
+    case "pinChat":
+    case "unpinChat":
+      return pinOf(o, t);
     default:
       return null;
   }
@@ -3202,6 +3253,9 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       return composingOf(o);
     case "declineCall":
       return declineOf(o);
+    case "pinChat":
+    case "unpinChat":
+      return pinOf(o, t);
     default:
       return null;
   }
