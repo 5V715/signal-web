@@ -479,25 +479,32 @@ impl fmt::Debug for RingOp {
 }
 
 /// The calls ringing now, oldest first (memory only, in the session).
-/// At most [`MAX_RINGS`]. A chat can ring for more than one call; its
-/// `CallRingEnded` goes when its last ring ends, and until then it shows
-/// its newest ring. `Debug` prints the count only.
+/// At most [`MAX_RINGS`]: past that the oldest is dropped into `evicted`,
+/// where the ring worker takes it at once ([`Self::due`]) and ends it as
+/// a timeout (its line goes Missed). A chat can ring for more than one
+/// call; its `CallRingEnded` goes when its last ring ends, and until then
+/// it shows its newest ring. `Debug` prints the counts only.
 #[derive(Default)]
 pub(crate) struct Rings {
     rings: Vec<Ring>,
+    /// Dropped past the bound, not yet ended (bounded by one batch's ops:
+    /// the worker drains it after each batch).
+    evicted: Vec<Ring>,
 }
 
 impl fmt::Debug for Rings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rings")
             .field("count", &self.rings.len())
+            .field("evicted", &self.evicted.len())
             .finish()
     }
 }
 
 impl Rings {
-    /// The event for `conv_id` once `gone` left: `CallRingEnded` if no
-    /// ring of it is left, else `CallRinging` with its newest one.
+    /// The event for `conv_id` after one of its rings ended:
+    /// `CallRingEnded` if no ring of it is left, else `CallRinging` with
+    /// its newest one.
     fn after_end(&self, conv_id: &str) -> Event {
         match self.rings.iter().rev().find(|r| r.conv_id == conv_id) {
             Some(r) => Event::CallRinging {
@@ -511,8 +518,9 @@ impl Rings {
     }
 
     /// Apply `op` at `now_ms` (local clock): a start rings (`CallRinging`)
-    /// unless that call rings already (dropping the oldest ring past
-    /// [`MAX_RINGS`], reported ended); an end of a ringing call ends it.
+    /// unless that call rings already (the oldest ring past [`MAX_RINGS`]
+    /// goes to `evicted`, ended by the worker); an end of a ringing call
+    /// ends it.
     pub(crate) fn apply(&mut self, op: RingOp, now_ms: u64) -> Vec<Event> {
         let mut out = vec![];
         match op {
@@ -526,9 +534,7 @@ impl Rings {
                 }
                 if self.rings.len() >= MAX_RINGS {
                     let old = self.rings.remove(0);
-                    if old.conv_id != ring.conv_id {
-                        out.push(self.after_end(&old.conv_id));
-                    }
+                    self.evicted.push(old);
                 }
                 ring.deadline_ms = now_ms.saturating_add(ring.timeout_ms());
                 out.push(Event::CallRinging {
@@ -549,14 +555,17 @@ impl Rings {
         out
     }
 
-    /// Take the rings due at `now_ms` (oldest first). The caller records
-    /// each as Missed and reports it ended ([`Self::ended`]).
+    /// Take the rings dropped past the bound and those due at `now_ms`
+    /// (oldest first). The caller records each as Missed and reports it
+    /// ended ([`Self::ended`]).
     pub(crate) fn due(&mut self, now_ms: u64) -> Vec<Ring> {
-        let (due, keep) = std::mem::take(&mut self.rings)
+        let (due, keep): (Vec<Ring>, Vec<Ring>) = std::mem::take(&mut self.rings)
             .into_iter()
             .partition(|r| r.deadline_ms <= now_ms);
         self.rings = keep;
-        due
+        let mut out = std::mem::take(&mut self.evicted);
+        out.extend(due);
+        out
     }
 
     /// The event for a chat one of whose rings was taken ([`Self::due`],
@@ -567,6 +576,9 @@ impl Rings {
 
     /// The earliest deadline, if anything rings.
     pub(crate) fn next_due(&self) -> Option<u64> {
+        if !self.evicted.is_empty() {
+            return Some(0);
+        }
         self.rings.iter().map(|r| r.deadline_ms).min()
     }
 
@@ -590,6 +602,16 @@ impl Rings {
     /// `CallRingEnded` per chat that rang.
     pub(crate) fn drop_convs(&mut self, convs: &std::collections::BTreeSet<String>) -> Vec<Event> {
         let mut gone: Vec<String> = vec![];
+        self.evicted.retain(|r| {
+            if convs.contains(&r.conv_id) {
+                if !gone.contains(&r.conv_id) {
+                    gone.push(r.conv_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.rings.retain(|r| {
             if convs.contains(&r.conv_id) {
                 if !gone.contains(&r.conv_id) {
@@ -607,8 +629,12 @@ impl Rings {
 
     /// End every ring (the connection ended); one `CallRingEnded` per chat.
     pub(crate) fn clear_all(&mut self) -> Vec<Event> {
-        let all: std::collections::BTreeSet<String> =
-            self.rings.iter().map(|r| r.conv_id.clone()).collect();
+        let all: std::collections::BTreeSet<String> = self
+            .rings
+            .iter()
+            .chain(&self.evicted)
+            .map(|r| r.conv_id.clone())
+            .collect();
         self.drop_convs(&all)
     }
 

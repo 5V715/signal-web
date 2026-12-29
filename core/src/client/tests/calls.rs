@@ -1041,6 +1041,10 @@ fn blocked_callers_leave_nothing_and_a_block_ends_their_ring_run() {
     k.send(&b, 1, 5, &ring(&g, 2, false), fresh(5));
     assert!(k.take().is_empty());
     assert!(k.lines(&gid).is_empty());
+    k.send(&b, 1, 50, &offer(50, false), fresh(50));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&bid, "audio")]);
+    k.send(&b, 1, 51, &hangup(50, 0, None), fresh(51));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&bid)]);
     // Unblock all; Bob's offer, then his block in the same batch: the ring
     // ends at once, the line stays Pending.
     k.sync(&own, 6, blocked_sync(&[], &[]));
@@ -1052,7 +1056,7 @@ fn blocked_callers_leave_nothing_and_a_block_ends_their_ring_run() {
         ring_events(&k.take()),
         vec![ringing_json(&bid, "audio"), ended_json(&bid)]
     );
-    assert_eq!(k.statuses(&bid), vec![CallStatus::Pending]);
+    assert_eq!(k.status_of(&bid, 3), Some(CallStatus::Pending));
     // A group ring, then the group's block in a later batch.
     k.sync(&own, 9, blocked_sync(&[], &[]));
     k.take();
@@ -1201,9 +1205,12 @@ fn group_rings_ring_once_and_end_by_cancel_response_or_timeout_run() {
     assert!(line.group && line.video && line.incoming);
     assert_eq!(line.creator.as_deref(), Some(aid.as_str()));
     assert_eq!(line.call_id, 1);
-    // Once: the same ring again rings no more.
+    // The same ring again while it rings: no second bar, the line as it
+    // is (only its call-history time moves, and the chat with it).
     k.send(&a, 0, 2, &ring(&g, 1, false), fresh(2));
-    assert!(k.take().is_empty());
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty(), "{evs:?}");
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
     // Another ACI's response: ignored.
     k.send(&b, 1, 3, &response(&g, 1, 1), fresh(3));
     assert!(k.take().is_empty());
@@ -1211,18 +1218,22 @@ fn group_rings_ring_once_and_end_by_cancel_response_or_timeout_run() {
     k.send(&a, 0, 4, &ring(&g, 1, true), fresh(4));
     assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
     assert_eq!(k.statuses(&gid), vec![CallStatus::Missed]);
-    // Our own device accepts: ended, Accepted.
+    // Our own device accepts: ended; the line stays Ringing (RingRTC names
+    // us as the ringer, L2068-2082, so Desktop's "ringerId must be same"
+    // throws and the line is left, CD L673-678, L1090-1097).
     k.send(&a, 0, 5, &ring(&g, 2, false), fresh(5));
     k.take();
     k.sync_raw(&own, 6, &response(&g, 2, 1));
-    assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
-    assert_eq!(k.statuses(&gid)[1], CallStatus::Accepted);
-    // Our own device declines (busy alike): Missed.
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(k.status_of(&gid, 2), Some(CallStatus::Ringing));
+    // Our own device declines (busy alike): ended, the line stays too.
     k.send(&a, 0, 7, &ring(&g, 3, false), fresh(7));
     k.take();
     k.sync_raw(&own, 8, &response(&g, 3, 2));
     assert_eq!(ring_events(&k.take()), vec![ended_json(&gid)]);
-    assert_eq!(k.statuses(&gid)[2], CallStatus::Missed);
+    assert_eq!(k.status_of(&gid, 3), Some(CallStatus::Ringing));
     // The 60 s timeout (fake clock): Missed, ended.
     k.send(&a, 0, 9, &ring(&g, 4, false), fresh(9));
     k.take();
@@ -1232,7 +1243,7 @@ fn group_rings_ring_once_and_end_by_cancel_response_or_timeout_run() {
     let evs = k.take();
     assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
     assert_eq!(line_events(&evs).len(), 1);
-    assert_eq!(k.statuses(&gid)[3], CallStatus::Missed);
+    assert_eq!(k.status_of(&gid, 4), Some(CallStatus::Missed));
     let before = k.lines(&gid).len();
     // Desktop's checks: each leaves nothing.
     type Edit = fn(&mut crate::model::StoredGroupState, Aci);
@@ -1324,18 +1335,42 @@ fn a_cancelled_ring_id_records_a_started_line_and_never_rings_run() {
     k.send(&a, 0, 4, &ring(&g, 8, false), fresh(4));
     let evs = k.take();
     started(&mut k, &evs, 8);
-    // Our own device's accept with no line yet: no line (an accept from
-    // none is no Missed), the id noted; its ring is a "started" line.
+    // Our own device's accept with no line yet: Desktop's outgoing
+    // "started" line with us as the ringer (CS L3797-3810, CD L509-520),
+    // the id noted. Ada's ring for it then neither rings nor changes that
+    // line (its ringer is not ours).
+    let me = k.c.phone.aci.service_id_string();
     k.sync_raw(&own, 5, &response(&g, 9, 1));
-    assert!(k.take().is_empty());
-    assert_eq!(k.lines(&gid).len(), 2);
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty());
+    let lines = line_events(&evs);
+    assert_eq!(lines.len(), 1, "{evs:?}");
+    assert_eq!(
+        lines[0]["message"]["call"],
+        json!({"group": true, "video": true, "incoming": false, "status": "started"})
+    );
+    let m = k
+        .lines(&gid)
+        .into_iter()
+        .find(|m| m.call.as_ref().unwrap().call_id == 9)
+        .unwrap();
+    assert_eq!(m.sender, me);
+    assert!(m.id.starts_with(&format!("{me}.")));
+    let line = m.call.clone().unwrap();
+    assert!(!line.incoming && line.creator.is_none());
     k.send(&a, 0, 6, &ring(&g, 9, false), fresh(6));
     let evs = k.take();
-    started(&mut k, &evs, 9);
+    assert!(evs.is_empty(), "{evs:?}");
     assert_eq!(k.lines(&gid).len(), 3);
-    let line = k.lines(&gid)[2].call.clone().unwrap();
-    assert_eq!(line.call_id, 9);
-    assert_eq!(line.creator, Some(a.aci.service_id_string()));
+    assert_eq!(k.status_of(&gid, 9), Some(CallStatus::GenericGroupCall));
+    // Our own device's decline with no line: an outgoing Missed line.
+    k.sync_raw(&own, 7, &response(&g, 10, 2));
+    let line = k
+        .lines(&gid)
+        .into_iter()
+        .find_map(|m| m.call.filter(|c| c.call_id == 10))
+        .unwrap();
+    assert_eq!((line.status, line.incoming), (CallStatus::Missed, false));
     assert_eq!(k.puts(), 0);
     k.lock();
 }
@@ -1549,7 +1584,7 @@ fn call_lines_are_never_targets() {
 fn call_lines_are_never_targets_run() {
     let mut k = Calls::new();
     let own = k.own_phone();
-    let (b, bid) = k.contact();
+    let (b, _bid) = k.contact();
     let m = k.alice();
     let mid = m.aci.service_id_string();
     let gid = k.group(&[(m.aci, false), (b.aci, false)], true, |_| {});
@@ -1619,51 +1654,25 @@ fn call_lines_are_never_targets_run() {
     let q = reply.quote.as_ref().expect("its quote");
     assert!(q.referenced_not_found, "never matched with the line");
     assert!(q.text.is_empty() || q.text == "forged");
-    // Receipts for an outgoing line of ours (a line our phone placed, as a
-    // `CallEvent` sync will write it): delivery and read from its peer.
+    // Receipts and a read sync for a genuinely outgoing line of ours (we
+    // are its ringer: our own device declined a ring we had no line for,
+    // so Desktop's outgoing Missed line is written, CS L3797-3810).
     let me = k.c.phone.aci.service_id_string();
-    let ts = fresh(6);
-    let ours = Message {
-        id: format!("{me}.{ts}"),
-        conv_id: bid.clone(),
-        sender: me.clone(),
-        ts,
-        body: String::new(),
-        outgoing: false,
-        status: MessageStatus::Read,
-        received_ts: ts,
-        attachments: vec![],
-        expires_in_ms: None,
-        expires_at: None,
-        not_delivered: vec![],
-        not_kept: None,
-        revisions: vec![],
-        edited_at: None,
-        index_ts: vec![],
-        quote: None,
-        ranges: vec![],
-        reactions: vec![],
-        deleted: false,
-        delete_failed: None,
-        delivered_some: None,
-        call: Some(crate::model::CallLine {
-            call_id: 9,
-            group: false,
-            video: false,
-            incoming: false,
-            status: CallStatus::Missed,
-            creator: None,
-        }),
-        edit_failed: None,
-    };
-    let stored = ours.clone();
-    k.with_store(|store| async move {
-        store
-            .put(crate::receive::NS_MSGIDX, &stored.id, &stored.conv_id)
-            .await
-            .unwrap();
-        crate::receive::put_message(&store, &stored).await.unwrap();
-    });
+    let g = crate::receive::group_identifier(&KEY);
+    let rts = fresh(6);
+    k.sync_raw(&own, 6, &response(&g, 77, 2));
+    k.take();
+    let ts = server(rts);
+    let ours = k
+        .messages(&gid)
+        .into_iter()
+        .find(|x| x.call.as_ref().is_some_and(|c| c.call_id == 77))
+        .expect("our outgoing line");
+    assert_eq!(
+        (ours.sender.clone(), ours.id.clone()),
+        (me.clone(), format!("{me}.{ts}"))
+    );
+    assert!(!ours.call.as_ref().unwrap().incoming);
     let receipt = |ty: sp::receipt_message::Type| sp::Content {
         content: Some(sp::content::Content::ReceiptMessage(sp::ReceiptMessage {
             r#type: Some(ty as i32),
@@ -1707,11 +1716,11 @@ fn call_lines_are_never_targets_run() {
     );
     assert_eq!(k.messages(&gid)[0], before[0]);
     let mine = k
-        .messages(&bid)
+        .messages(&gid)
         .into_iter()
         .find(|x| x.id == ours.id)
         .unwrap();
-    assert_eq!(mine, ours, "no receipt changed it");
+    assert_eq!(mine, ours, "no receipt or read sync changed it");
     assert_eq!(k.puts(), 0, "no receipt or sync went out");
     k.lock();
 }
@@ -1797,15 +1806,237 @@ fn call_lines_take_the_chats_timer_run() {
     let m = &k.lines(&gid)[0];
     assert_eq!(m.expires_at, Some(server(ts) + 60_000));
     assert_eq!(k.conv(&gid).unwrap().expire_timer_s, Some(60));
-    // Its timer runs out: the line goes, its index entry stays a
-    // tombstone (R4): a later cancel recreates nothing.
+    // Its timer runs out: the line goes, and so does its index entry
+    // (maximum security: nothing of the call outlives its line).
     k.pass(GROUP_RING_TIMEOUT_MS + 1000);
     k.pass(1000);
     assert!(k.lines(&gid).is_empty(), "swept");
-    assert!(k.index(&gid, 5).is_some());
+    assert!(k.index(&gid, 5).is_none(), "its index entry went with it");
+    assert!(
+        k.index(&aid, 1).is_some(),
+        "an unexpired line keeps its entry"
+    );
+    k.lock();
+}
+
+// ---- Fix round 1: Desktop's ring and ringer rules ----
+
+/// Review I1 (CS L3757-3801: `shouldRing` does not look at the history):
+/// a ring rings whatever line its call has. The era id and the ring id
+/// give the same call id (RR `group_call.rs` `RingId::from_era_id`), so the
+/// caller's `groupCallUpdate` often comes first; both orders ring, and the
+/// line is `Ringing` with the ringer as its creator (`nextRingerId`, CD
+/// L728).
+#[test]
+fn a_group_ring_rings_whatever_line_its_call_has() {
+    on_big_stack(a_group_ring_rings_whatever_line_its_call_has_run);
+}
+
+fn a_group_ring_rings_whatever_line_its_call_has_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let aid = a.aci.service_id_string();
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    // The update first, then the ring.
+    let era = "0123456789abcdef";
+    let call_id = crate::calls::call_id_from_era(era).unwrap();
+    k.send(&a, 0, 1, &group_call_update(KEY, era, fresh(1)), fresh(1));
+    assert_eq!(
+        k.status_of(&gid, call_id),
+        Some(CallStatus::GenericGroupCall)
+    );
     k.take();
-    k.send(&a, 0, 3, &ring(&g, 5, true), fresh(3));
-    assert!(line_events(&k.take()).is_empty());
-    assert!(k.lines(&gid).is_empty());
+    k.send(&a, 0, 2, &ring(&g, call_id as i64, false), fresh(2));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs).len(), 1, "{evs:?}");
+    assert_eq!(ring_events(&evs)[0]["type"], "callRinging");
+    let lines = k.lines(&gid);
+    assert_eq!(lines.len(), 1, "one line");
+    let line = lines[0].call.as_ref().unwrap();
+    assert_eq!(line.status, CallStatus::Ringing);
+    assert_eq!(line.creator.as_deref(), Some(aid.as_str()));
+    assert_eq!(line_events(&evs)[0]["type"], "messageUpdated");
+    // The ring first, then the update: still ringing, one Ringing line.
+    let era2 = "00000000000000aa";
+    let call2 = crate::calls::call_id_from_era(era2).unwrap();
+    k.send(&a, 0, 3, &ring(&g, call2 as i64, false), fresh(3));
+    assert_eq!(ring_events(&k.take()).len(), 1);
+    k.send(&a, 0, 4, &group_call_update(KEY, era2, fresh(4)), fresh(4));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.status_of(&gid, call2), Some(CallStatus::Ringing));
+    assert_eq!(k.lines(&gid).len(), 2);
+    // Both still ring until their timeout.
+    k.pass(GROUP_RING_TIMEOUT_MS);
+    assert_eq!(k.status_of(&gid, call_id), Some(CallStatus::Missed));
+    assert_eq!(k.status_of(&gid, call2), Some(CallStatus::Missed));
+    k.lock();
+}
+
+/// Review I2 (CD `transitionCallHistory` "ringerId must be same",
+/// L673-678, caught at L1090-1097): a ring update whose ringer is not the
+/// line's leaves the line. A hostile member's cancel of another member's
+/// ring ends the ring and notes the id (CS L3774-3814) but the line stays
+/// `Ringing`.
+#[test]
+fn a_cancel_from_another_member_leaves_the_ringers_line() {
+    on_big_stack(a_cancel_from_another_member_leaves_the_ringers_line_run);
+}
+
+fn a_cancel_from_another_member_leaves_the_ringers_line_run() {
+    let mut k = Calls::new();
+    let a = k.alice();
+    let m = k.alice();
+    let gid = k.group(&[(a.aci, false), (m.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    k.send(&a, 0, 1, &ring(&g, 5, false), fresh(1));
+    k.take();
+    k.send(&m, 1, 2, &ring(&g, 5, true), fresh(2));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    assert_eq!(
+        k.lines(&gid)[0].call.as_ref().unwrap().creator,
+        Some(a.aci.service_id_string())
+    );
+    // Its id is noted: the hostile member's own ring with it neither rings
+    // nor touches the line.
+    k.send(&m, 1, 3, &ring(&g, 5, false), fresh(3));
+    assert!(k.take().is_empty());
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    k.lock();
+}
+
+/// Review I2 (CD `isGroupCallHistoryWithUnknownCreator` L588-595, L684-690):
+/// our own device's response to a call whose line has no creator (a
+/// `groupCallUpdate` line) turns that line outgoing with us as its ringer.
+#[test]
+fn an_own_response_takes_over_a_line_with_no_creator() {
+    on_big_stack(an_own_response_takes_over_a_line_with_no_creator_run);
+}
+
+fn an_own_response_takes_over_a_line_with_no_creator_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let a = k.alice();
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    let g = crate::receive::group_identifier(&KEY);
+    let era = "00000000000000bb";
+    let call_id = crate::calls::call_id_from_era(era).unwrap();
+    k.send(&a, 0, 1, &group_call_update(KEY, era, fresh(1)), fresh(1));
+    k.take();
+    k.sync_raw(&own, 2, &response(&g, call_id as i64, 1));
+    let line = k.lines(&gid)[0].call.clone().unwrap();
+    assert_eq!(line.status, CallStatus::GenericGroupCall);
+    assert!(!line.incoming && line.creator.is_none(), "{line:?}");
+    k.lock();
+}
+
+/// Review M2 (CD `saveCallHistory` L1390-1400): every save of a line
+/// raises the chat's `last_ts` to the call-history timestamp and un-hides
+/// the chat, an update too.
+#[test]
+fn a_line_update_raises_the_chat_and_unhides_it() {
+    on_big_stack(a_line_update_raises_the_chat_and_unhides_it_run);
+}
+
+fn a_line_update_raises_the_chat_and_unhides_it_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let ts = fresh(1);
+    k.send(&a, 0, 1, &offer(1, false), ts);
+    assert_eq!(k.conv(&aid).unwrap().last_ts, server(ts));
+    let id = aid.clone();
+    k.with_store(|store| async move {
+        let a = crate::accept::Acceptance {
+            response: Some(crate::accept::MrrType::Accept),
+            cleared: true,
+            ..Default::default()
+        };
+        crate::accept::put_acceptance(&store, &id, &a)
+            .await
+            .unwrap();
+    });
+    k.take();
+    let hts = fresh(2);
+    k.send(&a, 0, 2, &hangup(1, 0, None), hts);
+    let evs = k.take();
+    let conv = evs
+        .iter()
+        .find(|e| e["type"] == "conversationUpdated")
+        .expect("conversationUpdated");
+    assert_ne!(conv["conversation"]["hidden"], json!(true), "{conv}");
+    // The call-history timestamp moved to the hangup's server time
+    // (`transitionTimestamp`), and so did the chat.
+    match k.index(&aid, 1) {
+        Some(crate::model::CallIndexRecord::V1 { ts, .. }) => assert_eq!(ts, server(hts)),
+        None => panic!("no entry"),
+    }
+    assert_eq!(k.conv(&aid).unwrap().last_ts, server(hts));
+    let store = k.store();
+    let acc =
+        k.c.pool
+            .run_until(crate::accept::get_acceptance(&store, &aid))
+            .unwrap()
+            .unwrap();
+    assert!(!acc.cleared, "un-hidden by the update");
+    k.lock();
+}
+
+/// Review M3: a ring dropped past [`crate::calls::MAX_RINGS`] ends as its
+/// timeout would: its line goes Missed.
+#[test]
+fn a_ring_dropped_past_the_bound_is_missed() {
+    on_big_stack(a_ring_dropped_past_the_bound_is_missed_run);
+}
+
+fn a_ring_dropped_past_the_bound_is_missed_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    for i in 0..=crate::calls::MAX_RINGS as u64 {
+        k.send(&a, 0, 1 + i, &offer(100 + i, false), fresh(1 + i));
+    }
+    let evs = k.take();
+    assert_eq!(k.status_of(&aid, 100), Some(CallStatus::Missed));
+    assert_eq!(k.status_of(&aid, 101), Some(CallStatus::Pending));
+    let missed = line_events(&evs)
+        .into_iter()
+        .filter(|e| e["type"] == "messageUpdated")
+        .count();
+    assert_eq!(missed, 1, "{evs:?}");
+    k.lock();
+}
+
+/// Review M4: a chat wiped on the phone ends its ring at once.
+#[test]
+fn a_wipe_ends_that_chats_ring() {
+    on_big_stack(a_wipe_ends_that_chats_ring_run);
+}
+
+fn a_wipe_ends_that_chats_ring_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&b, 1, 2, &offer(2, false), fresh(2));
+    k.take();
+    use sp::sync_message::message_request_response::Type;
+    k.sync(
+        &own,
+        3,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: Some(aid.clone()),
+                r#type: Some(Type::Delete as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    // The other chat still rings until its timeout.
+    k.pass(RING_TIMEOUT_MS);
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&bid)]);
     k.lock();
 }

@@ -13636,3 +13636,53 @@ fn call_plaintext_never_reaches_unprocessed() {
         assert!(!log.puts.borrow()[from..].contains(&key), "never written");
     });
 }
+
+/// Maximum security (Task 3 fix round 1): removing a call line by the
+/// shared removal path (`expiry::remove`: the disappearing timer's sweep,
+/// a wipe, and every later delete of a line) deletes its `callidx` entry
+/// too, so nothing of the call outlives its line.
+#[test]
+fn removing_a_call_line_deletes_its_index_entry() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci().service_id_string();
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&us.store, &a, &acc).await.unwrap();
+        let cm = sp::CallMessage {
+            offer: Some(sp::call_message::Offer {
+                id: Some(3),
+                r#type: Some(0),
+                opaque: Some(vec![1]),
+            }),
+            ..Default::default()
+        };
+        rx.on_call_message(&decrypted_from(&a), T0, &cm)
+            .await
+            .unwrap();
+        let key = crate::model::call_index_key(&a, 3);
+        let idx = |s: Rc<EncryptedStore<MemoryBackend>>| {
+            let key = key.clone();
+            async move {
+                s.get_with(
+                    crate::model::NS_CALLIDX,
+                    &key,
+                    crate::model::CallIndexRecord::decode,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(idx(us.store.clone()).await.is_some());
+        let m = us.messages(&a).await.pop().unwrap();
+        let mut swept = expiry::Swept::default();
+        expiry::remove(&us.store, &m, 1024, &mut swept)
+            .await
+            .unwrap();
+        assert!(us.messages(&a).await.is_empty());
+        assert!(idx(us.store.clone()).await.is_none());
+    });
+}

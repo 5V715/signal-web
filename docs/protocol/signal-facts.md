@@ -5420,16 +5420,26 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   our own device id is ignored (L641-647). `NEED_PERMISSION` to a callee is "unexpected" and
   handled like `NORMAL` (L703-706).
 - **Group ring updates, CONFIRMED** (RR `call_manager.rs` L1977-2088; CD `ringUpdateToEvent`
-  L457-465): `Requested` → Ringing; the ringer's `CANCELLED` (`CancelledByRinger`), our own
-  device's `ACCEPTED`/`DECLINED`/`BUSY` and `ExpiredRequest` → Accepted, Missed, Missed, Missed
-  and Missed.
+  L457-465; CS L3797-3814): `Requested` → Ringing (or, cancelled before, Started); the
+  `CANCELLED` of the sender (`CancelledByRinger`), `ExpiredRequest` and our own device's
+  `DECLINED`/`BUSY` → Missed; our own device's `ACCEPTED` → `Started` (CS L3803-3810 keeps only
+  Missed from `ringUpdateToEvent`, anything else not ringing is `Started`). The event's ringer
+  is the message's sender: the canceller, and for a response **us** (RR L2076-2082 passes the
+  sender), so its direction is outgoing (CD `getCallDirectionFromRingerId` L509-520). (Corrects
+  the plan's "own `ACCEPTED` → Accepted".)
+- **"ringerId must be same", CONFIRMED** (CD `transitionCallHistory` L666-690, the throw
+  caught at L1090-1097: the line is left as it is): an update whose ringer differs from a known
+  ringer of the line (an incoming line's creator; us for an outgoing one), or whose direction
+  differs, changes nothing, unless the line is an incoming `GenericGroupCall` with no ringer
+  (`isGroupCallHistoryWithUnknownCreator`, L588-595), which takes the event's direction and
+  ringer (`nextRingerId`, L728). The ring still ends and the id is still noted.
 - **Group ring checks, CONFIRMED** (CS `#handleGroupCallRingUpdate` L3680-3751): the group is
   stored, not blocked, accepted (`ignoreEmptyConvo`), not left, we and the ringer are members,
   not terminated; announcements-only → the ringer is an admin. Failing any: nothing at all.
-  Outcome (CS L3753-3824): `Requested` and not cancelled before → rings, line `Ringing`;
-  `Requested` but cancelled before → no ring, a "started" line (`GenericGroupCall`); any other
-  update notes the ring id as cancelled, ends the ring, and the line follows
-  `ringUpdateToEvent`.
+  Outcome (CS L3753-3824): `Requested` and not cancelled before → rings, whatever line the
+  call has (`shouldRing` looks only at the cancelled ids, busy, mute and the setting), line
+  event Ringing; `Requested` but cancelled before → no ring, line event Started; any other
+  update notes the ring id as cancelled, ends the ring, and the line event is as above.
 - **DIFFERS, nothing is sent automatically (plan R5).** Desktop's RingRTC answers an offer
   while another call rings with `Busy`, and one from an unaccepted chat with `NeedPermission`
   (CS L3462-3530); Desktop cancels a group ring as `Busy` while busy and re-cancels a ring
@@ -5564,11 +5574,16 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   nothing else of it, a hangup beside the offer included, is read). Desktop also sends
   `NeedPermission` here; signal-web does not (R5). signal-web mirrors this for a stored direct
   chat (test `a_message_request_gets_a_missed_line_and_no_ring`); the chat stays a request (its
-  line is now a message: no longer empty). DIFFERS: an offer without an id, or an envelope
-  without a timestamp, leaves nothing (Desktop asserts the id, `assertDev`, L3481, and records
-  a call without them).
+  line is now a message: no longer empty). The line takes the sender's timestamp, as Desktop's
+  history does (`eventTimestamp = envelope.timestamp`), so a requester can date it, and raise
+  the chat's `last_ts`, as it likes; every other line takes server time (R7). INFERRED, no
+  DIFFERS: an offer without an id leaves nothing; Desktop's `assertDev` (L3481) only logs in a
+  release build, but `getCallDetailsFromEndedDirectCall` then calls `callId.toString()` (CD
+  L555) and `parseStrict` checks the details, so it most likely throws and records nothing
+  too. DIFFERS: an envelope without a timestamp (0) leaves nothing; Desktop would date the line
+  0.
 - **Offers.** A contact's offer goes to its stored chat, or (R10) to a new one. A call already
-  indexed (a line or a tombstone) leaves nothing (one line per call). Older than 60 s (§12.2):
+  indexed leaves nothing (one line per call). Older than 60 s (§12.2):
   a Missed line, no ring. Otherwise a `Pending` line at the envelope's server time and a ring
   for 60 s. From our own ACI, only a group ring response counts (offers, hangups and rings
   are ignored).
@@ -5580,16 +5595,19 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   INFERRED: in a chat not accepted for calls a hangup is ignored, so a request's Missed line
   stays Missed (Desktop handled the offer raw and never gave it to RingRTC, which ignores a
   hangup for a call it does not know).
-- **Group rings** follow §12.2 (checks, outcomes). The cancelled ring ids are memory only (the
-  newest 64, cleared on lock and wipe; Desktop keeps them in its database: INFERRED, no effect
-  within a session). A ring rings once: the same ring id again leaves nothing. The ringer's
-  cancel, an expired ring and our own device's response note the id as cancelled and end the
-  ring; a response from no line creates one only when it gives Missed (Accepted would be
-  `Joined` from none). DIFFERS: such a Missed line has no creator; Desktop names the
-  responding account (us) as the ringer (RR L2076-2082 passes the sender), and a line here
-  never names us. The bar's names: the ringer's, then the first two other members in member
-  order (not the ringer, not us), and the count of the others (Desktop `IncomingCallBar`
-  L105-200).
+- **Group rings** follow §12.2 (checks, outcomes, the ringer rule). The cancelled ring ids are
+  memory only (the newest 64, cleared on lock and wipe; Desktop keeps them in its database:
+  INFERRED, no effect within a session). A ring rings even when its call already has a line:
+  the era id and the ring id give the same call id (RR `group_call.rs` `RingId::from_era_id`),
+  and the caller's `groupCallUpdate` often comes first; its "started" line turns `Ringing` and
+  takes the ringer as its creator. The same ring again while it rings shows no second bar. A
+  member's cancel of another member's ring ends the ring and notes the id, and leaves that
+  ringer's line as it is. Our own device's response ends the ring and notes the id; a line of
+  another ringer stays (`Ringing`); a "started" line with no creator turns outgoing; with no
+  line, an outgoing line (from our ACI, no creator: an outgoing line has none) is created:
+  `GenericGroupCall` for an accept, Missed for a decline or busy. The bar's names: the ringer's,
+  then the first two other members in member order (not the ringer, not us), and the count of
+  the others (Desktop `IncomingCallBar` L105-200).
 - **`groupCallUpdate`** (§12.4): checked as a message (timestamp, first delivery), in a group
   whose state is stored, that has not ended, with us and the sender as members
   (`handleDataMessage.preload.ts` L336-349, L866-871); creating needs the full group gate and
@@ -5619,8 +5637,15 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   takes the group's timer). A stranger (direct, not accepted for calls, no stored chat) gets
   nothing: no conversation, no line, no event.
 - **Lines and timers (R6, UNCONFIRMED in Desktop: remote config).** A new line takes its chat's
-  timer, started at its creation (server time). A line gone when its timer ran out leaves its
-  `callidx` entry as a tombstone (R4): nothing recreates it.
+  timer, started at its creation (server time). Maximum security (owner ruling, Task 3 fix
+  round 1): every removal of a line (its timer, a wipe, a later delete; `expiry::remove` →
+  `receive::drop_call_index_of`) deletes its `callidx` entry too, so no call id, line id or
+  call time outlives the line. A later event for that call can then make a new line (the
+  plan's R4 tombstone no longer holds for a removed line).
+- **Saving a line** (CD `saveCallHistory` L1390-1400): every save, an update too, raises the
+  chat's `last_ts` to the call-history timestamp and un-hides a chat deleted on the phone.
+- **The 16-ring bound**: a ring dropped past it ends as its timeout would: its line goes Missed
+  (`calls::Rings`, the ring worker). A wipe of the chat ends its rings after that commit.
 
 ---
 

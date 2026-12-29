@@ -425,6 +425,9 @@ pub(crate) async fn remove<B: KvBackend + Clone>(
     crate::receive::drop_edit_index(store, m).await?;
     crate::receive::drop_quote_index(store, m).await?;
     store.delete(NS_MSGIDX, &m.id).await?;
+    // A call line's index entry goes with it (maximum security: nothing
+    // of the call outlives its line).
+    crate::receive::drop_call_index_of(store, m).await?;
     store.delete(&msg_ns(&m.conv_id), &m.id).await
 }
 

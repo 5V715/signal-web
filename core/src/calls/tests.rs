@@ -702,8 +702,22 @@ fn rings_are_bounded_oldest_first() {
         r.apply(RingOp::Start(ring(&format!("c{i}"), i, RingKind::Audio)), 0);
     }
     let evs = r.apply(RingOp::Start(ring("new", 99, RingKind::Audio)), 0);
-    assert_eq!(evs, vec![ended("c0"), ringing("new")]);
+    // The oldest is not ended here: the worker takes it at once and ends
+    // it as a timeout (its line goes Missed).
+    assert_eq!(evs, vec![ringing("new")]);
     assert_eq!(r.len(), MAX_RINGS);
+    assert_eq!(r.next_due(), Some(0));
+    assert!(r.ringing().iter().all(|(c, _, _)| c != "c0"));
+    let due = r.due(0);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].conv_id, "c0");
+    assert_eq!(r.ended("c0"), ended("c0"));
+    assert_eq!(r.next_due(), Some(RING_TIMEOUT_MS));
+    // An evicted ring still ends with the connection.
+    r.apply(RingOp::Start(ring("newer", 100, RingKind::Audio)), 0);
+    let all = r.clear_all();
+    assert_eq!(all.len(), MAX_RINGS + 1, "c1 evicted, then every chat");
+    assert!(all.contains(&ended("c1")));
 }
 
 #[test]

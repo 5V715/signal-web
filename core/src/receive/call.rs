@@ -27,11 +27,14 @@
 //!   its ring ends (plan R8); with no index entry it is ignored.
 //! - **Group ring** (Desktop `#handleGroupCallRingUpdate`, L3680-3824,
 //!   RingRTC `call_manager.rs` L1977-2030): the group passes
-//!   [`Receiver::call_group`]. A ring rings (a `Ringing` line), unless its
-//!   id was cancelled before (a "started" line, no ring); a cancel or an
-//!   expired ring notes the id cancelled, ends the ring and the line goes
-//!   Missed.
-//! - **Group ring response** (RingRTC L2032-2088): only from our own ACI.
+//!   [`Receiver::call_group`]. A ring rings whatever line its call has
+//!   (line event Ringing), unless its id was cancelled before (line event
+//!   Started, no ring); a cancel or an expired ring notes the id
+//!   cancelled, ends the ring and the line event is Missed. The event's
+//!   ringer is the sender: Desktop's "ringerId must be same" (CD L673-678)
+//!   leaves a line of another ringer as it is.
+//! - **Group ring response** (RingRTC L2032-2088): only from our own ACI,
+//!   with us as the ringer ([`Receiver::on_group_response`]).
 //! - **`groupCallUpdate`** (Desktop `handleGroupCallUpdateMessage`,
 //!   `handleDataMessage.preload.ts` L842-903): a "started" line, created
 //!   only in an accepted group (admin in announcements-only); an existing
@@ -40,8 +43,9 @@
 //! Every line write raises the chat's `last_ts`, never `unread` (lines are
 //! `Read`, plan R2), gives a new line the chat's timer (R6), stores a chat
 //! not stored yet (R10) and emits `MessageAdded`/`MessageUpdated` and
-//! `ConversationUpdated`. An index entry whose line is gone (deleted, or
-//! its timer ran out) is a tombstone (R4): nothing recreates it.
+//! `ConversationUpdated`. Removing a line removes its index entry
+//! ([`drop_call_index_of`]); an entry without a readable line is left
+//! alone (a tombstone).
 
 use super::*;
 use crate::calls::{self, CallEv, CallSignal, CallStatus, HangupKind, RingKind, RingOp};
@@ -83,6 +87,34 @@ pub(super) fn group_gate(s: &StoredGroupState, sender: &Aci) -> bool {
     !s.terminated
         && matches!(s.our_status, MembershipStatus::Member { .. })
         && (!s.announcements_only || admin)
+}
+
+/// Delete the `callidx` entry of call line `m` (buffered), when it names
+/// `m`: every removal of a line ([`expiry::remove`]: the disappearing
+/// timer's sweep, a wipe, a later delete) takes its entry too, so no call
+/// id, line id or call time outlives the line. Not a line: nothing.
+pub(crate) async fn drop_call_index_of<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    m: &Message,
+) -> Result<(), CoreError> {
+    let Some(line) = &m.call else {
+        return Ok(());
+    };
+    let key = call_index_key(&m.conv_id, line.call_id);
+    let names_it = match store
+        .get_with(NS_CALLIDX, &key, CallIndexRecord::decode)
+        .await
+    {
+        Ok(Some(CallIndexRecord::V1 { line_id, .. })) => line_id.as_deref() == Some(m.id.as_str()),
+        Ok(None) => false,
+        // Unreadable: it can name nothing else; it goes.
+        Err(CoreError::Decode(_)) => true,
+        Err(e) => return Err(e),
+    };
+    if names_it {
+        store.delete(NS_CALLIDX, &key).await?;
+    }
+    Ok(())
 }
 
 impl<B: KvBackend + Clone> Receiver<B> {
@@ -150,9 +182,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// the chat is not such a request (the message is read on). Otherwise
     /// the message ends here: nothing when it came to our PNI; else one
     /// Missed line (Desktop `LocalCallEvent.Missed`) dated by the
-    /// envelope's timestamp. DIFFERS: an offer without an id, or an
-    /// envelope without a timestamp, leaves nothing (Desktop asserts and
-    /// records a call without them).
+    /// envelope's timestamp (the sender's: Desktop's too). An offer without
+    /// an id leaves nothing (Desktop's `assertDev` only logs, then its
+    /// call details most likely throw: INFERRED). DIFFERS: an envelope
+    /// without a timestamp leaves nothing.
     async fn offer_in_request(
         &self,
         d: &Decrypted,
@@ -185,7 +218,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let done = self
             .call_line(
                 (conv, None),
-                (call_id, false),
+                (call_id, false, None),
                 CallEv::LocalMissed,
                 Some(client_ts),
                 Some(new),
@@ -242,7 +275,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let done = self
             .call_line(
                 (conv, names),
-                (call_id, false),
+                (call_id, false, None),
                 ev,
                 Some(d.received_ms),
                 Some(new),
@@ -316,7 +349,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let done = self
             .call_line(
                 (conv, None),
-                (call_id, false),
+                (call_id, false, None),
                 ev,
                 Some(d.received_ms),
                 None,
@@ -434,7 +467,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             let done = self
                 .call_line(
                     (conv, names),
-                    (call_id, true),
+                    (call_id, true, Some(&d.sender)),
                     CallEv::LocalMissed,
                     Some(d.received_ms),
                     Some(new),
@@ -452,7 +485,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             let done = self
                 .call_line(
                     (conv, names),
-                    (call_id, true),
+                    (call_id, true, Some(&d.sender)),
                     CallEv::LocalStarted,
                     Some(d.received_ms),
                     Some(new),
@@ -461,32 +494,29 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 .await?;
             return Ok(done.events);
         }
-        // It rings once.
-        if self.call_index(&conv_id, call_id).await?.is_some() {
-            return Ok(vec![]);
-        }
+        // It rings, whatever line its call has (`shouldRing` looks only at
+        // the cancelled ids, CS L3757-3801): a `groupCallUpdate` line
+        // turns `Ringing`; a line of another ringer stays as it is.
         let view = self.group_ring_view(&state, ringer).await;
         let done = self
             .call_line(
                 (conv, names),
-                (call_id, true),
+                (call_id, true, Some(&d.sender)),
                 CallEv::LocalRinging,
                 Some(d.received_ms),
                 Some(new),
                 d.received_ms,
             )
             .await?;
-        if !done.events.is_empty() {
-            self.call_ops.borrow_mut().push(RingOp::Start(calls::Ring {
-                conv_id,
-                call_id,
-                kind: RingKind::Group,
-                peer: Some(*ringer),
-                group: Some((*group_id, ring_id)),
-                view,
-                deadline_ms: 0,
-            }));
-        }
+        self.call_ops.borrow_mut().push(RingOp::Start(calls::Ring {
+            conv_id,
+            call_id,
+            kind: RingKind::Group,
+            peer: Some(*ringer),
+            group: Some((*group_id, ring_id)),
+            view,
+            deadline_ms: 0,
+        }));
         Ok(done.events)
     }
 
@@ -520,12 +550,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
     }
 
-    /// A ring response from one of our own devices (RingRTC L2032-2088;
-    /// Desktop L3815-3824): the ring id is noted cancelled, the ring ends,
-    /// and the line follows (Accepted → accepted; Declined, Busy → missed).
-    /// With no line, one is created only when that gives Missed (with no
-    /// creator: DIFFERS, Desktop names us as the ringer, which a line here
-    /// never names).
+    /// A ring response from one of our own devices (RingRTC L2032-2088):
+    /// the ring id is noted cancelled and the ring ends. RingRTC names
+    /// *us* as the ringer (L2076-2082), and Desktop turns any update but a
+    /// Missed one into `Started` (CS L3797-3810; `ringUpdateToEvent` CD
+    /// L457-465): Accepted → `LocalStarted`, Declined and Busy →
+    /// `LocalMissed`, with us as the ringer. So a line of another ringer
+    /// stays as it is (CD "ringerId must be same", L673-678), a line with
+    /// no creator turns ours (outgoing, L684-690), and with no line an
+    /// outgoing line is created (CD `getCallDirectionFromRingerId`
+    /// L509-520).
     async fn on_group_response(
         &self,
         d: &Decrypted,
@@ -540,26 +574,27 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let call_id = calls::call_id_from_ring(ring_id);
         let conv_id = conv.id.clone();
         let ev = match kind {
-            calls::RingResponseKind::Accepted => CallEv::LocalAccepted,
+            calls::RingResponseKind::Accepted => CallEv::LocalStarted,
             calls::RingResponseKind::Declined | calls::RingResponseKind::Busy => {
                 CallEv::LocalMissed
             }
         };
-        let new = (ev == CallEv::LocalMissed).then(|| NewLine {
-            sender: d.sender.clone(),
+        let own = self.our_aci_str();
+        let new = NewLine {
+            sender: own.clone(),
             ts: d.received_ms,
             group: true,
             video: true,
-            incoming: true,
+            incoming: false,
             creator: None,
-        });
+        };
         let done = self
             .call_line(
                 (conv, names),
-                (call_id, true),
+                (call_id, true, Some(&own)),
                 ev,
                 Some(d.received_ms),
-                new,
+                Some(new),
                 d.received_ms,
             )
             .await?;
@@ -658,7 +693,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let done = self
             .call_line(
                 (conv, names),
-                (call_id, true),
+                (call_id, true, None),
                 CallEv::LocalStarted,
                 Some(client_ts),
                 Some(new),
@@ -693,10 +728,18 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Err(e) => return Err(e),
         };
         let now = server_now.unwrap_or(0);
+        let ringer = ring
+            .peer
+            .filter(|_| ring.kind == RingKind::Group)
+            .map(|a| a.service_id_string());
         let done = self
             .call_line(
                 (conv, None),
-                (ring.call_id, ring.kind == RingKind::Group),
+                (
+                    ring.call_id,
+                    ring.kind == RingKind::Group,
+                    ringer.as_deref(),
+                ),
                 CallEv::LocalMissed,
                 server_now,
                 None,
@@ -752,29 +795,35 @@ impl<B: KvBackend + Clone> Receiver<B> {
     }
 
     /// Apply `ev` (at call-history time `ev_ts`; `None`: the stored one) to
-    /// the line of `call` (call id, whether a group call) in `conv` (with its name record when it
-    /// is new, R10), as Desktop's `updateCallHistoryFromLocalEvent` does
-    /// (CD `transitionCallHistory` L656-742, `saveCallHistory` L1218-1408).
+    /// the line of `call` (call id, whether a group call, the event's
+    /// ringer if known) in `conv` (with its name record when it is new,
+    /// R10), as Desktop's `updateCallHistoryFromLocalEvent` does (CD
+    /// `transitionCallHistory` L656-742, `saveCallHistory` L1218-1408).
     /// - A tombstone (an entry without a live line, or an unreadable one):
     ///   nothing (R4).
-    /// - A line: its status follows [`calls::transition`] (a line of the
-    ///   other kind, or a transition Desktop throws on, is left), the
-    ///   entry's timestamp [`calls::transition_ts`]; written only when one
-    ///   changed, with a `MessageUpdated` and a `ConversationUpdated` when
-    ///   the status did.
+    /// - A line: Desktop's asserts first (L666-690; a failed one leaves
+    ///   the line, L1090-1097): the same call and kind; for a group line,
+    ///   the same ringer when both are known (an incoming line's creator,
+    ///   us for an outgoing one), and the same direction (an event from us
+    ///   is outgoing) unless the line is a "started" one of unknown
+    ///   creator, which takes the event's. Then its status follows
+    ///   [`calls::transition`], a missing creator becomes the ringer
+    ///   (`nextRingerId`, L728) and the entry's timestamp
+    ///   [`calls::transition_ts`]. Every save raises the chat's `last_ts`
+    ///   to the call-history timestamp and un-hides it (L1390-1400).
     /// - No entry: `new`, if given and the transition from none gives a
     ///   status, becomes a line created at server time `received_ms` (R6
     ///   timer, R7 id).
     async fn call_line(
         &self,
         conv: (Conversation, Option<Names>),
-        call: (u64, bool),
+        call: (u64, bool, Option<&str>),
         ev: CallEv,
         ev_ts: Option<u64>,
         new: Option<NewLine>,
         received_ms: u64,
     ) -> Result<LineDone, CoreError> {
-        let (call_id, group) = call;
+        let (call_id, group, ringer) = call;
         let (mut conv, names) = conv;
         let skip = |indexed| LineDone {
             events: vec![],
@@ -806,47 +855,96 @@ impl<B: KvBackend + Clone> Receiver<B> {
             Ok(None) | Err(CoreError::Decode(_)) => return Ok(skip(true)),
             Err(e) => return Err(e),
         };
+        let own = self.our_aci_str();
         let Some(line) = m.call.as_mut() else {
             return Ok(skip(true));
         };
         if line.group != group || line.call_id != call_id {
             return Ok(skip(true));
         }
-        let Some(status) = calls::transition(Some(line.status), ev, line.group, line.incoming)
+        let before = line.clone();
+        if line.group
+            && let Some(r) = ringer
+        {
+            let line_ringer = if line.incoming {
+                line.creator.as_deref()
+            } else {
+                Some(own.as_str())
+            };
+            if line_ringer.is_some_and(|l| l != r) {
+                return Ok(skip(true));
+            }
+            let incoming = r != own;
+            if incoming != line.incoming {
+                let unknown_creator = line.incoming
+                    && line.creator.is_none()
+                    && line.status == CallStatus::GenericGroupCall;
+                if !unknown_creator {
+                    return Ok(skip(true));
+                }
+                line.incoming = incoming;
+            }
+            if line.incoming && line.creator.is_none() {
+                line.creator = Some(r.to_owned());
+            }
+        }
+        let Some(status) = calls::transition(Some(before.status), ev, line.group, line.incoming)
         else {
             return Ok(skip(true));
         };
-        let ts = calls::transition_ts(Some((line.status, idx_ts)), ev, ev_ts.unwrap_or(idx_ts));
-        let changed = status != line.status;
+        line.status = status;
+        let ts = calls::transition_ts(Some((before.status, idx_ts)), ev, ev_ts.unwrap_or(idx_ts));
+        let changed = *line != before;
         if ts != idx_ts {
             self.put_call_index(&conv.id, call_id, Some(line_id), ts)
                 .await?;
         }
-        if !changed {
-            return Ok(skip(true));
+        if changed {
+            put_message(&self.store, &m).await?;
         }
-        line.status = status;
-        conv.last_ts = conv.last_ts.max(m.ts);
-        put_conversation(&self.store, &conv).await?;
-        put_message(&self.store, &m).await?;
-        let own = self.our_aci_str();
+        let conv_changed = self.save_conversation(&mut conv, ts).await?;
+        let mut events = vec![];
+        if changed {
+            events.push(Event::MessageUpdated {
+                message: with_member_names(
+                    &self.store,
+                    &m,
+                    MessageView::from(&m),
+                    &mut MemberNames::for_account(Some(&own)),
+                )
+                .await,
+            });
+        }
+        if changed || conv_changed {
+            events.push(Event::ConversationUpdated {
+                conversation: self.titled_event(conv, None).await?,
+            });
+        }
         Ok(LineDone {
-            events: vec![
-                Event::MessageUpdated {
-                    message: with_member_names(
-                        &self.store,
-                        &m,
-                        MessageView::from(&m),
-                        &mut MemberNames::for_account(Some(&own)),
-                    )
-                    .await,
-                },
-                Event::ConversationUpdated {
-                    conversation: self.titled_event(conv, None).await?,
-                },
-            ],
+            events,
             indexed: true,
         })
+    }
+
+    /// Desktop's `saveCallHistory` for the chat (CD L1390-1400): `last_ts`
+    /// raised to the call-history timestamp `call_ts`, and a chat deleted
+    /// on the phone un-hidden ([`accept::note_new_message`]). Buffered;
+    /// whether anything changed.
+    async fn save_conversation(
+        &self,
+        conv: &mut Conversation,
+        call_ts: u64,
+    ) -> Result<bool, CoreError> {
+        let hidden = accept::is_hidden(&self.store, &conv.id).await?;
+        if hidden {
+            accept::note_new_message(&self.store, &conv.id, false).await?;
+        }
+        let raised = call_ts > conv.last_ts;
+        if raised {
+            conv.last_ts = call_ts;
+            put_conversation(&self.store, conv).await?;
+        }
+        Ok(hidden || raised)
     }
 
     /// [`Self::call_line`] for a call with no index entry: the line `new`
@@ -944,9 +1042,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }),
             edit_failed: None,
         };
+        let call_ts = calls::transition_ts(None, ev, ev_ts.unwrap_or(new.ts));
         // As `store_message`: the index and the chat first, the record last.
         self.store.put(NS_MSGIDX, &id, &conv.id).await?;
-        conv.last_ts = conv.last_ts.max(ts);
+        conv.last_ts = conv.last_ts.max(call_ts);
         put_conversation(&self.store, conv).await?;
         expiry::track(&self.store, &m).await?;
         // A new line counts as a message (Desktop `incrementMessageCount`,
@@ -955,7 +1054,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
         if !new.incoming {
             note_sent_in(&self.store, &conv.id).await?;
         }
-        let call_ts = calls::transition_ts(None, ev, ev_ts.unwrap_or(new.ts));
         self.put_call_index(&conv.id, call_id, Some(id), call_ts)
             .await?;
         put_message(&self.store, &m).await?;

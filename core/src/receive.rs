@@ -1828,6 +1828,11 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// The `X-Signal-Timestamp` of the delivery being handled (set by the
     /// client before each envelope; `None`: none), for the message age.
     delivery_header_ms: Cell<Option<u64>>,
+    /// Chats whose history was wiped by the envelope being handled
+    /// ([`Self::wipe_history`]); drained per envelope by `serve`
+    /// ([`Self::take_wiped_convs`]), which ends their rings after the
+    /// batch's commit. Memory only.
+    wiped_convs: RefCell<Vec<String>>,
 }
 
 /// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
@@ -1945,6 +1950,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             call_ops: RefCell::new(vec![]),
             cancelled_rings: RefCell::default(),
             delivery_header_ms: Cell::new(None),
+            wiped_convs: RefCell::new(vec![]),
         })
     }
 
@@ -2145,6 +2151,13 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// applies the batch's after its commit.
     pub(crate) fn take_call_ops(&self) -> Vec<crate::calls::RingOp> {
         std::mem::take(&mut *self.call_ops.borrow_mut())
+    }
+
+    /// The chats wiped since the last call (cleared): `serve` ends their
+    /// rings after the batch's commit (and drops the list when `handle`
+    /// failed).
+    pub(crate) fn take_wiped_convs(&self) -> Vec<String> {
+        std::mem::take(&mut *self.wiped_convs.borrow_mut())
     }
 
     /// The `X-Signal-Timestamp` of the next delivery (`None`: it had none),
@@ -3784,8 +3797,10 @@ impl<B: KvBackend + Clone> Receiver<B> {
             self.drop_held_edits_of(&m);
             self.drop_held_reactions_of(&m);
         }
-        // Its calls are forgotten: a later hangup or ring finds no line.
+        // Its calls are forgotten: a later hangup or ring finds no line,
+        // and its ring ends after the commit.
         self.drop_call_index(conv_id).await?;
+        self.wiped_convs.borrow_mut().push(conv_id.to_owned());
         self.store.delete(NS_SENTIN, conv_id).await?;
         // The session's listed answer goes with the flag.
         self.sent_listed.forget(conv_id);
@@ -4726,6 +4741,7 @@ fn wipes_quote(old: &Message, new: &Message) -> bool {
 }
 
 mod call;
+pub(crate) use call::drop_call_index_of;
 mod delete;
 mod edit;
 mod quote;
