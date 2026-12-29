@@ -57,10 +57,10 @@ test("names_match_the_service_worker", async () => {
   assert.equal(opened, SW_META_DB);
 });
 
-test("clears_registrations_then_release_caches_then_meta_under_the_install_lock", async () => {
+test("unregisters_first_then_clears_release_caches_and_meta_under_the_install_lock", async () => {
   const { store, log } = fakeStore();
   assert.equal(await clearInstall(store), true);
-  assert.deepEqual(log, ["lock", "unregister", "unregister", "keys", "deleteCache:release-6", "deleteCache:release-7",
+  assert.deepEqual(log, ["unregister", "unregister", "lock", "keys", "deleteCache:release-6", "deleteCache:release-7",
     "deleteDatabase:sw-meta", "unlock"]);
 });
 
@@ -68,7 +68,7 @@ test("an_unregister_failure_touches_nothing_else", async () => {
   for (const mode of ["false", "reject"]) {
     const { store, log } = fakeStore({ fail: { unregister: mode } });
     assert.equal(await clearInstall(store), false, mode);
-    assert.ok(!log.some((e) => e === "keys" || e.startsWith("deleteCache:") || e.startsWith("deleteDatabase:")),
+    assert.ok(!log.some((e) => e === "lock" || e === "keys" || e.startsWith("deleteCache:") || e.startsWith("deleteDatabase:")),
       `${mode}: ${JSON.stringify(log)}`);
   }
 });
@@ -105,10 +105,43 @@ test("waits_for_a_running_install", async () => {
   });
   const p = clearInstall(store);
   for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
-  assert.ok(!log.includes("unregister"), JSON.stringify(log));
+  // Unregistered already (no lock needed); nothing is deleted while the install holds the lock.
+  assert.ok(log.includes("unregister") && log.includes("lock-wait"), JSON.stringify(log));
+  assert.ok(!log.some((e) => e === "keys" || e.startsWith("deleteCache:") || e.startsWith("deleteDatabase:")), JSON.stringify(log));
   release_();
   assert.equal(await p, true);
-  assert.ok(log.indexOf("lock") < log.indexOf("unregister"), JSON.stringify(log));
+  assert.ok(log.lastIndexOf("unregister") < log.indexOf("lock") && log.indexOf("lock") < log.indexOf("keys"), JSON.stringify(log));
+});
+
+test("an_install_job_that_unregister_waits_for_can_take_the_lock", async () => {
+  // As in the browser: unregister() waits for a running install job, whose install event asks for
+  // INSTALL_LOCK. Holding the lock across unregister would stall both until the browser gives up.
+  let held = Promise.resolve();
+  const mutex = (fn) => {
+    const run = held.then(() => fn());
+    held = run.catch(() => {});
+    return run;
+  };
+  let installDone;
+  const installJob = new Promise((r) => { installDone = r; });
+  const log = [];
+  const store = {
+    async registrations() {
+      // The install event asks for the lock just as the reset starts.
+      void mutex(async () => { log.push("install"); }).then(() => installDone());
+      return [{ async unregister() { await installJob; log.push("unregister"); return true; } }];
+    },
+    async cacheKeys() { log.push("keys"); return ["release-1"]; },
+    async deleteCache(name) { log.push(`deleteCache:${name}`); return true; },
+    async deleteDatabase(name) { log.push(`deleteDatabase:${name}`); },
+    withInstallLock: (fn) => mutex(async () => { log.push("lock"); return fn(); }),
+  };
+  let timer;
+  const stalled = new Promise((r) => { timer = setTimeout(() => r("stalled"), 500); });
+  const result = await Promise.race([clearInstall(store), stalled]);
+  clearTimeout(timer);
+  assert.equal(result, true, JSON.stringify(log));
+  assert.deepEqual(log, ["install", "unregister", "lock", "keys", "deleteCache:release-1", "deleteDatabase:sw-meta"]);
 });
 
 test("never_rejects", async () => {
@@ -116,6 +149,9 @@ test("never_rejects", async () => {
   assert.equal(await clearInstall(store), false);
   const { store: s2 } = fakeStore({ lock: async () => { throw new Error("rejected"); } });
   assert.equal(await clearInstall(s2), false);
+  const { store: s3 } = fakeStore();
+  s3.registrations = async () => { throw new Error("no registrations"); };
+  assert.equal(await clearInstall(s3), false);
 });
 
 /** A fake IDBOpenDBRequest-like request that fires the given events in order on the next ticks. */
@@ -157,7 +193,7 @@ test("browser_store_uses_the_page_apis", async () => {
   {
     const { g, calls } = fakeGlobals();
     assert.equal(await clearInstall(browserInstallStore(g)), true);
-    assert.deepEqual(calls, [`lock:${INSTALL_LOCK}`, "getRegistrations", "unregister", "keys", "delete:release-1",
+    assert.deepEqual(calls, ["getRegistrations", "unregister", `lock:${INSTALL_LOCK}`, "keys", "delete:release-1",
       "deleteDatabase:sw-meta"]);
   }
   {

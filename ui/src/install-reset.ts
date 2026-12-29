@@ -25,18 +25,21 @@ export interface InstallStore {
 }
 
 /**
- * Unregister, then delete the release caches, then the meta database, all under
- * INSTALL_LOCK so a running service worker install cannot recreate them halfway.
- * An unregister failure stops before anything is deleted (the install stays
- * intact). A later failure is recorded and the remaining deletions still run.
+ * Unregister every registration first, without the lock: unregister() waits for a running
+ * install job, whose install event asks for INSTALL_LOCK, so holding the lock across it would
+ * stall both until the browser gives up. Once unregistered, no new install job can run.
+ * Then delete the release caches and the meta database under INSTALL_LOCK, so an install or
+ * update check still running in the old worker cannot recreate them halfway.
+ * An unregister failure stops before anything is deleted and before the lock is taken (the
+ * install stays intact). A later failure is recorded and the remaining deletions still run.
  * true only if every step succeeded. Never rejects.
  */
 export async function clearInstall(store: InstallStore): Promise<boolean> {
   try {
+    for (const reg of await store.registrations()) {
+      if ((await reg.unregister()) !== true) return false;
+    }
     return await store.withInstallLock(async () => {
-      for (const reg of await store.registrations()) {
-        if ((await reg.unregister()) !== true) return false;
-      }
       let ok = true;
       for (const key of await store.cacheKeys()) {
         if (!key.startsWith(RELEASE_CACHE_PREFIX)) continue;
