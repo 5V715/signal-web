@@ -1902,7 +1902,8 @@ test("overflow_menu_closes_with_the_chat_and_waits_for_other_overlays", () => {
 // ---- pin from signal-web: the header menu (Pin chat / Unpin chat), limit and error toasts ----
 
 const pinsSent = (r) => r.sent.filter((a) => a.t === "pinChat" || a.t === "unpinChat");
-const callStatusOf = (document) => document.querySelector(".chats > .call-status");
+/** The status region: a body child after the app root, outside what the dialogs make inert (final review 3). */
+const callStatusOf = (document) => document.querySelector("body > .call-status");
 /** Four pinned chats besides CONV and CONV2 (the limit, Desktop's 4). */
 const FOUR_PINNED = [0, 1, 2, 3].map((p) => ({ id: "aci:p" + p, kind: "direct", title: "P" + p, lastTs: 10 + p, unread: 0, autoKeep: false, pinned: p }));
 
@@ -2137,6 +2138,87 @@ test("removed_open_chat_offers_unpin_but_not_pin", () => {
   assert.deepEqual(menuLabels(p.document), ["Unpin chat"]);
   p.click(menuItem(p.document, "Unpin chat"));
   assert.deepEqual(pinsSent(p), [{ t: "unpinChat", convId: CONV.id }]);
+});
+
+test("pin_failed_under_an_open_dialog_is_announced", () => {
+  // Final review 3: a pin answer while another dialog makes the app root inert is still in the
+  // accessibility tree: the region is outside the root, where it was drawn (bottom centre).
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  const region = callStatusOf(d);
+  assert.ok(region !== null && region.closest(".app") === null, "outside the inert root");
+  assert.ok(region.previousElementSibling === d.querySelector(".app"), "right after the app root");
+  r.click(chatOverflow(d));
+  assert.ok(d.querySelector(".app").inert, "a menu makes the root inert");
+  r.h.apply({ t: "pinFailed", convId: CONV.id, pinned: true, code: "failed" });
+  r.run(0);
+  assert.ok(region.textContent === "An error has occurred");
+  assert.ok(region.closest("[inert]") === null, "not inside anything inert");
+  // Another screen empties it; the chats screen drawn again keeps the one region.
+  r.h.apply({ t: "screen", screen: "otherTab" });
+  assert.ok(region.textContent === "");
+  r.h.apply({ t: "screen", screen: "chats" });
+  assert.equal(d.querySelectorAll(".call-status").length, 1);
+  assert.ok(callStatusOf(d) === region);
+});
+
+test("desktop_more_info_is_hidden_with_nothing_to_offer", () => {
+  // Final review 8 (N1): on desktop the removed, unpinned open chat's ⋯ would open nothing.
+  const r = phoneChat({ layout: "desktop" });
+  const d = r.document;
+  assert.ok(chatOverflow(d).hidden === false);
+  r.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(chatOverflow(d).hidden === true, "hidden for the removed unpinned chat");
+  // Tablet and phone keep it (Keep media automatically).
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.ok(chatOverflow(d).hidden === false);
+  r.h.apply({ t: "layout", mode: "desktop", touch: false });
+  assert.ok(chatOverflow(d).hidden === true);
+  // A new message brings it back: listed again, so Pin chat is offered.
+  r.h.apply({ t: "conversations", items: [{ ...CONV, lastTs: 60 }] });
+  assert.ok(chatOverflow(d).hidden === false, "shown again");
+  r.click(chatOverflow(d));
+  assert.deepEqual(menuLabels(d), ["Pin chat"]);
+  // A pinned chat removed while open keeps it: it may be unpinned.
+  const p = phoneChat({ layout: "desktop" });
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  assert.ok(chatOverflow(p.document).hidden === false);
+});
+
+test("pin_done_clears_pending_and_never_shows_a_pin", () => {
+  // Final review 9 (N2): the worker's pinDone answers a resolved setPinned whose update cannot
+  // come (the removed open chat; an Unchanged result while this view is stale). It only makes
+  // the toggle work again: the pin state shown stays what the core's updates said.
+  const p = phoneChat({ layout: "desktop" });
+  const d = p.document;
+  p.h.apply({ t: "conversations", items: [{ ...CONV, pinned: 0 }] });
+  p.h.apply({ t: "conversationRemoved", convId: CONV.id });
+  p.click(chatOverflow(d));
+  p.click(menuItem(d, "Unpin chat"));
+  p.click(chatOverflow(d));
+  assert.equal(menuItem(d, "Unpin chat").getAttribute("aria-disabled"), "true", "in flight");
+  p.h.apply({ t: "pinDone", convId: CONV.id });
+  assert.deepEqual(menuLabels(d), ["Unpin chat"], "no pin state change shown");
+  assert.equal(menuItem(d, "Unpin chat").hasAttribute("aria-disabled"), false, "works again");
+  assert.equal(p.live(0), 0, "nothing said");
+  // A pin answered Unchanged (the view was stale): enabled again, still shown unpinned.
+  const r = phoneChat({ layout: "desktop" });
+  const e = r.document;
+  r.click(chatOverflow(e));
+  r.click(menuItem(e, "Pin chat"));
+  r.click(chatOverflow(e));
+  assert.equal(menuItem(e, "Pin chat").getAttribute("aria-disabled"), "true");
+  r.h.apply({ t: "pinDone", convId: CONV.id });
+  assert.deepEqual(menuLabels(e), ["Pin chat"], "pin-after-save: no pin shown");
+  assert.equal(menuItem(e, "Pin chat").hasAttribute("aria-disabled"), false);
+  assert.ok(e.querySelector(".list-head") === null, "no row listed pinned");
+  // Another chat's pinDone, or an unknown one, changes nothing.
+  r.click(menuItem(e, "Pin chat"));
+  r.click(chatOverflow(e));
+  r.h.apply({ t: "pinDone", convId: CONV2.id });
+  r.h.apply({ t: "pinDone", convId: "aci:9" });
+  assert.equal(menuItem(e, "Pin chat").getAttribute("aria-disabled"), "true");
 });
 
 test("desktop_header_menu_keyboard", () => {
@@ -11058,7 +11140,7 @@ test("one_bar_for_the_whole_app", () => {
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
   r.h.apply({ t: "declineFailed", convId: GROUP.id, code: "send failed" });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
-  assert.ok(d.querySelector(".chats > .call-status").textContent === "An error has occurred");
+  assert.ok(d.querySelector("body > .call-status").textContent === "An error has occurred");
   // Alt+Shift+D (not macOS) with the composer focused declines the shown ring (and is swallowed).
   r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
   const ta = d.querySelector(".composer textarea");
@@ -11255,12 +11337,13 @@ test("decline_error_shows_in_the_chats_status_region", () => {
     const label = `${mode}, ${open ?? "no chat"} open`;
     const r = callRenderer(mode);
     const d = r.document;
-    const region = d.querySelector(".chats > .call-status");
+    const region = d.querySelector("body > .call-status");
     assert.ok(region !== null, label + ": the region exists before any ring");
     assert.ok(region.getAttribute("aria-live") === "polite" && region.getAttribute("role") === "status", label);
     assert.ok(region.textContent === "", label);
     assert.ok(region.closest(".pane") === null && region.closest(".side") === null, label + ": outside the panes");
-    assert.ok(region.previousElementSibling?.getAttribute("class") === "call-slot", label + ": beside the call slot");
+    // Final review 3: outside the app root (inert under a dialog), right after it.
+    assert.ok(region.previousElementSibling === d.querySelector(".app"), label + ": after the app root");
     if (open) {
       r.open(open);
       r.h.apply({ t: "messages", convId: CONV2.id, append: true, first: true, items: [] });
@@ -11271,7 +11354,7 @@ test("decline_error_shows_in_the_chats_status_region", () => {
     r.h.apply({ t: "ringing", calls: [] });
     assert.ok(r.bar() === null, label + ": the bar is gone");
     r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
-    assert.ok(d.querySelector(".chats > .call-status") === region, label + ": the same node (announced, not inserted)");
+    assert.ok(d.querySelector("body > .call-status") === region, label + ": the same node (announced, not inserted)");
     assert.ok(region.textContent === "An error has occurred", label);
     assert.ok(region.children.length === 0, label + ": text only");
     // The next Decline clears it.
@@ -11365,7 +11448,7 @@ test("a_no_call_decline_failure_shows_nothing", () => {
   // Final review M4: the caller hung up between the list and the core's take; the call is over,
   // so nothing is said (Desktop shows nothing). The other codes still say "An error has occurred".
   const r = callRenderer();
-  const region = r.document.querySelector(".chats > .call-status");
+  const region = r.document.querySelector("body > .call-status");
   r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
   click(r.document, r.bar().querySelector(".call-decline"));
   r.h.apply({ t: "ringing", calls: [] });

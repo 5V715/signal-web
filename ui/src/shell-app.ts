@@ -1928,6 +1928,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       case "actionDone":
       case "actionFailed":
       case "pinFailed":
+      case "pinDone":
         // Ids the renderer was given and fixed codes only (a pin's also its direction); for any
         // known chat (open or not). A Decline's failure too, whether or not the chat still rings:
         // the core ends the ring before it sends, so a send failure comes after the list without it.

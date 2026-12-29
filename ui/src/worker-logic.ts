@@ -7,7 +7,7 @@ import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, DECLINE_ERRORS, LIMITS, PIN_ERRORS, MAX_RINGS, parseCoreCallRingEnded, parseCoreCallRinging, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, parseCoreTyping, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
-  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
+  type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type SendState, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
   type DeclineError, type ErrorCode, type PinError, type RingView, type VoiceMeta, type WorkerEvent,
 } from "./protocol.js";
 
@@ -784,10 +784,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /**
    * List loads awaiting the core's list, each with the chats posted (`updated`, as shown) or
    * hidden (`removed`) meanwhile: newer than the list's copies, which never undo them (a pin
-   * from the sync, a deletion on the phone). Bounded by the conversations the core has, and
-   * each dropped when its load ends.
+   * from the sync, a deletion on the phone). A group's waiting state reposted meanwhile
+   * (`sendStates`, [`repostSendState`]) overrides the list copy's waiting state only: the rest of
+   * that repost is an older copy. Bounded by the conversations the core has, and each dropped
+   * when its load ends.
    */
-  const listLoads = new Set<{ gen: number; updated: Map<string, Conversation>; removed: Set<string> }>();
+  type ListLoad = {
+    gen: number; updated: Map<string, Conversation>; removed: Set<string>; sendStates: Map<string, SendState>;
+  };
+  const listLoads = new Set<ListLoad>();
 
   /**
    * Group chats as last posted (generation `groupsGen`), and those whose last refresh
@@ -813,13 +818,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     groupConvs.set(c.id, out);
     return out;
   };
+  const waiting = (c: Conversation): boolean => c.sendState === "loading" || c.sendState === "unavailable";
   /** Post group `id` again with `sendState` if it is shown waiting for its state. */
   const repostWaiting = (gen: number, id: string): void => {
     groupsOf(gen);
     const c = groupConvs.get(id);
-    if (!c || (c.sendState !== "loading" && c.sendState !== "unavailable")) return;
+    if (!c || !waiting(c)) return;
     const next = shown(gen, { ...c, sendState: "loading" });
-    if (next.sendState !== c.sendState) queueConversation(gen, next);
+    if (next.sendState !== c.sendState) repostSendState(gen, next);
   };
 
   const flushConversations = (): void => {
@@ -840,7 +846,28 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       if (load.gen !== gen) continue;
       load.removed.delete(c.id);
       load.updated.set(c.id, c);
+      load.sendStates.delete(c.id);
     }
+    queuePost(gen, c);
+  };
+
+  /**
+   * Post group `c` (`groupConvs`' copy with a new waiting `sendState`, as shown) again. A list
+   * load running meanwhile records only that state (final review 6): `c`'s other fields may be
+   * older than the list's. An update posted meanwhile takes it instead.
+   */
+  const repostSendState = (gen: number, c: Conversation): void => {
+    const sendState = c.sendState;
+    for (const load of listLoads) {
+      if (sendState === undefined || load.gen !== gen || load.removed.has(c.id)) continue;
+      const newer = load.updated.get(c.id);
+      if (newer) load.updated.set(c.id, { ...newer, sendState });
+      else load.sendStates.set(c.id, sendState);
+    }
+    queuePost(gen, c);
+  };
+
+  const queuePost = (gen: number, c: Conversation): void => {
     if (pendingGen !== gen) pendingConvs = new Map();
     pendingGen = gen;
     pendingConvs.set(c.id, c);
@@ -863,6 +890,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     for (const load of listLoads) {
       if (load.gen !== gen) continue;
       load.updated.delete(id);
+      load.sendStates.delete(id);
       load.removed.add(id);
     }
     const removed = removedOf(gen);
@@ -1168,8 +1196,15 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     return true;
   }
 
+  /**
+   * The list's copy `c` with a waiting state reposted during its load (`sendState`): only a copy
+   * that is itself waiting takes it (a state the list has is never undone).
+   */
+  const withSendState = (c: Conversation, sendState: SendState | undefined): Conversation =>
+    sendState !== undefined && waiting(c) ? { ...c, sendState } : c;
+
   async function loadConversations(c: CoreClient, gen: number): Promise<void> {
-    const load = { gen, updated: new Map<string, Conversation>(), removed: new Set<string>() };
+    const load: ListLoad = { gen, updated: new Map(), removed: new Set(), sendStates: new Map() };
     listLoads.add(load);
     let raw: unknown;
     try {
@@ -1183,7 +1218,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     // One posted meanwhile that the list lacks is left to that post.
     const items = (Array.isArray(raw) ? raw : []).map(toConversation)
       .filter((x): x is Conversation => x !== null && !load.removed.has(x.id))
-      .map((c) => load.updated.get(c.id) ?? shown(gen, c));
+      .map((c) => load.updated.get(c.id) ?? shown(gen, withSendState(c, load.sendStates.get(c.id))));
     for (const c of items) { removedOf(gen).delete(c.id); postedOf(gen).add(c.id); } // listed
     // The last chunk (the only one when empty) is marked: it ends the list's "Loading...".
     for (let i = 0; i < Math.max(items.length, 1); i += LIMITS.conversations) {
@@ -2015,7 +2050,10 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       case "pinChat":
       case "unpinChat": {
         // The shell lets only a known chat through; the core checks the id and the limit.
-        // Success shows as the core's conversationUpdated; a failure is a fixed code.
+        // Success shows as the core's conversationUpdated; a failure is a fixed code. Either
+        // answer of this session also ends the renderer's wait: a resolved one with a fixed
+        // pinDone (no pin state), as that update may not come (the removed open chat's is
+        // dropped; an unchanged account sends none).
         const c = client;
         const { convId } = cmd;
         const pinned = cmd.t === "pinChat";
@@ -2034,6 +2072,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         pinsInFlight.add(convId);
         try {
           await c.setPinned(convId, pinned);
+          if (gen === generation) post({ t: "pinDone", convId });
         } catch (e) {
           if (gen === generation) post({ t: "pinFailed", convId, pinned, code: pinError(e) });
         } finally {
@@ -2063,7 +2102,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (ok || gen !== generation) return;
         refreshFailed.add(cmd.convId);
         const cur = groupConvs.get(cmd.convId);
-        if (cur?.sendState === "loading") queueConversation(gen, shown(gen, cur));
+        if (cur?.sendState === "loading") repostSendState(gen, shown(gen, cur));
         return;
       }
       case "cancelAttachment": {

@@ -1690,6 +1690,9 @@ struct Session<B: KvBackend + Clone> {
     /// After a decrypt failure: when the stop is due (clock ms) and the
     /// `storage_keys_seen` it was set at (a newer `Keys` sync cancels it).
     storage_stop: Cell<Option<(u64, u64)>>,
+    /// [`Inner::after_done`] runs (each applied sync is handled once).
+    #[cfg(test)]
+    after_done_runs: Cell<u32>,
     /// Pin changes waiting for the storage worker, in the order asked (at
     /// most [`PIN_QUEUE_MAX`]). Memory only.
     pin_jobs: RefCell<VecDeque<PinJob>>,
@@ -1796,6 +1799,8 @@ impl<B: KvBackend + Clone + 'static> Session<B> {
             storage_wake: Pulse::default(),
             storage_keys_seen: Cell::new(0),
             storage_stop: Cell::new(None),
+            #[cfg(test)]
+            after_done_runs: Cell::new(0),
             pin_jobs: RefCell::default(),
             storage_up: Cell::new(false),
             typing_in: RefCell::default(),
@@ -6997,6 +7002,8 @@ where
     /// `conversationUpdated`s; its records may have blocked a typer or a
     /// caller.
     async fn after_done(&self, s: &Session<B>, sink: &EventSink) {
+        #[cfg(test)]
+        s.after_done_runs.set(s.after_done_runs.get() + 1);
         s.storage_stop.set(None);
         self.apply_typing_setting(s, sink).await;
         Box::pin(self.drop_blocked_typers(s, sink)).await;

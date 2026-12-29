@@ -4197,23 +4197,25 @@ the copy follow in their own bullets.)
 - **INFERRED: a wire-level rewrite, for byte fidelity** (signal-web's own rule). The trimmed proto
   declares few fields (7.4), so a decode and re-encode would drop the rest of the account. The
   write therefore never re-encodes a decoded record or manifest:
-  - ACCOUNT record: of the `StorageRecord`, exactly one field 4 (LEN) is required; inside the
+  - ACCOUNT record: the `StorageRecord` must hold one field only, field 4 (LEN); inside the
     `AccountRecord` every field but 14 is copied verbatim and in order (unknown fields, the
     profile key, settings, unresolvable pins). An unpin removes, in place, every field-14 entry
     that resolves to the chat (both ACI spellings, duplicates, also past the 32 bound); a pin
     that is already there changes nothing; a new entry goes right after the last field-14 entry,
     or at the end of the `AccountRecord` when there is none. Only the `AccountRecord`'s length
-    prefix and the `StorageRecord` around it are re-encoded.
+    prefix and the `StorageRecord`'s account field around it are re-encoded.
   - Manifest: the version (field 1, exactly once) is replaced in place; `sourceDevice` (field 3,
     at most once) is replaced in place, or inserted right after field 1 (the order Desktop's
-    encoder writes); of the identifiers only the first ACCOUNT one whose raw is the record read
-    gets its raw swapped, its other inner fields kept. Every other identifier of every type,
+    encoder writes); of the identifiers the ACCOUNT one whose raw is the record read gets its
+    raw swapped, its other inner fields kept. Every other identifier of every type,
     `recordIkm` and unknown fields are copied byte for byte.
 - **INFERRED: what cannot be read exactly is refused, never "fixed"** (signal-web's own rule).
   Wire types 3, 4, 6 and 7, a varint over 10 bytes or past `u64::MAX`, a field number outside
-  1..=536 870 911, a length past the end, two or no account fields, a pin entry that is not LEN
-  or does not decode, two or no manifest versions, two `sourceDevice`s, an identifier with two
-  raws or two types: nothing is written. A manifest without the ACCOUNT identifier read, or
+  1..=536 870 911, a length past the end, two or no account fields, any other `StorageRecord`
+  field beside it, a pin entry that is not LEN or does not decode, two or no manifest versions,
+  two `sourceDevice`s, an identifier with two raws or two types, the old ACCOUNT raw named by
+  more than one identifier of any type (the new manifest would still name the id the write
+  deletes): nothing is written. A manifest without the ACCOUNT identifier read, or
   without an ACCOUNT record, writes nothing either. A pin of a contact whose entry would not
   read back as it (a reserved or not `isValidUuid` ACI, 7.8) is refused too: it could never be
   found again, so each pin would add one more entry.
@@ -4234,9 +4236,13 @@ worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
   server's ACCOUNT record of that manifest, so a write never carries an older copy of a field
   the phone changed.
 - **The ACCOUNT record must read as an account** (signal-web's own rule): its bytes must
-  decode with prost as a `StorageRecord` holding `account`, as the read path and Desktop read
-  it, else nothing is written; the wire rewriter alone would accept a record prost reads as
-  another member, or whose account field prost cannot read.
+  decode with prost as a `StorageRecord` holding `account`, else nothing is written; the wire
+  rewriter alone would accept a record whose account field prost cannot read. Desktop's
+  `StorageRecord` (`protos/SignalStorage.proto` L73-87 @ 2ad75a9d) is only a oneof of members
+  1-11, of which the trimmed proto declares 1, 3 and 4; a reader takes the last member present,
+  and prost skips a member it does not declare. So the wire rewriter also refuses any field but
+  the one field 4: with both checks, the record written is one that Desktop, Android and the
+  read path all read as this account.
 - **The request, CONFIRMED** (`WebAPI.preload.ts` L871, L2264-2280): `PUT /v1/storage/`
   (trailing slash), `application/x-protobuf`, the storage credentials. Success is `_ajax`'s
   `isSuccess`, `0 <= status < 400` (L394-396, L642-651), after fetch followed any redirect.
@@ -4310,11 +4316,19 @@ The header menu (renderer `main.ts` `openOverflow`, `requestPin`, `PIN_TEXT`):
 - **After it's saved** (the owner's choice): the menu sends the request and the chat shows
   pinned only when the core's conversation update comes. While a request of a chat is in flight
   its entry is disabled and muted (the worker drops a second one); a core update whose pin
-  state (pinned or not, not the index) is the one asked for, or `pinFailed`, ends that, and a
-  lock, a wipe or a screen change clears it (no answer comes after a lock). The limit counts
-  listed chats only; the removed chat that stays open is offered Unpin chat but not Pin chat. `pinFailed` says the
-  limit text for `full` and "An error has occurred" (`icu:Toast--error`, L3415-3418) for
-  `failed`, `unavailable` and `locked`.
+  state (pinned or not, not the index) is the one asked for, `pinFailed`, or `pinDone` ends that,
+  and a lock, a wipe or a screen change clears it (no answer comes after a lock). `pinDone`
+  (signal-web's own) is the worker's fixed `{t:"pinDone",convId}`, posted when `setPinned`
+  resolves in the same session: it carries no pin state and only ends the wait, because the
+  update may never come (the removed open chat's is dropped, as it stays removed; an account
+  that already said so sends none while the renderer's copy is stale). The limit counts
+  listed chats only; the removed chat that stays open is offered Unpin chat but not Pin chat,
+  and on desktop, where its menu would then be empty, an unpinned one shows no "More Info"
+  button. `pinFailed` says the limit text for `full` and "An error has occurred"
+  (`icu:Toast--error`, L3415-3418) for `failed`, `unavailable` and `locked`. The status
+  region is a body child after the app root, so a dialog that makes the root inert does not
+  take an answer out of the accessibility tree; it is drawn where it was (fixed, bottom
+  centre).
 
 The chat list's row menu (renderer `main.ts` `rowGestures`, `openRowMenu`, `closeRowMenu`,
 `refreshRowMenu`; `render.ts` `pinIcon`; `renderer.css` `.row-menu`). Android at

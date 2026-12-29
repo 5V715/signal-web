@@ -44,6 +44,8 @@ const TEXT = [
   ["muted", "warn-bg", "warning card fine print"], ["text", "subtle", "text on subtle fills"],
   ["text", "draft-spoiler", "spoiler text in the composer"],
   ["text", "menu-surface", "the chat list's row menu (raised)"],
+  // The phone's selected row draws its time and kind in muted on subtle (final review 10).
+  ["muted", "subtle", "selected row's time"],
 ];
 const UI = [
   ["accent", "surface", "lock icon, pressed toggle border"], ["accent", "bg", "lock icon on the page"],

@@ -442,6 +442,8 @@ fn three_conflicts_give_up_run() {
     let plain = Rc::new(storage_record(&f.parts));
     *c.e.world.storage.before_write.borrow_mut() = Some(bump_before_every_write(plain));
     let b_id = f.b.service_id_string();
+    let s = c.client.session().unwrap();
+    let handled = s.after_done_runs.get();
     let answer = c.start_pin(&b_id, true);
     c.pool.run_until_stalled();
     assert_eq!(c.writes(), 1);
@@ -454,6 +456,10 @@ fn three_conflicts_give_up_run() {
     c.wait(1);
     assert_eq!(c.writes(), 3);
     assert_eq!(*answer.borrow(), Some(Err("failed")));
+    // Final review 4 (M9): the second and third attempts' syncs applied
+    // v6 and v7, each handled once (the last one not again at the end).
+    assert_eq!(s.after_done_runs.get() - handled, 2);
+    drop(s);
     c.wait(60_000);
     assert_eq!(c.writes(), 3, "given up");
     // What the last sync applied (v7; the phone's v8 came with the third
@@ -642,7 +648,9 @@ fn no_account_record_refuses_without_writing_run() {
 /// Task 1 review M1+M2: the rewriter edits field 4 only when prost, as
 /// Desktop and the read path, reads the record as an account. A later
 /// contact member (field 1), or an account field prost cannot read (field
-/// 8 as LEN): refused, nothing written.
+/// 8 as LEN): refused, nothing written. Final review 1: so is a oneof
+/// member the trimmed proto does not declare (field 5, a story
+/// distribution list in Desktop's), after the account or before it.
 #[test]
 fn account_record_prost_does_not_read_as_account_is_refused() {
     on_big_stack(account_record_prost_does_not_read_as_account_is_refused_run);
@@ -654,7 +662,15 @@ fn account_record_prost_does_not_read_as_account_is_refused_run() {
     contact_after.extend(len_field(1, &len_field(1, b"x")));
     let mut bad_typing = f.parts.clone();
     bad_typing[3] = len_field(8, b"on");
-    for plain in [contact_after, storage_record(&bad_typing)] {
+    let mut list_after = storage_record(&f.parts);
+    list_after.extend(len_field(5, &len_field(1, b"x")));
+    let list_before = [len_field(5, &len_field(1, b"x")), storage_record(&f.parts)].concat();
+    for plain in [
+        contact_after,
+        storage_record(&bad_typing),
+        list_after,
+        list_before,
+    ] {
         let mut c = storage_chat();
         publish(&c.e.world, &MASTER, 5, &[Rec::RawAccount(plain)]);
         let _tx = c.connect_pushing();
@@ -894,6 +910,50 @@ fn write_after_a_key_change_commits_nothing_locally_run() {
     c.sync();
     assert_eq!(c.syncs(), syncs + 1);
     assert_eq!(c.version(), Some(9));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Final review 5 (Task 2's M2 guard): `Keys` syncs A→B→A while the
+/// write is held. The effective key is A again at the commit, so only
+/// `stored + 1 == written` (the version reset to 0 by B) stops a commit:
+/// `Written`, nothing committed, a sync wanted, which then applies the
+/// server's v6.
+#[test]
+fn keys_a_b_a_while_the_write_is_held_commits_nothing() {
+    on_big_stack(keys_a_b_a_while_the_write_is_held_commits_nothing_run);
+}
+
+fn keys_a_b_a_while_the_write_is_held_commits_nothing_run() {
+    let mut c = storage_chat();
+    let f = account_fixture();
+    publish_fixture(&c, &f, 5, [0x44; 32]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    let gate = Rc::new(Gate::default());
+    *c.e.world.storage.gate.borrow_mut() = Some(gate.clone());
+    c.e.world.storage.gate_writes_only.set(true);
+    let b_id = f.b.service_id_string();
+    let answer = c.start_pin(&b_id, true);
+    c.pool.run_until_stalled();
+    assert_eq!(c.writes(), 0, "held");
+    c.phone_sends(&own, &tx, 1, keys(Some(OTHER.to_vec()), None));
+    c.phone_sends(&own, &tx, 2, keys(Some(MASTER.to_vec()), None));
+    assert_eq!(c.version(), Some(0), "reset by the key changes");
+    c.e.world.storage.gate.borrow_mut().take();
+    gate.release();
+    c.pool.run_until_stalled();
+    assert_eq!(*answer.borrow(), Some(Ok(())), "written");
+    assert_eq!(c.writes(), 1);
+    assert_eq!(c.version(), Some(0), "nothing committed locally");
+    assert!(!c.pinned().unwrap().contains(&b_id));
+    let s = c.client.session().unwrap();
+    assert!(s.storage_pending.get(), "a sync wanted");
+    drop(s);
+    // The wanted sync applies what the server took.
+    c.sync();
+    assert_eq!(c.version(), Some(6));
+    assert!(c.pinned().unwrap().contains(&b_id));
     c.pool.run_until(c.client.lock());
 }
 

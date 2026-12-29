@@ -2024,12 +2024,10 @@ fn upper_entry(aci: Aci) -> Vec<u8> {
     len_field(14, &len_field(1, &len_field(1, upper.as_bytes())))
 }
 
-/// A `StorageRecord`: the account (field 4), then an unknown wrapper
-/// field 9.
+/// A `StorageRecord`: the account (field 4), its only field (any other
+/// field is refused: final review 1).
 pub(crate) fn storage_record(account: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = len_field(4, &account.concat());
-    out.extend(len_field(9, b"w"));
-    out
+    len_field(4, &account.concat())
 }
 
 pub(crate) struct AccountFixture {
@@ -2246,7 +2244,8 @@ fn manifest_parts(second_account: &[u8]) -> Vec<Vec<u8>> {
 
 #[test]
 fn manifest_rewrite_keeps_all_identifiers_and_fields() {
-    for second in [&b"account-two-raw!"[..], ACC_OLD] {
+    {
+        let second = &b"account-two-raw!"[..];
         let parts = manifest_parts(second);
         let got = rewrite_manifest(&parts.concat(), 6, ACC_OLD, ACC_NEW, 3).unwrap();
         let mut want = parts.clone();
@@ -2284,6 +2283,20 @@ fn manifest_rewrite_keeps_all_identifiers_and_fields() {
     want[n - 2] = varint_field(3, 3);
     want[4] = ident_bytes(ACC_NEW, 4, &len_field(7, b"z"));
     assert_eq!(hex(&got), hex(&want.concat()));
+
+    // Final review 2: the old ACCOUNT raw named by a second identifier,
+    // of any type, is refused: the write would delete an id the new
+    // manifest still names.
+    let mut contact_old = manifest_parts(b"account-two-raw!");
+    contact_old[2] = ident_bytes(ACC_OLD, 0, &[]);
+    let mut contact_first = manifest_parts(b"account-two-raw!");
+    contact_first.insert(2, ident_bytes(ACC_OLD, 1, &[]));
+    for parts in [manifest_parts(ACC_OLD), contact_old, contact_first] {
+        assert_eq!(
+            rewrite_manifest(&parts.concat(), 6, ACC_OLD, ACC_NEW, 3).unwrap_err(),
+            WriteError::Malformed
+        );
+    }
 
     // The wrong old id, a CONTACT id, or none: no ACCOUNT identifier.
     let plain = manifest_parts(b"account-two-raw!").concat();
@@ -2369,7 +2382,9 @@ fn malformed_wire_is_refused() {
     assert_eq!(wire::varint_field(1, 300), varint_field(1, 300));
     assert_eq!(*wire::len_field(14, b"abc"), len_field(14, b"abc"));
 
-    // A StorageRecord with two account fields, none, or one not LEN.
+    // A StorageRecord with two account fields, none, or one not LEN; or
+    // with any other field beside it (final review 1: Desktop reads the
+    // last oneof member, so a field 5 after it is not an account there).
     let acc = len_field(4, &varint_field(8, 1));
     for b in [
         [acc.clone(), acc.clone()].concat(),
@@ -2377,6 +2392,10 @@ fn malformed_wire_is_refused() {
         vec![],
         varint_field(4, 1),
         [acc.clone(), varint_field(4, 1)].concat(),
+        [acc.clone(), len_field(5, b"s")].concat(),
+        [len_field(5, b"s"), acc.clone()].concat(),
+        [acc.clone(), varint_field(99, 1)].concat(),
+        [acc.clone(), len_field(1, b"c")].concat(),
     ] {
         assert_eq!(record_pins(&b).unwrap_err(), WriteError::Malformed);
         assert_eq!(
@@ -2692,7 +2711,7 @@ fn write_types_debug_and_errors_carry_no_secrets() {
     assert_eq!(take(), [true]);
 
     // A contact entry resolves by the read path's rule.
-    let mut pin = pin_str(&aci_s.clone());
+    let mut pin = pin_str(&aci_s);
     assert_eq!(entry_id(&mut pin), None); // 0x5c...: not a v4/v7 UUID
     let good = random_aci();
     let upper = good.service_id_string().to_uppercase();

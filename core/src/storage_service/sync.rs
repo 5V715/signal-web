@@ -781,11 +781,14 @@ enum Attempt {
 ///    never resent. After the last attempt: [`PinResult::Failed`]
 ///    (DIFFERS: Desktop gives up silently; signal-web shows the error).
 ///
-/// A sync that applied a manifest (`Done`) and is followed by another
-/// attempt, or ends the job undecryptable, gets its handling at once
+/// A sync that applied a manifest (`Done`) and is followed by a conflict
+/// (another attempt, the conflicts given up, or the connection's end in
+/// the wait), or ends the job undecryptable, gets its handling at once
 /// (`on_done`: the client cancels a stop in progress and applies the
-/// typing setting and blocks); the last sync's outcome is returned for the
-/// same handling ([`PinRun::sync`]).
+/// typing setting and blocks), and the job then returns
+/// [`SyncOutcome::Same`] (or `Undecryptable`) so it is handled once.
+/// Otherwise the last sync's outcome is returned for that handling
+/// ([`PinRun::sync`]).
 ///
 /// No lock is held across the network; the connection's end
 /// (`SyncEnv::ended`) cuts every network step and wait:
@@ -804,9 +807,8 @@ where
     H: Fn() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let mut sync = SyncOutcome::Failed;
     for attempt in 0..PIN_ATTEMPTS {
-        sync = Box::pin(run_sync(s)).await;
+        let sync = Box::pin(run_sync(s)).await;
         let end = |result| PinRun { sync, result };
         match sync {
             SyncOutcome::Done | SyncOutcome::Same => {}
@@ -827,20 +829,28 @@ where
                 };
             }
             Attempt::Conflict => {
+                // This sync was handled above (`Done`) or needs nothing
+                // (`Same`): the job's end reports `Same`, so the worker
+                // does not handle it a second time (final review 4, M9).
+                let handled = PinRun {
+                    sync: SyncOutcome::Same,
+                    result: PinResult::Failed,
+                };
                 let Some(wait) = CONFLICT_WAIT_MS.get(attempt) else {
-                    break;
+                    return handled;
                 };
                 if unless_stopped(s.clock.sleep_ms(*wait), s.ended)
                     .await
                     .is_none()
                 {
-                    return end(PinResult::Failed);
+                    return handled;
                 }
             }
         }
     }
+    // Not reached: the last attempt's conflict has no wait and returns.
     PinRun {
-        sync,
+        sync: SyncOutcome::Same,
         result: PinResult::Failed,
     }
 }

@@ -6269,10 +6269,17 @@ test("pin_actions_only_for_known_chats_on_the_chats_screen", async () => {
   w.emit({ t: "pinFailed", convId: "stranger", pinned: false, code: "failed" });
   w.emit({ t: "pinFailed", convId: "b", pinned: false, code: "busy" });
   assert.deepEqual(r.got.filter((u) => u.t === "pinFailed"), [{ t: "pinFailed", convId: "a", pinned: true, code: "full" }]);
+  // pinDone (final review 9): the same, a known chat only, exactly as sent.
+  w.emit({ t: "pinDone", convId: "b" });
+  w.emit({ t: "pinDone", convId: "stranger" });
+  w.emit({ t: "pinDone", convId: "a", pinned: true });
+  assert.deepEqual(r.got.filter((u) => u.t === "pinDone"), [{ t: "pinDone", convId: "b" }]);
   // Off the chats screen: neither way.
   w.emit({ t: "state", state: "link" });
   r.act({ t: "pinChat", convId: "a" });
   w.emit({ t: "pinFailed", convId: "a", pinned: true, code: "locked" });
+  w.emit({ t: "pinDone", convId: "a" });
   assert.equal(pins().length, 2);
   assert.equal(r.got.filter((u) => u.t === "pinFailed").length, 1);
+  assert.equal(r.got.filter((u) => u.t === "pinDone").length, 1);
 });

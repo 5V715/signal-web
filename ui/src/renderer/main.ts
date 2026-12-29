@@ -336,6 +336,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   let pillTick: number | null = null;
   root.appendChild(startup);
   doc.body.appendChild(root);
+  // The chats screen's status region (a failed Decline or pin): a live region from the start,
+  // after the root and outside it, so a dialog making the root inert never takes it out of the
+  // accessibility tree (final review 3). Drawn where it was (fixed, bottom centre); emptied off
+  // the chats screen, and used there only (ui.callStatus).
+  const callStatus = el("div", "call-status", "", doc);
+  callStatus.setAttribute("role", "status");
+  callStatus.setAttribute("aria-live", "polite");
+  doc.body.appendChild(callStatus);
   // Always visible when the bundle is not an owner release, or another build was refused.
   const banner = el("div", "build-banner", "", doc);
   banner.setAttribute("role", "status");
@@ -1158,14 +1166,11 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // The incoming call bar (plan R14): one for the whole app, whatever chat is open (or none);
     // fixed at the top, so it covers the content without moving it and adds no back level.
     const callSlot = el("div", "call-slot", "", doc);
-    // A failed Decline is said here, for any known chat: the core ends the ring before it sends,
-    // so the bar is gone when the failure comes. A live region from the start (announced when
-    // filled), outside the panes, so it shows with no chat open and on the phone list too.
-    const callStatus = el("div", "call-status", "", doc);
-    callStatus.setAttribute("role", "status");
-    callStatus.setAttribute("aria-live", "polite");
+    // A failed Decline is said in the status region (callStatus), for any known chat: the core
+    // ends the ring before it sends, so the bar is gone when the failure comes. It is outside
+    // the panes, so it shows with no chat open and on the phone list too.
     watchCardSwipe(callSlot);
-    shell.append(aside, pane, callSlot, callStatus);
+    shell.append(aside, pane, callSlot);
     ui = {
       list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
       side: aside, listTitle, lockLabel, listOverflow, chats: shell, search, callSlot, callStatus,
@@ -3420,7 +3425,10 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const desktop = layout.mode === "desktop";
     b.textContent = desktop ? "\u22EF" : "\u22EE";
     b.setAttribute("aria-label", desktop ? PIN_TEXT.moreInfo : LAYOUT_TEXT.moreOptions);
-    b.hidden = false;
+    // On desktop the removed, unpinned open chat's menu would be empty (openOverflow): no button
+    // (final review 8).
+    const convId = st.current;
+    b.hidden = desktop && convId !== null && convId === st.removedOpen && !isPinned(convId);
   }
 
   /** Open the ⋮ menu of the list's top bar (phone and tablet) or of the open chat's header. */
@@ -5221,6 +5229,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           else if (c.id === st.current) refreshComposer(prev);
         }
         if (u.complete === true) st.listLoaded = true;
+        if (ui.chatOverflow) drawChatMenuButton(ui.chatOverflow); // the removed open chat came back
         refreshAutoKeep();
         refreshListStatus();
         refreshList();
@@ -5317,6 +5326,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         refreshRowMenu();
         setCallStatus(u.code === "full" ? PIN_TEXT.full : ACTION_TOAST.error);
         return;
+      case "pinDone":
+        // Resolved (final review 9): the toggle works again. Nothing else: the pin state shown is
+        // only ever the core's update (pin-after-save), which may not come (the removed open
+        // chat's; an account that already said so).
+        if (!pinsPending.delete(u.convId)) return;
+        refreshPinEntry();
+        refreshRowMenu();
+        return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);
         if (u.convId === st.current) st.removing.delete(u.messageId);
@@ -5354,6 +5371,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         st.msgsLoading = false;
         refreshList();
         refreshPane();
+        if (ui.chatOverflow) drawChatMenuButton(ui.chatOverflow);
         return;
       }
       case "historyProgress": {

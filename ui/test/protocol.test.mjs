@@ -2624,6 +2624,24 @@ test("pin_actions_and_answers_are_strict", () => {
     assert.equal(parseWorkerEvent(bad), null, label);
     assert.equal(parseViewUpdate(bad), null, label);
   }
+  // pinDone (final review 9): exactly "t" and a convId, both hops; never a pin state.
+  assert.deepEqual(parseWorkerEvent({ t: "pinDone", convId: "a" }), { t: "pinDone", convId: "a" });
+  assert.deepEqual(parseViewUpdate({ t: "pinDone", convId: "a" }), { t: "pinDone", convId: "a" });
+  for (const [label, bad] of [
+    ["with pinned", { t: "pinDone", convId: "a", pinned: true }],
+    ["with pinned false", { t: "pinDone", convId: "a", pinned: false }],
+    ["with an index", { t: "pinDone", convId: "a", index: 0 }],
+    ["no convId", { t: "pinDone" }],
+    ["an empty convId", { t: "pinDone", convId: "" }],
+    ["a numeric convId", { t: "pinDone", convId: 1 }],
+    ["an over-long convId", { t: "pinDone", convId: "x".repeat(LIMITS.id + 1) }],
+    ["an accessor convId", Object.defineProperty({ t: "pinDone" }, "convId", { get: () => "a", enumerable: true })],
+  ]) {
+    assert.equal(parseWorkerEvent(bad), null, label);
+    assert.equal(parseViewUpdate(bad), null, label);
+  }
+  assert.equal(parseRendererAction({ t: "pinDone", convId: "a" }), null);
+  assert.equal(parseShellCommand({ t: "pinDone", convId: "a" }), null);
   // The answer never crosses the other way, nor an action as an answer.
   assert.equal(parseRendererAction({ t: "pinFailed", convId: "a", pinned: true, code: "full" }), null);
   assert.equal(parseShellCommand({ t: "pinFailed", convId: "a", pinned: true, code: "full" }), null);

@@ -972,7 +972,14 @@ export type ViewUpdate =
   /** The Decline of `convId` failed with a fixed code; the renderer shows its error toast. */
   | { t: "declineFailed"; convId: string; code: DeclineError }
   /** Pinning (`pinned` true) or unpinning `convId` failed with a fixed code; the renderer shows a toast. */
-  | { t: "pinFailed"; convId: string; pinned: boolean; code: PinError };
+  | { t: "pinFailed"; convId: string; pinned: boolean; code: PinError }
+  /**
+   * The pin or unpin of `convId` resolved (written, or already so). It only lets the renderer's
+   * toggle work again: it carries no pin state and never shows a pin (the core's
+   * conversationUpdated does, after the save). Sent because that update may not come: the
+   * removed open chat's is dropped, and an unchanged account sends none.
+   */
+  | { t: "pinDone"; convId: string };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -991,7 +998,7 @@ type Forwarded = Extract<ViewUpdate, {
     "historyHalted" | "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
     "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing" | "ringing" | "declineFailed" |
-    "pinFailed";
+    "pinFailed" | "pinDone";
 }>;
 
 export type WorkerEvent =
@@ -1112,7 +1119,7 @@ export type ShellCommand =
   | { t: "composing"; convId: string; hasText: boolean }
   /** Decline the call ringing in `convId` (only one the shell knows rings); a failure answers "declineFailed". */
   | { t: "declineCall"; convId: string }
-  /** Pin or unpin `convId` (only a known chat); a failure answers "pinFailed", success a conversation update. */
+  /** Pin or unpin `convId` (only a known chat); a failure answers "pinFailed", success a conversation update and "pinDone". */
   | { t: "pinChat"; convId: string }
   | { t: "unpinChat"; convId: string };
 
@@ -2652,6 +2659,11 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const pinned = bool(o, "pinned");
       const code = oneOf(o, "code", PIN_ERRORS);
       return convId && pinned !== null && code ? { t, convId, pinned, code } : null;
+    }
+    case "pinDone": {
+      if (!exactKeys(o, ["convId"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      return convId ? { t, convId } : null;
     }
     default:
       return null;

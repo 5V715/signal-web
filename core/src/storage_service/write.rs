@@ -202,32 +202,27 @@ fn resolve(f: &Field<'_>) -> Result<Option<String>, WriteError> {
     Ok(id)
 }
 
-/// A `StorageRecord` split for the pin write: its fields, the index of
-/// its one account field, and the account's fields, each pin entry with
-/// its id ([`resolve`]; `None` for every other field).
+/// A `StorageRecord` split for the pin write: the account's fields, each
+/// pin entry with its id ([`resolve`]; `None` for every other field), and
+/// the account payload's length.
 struct SplitRecord<'a> {
-    storage: Vec<Field<'a>>,
-    at: usize,
+    account_len: usize,
     account: Vec<(Field<'a>, Option<String>)>,
 }
 
-/// Split `record`: it must hold exactly one field 4, of wire type LEN, and
-/// every pin entry must resolve ([`resolve`]); else
-/// [`WriteError::Malformed`].
+/// Split `record`: it must hold exactly one field, field 4 of wire type
+/// LEN, and every pin entry must resolve ([`resolve`]); else
+/// [`WriteError::Malformed`]. `StorageRecord` is only its oneof, and
+/// Desktop and Android read its last member, so any other field (one the
+/// trimmed proto does not declare included) could make them read a
+/// non-account where prost reads ours.
 fn split_record(record: &[u8]) -> Result<SplitRecord<'_>, WriteError> {
-    let storage = wire::fields(record)?;
-    let mut at = None;
-    for (i, f) in storage.iter().enumerate() {
-        if f.number == RECORD_ACCOUNT {
-            if at.is_some() || f.wire != WIRE_LEN {
-                return Err(WriteError::Malformed);
-            }
-            at = Some(i);
-        }
-    }
-    let at = at.ok_or(WriteError::Malformed)?;
+    let payload = match wire::fields(record)?.as_slice() {
+        [f] if f.number == RECORD_ACCOUNT && f.wire == WIRE_LEN => f.payload,
+        _ => return Err(WriteError::Malformed),
+    };
     let mut account = Vec::new();
-    for f in wire::fields(storage[at].payload)? {
+    for f in wire::fields(payload)? {
         let id = if f.number == ACCOUNT_PINS {
             resolve(&f)?
         } else {
@@ -236,8 +231,7 @@ fn split_record(record: &[u8]) -> Result<SplitRecord<'_>, WriteError> {
         account.push((f, id));
     }
     Ok(SplitRecord {
-        storage,
-        at,
+        account_len: payload.len(),
         account,
     })
 }
@@ -267,8 +261,8 @@ pub(crate) fn record_pins(record: &[u8]) -> Result<Vec<String>, WriteError> {
 /// `record` (a `StorageRecord` plaintext) with `change` applied to its
 /// pin list; `None` when nothing changes.
 ///
-/// - The `StorageRecord` must hold exactly one field 4 of wire type LEN,
-///   else [`WriteError::Malformed`]. Its other fields are copied verbatim.
+/// - The `StorageRecord` must hold one field only, field 4 of wire type
+///   LEN, else [`WriteError::Malformed`] ([`split_record`]).
 /// - Inside the `AccountRecord`, every field other than 14 is copied
 ///   verbatim, in order.
 /// - **Unpin X** removes, in place, every field-14 entry that resolves to
@@ -286,8 +280,8 @@ pub(crate) fn record_pins(record: &[u8]) -> Result<Vec<String>, WriteError> {
 ///   found again, so every pin would add one more entry.
 /// - Resolving ignores [`MAX_PINNED`]: an entry past the bound still
 ///   counts, so it is unpinned and not pinned twice.
-/// - The AccountRecord's length prefix and the StorageRecord are
-///   re-encoded around the copied bytes only.
+/// - The AccountRecord's length prefix and the StorageRecord's account
+///   field are re-encoded around the copied bytes only.
 ///
 /// The limit ([`PIN_LIMIT`]) is not checked here.
 pub(crate) fn rewrite_pins(
@@ -298,7 +292,7 @@ pub(crate) fn rewrite_pins(
     let target = change.conv_id();
     let names_target = |id: &Option<String>| id.as_deref() == Some(target.as_str());
     let present = split.account.iter().any(|(_, id)| names_target(id));
-    let old_len = split.storage[split.at].payload.len();
+    let old_len = split.account_len;
     let mut account = Zeroizing::new(Vec::new());
     match change {
         PinChange::Unpin(_) => {
@@ -336,18 +330,8 @@ pub(crate) fn rewrite_pins(
             }
         }
     }
-    let field = wire::len_field(RECORD_ACCOUNT, &account);
-    drop(account);
-    let size = record.len() - split.storage[split.at].bytes.len() + field.len();
-    let mut out = Zeroizing::new(Vec::with_capacity(size));
-    for (i, f) in split.storage.iter().enumerate() {
-        if i == split.at {
-            out.extend_from_slice(&field);
-        } else {
-            out.extend_from_slice(f.bytes);
-        }
-    }
-    Ok(Some(out))
+    // The record is its one account field ([`split_record`]).
+    Ok(Some(wire::len_field(RECORD_ACCOUNT, &account)))
 }
 
 /// A manifest opened for the write: its version, its plaintext (rewritten
@@ -433,10 +417,12 @@ fn identifier(payload: &[u8]) -> Result<(&[u8], i32), WriteError> {
 /// - Field 3 (sourceDevice, varint) is replaced in place when present (at
 ///   most once). When absent, it is inserted right after field 1.
 /// - Of the field-2 identifiers (each LEN, with at most one raw and one
-///   type), the first whose inner type (field 2) is 4 and whose `raw`
+///   type), the one whose inner type (field 2) is 4 and whose `raw`
 ///   (field 1) equals `old_account` gets its field 1 replaced by
 ///   `new_account` in place; its other inner fields are kept. No such
 ///   identifier (or an empty `old_account`) → [`WriteError::NoAccount`].
+///   `old_account` named by more than one identifier, of any type →
+///   [`WriteError::Malformed`] (the write deletes it).
 /// - Every other field, `recordIkm` (4) and unknown fields included, is
 ///   copied verbatim.
 ///
@@ -452,6 +438,7 @@ pub(crate) fn rewrite_manifest(
     let mut version_at = None;
     let mut source_at = None;
     let mut account_at = None;
+    let mut named_old = false;
     for (i, f) in fields.iter().enumerate() {
         let slot = match f.number {
             MANIFEST_VERSION => &mut version_at,
@@ -461,12 +448,16 @@ pub(crate) fn rewrite_manifest(
                     return Err(WriteError::Malformed);
                 }
                 let (raw, ty) = identifier(f.payload)?;
-                if account_at.is_none()
-                    && ty == Type::Account as i32
-                    && !old_account.is_empty()
-                    && raw == old_account
-                {
-                    account_at = Some(i);
+                if !old_account.is_empty() && raw == old_account {
+                    // Named twice, of any type: the written manifest
+                    // would still name the id this write deletes.
+                    if named_old {
+                        return Err(WriteError::Malformed);
+                    }
+                    named_old = true;
+                    if ty == Type::Account as i32 {
+                        account_at = Some(i);
+                    }
                 }
                 continue;
             }
