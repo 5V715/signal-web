@@ -68,9 +68,10 @@ export interface ShellEnv {
   voice?: VoiceEnv;
   /**
    * Remove this install (clearInstall); true only if all of it went. Absent: no Load new build.
-   * Called once, after the session ended (the worker is terminated).
+   * Called once, after the session ended (the worker is terminated). `proceed`: false once the
+   * reset must stop (an integrity alert came); checked before each unregister (clearInstall).
    */
-  resetInstall?: () => Promise<boolean>;
+  resetInstall?: (proceed: () => boolean) => Promise<boolean>;
   /** Replace this page with the installer at '/' (location.replace). Absent: no Load new build. */
   openInstaller?: () => void;
   /** Test seam: CORE_START_TIMEOUT_MS. */
@@ -865,8 +866,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
    * End the session (as a lock does), then remove this install, then open the installer. Runs
    * once: stop() makes the shell final, so no second confirm or action gets here.
    * - An integrity alert wins at every step: one during the session's end keeps the install
-   *   (the pinned service worker is what protects the user), and one during the reset keeps
-   *   its screen (no installer, no newBuildFailed).
+   *   (the pinned service worker is what protects the user); one during the reset stops it
+   *   before its next unregister (`proceed`; one already in flight cannot be cancelled) and
+   *   keeps its screen (no installer, no newBuildFailed).
    * - A connection lock lost during the session's end shows otherTab and keeps the install;
    *   once the reset has started it runs to its end.
    * - A reset that did not fully succeed (false or a rejection) shows newBuildFailed and stays.
@@ -884,7 +886,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     }
     let ok = false;
     try {
-      ok = (await resetInstall()) === true;
+      ok = (await resetInstall(() => !alerted())) === true;
     } catch {
       ok = false;
     }

@@ -73,6 +73,29 @@ test("an_unregister_failure_touches_nothing_else", async () => {
   }
 });
 
+test("a_proceed_that_turns_false_stops_before_the_next_unregister_and_touches_nothing", async () => {
+  {
+    // False as soon as the registrations are known: nothing is unregistered, no lock is taken.
+    const { store, log } = fakeStore();
+    assert.equal(await clearInstall(store, () => false), false);
+    assert.deepEqual(log, []);
+  }
+  {
+    // False after the first unregister (an alert came): the second is not unregistered.
+    const { store, log } = fakeStore();
+    let calls = 0;
+    const proceed = () => { calls++; return !log.includes("unregister"); };
+    assert.equal(await clearInstall(store, proceed), false);
+    assert.deepEqual(log, ["unregister"]);
+    assert.ok(calls >= 2, "checked after registrations() and before each unregister");
+  }
+  {
+    // Absent: always proceeds (as before).
+    const { store } = fakeStore();
+    assert.equal(await clearInstall(store), true);
+  }
+});
+
 test("a_later_failure_still_tries_the_rest_and_reports_false", async () => {
   {
     const { store, log } = fakeStore({ fail: { deleteCache: new Set(["release-6"]) } });

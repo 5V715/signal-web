@@ -669,9 +669,10 @@ async function ciMismatch(opts = {}) {
   const env = fakeEnv({
     integrity: opts.integrity ?? (async () => ({ version: 0, channel: "ci-ephemeral", signer: SIG, refused: CI_MISMATCH })),
     ...(opts.noReset ? {} : {
-      resetInstall: () => {
+      resetInstall: (proceed) => {
         resets.push(1);
-        return opts.reset ? opts.reset(env) : Promise.resolve(opts.ok ?? true);
+        env.proceed = proceed;
+        return opts.reset ? opts.reset(env, proceed) : Promise.resolve(opts.ok ?? true);
       },
     }),
   });
@@ -955,6 +956,36 @@ test("a_lost_lock_during_the_grace_shows_other_tab_and_keeps_the_install", async
   assert.equal(env.installerOpened, 0);
   assert.equal(h.screen, "otherTab");
   assert.match(env.doc.body.textContent, /open in another tab/);
+});
+
+test("the_reset_is_told_to_stop_once_an_integrity_alert_came", async () => {
+  const seen = [];
+  const { env, w, r, h } = await ciMismatch({
+    reset: (e, proceed) => {
+      seen.push(proceed()); // before the first unregister: go on
+      e.alertCb(); // an alert while the reset is under way
+      seen.push(proceed()); // clearInstall checks it again before each unregister
+      return Promise.resolve(false);
+    },
+  });
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.deepEqual(seen, [true, false]);
+  assert.equal(env.installerOpened, 0);
+  assert.equal(h.screen, "integrityAlert");
+});
+
+test("a_lost_lock_after_the_reset_started_still_completes_and_opens_the_installer", async () => {
+  const { env, w, r, h } = await ciMismatch({ reset: (e) => { e.lostCb(); return Promise.resolve(true); } });
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.equal(env.resets.length, 1);
+  assert.equal(env.installerOpened, 1, "a started reset runs to its end");
+  assert.equal(h.screen, "newBuild");
 });
 
 test("load_new_build_works_from_the_pair_screen_without_a_session", async () => {

@@ -83,9 +83,9 @@ const env: ShellEnv = {
   // The microphone and the MP3 encoder worklet of this (top) page: voice notes, shell only.
   voice: browserVoiceEnv(window),
   // "Load new build" (the shell decides when): remove this install, then open the installer.
-  resetInstall: () => clearInstall(browserInstallStore({
+  resetInstall: (proceed) => clearInstall(browserInstallStore({
     serviceWorker: navigator.serviceWorker, caches: globalThis.caches, indexedDB: globalThis.indexedDB, locks: navigator.locks,
-  })),
+  }), proceed),
   openInstaller: () => location.replace("/"),
 };
 

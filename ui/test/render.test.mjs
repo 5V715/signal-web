@@ -282,6 +282,9 @@ test("ci_install_mismatch_keeps_the_clear_site_data_advice", () => {
   h.apply({ t: "screen", screen: "pair" });
   h.apply({ t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: OTHER });
   assert.match(bannerOf(document).textContent, /Another build of this site was offered and not installed; this tab keeps the build you installed\. Clear this site's data to switch\./);
+  // Byte for byte: the CI mismatch text is unchanged by the button next to it.
+  assert.equal(bannerOf(document).querySelector(".build-text").textContent,
+    "Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts. Another build of this site was offered and not installed; this tab keeps the build you installed. Clear this site's data to switch.");
 });
 
 test("a_plain_install_failure_is_not_called_a_mismatch_and_gives_no_clearing_advice", () => {
