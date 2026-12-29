@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use prost::Message as _;
-
 use super::*;
 use crate::provision::proto as sp;
 
