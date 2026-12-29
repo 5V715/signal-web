@@ -615,6 +615,27 @@ async fn run_capped<T, Fut: Future<Output = ()>>(
     }
 }
 
+/// The fixed strings a failed [`Client::decline_call`] may show (the wasm
+/// API rejects with exactly these).
+pub const DECLINE_ERRORS: [&str; 3] = [crate::send::call::ERR_NO_CALL, "locked", "send failed"];
+
+/// The UI's text for a failed [`Client::decline_call`], one of
+/// [`DECLINE_ERRORS`]: `no call` (nothing rings in that chat, or its caller
+/// or group is blocked); `locked` for a locked, unlinked or wiped client
+/// (or rejected credentials); else `send failed`. Never anything taken from
+/// the error beyond picking one of them.
+pub fn decline_error_text(e: &CoreError) -> &'static str {
+    match e {
+        CoreError::Protocol(m) if m == crate::send::call::ERR_NO_CALL => {
+            crate::send::call::ERR_NO_CALL
+        }
+        CoreError::Protocol(m) if m == "not linked" => "locked",
+        CoreError::Storage(m) if m == "locked" || m == "store wiped (unlinked)" => "locked",
+        CoreError::AuthFailed(_) => "locked",
+        _ => "send failed",
+    }
+}
+
 /// The fixed strings a failed [`Client::refresh_group`] may show (the wasm
 /// API rejects with exactly these).
 pub const REFRESH_ERRORS: [&str; 7] = [
@@ -2630,6 +2651,42 @@ async fn store_read_syncs<B: KvBackend + Clone>(
     } else {
         store.put_encoded(NS, K_READ_SYNC, &q.encode()?).await
     }
+}
+
+/// Whether a ring of caller or ringer `peer` in group `group` is hidden by
+/// the block lists `blocked` (signal-facts §12.5): the peer or the group
+/// is blocked; a list or check that fails to read hides it too (never
+/// shown wrongly).
+async fn ring_hidden<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    blocked: &Result<crate::accept::Blocked, CoreError>,
+    peer: Option<Aci>,
+    group: Option<[u8; 32]>,
+) -> bool {
+    let Ok(b) = blocked else {
+        return true;
+    };
+    let by_peer = match peer {
+        Some(aci) => crate::accept::is_sender_blocked(store, b, &aci)
+            .await
+            .unwrap_or(true),
+        None => false,
+    };
+    by_peer || group.is_some_and(|g| b.group_blocked(&g))
+}
+
+/// Ready on the second poll: other ready tasks of the executor run first
+/// (no timer; the browser's microtask queue alike).
+async fn yield_once() {
+    let mut polled = false;
+    futures::future::poll_fn(|cx| {
+        if std::mem::replace(&mut polled, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 fn emit(sink: &EventSink, e: &Event) {
@@ -4800,6 +4857,134 @@ where
     pub async fn refresh_group(&self, conv_id: &str) -> Result<RefreshOutcome, CoreError> {
         let s = self.session()?;
         s.groups.refresh(conv_id, RefreshReason::Opened).await
+    }
+
+    /// The user declined the call ringing in chat `conv_id`, as a linked
+    /// Desktop declines it (signal-facts §12.7). Its newest ring is taken
+    /// ([`crate::calls::Rings::take`]) and ends at once (`CallRingEnded`,
+    /// or `CallRinging` with the chat's next ring, to the `connect` sink);
+    /// nothing rings there: `no call`. A caller, ringer or group blocked
+    /// by now: `no call` too, nothing sent.
+    /// - **1:1** (CS `declineDirectCall` L2572-2586 → RingRTC `decline` →
+    ///   `handle_hangup`, `call_manager.rs` L1560-1570): `CallMessage {
+    ///   hangup { id, HANGUP_NORMAL, deviceId 0 } }` to every device of the
+    ///   caller, `urgent: false` (CS L3842-3844). Then the line follows our
+    ///   hangup ([`Receiver::ring_declined`]), committed; only if it is now
+    ///   Declined (an Accepted one stays Accepted) our own devices get the
+    ///   `CallEvent` NOT_ACCEPTED sync (CD `updateRemoteCallHistory`
+    ///   L1410-1462). A failed sync is not an error (DIFFERS: Desktop's
+    ///   job queue retries it).
+    /// - **Group** (CS `declineGroupCall` L2588-2610 → RingRTC
+    ///   `cancel_group_ring` L832-876): the ring id is noted cancelled and
+    ///   the opaque `ring_response { group_id, ring_id, DECLINED }` goes
+    ///   to our own ACI, `HANDLE_IMMEDIATELY` (`urgent: true`, CS
+    ///   L3591-3605). The line is left as it is and nothing is synced.
+    ///
+    /// A failed send leaves the line as it was; the ring stays ended (the
+    /// bar does not come back). Errors are only [`DECLINE_ERRORS`]
+    /// ([`decline_error_text`]).
+    pub async fn decline_call(&self, conv_id: &str) -> Result<(), CoreError> {
+        use crate::send::call::ERR_NO_CALL;
+        let s = self.session()?;
+        let Some(ring) = s.rings.borrow_mut().take(conv_id) else {
+            return Err(perr(ERR_NO_CALL));
+        };
+        let end = s.rings.borrow().ended(conv_id);
+        s.rings_wake.bump();
+        let sink = self.inner.sink.borrow().clone();
+        if let Some(sink) = &sink {
+            emit(sink, &end);
+        }
+        let blocked = crate::accept::load_blocked(&s.store).await;
+        if ring_hidden(&s.store, &blocked, ring.peer, ring.group.map(|(g, _)| g)).await {
+            return Err(perr(ERR_NO_CALL));
+        }
+        let now = self.inner.clock.now_ms();
+        if let Some((group_id, ring_id)) = ring.group {
+            use crate::calls::rtc::call_message::{RingResponse, ring_response};
+            use prost::Message as _;
+            s.receiver.note_cancelled_ring(ring_id);
+            let data = crate::calls::rtc::CallMessage {
+                ring_intention: None,
+                ring_response: Some(RingResponse {
+                    group_id: Some(group_id.to_vec()),
+                    ring_id: Some(ring_id),
+                    r#type: Some(ring_response::Type::Declined as i32),
+                }),
+            }
+            .encode_to_vec();
+            let cm = sp::CallMessage {
+                opaque: Some(sp::call_message::Opaque {
+                    data: Some(data),
+                    urgency: Some(sp::call_message::opaque::Urgency::HandleImmediately as i32),
+                }),
+                ..Default::default()
+            };
+            return Box::pin(s.sender.send_call_message(&s.account.aci, cm, true, now)).await;
+        }
+        let Some(peer) = ring.peer else {
+            return Err(perr(ERR_NO_CALL));
+        };
+        let cm = sp::CallMessage {
+            hangup: Some(sp::call_message::Hangup {
+                id: Some(ring.call_id),
+                r#type: Some(sp::call_message::hangup::Type::HangupNormal as i32),
+                device_id: Some(0),
+            }),
+            ..Default::default()
+        };
+        Box::pin(s.sender.send_call_message(&peer, cm, false, now)).await?;
+        let (events, declined) = Box::pin(self.record_decline(&s, &ring)).await?;
+        if let Some(sink) = &sink {
+            for e in &events {
+                emit(sink, e);
+            }
+        }
+        if let Some((ts, video)) = declined {
+            use sp::sync_message::call_event::{Direction, Event as Ev, Type};
+            let ev = sp::sync_message::CallEvent {
+                conversation_id: Some(uuid::Uuid::from(peer).into_bytes().to_vec()),
+                call_id: Some(ring.call_id),
+                timestamp: Some(ts),
+                r#type: Some(if video {
+                    Type::VideoCall
+                } else {
+                    Type::AudioCall
+                } as i32),
+                direction: Some(Direction::Incoming as i32),
+                event: Some(Ev::NotAccepted as i32),
+            };
+            let now = self.inner.clock.now_ms();
+            // Not an error: the hangup went out and the line is written.
+            let _ = Box::pin(s.sender.send_call_event_sync(ev, now)).await;
+        }
+        Ok(())
+    }
+
+    /// Record our hangup of `ring` ([`Receiver::ring_declined`]) under the
+    /// ACI and the persist lock, as [`Self::time_out_ring`], and commit;
+    /// the events, and the sync's timestamp and type if it is now Declined.
+    /// A receive waiting for the ACI lock (a hangup that came in while our
+    /// hangup was on its way: the call answered on the phone) goes first.
+    async fn record_decline(
+        &self,
+        s: &Session<B>,
+        ring: &crate::calls::Ring,
+    ) -> Result<(Vec<Event>, Option<(u64, bool)>), CoreError> {
+        yield_once().await;
+        let out = {
+            let _aci = s.receiver.aci_lock().lock().await;
+            let server_now = self
+                .inner
+                .server_offset_ms
+                .fresh_now_ms(self.inner.clock.now_ms());
+            s.receiver.ring_declined(ring, server_now).await?
+        };
+        if out.0.is_empty() && out.1.is_none() {
+            return Ok(out);
+        }
+        s.receiver.commit_then(|| {}).await?;
+        Ok(out)
     }
 
     /// The user is composing in chat `conv_id` (the renderer's report for
@@ -7777,19 +7962,7 @@ where
         let blocked = crate::accept::load_blocked(&s.store).await;
         let mut gone = std::collections::BTreeSet::new();
         for (conv, peer, group) in ringing {
-            let hidden = match &blocked {
-                Err(_) => true,
-                Ok(b) => {
-                    let by_peer = match peer {
-                        Some(aci) => crate::accept::is_sender_blocked(&s.store, b, &aci)
-                            .await
-                            .unwrap_or(true),
-                        None => false,
-                    };
-                    by_peer || group.is_some_and(|g| b.group_blocked(&g))
-                }
-            };
-            if hidden {
+            if ring_hidden(&s.store, &blocked, peer, group).await {
                 gone.insert(conv);
             }
         }

@@ -138,6 +138,12 @@ struct World {
     profiles: RefCell<HashMap<String, (u16, Value)>>,
     /// The fake `storage.signal.org` ([`storage_server`]).
     storage: StorageWorld,
+    /// While set, requests to this path are held unanswered (in
+    /// [`World::held`]); once cleared, they are answered at the socket's
+    /// next event (a push, say).
+    hold_path: RefCell<Option<String>>,
+    /// Requests held by [`World::hold_path`], in order.
+    held: RefCell<Vec<WebSocketRequestMessage>>,
 }
 
 /// The fake storage service: off (credentials answer 404) unless `on`.
@@ -398,7 +404,11 @@ async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
             Ok(None) => return,
             Ok(Some(m)) => {
                 if let Some(r) = m.request {
-                    answer(&w, &mut s, r);
+                    if w.hold_path.borrow().as_deref() == r.path.as_deref() {
+                        w.held.borrow_mut().push(r);
+                    } else {
+                        answer(&w, &mut s, r);
+                    }
                 } else if let Some(r) = m.response {
                     w.acks.borrow_mut().push((r.id.unwrap(), r.status.unwrap()));
                 }
@@ -410,6 +420,12 @@ async fn chat_socket(w: Rc<World>, mut s: FakeServer, head: String) {
             }),
             Err(None) if w.close_on_push_end.get() => return,
             Err(None) => pushes = None,
+        }
+        if w.hold_path.borrow().is_none() {
+            let held = std::mem::take(&mut *w.held.borrow_mut());
+            for r in held {
+                answer(&w, &mut s, r);
+            }
         }
     }
 }
@@ -1062,6 +1078,8 @@ struct Alice {
     aci: Aci,
     sender: crate::send::Sender<MemoryBackend, AliceNet>,
     net: Rc<RefCell<AliceState>>,
+    /// Her device 1's protocol stores (she opens what we send her).
+    stores: ProtocolStores<MemoryBackend>,
 }
 
 #[derive(Default)]
@@ -1123,10 +1141,32 @@ impl Alice {
         let stores = ProtocolStores::new(store.clone(), IdentityScope::Aci, identity, 4321);
         let receiver = Rc::new(Receiver::new(store, aci, 1, stores.clone(), None).unwrap());
         let net = Rc::new(RefCell::new(AliceState::default()));
-        let sender =
-            crate::send::Sender::new(receiver, stores, aci, 1, [3; 32], AliceNet(net.clone()))
-                .unwrap();
-        Self { aci, sender, net }
+        let sender = crate::send::Sender::new(
+            receiver,
+            stores.clone(),
+            aci,
+            1,
+            [3; 32],
+            AliceNet(net.clone()),
+        )
+        .unwrap();
+        Self {
+            aci,
+            sender,
+            net,
+            stores,
+        }
+    }
+
+    /// Open, as her device 1, the identified `PUT /v1/messages/…` JSON
+    /// `body` that `from` sent her; the unpadded `Content`.
+    async fn open_put(
+        &self,
+        from: &libsignal_protocol::ProtocolAddress,
+        body: &Value,
+    ) -> sp::Content {
+        let to = self.aci.service_id_string();
+        crate::send::tests::open_put_with(&self.stores, from, &to, 1, body).await
     }
 
     /// Encrypt `text` to our device with the keys the client uploaded and

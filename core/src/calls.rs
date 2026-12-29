@@ -311,10 +311,10 @@ pub enum CallStatus {
 pub(crate) enum CallEv {
     LocalAccepted,
     LocalMissed,
-    // A decline here and our own hangup (Task 5).
+    // Desktop emits it for no call signal-web sees (a decline here is our
+    // own hangup, `LocalHangup`); kept for the transition table.
     #[cfg_attr(not(test), expect(dead_code))]
     LocalDeclined,
-    #[cfg_attr(not(test), expect(dead_code))]
     LocalHangup,
     LocalRemoteHangup,
     LocalStarted,
@@ -586,8 +586,7 @@ impl Rings {
         self.rings.iter().map(|r| r.deadline_ms).min()
     }
 
-    /// Take the newest ring of `conv_id` (a Decline, Task 5).
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// Take the newest ring of `conv_id` (a Decline).
     pub(crate) fn take(&mut self, conv_id: &str) -> Option<Ring> {
         let at = self.rings.iter().rposition(|r| r.conv_id == conv_id)?;
         Some(self.rings.remove(at))

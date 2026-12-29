@@ -869,6 +869,67 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(done.events)
     }
 
+    /// We declined 1:1 call `ring` here and our hangup went out: its line
+    /// follows Desktop's `LocalCallEvent.Hangup` (CD `endedReasonToEvent`
+    /// L401-424, `CallEndedReason.LocalHangup`; `transitionDirectCallStatus`
+    /// L825-895: an incoming line goes Declined, an Accepted one stays
+    /// Accepted) at call-history time `server_now` (Desktop's
+    /// `Date.now()` at the state change, CS L4099-4118, here Signal server
+    /// time; `None`: the stored one kept). With no line (gone by its
+    /// timer, or a tombstone) nothing changes. The events, and when the
+    /// line is now Declined its call-history timestamp and whether a video
+    /// call (the `CallEvent` sync's). Takes the persist lock; the caller
+    /// holds the ACI lock and commits.
+    pub(crate) async fn ring_declined(
+        &self,
+        ring: &calls::Ring,
+        server_now: Option<u64>,
+    ) -> Result<(Vec<Event>, Option<(u64, bool)>), CoreError> {
+        let _p = self.persist_lock.lock().await;
+        if self.wiped.get() {
+            return Err(wiped_err());
+        }
+        let conv = match get_conversation(&self.store, &ring.conv_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) | Err(CoreError::Decode(_)) => return Ok((vec![], None)),
+            Err(e) => return Err(e),
+        };
+        let done = self
+            .call_line(
+                (conv, None),
+                CallKey::direct(ring.call_id),
+                CallEv::LocalHangup,
+                server_now,
+                None,
+                server_now.unwrap_or(0),
+            )
+            .await?;
+        if !done.applied {
+            return Ok((done.events, None));
+        }
+        let declined = match self.call_index(&ring.conv_id, ring.call_id).await? {
+            Some(CallIndexRecord::Line { line_id, ts }) => {
+                match get_message(&self.store, &ring.conv_id, &line_id).await {
+                    Ok(Some(m)) => m
+                        .call
+                        .filter(|l| l.status == CallStatus::Declined)
+                        .map(|l| (ts, l.video)),
+                    Ok(None) | Err(CoreError::Decode(_)) => None,
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => None,
+        };
+        Ok((done.events, declined))
+    }
+
+    /// Note group ring `ring_id` as cancelled (our own decline, RingRTC
+    /// `cancel_group_ring` L832-876 removes the outstanding ring): it never
+    /// rings again (Desktop `wasGroupCallRingPreviouslyCanceled`).
+    pub(crate) fn note_cancelled_ring(&self, ring_id: i64) {
+        self.cancelled_rings.borrow_mut().note(ring_id);
+    }
+
     /// The index entry of call `call_id` in `conv_id` (`None`: none, or
     /// unreadable: dropped, never trusted).
     async fn call_index(

@@ -1655,6 +1655,7 @@ fn is_identity_changed(e: &CoreError) -> bool {
 
 pub(crate) mod action;
 pub(crate) mod attachment;
+pub(crate) mod call;
 pub(crate) mod compose;
 pub(crate) mod group;
 pub(crate) mod queue;

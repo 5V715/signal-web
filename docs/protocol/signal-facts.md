@@ -5754,6 +5754,62 @@ from this device (Desktop accepts sync messages only from our own account). Test
   - A CLEAR does not end a ring, as on Desktop (it does not touch RingRTC); a ring of a cleared
     call times out with no line.
 
+### 12.7 Declining a call here
+
+`Client::decline_call` (`core/src/client.rs`), the sends in `core/src/send/call.rs`, the line
+write `Receiver::ring_declined` (`core/src/receive/call.rs`); wasm `declineCall`. Tests:
+`core/src/client/tests/calls.rs` (`declining_*`, `decline_*`, `a_failed_hangup_*`).
+
+- **Which ring, CONFIRMED** (CS `declineDirectCall` L2572-2586, `declineGroupCall` L2588-2610):
+  Desktop declines the call of the chat. signal-web takes the chat's newest ring
+  (`calls::Rings::take`) and ends it at once (`CallRingEnded`, or `CallRinging` with the chat's
+  next ring). Nothing rings there: `"no call"`, nothing sent. A caller, ringer or group blocked by
+  then (a block the batch did not see): `"no call"`, nothing sent; the contact is checked again
+  under the ACI lock right before the hangup goes (as typing sends, §11.2).
+- **1:1, CONFIRMED** (§12.4; RR `Service.ts` `onSendHangup` L957-972 `deviceId || 0`,
+  `sendSignaling` L994-1022: `destinationDeviceId` only when not broadcast, L1001-1004;
+  `call_manager.rs` `handle_hangup` L1560-1570; D `ts/util/callingMessageToProto.node.ts` hangup
+  L76-83, no `opaque` without an urgency L25-39; `ts/jobs/helpers/sendCallingMessage.preload.ts`
+  L119-135 → `SendMessage.preload.ts` `sendCallingMessage` L2606-2640, `ContentHint.Default`):
+  `Content { callMessage { hangup { id, type HANGUP_NORMAL, deviceId 0 } } }` to every device of
+  the caller, sealed when possible else identified, `urgent: false`, `online: false`. Then the line
+  takes Desktop's local `Hangup` event (CD `endedReasonToEvent` L401-424, `LocalHangup` →
+  `Hangup`; CS L4099-4118): an incoming line goes Declined, an Accepted one stays Accepted. Its
+  call-history time moves per `transitionTimestamp` to the decline's time (Desktop `Date.now()`,
+  CS L4105; here Signal server time, R7, kept when not known). Only a line that is now Declined
+  is synced: `SyncMessage.CallEvent { conversationId: the caller's 16-byte ACI, callId,
+  timestamp: the call-history time, type AUDIO_CALL or VIDEO_CALL, direction INCOMING, event
+  NOT_ACCEPTED }`, padded, `urgent: false` (CD `updateRemoteCallHistory` L1410-1462, L1454), to our
+  own other devices; none, nothing sent (Desktop `doWeHaveOtherDevices`, L1420-1425).
+- **Group, CONFIRMED** (§12.4; RR `call_manager.rs` `cancel_group_ring` L832-876; CS
+  `#handleSendCallMessage` L3591-3605, `#handleOutgoingSignaling` L3842-3844;
+  `callingMessageToProto.node.ts` L34-39): `Content { callMessage { opaque { data: RingRTC
+  CallMessage { ringResponse { groupId, ringId, type DECLINED } }, urgency HANDLE_IMMEDIATELY } } }`
+  to our own ACI (our other devices only), `urgent: true`. No line change, no `CallEvent`. The
+  ring id is noted cancelled (RingRTC removes the outstanding ring), so a replay of that ring
+  never rings again.
+- **Errors**: exactly `"no call"`, `"locked"` (locked, unlinked, wiped, rejected credentials) or
+  `"send failed"` (`client::DECLINE_ERRORS`); the wasm promise resolves `null` or rejects with
+  one of them.
+- **DIFFERS: a failed send changes no line.** On Desktop RingRTC ends the call locally at the
+  decline, so the line goes Declined whatever the send's outcome. Here a hangup that did not go
+  out leaves the line as it was (Pending: "Incoming voice call"), so it never claims a decline the
+  caller did not get. The ring stays ended either way (the bar does not come back).
+- **DIFFERS: the sync is not retried.** Desktop queues it in its job queue
+  (`singleProtoJobQueue`, CD L1440-1455), which retries. A failed sync here is dropped and the
+  decline still succeeds (the hangup went out, the line is written).
+- **DIFFERS: identified to our own devices.** The group response and the sync go identified,
+  as every send to our own ACI here, so they carry no content hint (Desktop's sync is
+  `Resendable`, CD L1441). No `pniSignatureMessage` is added to the hangup (Desktop
+  `addPniSignatureMessageToProto`, `SendMessage.preload.ts` L2625-2629), as for every 1:1 send
+  here.
+- **INFERRED: a hangup that crosses the decline.** Sends and receives never interleave (both
+  hold the ACI lock), so an envelope that arrives while our hangup is on its way is handled once
+  it has gone. The line write lets such a receive go first: a caller's `ACCEPTED` hangup (the
+  call taken on the phone) makes the line Accepted, the decline then leaves it Accepted and sends
+  no `CallEvent`. On Desktop RingRTC forgets the call at the decline and the phone's own
+  `CallEvent` sync settles it.
+
 ---
 
 ## Design deltas

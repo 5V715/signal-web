@@ -136,36 +136,7 @@ impl Remote {
         device: u32,
         body: &Value,
     ) -> sp::Content {
-        let msgs = body["messages"].as_array().unwrap();
-        let m = msgs
-            .iter()
-            .find(|m| m["destinationDeviceId"] == device)
-            .unwrap();
-        let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
-        let ct = match m["type"].as_i64().unwrap() {
-            3 => CiphertextMessage::PreKeySignalMessage(
-                PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
-            ),
-            1 => CiphertextMessage::SignalMessage(SignalMessage::try_from(&bytes[..]).unwrap()),
-            t => panic!("unexpected type {t}"),
-        };
-        let me = ProtocolAddress::new(to.to_owned(), DeviceId::try_from(device).unwrap());
-        let mut s = self.dev(device).stores.clone();
-        let plain = message_decrypt(
-            &ct,
-            from,
-            &me,
-            &mut s.clone(),
-            &mut s.clone(),
-            &mut s.clone(),
-            &s.clone(),
-            &mut s,
-            &mut SystemRng,
-        )
-        .await
-        .unwrap();
-        let i = plain.iter().rposition(|b| *b != 0).unwrap();
-        sp::Content::decode(&plain[..i]).unwrap()
+        open_put_with(&self.dev(device).stores, from, to, device, body).await
     }
 
     pub(crate) fn keys_json(&self, only: Option<u32>) -> Value {
@@ -194,6 +165,47 @@ impl Remote {
             .collect();
         json!({"identityKey": b64(&self.identity.identity_key().serialize()), "devices": devices})
     }
+}
+
+/// [`Remote::open_put`] as the account device `device` with `stores` opens
+/// it (a test peer's own stores).
+pub(crate) async fn open_put_with(
+    stores: &S,
+    from: &ProtocolAddress,
+    to: &str,
+    device: u32,
+    body: &Value,
+) -> sp::Content {
+    let msgs = body["messages"].as_array().unwrap();
+    let m = msgs
+        .iter()
+        .find(|m| m["destinationDeviceId"] == device)
+        .unwrap();
+    let bytes = STANDARD.decode(m["content"].as_str().unwrap()).unwrap();
+    let ct = match m["type"].as_i64().unwrap() {
+        3 => CiphertextMessage::PreKeySignalMessage(
+            PreKeySignalMessage::try_from(&bytes[..]).unwrap(),
+        ),
+        1 => CiphertextMessage::SignalMessage(SignalMessage::try_from(&bytes[..]).unwrap()),
+        t => panic!("unexpected type {t}"),
+    };
+    let me = ProtocolAddress::new(to.to_owned(), DeviceId::try_from(device).unwrap());
+    let mut s = stores.clone();
+    let plain = message_decrypt(
+        &ct,
+        from,
+        &me,
+        &mut s.clone(),
+        &mut s.clone(),
+        &mut s.clone(),
+        &s.clone(),
+        &mut s,
+        &mut SystemRng,
+    )
+    .await
+    .unwrap();
+    let i = plain.iter().rposition(|b| *b != 0).unwrap();
+    sp::Content::decode(&plain[..i]).unwrap()
 }
 
 #[derive(Clone, Debug)]

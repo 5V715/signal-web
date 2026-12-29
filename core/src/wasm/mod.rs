@@ -10,7 +10,9 @@
 //! fixed codes, and `sendAttachment`, `removeFailedMessage`,
 //! `sendReaction`, `sendEdit`, `sendDelete` and `retryAction`, whose every
 //! rejection is a fixed string ([`attachment_send_error_text`],
-//! [`remove_failed_error_text`], [`action_error_text`]). `composing`
+//! [`remove_failed_error_text`], [`action_error_text`]), and
+//! `declineCall`, which rejects only with [`decline_error_text`]'s fixed
+//! strings. `composing`
 //! (the renderer's typing report for the open chat) resolves `undefined`
 //! and sends nothing itself: the core's typing worker decides every send.
 //! Data crosses as JSON strings (see [`crate::client::Client`]).
@@ -23,8 +25,8 @@ use crate::CoreError;
 use crate::attachment::MAX_SEND_PLAINTEXT_BYTES;
 use crate::client::{
     AttachmentFailure, Client, EventSink, KeepFailure, PairCallbacks, PairState, action_error_text,
-    attachment_send_error_text, parse_keeps, parse_mentions, parse_styles, parse_voice,
-    refresh_error_text, remove_failed_error_text, send_error_code,
+    attachment_send_error_text, decline_error_text, parse_keeps, parse_mentions, parse_styles,
+    parse_voice, refresh_error_text, remove_failed_error_text, send_error_code,
 };
 use crate::groups::refresh::RefreshOutcome;
 use crate::model::{NotifyContent, SkinTone, ThemeMode};
@@ -1035,6 +1037,23 @@ impl JsClient {
         future_to_promise(async move {
             core.composing(&conv_id, has_text).await.map_err(js_err)?;
             Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// The user declined the call ringing in chat `convId`
+    /// ([`Client::decline_call`]: a hangup to the caller, or for a group
+    /// ring a declined ring response to our own devices, as a linked
+    /// Desktop). Resolves `null`; rejects with an `Error` whose message is
+    /// exactly one of `client::DECLINE_ERRORS` (`"no call"`, `"locked"`,
+    /// `"send failed"`), never an id or name.
+    #[wasm_bindgen(js_name = declineCall)]
+    pub fn decline_call(&self, conv_id: String) -> Promise {
+        let core = self.core.clone();
+        future_to_promise(async move {
+            core.decline_call(&conv_id)
+                .await
+                .map_err(|e| JsValue::from(js_sys::Error::new(decline_error_text(&e))))?;
+            Ok(JsValue::NULL)
         })
     }
 

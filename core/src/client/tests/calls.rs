@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Call notices through the client (signal-facts §12.5): a `CallMessage`
-//! leaves call-history lines in the batch's commit and rings that the
-//! session keeps in memory, applied after that commit; rings end by a
-//! hangup, a cancel, our own device's response, a block, RingRTC's 60 s
-//! timeout or the end of the connection. Nothing is ever sent.
+//! Call notices through the client (signal-facts §12.5-12.7): a
+//! `CallMessage` leaves call-history lines in the batch's commit and rings
+//! that the session keeps in memory, applied after that commit; rings end
+//! by a hangup, a cancel, our own device's response, a block, RingRTC's
+//! 60 s timeout, the end of the connection or a Decline here. Nothing is
+//! sent except a Decline's hangup or ring response and its sync.
 
 use super::actions::{Chat, offline};
 use super::*;
@@ -3220,5 +3221,394 @@ fn a_tombstone_blocks_its_call_until_it_expires_run() {
     k.take();
     k.sync(&own, 4, ev(CeEvent::Accepted, fresh(4)));
     assert_eq!(k.status_of(&aid, 1), Some(CallStatus::Accepted));
+    k.lock();
+}
+
+// ---- Decline (Task 5, facts §12.7) ----
+
+/// The ACI service id path of `PUT /v1/messages/…` for `sid`.
+fn messages_path(sid: &str) -> String {
+    format!("/v1/messages/{sid}")
+}
+
+impl Calls {
+    /// Our own other device (device 1, our account's identity) on the fake
+    /// server: what we send our own ACI can be opened. Its first message
+    /// takes a fresh session (no envelope from [`Self::own_phone`] before).
+    fn own_device(&mut self) -> crate::send::tests::Remote {
+        let dev = self
+            .c
+            .pool
+            .run_until(crate::send::tests::Remote::with_identity(
+                &[1],
+                self.c.phone.aci_identity,
+            ));
+        let own = self.c.phone.aci.service_id_string();
+        self.c
+            .e
+            .world
+            .recipients
+            .borrow_mut()
+            .insert(own, dev.keys_json(None));
+        dev
+    }
+
+    /// This device's protocol address (what we send comes from it).
+    fn our_address(&self) -> libsignal_protocol::ProtocolAddress {
+        libsignal_protocol::ProtocolAddress::new(
+            self.c.phone.aci.service_id_string(),
+            libsignal_protocol::DeviceId::try_from(OUR_DEVICE).unwrap(),
+        )
+    }
+
+    /// The JSON bodies of every `PUT /v1/messages/{sid}` so far.
+    fn puts_to(&self, sid: &str) -> Vec<Value> {
+        self.c
+            .e
+            .world
+            .requests_to("PUT", &messages_path(sid))
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+            .collect()
+    }
+
+    /// The `n`th PUT to our own ACI, opened by our device 1 `dev`.
+    fn open_own(&mut self, dev: &crate::send::tests::Remote, n: usize) -> (Value, sp::Content) {
+        let own = self.c.phone.aci.service_id_string();
+        let body = self.puts_to(&own)[n].clone();
+        let from = self.our_address();
+        let c = self.c.pool.run_until(dev.open_put(&from, &own, 1, &body));
+        (body, c)
+    }
+
+    /// The `n`th PUT to `peer`, opened by `peer`'s device 1.
+    fn open_peer(&mut self, peer: &Alice, n: usize) -> (Value, sp::Content) {
+        let body = self.puts_to(&peer.aci.service_id_string())[n].clone();
+        let from = self.our_address();
+        let c = self.c.pool.run_until(peer.open_put(&from, &body));
+        (body, c)
+    }
+
+    /// Decline in `conv`, then run until stalled; the error's text.
+    fn decline(&mut self, conv: &str) -> Result<(), &'static str> {
+        let r = self.c.pool.run_until(self.c.client.decline_call(conv));
+        self.c.pool.run_until_stalled();
+        r.map_err(|e| crate::client::decline_error_text(&e))
+    }
+}
+
+/// The `CallMessage` of `c`.
+fn call_message(c: sp::Content) -> sp::CallMessage {
+    match c.content {
+        Some(sp::content::Content::CallMessage(cm)) => cm,
+        other => panic!("not a call message: {other:?}"),
+    }
+}
+
+/// The `CallEvent` sync of `c`, and whether it is padded.
+fn call_event_sync(c: sp::Content) -> (sp::sync_message::CallEvent, bool) {
+    match c.content {
+        Some(sp::content::Content::SyncMessage(sm)) => {
+            let padded = sm.padding.as_ref().is_some_and(|p| !p.is_empty());
+            match sm.content {
+                Some(sp::sync_message::Content::CallEvent(e)) => (e, padded),
+                other => panic!("not a call event: {other:?}"),
+            }
+        }
+        other => panic!("not a sync message: {other:?}"),
+    }
+}
+
+/// Facts §12.4/§12.7 (CS `declineDirectCall` L2572-2586 → RingRTC
+/// `handle_hangup`; CD `transitionDirectCallStatus`, `updateRemoteCallHistory`):
+/// a 1:1 decline sends `hangup { id, NORMAL, deviceId 0 }` to the caller,
+/// broadcast and not urgent; the ring ends at once; the line goes Declined;
+/// then our own devices get the padded `CallEvent` NOT_ACCEPTED sync.
+#[test]
+fn declining_a_direct_call_sends_desktops_hangup_and_sync() {
+    on_big_stack(declining_a_direct_call_sends_desktops_hangup_and_sync_run);
+}
+
+fn declining_a_direct_call_sends_desktops_hangup_and_sync_run() {
+    use sp::call_message::hangup::Type as HangupType;
+    let mut k = Calls::new();
+    let dev = k.own_device();
+    let (a, id) = k.contact();
+    let own = k.c.phone.aci.service_id_string();
+    for (n, (call_id, video)) in [(77u64, false), (78, true)].into_iter().enumerate() {
+        let env = n as u64 + 1;
+        k.send(&a, 0, env, &offer(call_id, video), fresh(env));
+        k.take();
+        assert_eq!(k.decline(&id), Ok(()));
+        let evs = k.take();
+        assert_eq!(ring_events(&evs), vec![ended_json(&id)], "{call_id}");
+        let lines = line_events(&evs);
+        assert_eq!(lines.len(), 1, "{evs:?}");
+        assert_eq!(k.status_of(&id, call_id), Some(CallStatus::Declined));
+        // The hangup: one PUT to the caller.
+        assert_eq!(k.puts_to(&a.aci.service_id_string()).len(), n + 1);
+        let (body, c) = k.open_peer(&a, n);
+        assert_eq!(body["urgent"], json!(false));
+        assert_eq!(body["online"], json!(false));
+        let cm = call_message(c);
+        assert_eq!(
+            cm,
+            sp::CallMessage {
+                hangup: Some(sp::call_message::Hangup {
+                    id: Some(call_id),
+                    r#type: Some(HangupType::HangupNormal as i32),
+                    device_id: Some(0),
+                }),
+                ..Default::default()
+            }
+        );
+        assert_eq!(cm.destination_device_id, None);
+        // The sync: one PUT to our own devices.
+        assert_eq!(k.puts_to(&own).len(), n + 1);
+        let (body, c) = k.open_own(&dev, n);
+        assert_eq!(body["urgent"], json!(false));
+        let (ev, padded) = call_event_sync(c);
+        assert!(padded);
+        let Some(crate::model::CallIndexRecord::Line { ts, .. }) = k.index(&id, call_id) else {
+            panic!("indexed");
+        };
+        assert!(ts >= server(fresh(env)));
+        let ty = if video {
+            CeType::VideoCall
+        } else {
+            CeType::AudioCall
+        };
+        assert_eq!(
+            ev,
+            sp::sync_message::CallEvent {
+                conversation_id: Some(aci_bytes(&a.aci)),
+                call_id: Some(call_id),
+                timestamp: Some(ts),
+                r#type: Some(ty as i32),
+                direction: Some(Dir::Incoming as i32),
+                event: Some(CeEvent::NotAccepted as i32),
+            }
+        );
+    }
+    // Locked: refused, nothing sent.
+    let before = k.puts();
+    k.lock();
+    assert_eq!(k.decline(&id), Err("locked"));
+    assert_eq!(k.puts(), before);
+}
+
+/// Facts §12.4/§12.7 (CS `declineGroupCall` L2588-2610 → RingRTC
+/// `cancel_group_ring` L832-876): a group decline sends the opaque ring
+/// response DECLINED to our own ACI only, `HANDLE_IMMEDIATELY` (urgent);
+/// the line stays as it is, no `CallEvent`; the ring id is cancelled, so
+/// it never rings again.
+#[test]
+fn declining_a_group_ring_tells_only_our_devices() {
+    on_big_stack(declining_a_group_ring_tells_only_our_devices_run);
+}
+
+fn declining_a_group_ring_tells_only_our_devices_run() {
+    use rtc::call_message::ring_response::Type as RespType;
+    use sp::call_message::opaque::Urgency;
+    let mut k = Calls::new();
+    let dev = k.own_device();
+    let a = k.alice();
+    let b = k.alice();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (b.aci, false)], true, |_| {});
+    k.send(&a, 0, 1, &ring(&g, 5, false), fresh(1));
+    k.take();
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    let before = k.lines(&gid);
+    assert_eq!(k.decline(&gid), Ok(()));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(k.lines(&gid), before, "the line as it was");
+    // One PUT, to our own ACI.
+    assert_eq!(k.puts(), 1);
+    let (body, c) = k.open_own(&dev, 0);
+    assert_eq!(body["urgent"], json!(true));
+    let cm = call_message(c);
+    let opaque = cm.opaque.clone().expect("opaque");
+    assert_eq!(opaque.urgency, Some(Urgency::HandleImmediately as i32));
+    assert_eq!(
+        cm,
+        sp::CallMessage {
+            opaque: Some(opaque.clone()),
+            ..Default::default()
+        }
+    );
+    let inner = rtc::CallMessage::decode(opaque.data.unwrap().as_slice()).unwrap();
+    assert_eq!(
+        inner,
+        rtc::CallMessage {
+            ring_intention: None,
+            ring_response: Some(rtc::call_message::RingResponse {
+                group_id: Some(g.to_vec()),
+                ring_id: Some(5),
+                r#type: Some(RespType::Declined as i32),
+            }),
+        }
+    );
+    // The same ring again: it never rings.
+    k.send(&a, 0, 2, &ring(&g, 5, false), fresh(2));
+    assert!(ring_events(&k.take()).is_empty());
+    assert_eq!(k.puts(), 1, "nothing more sent");
+    k.lock();
+}
+
+/// A decline goes once: a second one, or one after the call was answered
+/// elsewhere, is "no call" and sends nothing; an Accepted hangup handled
+/// while the decline's PUT is in flight keeps the line Accepted and sends
+/// no `CallEvent`.
+#[test]
+fn decline_twice_or_after_answer_sends_at_most_one_hangup() {
+    on_big_stack(decline_twice_or_after_answer_sends_at_most_one_hangup_run);
+}
+
+fn decline_twice_or_after_answer_sends_at_most_one_hangup_run() {
+    let mut k = Calls::new();
+    let _dev = k.own_device();
+    let (a, id) = k.contact();
+    let (aid, own) = (a.aci.service_id_string(), k.c.phone.aci.service_id_string());
+    // Twice.
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    assert_eq!(k.decline(&id), Ok(()));
+    assert_eq!(k.decline(&id), Err("no call"));
+    assert_eq!(k.puts_to(&aid).len(), 1);
+    assert_eq!(k.puts_to(&own).len(), 1, "one sync");
+    // Answered on the phone first.
+    k.send(&a, 0, 2, &offer(2, false), fresh(2));
+    k.send(&a, 0, 3, &hangup(2, 1, Some(1)), fresh(3));
+    k.take();
+    assert_eq!(k.decline(&id), Err("no call"));
+    assert_eq!(k.status_of(&id, 2), Some(CallStatus::Accepted));
+    assert_eq!(k.puts_to(&aid).len(), 1);
+    // Answered on the phone while our hangup is on its way.
+    k.send(&a, 0, 4, &offer(3, false), fresh(4));
+    k.take();
+    *k.c.e.world.hold_path.borrow_mut() = Some(messages_path(&aid));
+    let result: Rc<RefCell<Option<Result<(), &'static str>>>> = Rc::default();
+    let (client, out, conv) = (k.c.client.clone(), result.clone(), id.clone());
+    k.c.pool
+        .spawner()
+        .spawn_local(async move {
+            let r = client.decline_call(&conv).await;
+            *out.borrow_mut() = Some(r.map_err(|e| crate::client::decline_error_text(&e)));
+        })
+        .unwrap();
+    k.c.pool.run_until_stalled();
+    assert_eq!(k.c.e.world.held.borrow().len(), 1, "the hangup in flight");
+    let accepted = k.envelope(&a, 0, &hangup(3, 1, Some(1)), fresh(5));
+    k.tx.unbounded_send(WebSocketRequestMessage {
+        verb: Some("PUT".into()),
+        path: Some("/api/v1/message".into()),
+        body: Some(accepted),
+        headers: vec![format!("X-Signal-Timestamp:{}", header(5))],
+        id: Some(5),
+    })
+    .unwrap();
+    k.c.pool.run_until_stalled();
+    assert!(result.borrow().is_none());
+    // Answer the held PUT at the socket's next event.
+    *k.c.e.world.hold_path.borrow_mut() = None;
+    push_timestamp(&k.tx, header(6));
+    k.c.pool.run_until_stalled();
+    assert_eq!(*result.borrow(), Some(Ok(())));
+    assert!(k.c.e.world.acks.borrow().contains(&(5, 200)));
+    assert_eq!(k.status_of(&id, 3), Some(CallStatus::Accepted));
+    assert_eq!(k.puts_to(&aid).len(), 2, "one hangup per decline");
+    assert_eq!(k.puts_to(&own).len(), 1, "no sync for an Accepted line");
+    k.lock();
+}
+
+/// Review Focus 3: a block ends the ring, and Decline then answers "no
+/// call" and sends nothing; a block stored while the ring is still up (no
+/// batch saw it) is checked by the decline itself.
+#[test]
+fn decline_after_a_block_sends_nothing() {
+    on_big_stack(decline_after_a_block_sends_nothing_run);
+}
+
+fn decline_after_a_block_sends_nothing_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false), (b.aci, false)], true, |_| {});
+    // Blocked by a sync: the ring ended already.
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.take();
+    k.sync(&own, 2, blocked_sync(&[a.aci], &[]));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    assert_eq!(k.decline(&aid), Err("no call"));
+    // Blocked behind the batch's back while ringing: the decline ends the
+    // ring and sends nothing.
+    k.send(&b, 1, 3, &offer(2, false), fresh(3));
+    k.send(&b, 1, 4, &ring(&g, 9, false), fresh(4));
+    k.take();
+    let bb = b.aci;
+    k.with_store(|store| async move {
+        let mut l = crate::accept::load_blocked(&store).await.unwrap();
+        l.block_aci(bb, Some(T0));
+        l.block_group(g, Some(T0));
+        crate::accept::store_blocked(&store, &l).await.unwrap();
+    });
+    assert_eq!(k.decline(&bid), Err("no call"));
+    assert_eq!(k.decline(&gid), Err("no call"));
+    assert_eq!(
+        ring_events(&k.take()),
+        vec![ended_json(&bid), ended_json(&gid)]
+    );
+    assert_eq!(k.status_of(&bid, 2), Some(CallStatus::Pending));
+    assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    assert_eq!(k.puts(), 0);
+    k.lock();
+}
+
+/// A hangup that does not go out leaves the line as it was and the ring
+/// ended (the bar does not come back); a sync that fails after the
+/// hangup went out is not an error (DIFFERS: Desktop's job queue retries
+/// it).
+#[test]
+fn a_failed_hangup_keeps_the_line_and_ends_the_ring() {
+    on_big_stack(a_failed_hangup_keeps_the_line_and_ends_the_ring_run);
+}
+
+fn a_failed_hangup_keeps_the_line_and_ends_the_ring_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    let g = crate::receive::group_identifier(&KEY);
+    let gid = k.group(&[(a.aci, false)], true, |_| {});
+    // The hangup fails (every not-urgent PUT answers 500).
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.take();
+    k.c.e.world.fail_not_urgent.set(Some(500));
+    assert_eq!(k.decline(&id), Err("send failed"));
+    k.c.e.world.fail_not_urgent.set(None);
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&id)]);
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Pending));
+    k.pass(RING_TIMEOUT_MS);
+    assert!(ring_events(&k.take()).is_empty(), "never rings again");
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Pending));
+    // The group response fails (our own keys answer 500).
+    k.send(&a, 0, 2, &ring(&g, 4, false), fresh(2));
+    k.take();
+    k.c.e.world.own_keys_status.set(Some(500));
+    assert_eq!(k.decline(&gid), Err("send failed"));
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&gid)]);
+    assert!(line_events(&evs).is_empty(), "{evs:?}");
+    // The hangup goes out, the sync fails: declined all the same.
+    k.send(&a, 0, 3, &offer(3, false), fresh(3));
+    k.take();
+    assert_eq!(k.decline(&id), Ok(()));
+    k.c.e.world.own_keys_status.set(None);
+    assert_eq!(k.status_of(&id, 3), Some(CallStatus::Declined));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&id)]);
     k.lock();
 }
