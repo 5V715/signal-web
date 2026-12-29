@@ -5649,3 +5649,132 @@ test("a_chat_no_longer_known_is_refused_with_discard_only", async () => {
   assert.ok(stripOf(env) === null);
   assert.deepEqual(toR.at(-1), IDLE);
 });
+
+// ---- typing indicators (Task 4) ---------------------------------------------------------------
+
+const TYPER = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+test("shell_forwards_composing_after_desktops_draft_debounce_and_throttle", async (t) => {
+  // Final review M4: Desktop's path, per report: `debounce(saveDraft, 100)` (composer.preload
+  // L1331, L1682), then, for a non-empty draft, `throttle(bumpTyping, 300)` (conv L555), lodash's
+  // with its trailing call. "Empty" goes once after a forwarded "has text".
+  const { env, w, r } = await chatsWith("a", "b");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pass = (ms) => { env.clock += ms; t.mock.timers.tick(ms); };
+  const report = (hasText, convId = "a") => r.act({ t: "composing", convId, hasText });
+  const comps = () => w.sent.filter((c) => c.t === "composing");
+  const has = { t: "composing", convId: "a", hasText: true };
+  env.clock = 1000;
+  // A burst of 10 keystrokes 10 ms apart: one "has text", 100 ms after the last (1 090).
+  for (let i = 0; i < 10; i++) { report(true); pass(10); }
+  pass(89);
+  assert.equal(comps().length, 0, "debounced");
+  pass(1);
+  assert.deepEqual(comps(), [has], "at 1 190");
+  // The next draft settles at 1 400, 210 ms after that: lodash's trailing call at 1 490.
+  pass(110);
+  report(true);
+  pass(100);
+  assert.equal(comps().length, 1, "throttled");
+  pass(89);
+  assert.equal(comps().length, 1);
+  pass(1);
+  assert.deepEqual(comps(), [has, has], "the trailing call");
+  // A draft that settles empty: no "has text", and "empty" once.
+  pass(1000);
+  report(true);
+  pass(10);
+  report(false);
+  pass(100);
+  assert.deepEqual(comps().slice(2), [{ t: "composing", convId: "a", hasText: false }]);
+  report(false);
+  pass(100);
+  assert.equal(comps().length, 3, "a second empty is not forwarded");
+  // A burst far apart from the last forward goes at its debounce end.
+  pass(1000);
+  report(true);
+  pass(100);
+  assert.deepEqual(comps().slice(3), [has]);
+  // A known chat that is not open, an unknown one, a malformed one: dropped.
+  pass(1000);
+  report(true, "b");
+  report(true, "attacker-aci");
+  r.act({ t: "composing", convId: "a", hasText: "yes" });
+  r.act({ t: "composing", convId: "a", hasText: true, sender: TYPER });
+  r.act({ t: "composing", convId: "a", hasText: true, rev: 1 });
+  r.act({ t: "composing", convId: "a", hasText: true, text: "hi" });
+  r.act({ t: "composing", convId: "a", hasText: true, fp: 1 });
+  pass(1000);
+  assert.equal(comps().length, 4);
+  // The chat closes before the debounce ends: nothing (only the open chat is forwarded).
+  report(true);
+  r.act({ t: "closeConversation" });
+  pass(1000);
+  assert.equal(comps().length, 4, "closed meanwhile");
+  report(true);
+  pass(1000);
+  assert.equal(comps().length, 4, "no open chat");
+  // Another screen: dropped.
+  r.act({ t: "openConversation", id: "a" });
+  w.emit({ t: "state", state: "link" });
+  report(true);
+  pass(1000);
+  assert.equal(comps().length, 4, "not on the chats screen");
+});
+
+test("shell_bounds_composing_to_one_has_text_per_300ms", async (t) => {
+  // A renderer's flood (a report every 150 ms, each settling past the 100 ms debounce): at most
+  // one "has text" per COMPOSING_MS reaches the worker, and the trailing calls are kept.
+  const P = await import("../build/protocol.js");
+  const { env, w, r } = await chatsWith("a");
+  r.act({ t: "openConversation", id: "a" });
+  w.sent.length = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const times = [];
+  for (let ms = 0; ms < 4000; ms += 10) {
+    if (ms < 3000 && ms % 150 === 0) r.act({ t: "composing", convId: "a", hasText: true });
+    env.clock += 10;
+    t.mock.timers.tick(10);
+    const n = w.sent.filter((c) => c.t === "composing").length;
+    while (times.length < n) times.push(env.clock);
+  }
+  const gaps = times.slice(1).map((x, i) => x - times[i]);
+  assert.ok(gaps.every((g) => g >= P.COMPOSING_MS), `${gaps}`);
+  assert.ok(times.length >= 9, `${times.length} forwards`);
+});
+
+test("shell_forwards_composing_only_where_a_composer_may_send", async (t) => {
+  // A group whose state is not "ok" (an invite, not a member, ended, admins only) has no composer.
+  const env = fakeEnv();
+  await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  w.emit({ t: "state", state: "chats" });
+  const g = (id, sendState) => ({ id, kind: "group", title: id, lastTs: 1, unread: 0, autoKeep: false, sendState });
+  w.emit({ t: "conversations", items: [g("g:ok", "ok"), g("g:pending", "pending"), g("g:ended", "ended")] });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const id of ["g:pending", "g:ended", "g:ok"]) {
+    r.act({ t: "openConversation", id });
+    env.clock += 1000;
+    r.act({ t: "composing", convId: id, hasText: true });
+    t.mock.timers.tick(1000);
+  }
+  assert.deepEqual(w.sent.filter((c) => c.t === "composing"), [{ t: "composing", convId: "g:ok", hasText: true }]);
+});
+
+test("shell_forwards_typing_for_known_chats_only", async () => {
+  const { w, r } = await chatsWith("a", "b");
+  const typings = () => r.got.filter((u) => u.t === "typing");
+  w.emit({ t: "typing", convId: "a", sender: TYPER, on: true });
+  w.emit({ t: "typing", convId: "b", sender: TYPER, on: false }); // known, not open: the row shows it
+  w.emit({ t: "typing", convId: "attacker-aci", sender: TYPER, on: true });
+  w.emit({ t: "typing", convId: "a", sender: "x", on: true }); // malformed
+  assert.deepEqual(typings(), [
+    { t: "typing", convId: "a", sender: TYPER, on: true },
+    { t: "typing", convId: "b", sender: TYPER, on: false },
+  ]);
+  // It never reaches the notifier as an incoming message would, and the worker gets nothing back.
+  assert.deepEqual(w.sent, []);
+});

@@ -5,7 +5,7 @@
 
 import {
   ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
-  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
+  parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, parseCoreTyping, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
   type ErrorCode, type VoiceMeta, type WorkerEvent,
@@ -88,6 +88,13 @@ export interface CoreClient {
   setAutoKeep(convId: string, on: boolean): Promise<void>;
   /** Refresh a group's state if stale: "fetched" | "fresh"; rejects with a fixed string. */
   refreshGroup(convId: string): Promise<string>;
+  /**
+   * Typing indicators: the open chat's composer has text (`hasText`) or became empty. The
+   * core's throttle decides what is sent; resolves also when nothing happens (locked, the
+   * setting off, an unknown chat or a message request); rejects on a storage error (reading the
+   * setting, the chat or its acceptance). The worker drops a rejection.
+   */
+  composing(convId: string, hasText: boolean): Promise<void>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
@@ -864,6 +871,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // fixed notification under the same setting, visibility and rate window.
         const r = parseCoreReactionNotify(e);
         if (r !== null) postIncoming(r.convId, r.messageId, true);
+        return;
+      }
+      case "typing": {
+        // Typing indicators (facts 11): shown only, never an incoming post (no notification,
+        // badge or unread change). Strict: anything malformed is dropped. A late event of a
+        // locked session never gets here (the generation check above).
+        const ty = parseCoreTyping(e);
+        if (ty !== null) post({ t: "typing", ...ty });
         return;
       }
       case "identityChanged":
@@ -1874,6 +1889,14 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         if (gen !== generation) return;
         post({ t: "historyAction", action, ok });
         if (halted) post({ t: "historyHalted" });
+        return;
+      }
+      case "composing": {
+        // Only for the chat the shell opened in this session; the core owns every timer and send.
+        const c = client;
+        const open = openConv;
+        if (!c || !open || open.id !== cmd.convId || open.gen !== generation) return;
+        await c.composing(cmd.convId, cmd.hasText).catch(() => {});
         return;
       }
       case "markRead": {

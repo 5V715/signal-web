@@ -676,27 +676,6 @@ fn contacts_sync_pointer_is_kept_for_later_download() {
     });
 }
 
-#[test]
-fn typing_is_ignored() {
-    block_on(async {
-        let us = us().await;
-        let rx = us.receiver();
-        let a = alice().await;
-        establish(&a, &us, 0).await;
-        let c = sp::Content {
-            content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
-                timestamp: Some(T0),
-                action: Some(0),
-                group_id: None,
-            })),
-            ..Default::default()
-        };
-        let ev = rx.handle(&send(&a, &us, &c, T0).await, T0).await.unwrap();
-        assert!(ev.is_empty(), "{ev:?}");
-        assert!(us.conversations().await.is_empty());
-    });
-}
-
 fn certs(signing_root: &KeyPair, sender: &Peer, expires: u64) -> SenderCertificate {
     let mut rng = SystemRng;
     let server = KeyPair::generate(&mut rng);
@@ -12719,4 +12698,834 @@ fn conversation_kind_and_names_namespace_follow_the_id() {
     assert_eq!(placeholder(&a).unwrap().kind, ConversationKind::Direct);
     assert!(placeholder("g:00").is_none());
     assert!(placeholder("PNI:x").is_none());
+}
+
+// Typing indicators (signal-facts §11.1): validated, queued for the
+// client, never stored.
+
+fn typing(ts: Option<u64>, action: Option<i32>, group_id: Option<Vec<u8>>) -> sp::Content {
+    sp::Content {
+        content: Some(sp::content::Content::TypingMessage(sp::TypingMessage {
+            timestamp: ts,
+            action,
+            group_id,
+        })),
+        ..Default::default()
+    }
+}
+
+/// The stored conversations, by id.
+async fn typing_convs(us: &Us) -> Vec<Conversation> {
+    let mut c = list_conversations(&us.store).await.unwrap();
+    c.sort_by(|a, b| a.id.cmp(&b.id));
+    c
+}
+
+const STARTED: Option<i32> = Some(0);
+const STOPPED: Option<i32> = Some(1);
+const TYPING_GROUP: [u8; 32] = [0x7a; 32];
+
+/// Us with the setting on, and Alice with a stored direct chat (her text
+/// at `T0 - 1000`).
+async fn typing_setup() -> (Us, Receiver<MemoryBackend>, Peer) {
+    let us = us().await;
+    let rx = us.receiver();
+    rx.set_typing_enabled(true).await;
+    let a = alice().await;
+    establish(&a, &us, 0).await;
+    take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+    assert!(rx.take_typing_seen().is_empty());
+    // Accepted: typing from a message request is dropped
+    // (`typing_in_a_message_request_is_ignored`).
+    accept_typing_chat(&us, &a.aci()).await;
+    (us, rx, a)
+}
+
+/// Accept chat `id` (as tapping "Accept" would).
+async fn accept_typing_chat(us: &Us, id: &str) {
+    let a = accept::Acceptance {
+        response: Some(accept::MrrType::Accept),
+        ..Default::default()
+    };
+    accept::put_acceptance(&us.store, id, &a).await.unwrap();
+}
+
+/// A group state with `members` (ACI, admin) and us as a full member.
+fn typing_group_state(members: Vec<(Aci, bool)>) -> crate::model::StoredGroupState {
+    let mut s = crate::testutil::sample_group_state();
+    s.announcements_only = false;
+    s.terminated = false;
+    s.our_status = crate::groups::state::MembershipStatus::Member { admin: false };
+    s.members = members;
+    s.endorsements = None;
+    s
+}
+
+async fn put_typing_group(us: &Us, state: Option<crate::model::StoredGroupState>) {
+    put_group(
+        &us.store,
+        &GroupInfo {
+            title: None,
+            master_key: TYPING_GROUP,
+            state,
+        },
+    )
+    .await
+    .unwrap();
+    // Accepted, unless a test takes it back (`typing_in_a_message_request_is_ignored`).
+    accept_typing_chat(us, &group_conversation_id(&TYPING_GROUP)).await;
+}
+
+fn typing_gid() -> Vec<u8> {
+    group_identifier(&TYPING_GROUP).to_vec()
+}
+
+/// `c` from `p` at `T0`: nothing queued, no event, no conversation added.
+async fn assert_typing_dropped(us: &Us, rx: &Receiver<MemoryBackend>, p: &Peer, c: sp::Content) {
+    let before = typing_convs(us).await.len();
+    let ev = take(rx, p, us, c, T0).await;
+    assert!(ev.is_empty(), "{ev:?}");
+    assert!(rx.take_typing_seen().is_empty());
+    assert_eq!(typing_convs(us).await.len(), before);
+}
+
+#[test]
+fn typing_from_a_known_chat_is_queued() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let convs = typing_convs(&us).await;
+        let ev = take(&rx, &a, &us, typing(Some(T0), STARTED, None), T0).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(
+            rx.take_typing_seen(),
+            vec![crate::typing::TypingSeen {
+                conv_id: a.aci(),
+                sender: a.aci(),
+                device: 1,
+                started: true,
+            }]
+        );
+        assert!(rx.take_typing_seen().is_empty(), "taken");
+        assert_eq!(typing_convs(&us).await, convs);
+        // A STOPPED is queued as such; a typing message without its
+        // timestamp is taken (only a timestamp that is set is compared,
+        // INFERRED).
+        take(&rx, &a, &us, typing(None, STOPPED, None), T0 + 1).await;
+        let seen = rx.take_typing_seen();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].started);
+    });
+}
+
+#[test]
+fn typing_when_setting_off_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        rx.set_typing_enabled(false).await;
+        assert!(!rx.typing_enabled().await.unwrap());
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+    });
+}
+
+#[test]
+fn typing_setting_defaults_to_off_and_reads_strictly() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        assert!(!rx.typing_enabled().await.unwrap(), "absent: off");
+        rx.set_typing_enabled(true).await;
+        assert!(rx.typing_enabled().await.unwrap());
+        // An undecodable record counts as off.
+        us.store
+            .put_encoded(
+                crate::client::NS,
+                crate::storage_service::typing::K_TYPING,
+                &[1, 1, 0],
+            )
+            .await
+            .unwrap();
+        assert!(!rx.typing_enabled().await.unwrap());
+        us.store
+            .put_encoded(
+                crate::client::NS,
+                crate::storage_service::typing::K_TYPING,
+                &[9, 1],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::storage_service::typing::load_typing(&us.store)
+                .await
+                .unwrap(),
+            None
+        );
+    });
+}
+
+#[test]
+fn typing_for_unknown_direct_chat_is_ignored() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+        assert!(typing_convs(&us).await.is_empty());
+    });
+}
+
+#[test]
+fn typing_from_blocked_sender_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let mut b = accept::Blocked::default();
+        b.block_aci(parsed(&a.aci()), Some(T0));
+        accept::store_blocked(&us.store, &b).await.unwrap();
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+    });
+}
+
+#[test]
+fn typing_from_our_own_account_is_ignored() {
+    block_on(async {
+        let (us, rx, _a) = typing_setup().await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        // Our own conversation (Note to Self) exists too.
+        take(
+            &rx,
+            &ph,
+            &us,
+            transcript(Some(&us.aci_str()), None, T0 - 10),
+            T0 - 10,
+        )
+        .await;
+        assert_typing_dropped(&us, &rx, &ph, typing(Some(T0), STARTED, None)).await;
+        // Also aimed at a group we are in.
+        put_typing_group(&us, Some(typing_group_state(vec![(us.aci, false)]))).await;
+        take(
+            &rx,
+            &ph,
+            &us,
+            typing(Some(T0 + 1), STARTED, Some(typing_gid())),
+            T0 + 1,
+        )
+        .await;
+        assert!(rx.take_typing_seen().is_empty());
+    });
+}
+
+#[test]
+fn typing_with_mismatched_timestamp_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0 + 1), STARTED, None)).await;
+    });
+}
+
+/// `c` from Alice at `T0` is queued for her direct chat, as `started`.
+async fn assert_typing_direct(
+    us: &Us,
+    rx: &Receiver<MemoryBackend>,
+    a: &Peer,
+    c: sp::Content,
+    started: bool,
+) {
+    let ev = take(rx, a, us, c, T0).await;
+    assert!(ev.is_empty(), "{ev:?}");
+    assert_eq!(
+        rx.take_typing_seen(),
+        vec![crate::typing::TypingSeen {
+            conv_id: a.aci(),
+            sender: a.aci(),
+            device: 1,
+            started,
+        }]
+    );
+}
+
+/// Desktop MR L2927 compares only when both timestamps are truthy.
+#[test]
+fn typing_with_zero_timestamp_is_not_compared() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(0), STARTED, None), true).await;
+    });
+}
+
+/// Desktop MR L2966-2968: `started` is `action === STARTED`, so anything
+/// else stops.
+#[test]
+fn typing_without_action_is_stopped() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), None, None), false).await;
+    });
+}
+
+#[test]
+fn typing_with_unknown_action_is_stopped() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), Some(7), None), false).await;
+    });
+}
+
+#[test]
+fn typing_with_bad_group_id_length_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let aci = parsed(&a.aci());
+        put_typing_group(&us, Some(typing_group_state(vec![(aci, false)]))).await;
+        for (i, len) in [1usize, 31, 33].into_iter().enumerate() {
+            let mut gid = typing_gid();
+            gid.resize(len, 0x7a);
+            let ts = T0 + i as u64;
+            let ev = take(&rx, &a, &us, typing(Some(ts), STARTED, Some(gid)), ts).await;
+            assert!(ev.is_empty(), "{ev:?}");
+            // Nothing for the group, nor for the 1:1 chat with Alice.
+            assert!(rx.take_typing_seen().is_empty(), "{len} bytes");
+        }
+    });
+}
+
+/// Desktop MR L2951 (`groupId?.byteLength`): an empty one is absent.
+#[test]
+fn typing_with_an_empty_group_id_is_direct() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_direct(&us, &rx, &a, typing(Some(T0), STARTED, Some(vec![])), true).await;
+    });
+}
+
+#[test]
+fn typing_for_unknown_group_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+    });
+}
+
+#[test]
+fn typing_for_a_group_we_left_is_ignored() {
+    use crate::groups::state::MembershipStatus;
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let aci = parsed(&a.aci());
+        for status in [MembershipStatus::NotMember, MembershipStatus::Pending] {
+            let mut s = typing_group_state(vec![(aci, false)]);
+            s.our_status = status;
+            put_typing_group(&us, Some(s)).await;
+            // No event, nothing queued, no conversation created.
+            assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid())))
+                .await;
+        }
+        // No fetched state: not known to be a member.
+        let store = &us.store;
+        delete_group(store, &group_conversation_id(&TYPING_GROUP))
+            .await
+            .unwrap();
+        put_typing_group(&us, None).await;
+        assert!(
+            get_group(store, &group_conversation_id(&TYPING_GROUP))
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                .is_none()
+        );
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+    });
+}
+
+#[test]
+fn typing_from_a_non_member_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        put_typing_group(&us, Some(typing_group_state(vec![(random_aci(), false)]))).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+    });
+}
+
+#[test]
+fn typing_in_an_ended_group_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let mut s = typing_group_state(vec![(parsed(&a.aci()), true)]);
+        s.terminated = true;
+        put_typing_group(&us, Some(s)).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+    });
+}
+
+#[test]
+fn typing_in_blocked_group_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        put_typing_group(
+            &us,
+            Some(typing_group_state(vec![(parsed(&a.aci()), false)])),
+        )
+        .await;
+        let mut b = accept::Blocked::default();
+        b.block_group(group_identifier(&TYPING_GROUP), Some(T0));
+        accept::store_blocked(&us.store, &b).await.unwrap();
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+    });
+}
+
+#[test]
+fn typing_in_announcement_group_from_non_admin_is_ignored() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let aci = parsed(&a.aci());
+        let mut s = typing_group_state(vec![(aci, false)]);
+        s.announcements_only = true;
+        put_typing_group(&us, Some(s.clone())).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, Some(typing_gid()))).await;
+        // An admin's is queued.
+        s.members = vec![(aci, true)];
+        put_typing_group(&us, Some(s)).await;
+        take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0 + 1), STARTED, Some(typing_gid())),
+            T0 + 1,
+        )
+        .await;
+        assert_eq!(rx.take_typing_seen().len(), 1);
+    });
+}
+
+#[test]
+fn group_typing_is_queued_under_the_group_id() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        put_typing_group(
+            &us,
+            Some(typing_group_state(vec![
+                (parsed(&a.aci()), false),
+                (us.aci, false),
+            ])),
+        )
+        .await;
+        let convs = typing_convs(&us).await;
+        let ev = take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0), STARTED, Some(typing_gid())),
+            T0,
+        )
+        .await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(
+            rx.take_typing_seen(),
+            vec![crate::typing::TypingSeen {
+                conv_id: group_conversation_id(&TYPING_GROUP),
+                sender: a.aci(),
+                device: 1,
+                started: true,
+            }]
+        );
+        assert_eq!(typing_convs(&us).await, convs, "no group chat created");
+    });
+}
+
+/// Final review I1: typing in a chat we have not accepted (a direct
+/// message request, a group not accepted, an invite) is dropped, so the
+/// row keeps Desktop's "Message request" line (ConversationListItem
+/// L136-151) and no bubble shows (stricter than Desktop, DIFFERS).
+#[test]
+fn typing_in_a_message_request_is_ignored() {
+    block_on(async {
+        // A direct message request: a stranger's first text made the chat.
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        assert_eq!(typing_convs(&us).await.len(), 1, "the request is stored");
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+        // A group we are a full member of but have not accepted (empty and
+        // not whitelisted: a request, signal-facts 7.1).
+        put_typing_group(
+            &us,
+            Some(typing_group_state(vec![
+                (parsed(&a.aci()), false),
+                (us.aci, false),
+            ])),
+        )
+        .await;
+        accept::put_acceptance(
+            &us.store,
+            &group_conversation_id(&TYPING_GROUP),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let g = typing(Some(T0 + 1), STARTED, Some(typing_gid()));
+        let ev = take(&rx, &a, &us, g, T0 + 1).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(rx.take_typing_seen().is_empty(), "unaccepted group");
+        // An invite (pending), not accepted either.
+        let mut s = typing_group_state(vec![(parsed(&a.aci()), false)]);
+        s.our_status = crate::groups::state::MembershipStatus::Pending;
+        put_typing_group(&us, Some(s)).await;
+        accept::put_acceptance(
+            &us.store,
+            &group_conversation_id(&TYPING_GROUP),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let g = typing(Some(T0 + 2), STARTED, Some(typing_gid()));
+        take(&rx, &a, &us, g, T0 + 2).await;
+        assert!(rx.take_typing_seen().is_empty(), "invite");
+    });
+}
+
+/// Final review I1: the same typing is shown once the chat is accepted.
+#[test]
+fn typing_is_shown_once_the_request_is_accepted() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        assert_typing_dropped(&us, &rx, &a, typing(Some(T0), STARTED, None)).await;
+        accept_typing_chat(&us, &a.aci()).await;
+        take(&rx, &a, &us, typing(Some(T0 + 1), STARTED, None), T0 + 1).await;
+        assert_eq!(rx.take_typing_seen().len(), 1, "direct, accepted");
+        // A group: once accepted, its typing is queued.
+        let gs = typing_group_state(vec![(parsed(&a.aci()), false), (us.aci, false)]);
+        put_typing_group(&us, Some(gs)).await;
+        let gconv = group_conversation_id(&TYPING_GROUP);
+        accept::put_acceptance(&us.store, &gconv, &Default::default())
+            .await
+            .unwrap();
+        take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0 + 2), STARTED, Some(typing_gid())),
+            T0 + 2,
+        )
+        .await;
+        assert!(rx.take_typing_seen().is_empty(), "group, not yet");
+        accept_typing_chat(&us, &gconv).await;
+        take(
+            &rx,
+            &a,
+            &us,
+            typing(Some(T0 + 3), STARTED, Some(typing_gid())),
+            T0 + 3,
+        )
+        .await;
+        let seen = rx.take_typing_seen();
+        assert_eq!(seen.len(), 1, "group, accepted");
+        assert_eq!(seen[0].conv_id, gconv);
+    });
+}
+
+/// Records the physical key of every `put` and `put_if_absent`.
+#[derive(Clone)]
+struct PutLog {
+    inner: MemoryBackend,
+    puts: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+#[async_trait(?Send)]
+impl KvBackend for PutLog {
+    async fn get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.get(k).await
+    }
+    async fn put(&self, k: &[u8], v: &[u8]) -> Result<(), CoreError> {
+        self.puts.borrow_mut().push(k.to_vec());
+        self.inner.put(k, v).await
+    }
+    async fn put_if_absent(&self, k: &[u8], v: &[u8]) -> Result<bool, CoreError> {
+        self.puts.borrow_mut().push(k.to_vec());
+        self.inner.put_if_absent(k, v).await
+    }
+    async fn delete(&self, k: &[u8]) -> Result<(), CoreError> {
+        self.inner.delete(k).await
+    }
+    async fn scan_prefix(&self, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+        self.inner.scan_prefix(p).await
+    }
+    async fn clear(&self) -> Result<(), CoreError> {
+        self.inner.clear().await
+    }
+}
+
+#[test]
+fn typing_plaintext_never_reaches_unprocessed() {
+    block_on(async {
+        let us = us().await;
+        let log = PutLog {
+            inner: us.backend.clone(),
+            puts: Rc::default(),
+        };
+        let lstore = Rc::new(EncryptedStore::unlock(log.clone(), "pw").await.unwrap());
+        let lstores = ProtocolStores::new(lstore.clone(), IdentityScope::Aci, us.identity, 1234);
+        let rx = Receiver::new(lstore.clone(), us.aci, OUR_DEVICE, lstores, None)
+            .unwrap()
+            .with_trust_roots(vec![us.root.public_key]);
+        rx.set_typing_enabled(true).await;
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take_from(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&lstore, &a.aci(), &acc)
+            .await
+            .unwrap();
+        // A text does go through `unprocessed` (the check below sees it).
+        let text_key =
+            lstore.physical_key_for_test(NS_UNPROCESSED, &format!("{}.1.{}", a.aci(), T0 - 1000));
+        assert!(log.puts.borrow().contains(&text_key));
+
+        let from = log.puts.borrow().len();
+        let ev = take_from(&rx, &a, &us, typing(Some(T0), STARTED, None), T0).await;
+        assert!(ev.is_empty(), "{ev:?}");
+        assert_eq!(rx.take_typing_seen().len(), 1);
+        let key = lstore.physical_key_for_test(NS_UNPROCESSED, &format!("{}.1.{T0}", a.aci()));
+        assert!(!log.puts.borrow()[from..].contains(&key), "never written");
+        assert!(
+            lstore
+                .list::<Vec<u8>>(NS_UNPROCESSED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+/// Final review M2: a typing plaintext an older build left in
+/// `unprocessed` (it stored every plaintext before processing) is deleted
+/// when the server redelivers its envelope (the replay path), so nothing
+/// about typing stays in the vault.
+#[test]
+fn replayed_typing_left_in_unprocessed_is_deleted() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let c = typing(Some(T0), STARTED, None);
+        let env = send(&a, &us, &c, T0).await;
+        rx.handle(&env, T0).await.unwrap();
+        assert_eq!(rx.take_typing_seen().len(), 1);
+        // As an older build would have left it after a crash.
+        let key = format!("{}.1.{T0}", a.aci());
+        us.store
+            .put(NS_UNPROCESSED, &key, &c.encode_to_vec())
+            .await
+            .unwrap();
+        // Redelivered: the duplicate replays the stored plaintext.
+        let ev = rx.handle(&env, T0).await.unwrap();
+        assert!(ev.is_empty(), "{ev:?}");
+        assert!(
+            us.store
+                .list::<Vec<u8>>(NS_UNPROCESSED)
+                .await
+                .unwrap()
+                .is_empty(),
+            "deleted on replay"
+        );
+    });
+}
+
+async fn take_from<B: KvBackend + Clone>(
+    rx: &Receiver<B>,
+    p: &Peer,
+    us: &Us,
+    c: sp::Content,
+    ts: u64,
+) -> Vec<Event> {
+    rx.handle(&send(p, us, &c, ts).await, ts).await.unwrap()
+}
+
+/// [`establish`] without a one-time pre-key (the signed and last-resort
+/// keys can be used by any number of peers).
+async fn establish_last_resort(p: &Peer, us: &Us) {
+    let bundle = PreKeyBundle::new(
+        1234,
+        DeviceId::try_from(OUR_DEVICE).unwrap(),
+        None,
+        us.signed.id().unwrap(),
+        us.signed.public_key().unwrap(),
+        us.signed.signature().unwrap(),
+        us.kyber.id().unwrap(),
+        us.kyber.public_key().unwrap(),
+        us.kyber.signature().unwrap(),
+        *us.identity.identity_key(),
+    )
+    .unwrap();
+    process_prekey_bundle(
+        &us.addr(),
+        &p.addr,
+        &mut p.stores.clone(),
+        &mut p.stores.clone(),
+        &bundle,
+        SystemTime::now(),
+        &mut SystemRng,
+    )
+    .await
+    .unwrap();
+}
+
+#[test]
+fn batch_queues_at_most_max_typing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        rx.set_typing_enabled(true).await;
+        let mut peers = vec![];
+        for _ in 0..100 {
+            let p = alice().await;
+            establish_last_resort(&p, &us).await;
+            take(&rx, &p, &us, text("hi", T0 - 1000), T0 - 1000).await;
+            accept_typing_chat(&us, &p.aci()).await;
+            peers.push(p);
+        }
+        assert!(rx.take_typing_seen().is_empty());
+        for p in &peers {
+            take(&rx, p, &us, typing(Some(T0), STARTED, None), T0).await;
+        }
+        assert_eq!(rx.take_typing_seen().len(), crate::typing::MAX_TYPING);
+        assert!(rx.take_typing_seen().is_empty());
+    });
+}
+
+/// The queue's cap counts (conversation, sender) pairs: one sender's
+/// flood keeps one entry per device and never crowds out another.
+#[test]
+fn typing_queue_cap_counts_distinct_pairs() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        for i in 0..(crate::typing::MAX_TYPING as u64 + 10) {
+            let ts = T0 + i;
+            take(&rx, &a, &us, typing(Some(ts), STARTED, None), ts).await;
+        }
+        let b = alice().await;
+        establish_last_resort(&b, &us).await;
+        take(&rx, &b, &us, text("hi", T0 - 500), T0 - 500).await;
+        accept_typing_chat(&us, &b.aci()).await;
+        take(
+            &rx,
+            &b,
+            &us,
+            typing(Some(T0 + 100), STARTED, None),
+            T0 + 100,
+        )
+        .await;
+        let seen = rx.take_typing_seen();
+        let who: Vec<String> = seen.iter().map(|s| s.sender.clone()).collect();
+        assert_eq!(who, vec![a.aci(), b.aci()]);
+    });
+}
+
+#[test]
+fn configuration_sync_sets_typing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let (a, ph) = alice_and_phone(&us).await;
+        let config = |typing: Option<bool>, read: Option<bool>| {
+            sync(sp::SyncMessage {
+                content: Some(sp::sync_message::Content::Configuration(
+                    sp::sync_message::Configuration {
+                        read_receipts: read,
+                        typing_indicators: typing,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            })
+        };
+        let stored = || async { crate::storage_service::typing::load_typing(&us.store).await };
+        assert!(!rx.take_typing_changed());
+        // From our phone: stored, and the client is told after the commit.
+        let mut ts = T0;
+        for on in [true, false] {
+            ts += 1;
+            let ev = rx
+                .handle(&send(&ph, &us, &config(Some(on), None), ts).await, ts)
+                .await
+                .unwrap();
+            assert!(ev.is_empty(), "{ev:?}");
+            rx.commit().await.unwrap();
+            assert_eq!(stored().await.unwrap(), Some(on));
+            assert!(rx.take_typing_changed());
+            assert!(!rx.take_typing_changed(), "taken once");
+        }
+        // Absent: the setting stays, the read receipts are applied as before.
+        rx.set_typing_enabled(true).await;
+        ts += 1;
+        rx.handle(&send(&ph, &us, &config(None, Some(true)), ts).await, ts)
+            .await
+            .unwrap();
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+        assert!(rx.read_receipts().await.unwrap());
+        // From another account: nothing.
+        ts += 1;
+        rx.handle(&send(&a, &us, &config(Some(false), None), ts).await, ts)
+            .await
+            .unwrap();
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+        // From this very device: nothing.
+        let me = peer_with(us.aci_str(), OUR_DEVICE, us.identity).await;
+        establish(&me, &us, 2).await;
+        ts += 1;
+        // (Dropped either way; whether as an error does not matter here.)
+        let _ = rx
+            .handle(&send(&me, &us, &config(Some(false), None), ts).await, ts)
+            .await;
+        rx.commit().await.unwrap();
+        assert_eq!(stored().await.unwrap(), Some(true));
+        assert!(!rx.take_typing_changed());
+    });
+}
+
+/// The gate reads the setting a Configuration sync staged earlier in the
+/// same batch (not committed yet): a later STARTED is dropped.
+#[test]
+fn configuration_off_gates_typing_later_in_the_batch() {
+    block_on(async {
+        let (us, rx, a) = typing_setup().await;
+        let ph = phone(&us).await;
+        establish(&ph, &us, 1).await;
+        let off = sync(sp::SyncMessage {
+            content: Some(sp::sync_message::Content::Configuration(
+                sp::sync_message::Configuration {
+                    typing_indicators: Some(false),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        });
+        rx.handle(&send(&ph, &us, &off, T0).await, T0)
+            .await
+            .unwrap();
+        let ts = T0 + 1;
+        rx.handle(
+            &send(&a, &us, &typing(Some(ts), STARTED, None), ts).await,
+            ts,
+        )
+        .await
+        .unwrap();
+        assert!(rx.take_typing_seen().is_empty());
+        rx.commit().await.unwrap();
+        assert!(rx.take_typing_changed());
+    });
 }

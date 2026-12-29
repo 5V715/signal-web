@@ -47,6 +47,7 @@ mod pictures;
 mod receipts;
 mod storage;
 mod text_send;
+mod typing;
 mod vault;
 pub(crate) mod vaultkit;
 

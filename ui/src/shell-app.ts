@@ -8,7 +8,7 @@
 // provides the browser implementation.
 
 import {
-  CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
+  COMPOSING_DEBOUNCE_MS, COMPOSING_MS, CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
   type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
@@ -211,6 +211,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // forwarded to a group whose state is "ok" (the core checks it once more).
   const groups = new Map<string, SendState>();
   let openConv: string | null = null;
+  // Typing indicators, Desktop's draft path (facts 11.2): the renderer's latest report waits for
+  // COMPOSING_DEBOUNCE_MS without another (`composingDraft`, `composingTimer`); then "has text"
+  // goes at most once per COMPOSING_MS with a trailing call (`composingAt`, `composingTrailing`),
+  // and "empty" once after a forwarded "has text" (`composingText`). Known chats only; forgotten
+  // with the session.
+  let composingAt = Number.NEGATIVE_INFINITY;
+  const composingText = new Set<string>();
+  let composingDraft: { convId: string; hasText: boolean } | null = null;
+  let composingTimer: ReturnType<typeof setTimeout> | null = null;
+  let composingTrailing: ReturnType<typeof setTimeout> | null = null;
+  let composingTrailingConv: string | null = null;
   // The open group may have its state refreshed once per open, and once more each time
   // the worker reports it "unavailable" (its Retry); a renderer cannot make the core
   // fetch repeatedly.
@@ -352,6 +363,14 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     retrying.clear();
     textTokens.clear();
     openConv = null;
+    composingAt = Number.NEGATIVE_INFINITY;
+    composingText.clear();
+    composingDraft = null;
+    if (composingTimer !== null) clearTimeout(composingTimer);
+    composingTimer = null;
+    if (composingTrailing !== null) clearTimeout(composingTrailing);
+    composingTrailing = null;
+    composingTrailingConv = null;
     refreshAllowed = false;
     shownMsgs.clear();
     shownFailed.clear();
@@ -1414,6 +1433,17 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         else sendPictures(next);
         return;
       }
+      case "composing": {
+        // Typing indicators: the open chat only, on the chats screen, where its composer may send
+        // (a group "ok"; the core refuses unknown chats and message requests too). Desktop's draft
+        // path (facts 11.2): each report restarts the debounce; see composingSettled. The core
+        // owns every timer and send: this only bounds what a renderer can make the worker do.
+        if (!composingOpen(a.convId)) return;
+        composingDraft = { convId: a.convId, hasText: a.hasText };
+        if (composingTimer !== null) clearTimeout(composingTimer);
+        composingTimer = setTimeout(composingSettled, COMPOSING_DEBOUNCE_MS);
+        return;
+      }
       case "voiceSlot":
         // Only shows or hides the shell's mic (refreshMic); never starts anything. Chats screen
         // and known chats only.
@@ -1499,6 +1529,53 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
       membersWaiting = null;
       if (next !== null && next === openConv && screen === "chats" && !stopped) sendMembers(next);
     }, PICTURES_INTERVAL_MS);
+  }
+
+  /** Whether a composing report for `convId` may go on: the open, known chat on the chats screen,
+   *  whose composer may send (a group "ok"). Asked on each report and again when it goes. */
+  function composingOpen(convId: string): boolean {
+    if (screen !== "chats" || stopped || convId !== openConv || !known.has(convId)) return false;
+    return !groups.has(convId) || groups.get(convId) === "ok";
+  }
+
+  /**
+   * The draft settled (Desktop's `debounce(saveDraft, 100)`, composer.preload L1331, L1682): no
+   * report for COMPOSING_DEBOUNCE_MS. A non-empty draft bumps (L1707-1722; the renderer reports only
+   * a changed draft, its saveDraft check) through the
+   * COMPOSING_MS throttle (`throttle(bumpTyping, 300)`, conv L555, lodash's: leading and
+   * trailing); an empty one goes once after a forwarded "has text" (the core does nothing for it).
+   * Only while its chat is still the open one: a draft of a chat just left is dropped.
+   */
+  function composingSettled(): void {
+    composingTimer = null;
+    const d = composingDraft;
+    composingDraft = null;
+    if (d === null || !composingOpen(d.convId)) return;
+    if (!d.hasText) {
+      if (composingText.delete(d.convId)) toWorker({ t: "composing", convId: d.convId, hasText: false });
+      return;
+    }
+    const wait = composingAt + COMPOSING_MS - now();
+    if (wait <= 0) {
+      composingForward(d.convId);
+      return;
+    }
+    // Within the window: one trailing call at its end, for the latest chat.
+    composingTrailingConv = d.convId;
+    if (composingTrailing !== null) return;
+    composingTrailing = setTimeout(() => {
+      composingTrailing = null;
+      const c = composingTrailingConv;
+      composingTrailingConv = null;
+      if (c !== null && composingOpen(c)) composingForward(c);
+    }, wait);
+  }
+
+  /** Forward "has text" for `convId` now; the COMPOSING_MS window starts. */
+  function composingForward(convId: string): void {
+    composingAt = now();
+    composingText.add(convId);
+    toWorker({ t: "composing", convId, hasText: true });
   }
 
   /**
@@ -1689,6 +1766,10 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         replyIds.delete(e.convId);
         // Ids the renderer was given only (the worker sends no others either).
         if (known.has(e.convId)) renderer?.post(e);
+        return;
+      case "typing":
+        // Typing indicators: for a known chat on the chats screen only; never notifies.
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "actionDone":
       case "actionFailed":

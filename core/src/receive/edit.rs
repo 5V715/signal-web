@@ -171,10 +171,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         self.held_edits.borrow().len()
     }
 
-    /// Forget every held early edit, delete, reaction and read sync, and
-    /// the record of wiped media.
+    /// Forget every held early edit, delete, reaction and read sync, the
+    /// record of wiped media and the queued typing messages.
     pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
+        self.typing_seen.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
         self.held_reactions.borrow_mut().clear();
         self.held_adders.borrow_mut().clear();

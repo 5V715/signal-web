@@ -1328,9 +1328,37 @@ fn storage_state_record_round_trip_and_strict_decode() {
         Err(CoreError::Decode(_))
     ));
     assert!(matches!(
-        StorageStateRecord::decode(&[2, 0]),
+        StorageStateRecord::decode(&[3, 0]),
         Err(CoreError::Decode(_))
     ));
+    // V2: also the storage id of the ACCOUNT record last applied.
+    let v2 = StorageStateRecord::V2 {
+        manifest_version: 7,
+        account_id: vec![0xab; 16],
+    };
+    let bytes = v2.encode().unwrap();
+    assert_eq!(bytes[0], 2, "V2 tag");
+    assert_eq!(StorageStateRecord::decode(&bytes).unwrap(), v2);
+    let mut trailing = bytes.to_vec();
+    trailing.push(0);
+    assert!(StorageStateRecord::decode(&trailing).is_err());
+    // The id: 1..=64 bytes, both ways.
+    for bad in [vec![], vec![1; 65]] {
+        let forged = crate::model::encode_tagged("t", 2, &(7u64, bad.clone())).unwrap();
+        assert!(
+            StorageStateRecord::decode(&forged).is_err(),
+            "{}",
+            bad.len()
+        );
+        let rec = StorageStateRecord::V2 {
+            manifest_version: 7,
+            account_id: bad,
+        };
+        assert!(rec.encode().is_err());
+    }
+    // Debug: no id bytes.
+    let dbg = format!("{v2:?}");
+    assert!(!dbg.contains("171") && !dbg.contains("ab"), "{dbg}");
     // None, or unreadable: version 0.
     let s = store();
     assert_eq!(block_on(load_version(&s)).unwrap(), 0);
@@ -1338,6 +1366,15 @@ fn storage_state_record_round_trip_and_strict_decode() {
     assert_eq!(block_on(load_version(&s)).unwrap(), 9);
     block_on(s.put_encoded(crate::client::NS, K_STORAGE_STATE, &[7, 7])).unwrap();
     assert_eq!(block_on(load_version(&s)).unwrap(), 0);
+    // The state with the id; `store_version` (a `Keys` reset) forgets it.
+    use super::sync::{load_state, store_state};
+    block_on(store_state(&s, 4, Some(&[5; 16]))).unwrap();
+    assert_eq!(block_on(load_version(&s)).unwrap(), 4);
+    assert_eq!(block_on(load_state(&s)).unwrap(), (4, Some(vec![5; 16])));
+    block_on(store_version(&s, 0)).unwrap();
+    assert_eq!(block_on(load_state(&s)).unwrap(), (0, None));
+    block_on(store_state(&s, 5, None)).unwrap();
+    assert_eq!(block_on(load_state(&s)).unwrap(), (5, None));
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +1445,7 @@ fn pin_group(key: &[u8]) -> PinnedConversation {
 fn pin_bytes(p: PinnedConversation) -> Vec<u8> {
     proto::AccountRecord {
         pinned_conversations: vec![p],
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -1607,6 +1645,7 @@ fn account_record_decodes_to_pinned() {
     let rec = || {
         Record::Account(proto::AccountRecord {
             pinned_conversations: vec![pin_bin(a), pin_group(&gkey(5))],
+            ..Default::default()
         })
     };
     let m = manifest(
@@ -1625,7 +1664,7 @@ fn account_record_decodes_to_pinned() {
     let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
     assert_eq!(got.remotes.len(), 1);
     assert_eq!(got.pinned, Some(vec![a.service_id_string(), gid(5)]));
-    // Debug: counts only.
+    // Debug: counts and the flag only.
     let dbg = format!("{got:?}");
     assert!(
         !dbg.contains(&a.service_id_string()) && !dbg.contains("g:"),
@@ -1671,6 +1710,7 @@ fn account_record_decodes_to_pinned() {
     );
     let other = Record::Account(proto::AccountRecord {
         pinned_conversations: vec![pin_group(&gkey(6))],
+        ..Default::default()
     });
     let items = vec![
         item(&k, b"a", Some(&IKM), rec()),
@@ -1765,4 +1805,84 @@ fn pinned_record_round_trip_and_strict_decode() {
     assert_eq!(block_on(load_pinned(&s)).unwrap(), Some(ids));
     block_on(s.put_encoded(crate::client::NS, K_PINNED, &[7, 7])).unwrap();
     assert_eq!(block_on(load_pinned(&s)).unwrap(), None);
+}
+
+#[test]
+fn account_typing_indicators_decoded() {
+    let k = key();
+    let m = manifest(
+        vec![
+            (b"c".to_vec(), Type::Contact),
+            (b"a".to_vec(), Type::Account),
+        ],
+        Some(&IKM),
+    );
+    let both = [b"c".to_vec(), b"a".to_vec()];
+    let account = |typing: bool| {
+        Record::Account(proto::AccountRecord {
+            typing_indicators: typing,
+            pinned_conversations: vec![pin_group(&gkey(1))],
+        })
+    };
+    for on in [true, false] {
+        let items = vec![item(&k, b"a", Some(&IKM), account(on))];
+        let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+        assert_eq!(got.typing, Some(on));
+        assert_eq!(got.pinned, Some(vec![gid(1)]));
+        // The storage id of the record it came from.
+        assert_eq!(got.account_id, Some(b"a".to_vec()));
+    }
+    // Field 8 on the wire, as the phone writes it.
+    let wire = [
+        len_field(14, &pin_bytes(pin_group(&gkey(2)))),
+        vec![0x40, 1],
+    ]
+    .concat();
+    let decoded = proto::AccountRecord::decode(&wire[..]).unwrap();
+    assert!(decoded.typing_indicators);
+    // Absent: the proto3 default, off.
+    let items = vec![item(
+        &k,
+        b"a",
+        Some(&IKM),
+        Record::Account(Default::default()),
+    )];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, Some(false));
+    // No ACCOUNT record: none.
+    let items = vec![item(&k, b"c", Some(&IKM), contact(random_aci()))];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+    assert_eq!(got.account_id, None);
+    // An ACCOUNT record that does not decode: none.
+    let items = vec![proto::StorageItem {
+        key: b"a".to_vec(),
+        value: seal(&k.item_key(b"a", Some(&IKM)), &[0xff, 0xff]),
+    }];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+    // Under a CONTACT identifier: none.
+    let items = vec![item(&k, b"c", Some(&IKM), account(true))];
+    let got = decode_items(&k, &m, &both, items, random_aci()).unwrap();
+    assert_eq!(got.typing, None);
+}
+
+#[test]
+fn typing_record_round_trip_and_strict_decode() {
+    use super::typing::{K_TYPING, load_typing, store_typing};
+    let s = store();
+    assert_eq!(block_on(load_typing(&s)).unwrap(), None);
+    for on in [true, false] {
+        block_on(store_typing(&s, on)).unwrap();
+        assert_eq!(block_on(load_typing(&s)).unwrap(), Some(on));
+    }
+    let put = |b: &[u8]| block_on(s.put_encoded(crate::client::NS, K_TYPING, b)).unwrap();
+    // V1, then the postcard bool.
+    put(&[1, 1]);
+    assert_eq!(block_on(load_typing(&s)).unwrap(), Some(true));
+    // An unknown tag, a byte that is no bool, trailing bytes, nothing.
+    for bad in [&[2u8, 1][..], &[1, 2], &[1, 1, 0], &[1], &[]] {
+        put(bad);
+        assert_eq!(block_on(load_typing(&s)).unwrap(), None, "{bad:?}");
+    }
 }

@@ -406,3 +406,15 @@ export const NOTE_TO_SELF_TEXT = Object.freeze({ title: "Note to Self", official
  * (strings.xml L4071-4072).
  */
 export const LIST_HEAD_TEXT = Object.freeze({ pinned: "Pinned", chats: "Chats" });
+
+/**
+ * Typing indicators (facts 11.4): Desktop's `icu:typingAlt` "Typing animation for this chat"
+ * (_locales/en/messages.json L1305-1308), the title and label of every animation; the overflow
+ * avatar's label `icu:TypingBubble__avatar--overflow-count` (L12114-12117) and its text "+N"
+ * (Android `ConversationTypingView__plus_d`, strings.xml L819).
+ */
+export const TYPING_TEXT = Object.freeze({
+  alt: "Typing animation for this chat",
+  overflow: (n: number): string => (n === 1 ? `${n} other is typing.` : `${n} others are typing.`),
+  plus: (n: number): string => `+${n}`,
+});

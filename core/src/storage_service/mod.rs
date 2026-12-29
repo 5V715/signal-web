@@ -2,8 +2,8 @@
 
 //! Read-only storage service reader (signal-facts §7.4; research §1): the
 //! phone's contact and group flags (blocked, whitelisted, hidden) and,
-//! from the ACCOUNT record, the pinned chats only (§7.8) from
-//! `storage.signal.org`.
+//! from the ACCOUNT record, the pinned chats (§7.8) and the typing
+//! indicators setting (§11.3) only, from `storage.signal.org`.
 //!
 //! - [`keys`]: the key chain (master key → storage key → manifest and item
 //!   keys), AES-256-GCM opening, and the [`keys::KeysRecord`] a `Keys` sync
@@ -16,6 +16,7 @@
 //!   and its safety bound.
 //! - [`sync`]: one sync (network outside every lock, then the records
 //!   applied in one commit) and Desktop's backoff for decrypt failures.
+//! - [`typing`]: the typing indicators setting's vault record.
 //!
 //! Nothing here writes to the storage service: there is no
 //! `PUT /v1/storage/`, and a missing manifest (404) is not created.
@@ -29,6 +30,7 @@ pub(crate) mod keys;
 pub(crate) mod pinned;
 pub(crate) mod records;
 pub(crate) mod sync;
+pub(crate) mod typing;
 
 /// The trimmed `SignalStorage.proto` (package `signalstorage`), with the
 /// redacted `Debug` of `build.rs`.

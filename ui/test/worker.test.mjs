@@ -67,6 +67,7 @@ function fakeCore({ linked = true, approve = true, sas = "123456", script = true
     status: { running: false, progress: null },
     historyStatus: async () => { calls.push(["historyStatus"]); return JSON.stringify(client.status); },
     markConversationRead: async (c) => { calls.push(["markConversationRead", c]); },
+    composing: async (c, hasText) => { calls.push(["composing", c, hasText]); },
     cancelAttachment: (m, i) => { calls.push(["cancelAttachment", m, i]); },
     resetData: async (c) => { calls.push(["resetData", c]); },
     backlog: JSON.stringify({ status: "waitingForServerTime" }),
@@ -3440,4 +3441,74 @@ test("a_finished_voice_send_is_not_answered_again_by_a_lock", async () => {
   const n = out.length;
   await h({ t: "lock" });
   assert.ok(!out.slice(n).some((e) => e.t === "attachmentSendFailed"));
+});
+
+// ---- typing indicators (Task 4) ---------------------------------------------------------------
+
+const TYPER = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+test("worker_forwards_typing_and_never_notifies", async () => {
+  const { core, out } = await boot();
+  let n = out.length;
+  core.emit({ type: "typing", convId: "g:abc", sender: TYPER, on: true });
+  assert.deepEqual(out.slice(n), [{ t: "typing", convId: "g:abc", sender: TYPER, on: true }]);
+  n = out.length;
+  core.emit({ type: "typing", convId: "aci:1", sender: TYPER, on: false });
+  assert.deepEqual(out.slice(n), [{ t: "typing", convId: "aci:1", sender: TYPER, on: false }]);
+  // Malformed: nothing at all (no typing, no incoming, no error).
+  n = out.length;
+  for (const bad of [
+    { type: "typing", convId: "g:abc", sender: TYPER, on: 1 },
+    { type: "typing", convId: "g:abc", sender: TYPER.toUpperCase(), on: true },
+    { type: "typing", convId: "g:abc", sender: "<img src=x onerror=alert(1)>", on: true },
+    { type: "typing", convId: "", sender: TYPER, on: true },
+    { type: "typing", convId: "g:abc", sender: TYPER, on: true, title: "x" },
+    { type: "typing", convId: "g:abc", sender: TYPER },
+  ]) core.emit(bad);
+  await tick();
+  assert.deepEqual(out.slice(n), []);
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), [], "typing never notifies");
+});
+
+test("worker_drops_typing_of_an_old_generation", async () => {
+  const { core, out, h } = await boot();
+  const emitOld = core.emit; // the old session's event sink
+  await h({ t: "lock" });
+  await tick();
+  const n = out.length;
+  emitOld({ type: "typing", convId: "g:abc", sender: TYPER, on: true });
+  emitOld({ type: "typing", convId: "g:abc", sender: TYPER, on: false });
+  await tick();
+  assert.deepEqual(out.slice(n), [], "late typing of a locked session is not posted");
+});
+
+test("worker_passes_composing_for_the_open_chat_only", async () => {
+  const { core, h, out } = await boot();
+  const composings = () => core.calls.filter((c) => c[0] === "composing");
+  // Nothing is open yet.
+  await h({ t: "composing", convId: "aci:1", hasText: true });
+  assert.deepEqual(composings(), []);
+  await h({ t: "openConversation", convId: "aci:1" });
+  await h({ t: "composing", convId: "aci:1", hasText: true });
+  await h({ t: "composing", convId: "aci:1", hasText: false });
+  assert.deepEqual(composings(), [["composing", "aci:1", true], ["composing", "aci:1", false]]);
+  await h({ t: "composing", convId: "other", hasText: true });
+  await h({ t: "composing", convId: "aci:1", hasText: "yes" }); // malformed
+  assert.equal(composings().length, 2, "another chat or a malformed command: no call");
+  // A rejection is dropped (no error post, no throw).
+  core.client.composing = async () => { core.calls.push(["composing", "rejected"]); throw new Error("vault: x"); };
+  const before = out.length;
+  await h({ t: "composing", convId: "aci:1", hasText: true });
+  await tick();
+  assert.equal(composings().length, 3);
+  assert.deepEqual(out.slice(before), [], "a failed composing posts nothing");
+  core.client.composing = async (c, x) => { core.calls.push(["composing", c, x]); };
+  await h({ t: "closeConversation" });
+  await h({ t: "composing", convId: "aci:1", hasText: true });
+  assert.equal(composings().length, 3, "closed: no call");
+  // An open of an old generation does not count after a lock.
+  await h({ t: "openConversation", convId: "aci:1" });
+  await h({ t: "lock" });
+  await h({ t: "composing", convId: "aci:1", hasText: true });
+  assert.equal(composings().length, 3, "locked: no call");
 });

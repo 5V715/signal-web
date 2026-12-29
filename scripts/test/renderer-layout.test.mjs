@@ -987,3 +987,216 @@ test("pinned_headers_and_order_in_every_layout", { skip, timeout: 180000 }, asyn
     srv.close();
   }
 });
+
+// Typing indicators (facts 11.4): Desktop's bubble and row animation, Android's dots on the phone.
+test("typing_bubble_and_row_in_every_layout", { skip, timeout: 240000 }, async () => {
+  const chrome = findChrome();
+  assert.ok(chrome, "Chrome not found: set CHROME_BIN or put google-chrome / chromium on PATH");
+  const { srcdoc, css } = await readBuild();
+  const html = page(srcdoc, css);
+  const srv = http.createServer((_q, r) => { r.writeHead(200, { "content-type": "text/html; charset=utf-8" }); r.end(html); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const s = Array.from({ length: 5 }, (_, i) => `0a1b2c3d-4e5f-4a6b-8c7d-00000000000${i + 1}`);
+  const ana = { id: "aci:ana", kind: "direct", title: "Ana", lastTs: 1e12 + 2, unread: 0, autoKeep: false };
+  const crew = { id: "g:" + "cd".repeat(32), kind: "group", title: "Crew", lastTs: 1e12 + 1, unread: 2, autoKeep: false, sendState: "ok" };
+  const rest = Array.from({ length: 4 }, (_, i) => ({ id: "c" + i, kind: "direct", title: "Chat " + i, lastTs: 1e12 - i, unread: 0, autoKeep: false }));
+  const crewMsgs = [
+    { id: "s1.1", convId: crew.id, sender: s[0], ts: 1e12, body: "Hi all", outgoing: false, status: "received", attachments: [], senderName: "Sam" },
+    { id: "s2.1", convId: crew.id, sender: s[1], ts: 1e12 + 1, body: "Hey Sam", outgoing: false, status: "received", attachments: [], senderName: "Tia" },
+  ];
+  const anaMsgs = [{ id: "a.1", convId: ana.id, sender: "aci:ana", ts: 1e12, body: "Are you there?", outgoing: false, status: "received", attachments: [] }];
+  let b = null;
+  try {
+    b = await browser(chrome, "layout-e2e-");
+    for (const { width, mode, touch } of [
+      { width: 1600, mode: "desktop", touch: false }, { width: 1024, mode: "tablet", touch: true }, { width: 380, mode: "phone", touch: true },
+    ]) {
+      await b.send("Emulation.setDeviceMetricsOverride", { width, height: 775, deviceScaleFactor: 1, mobile: touch && width === 380 }, b.sessionId);
+      await b.send("Emulation.setTouchEmulationEnabled", touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, b.sessionId);
+      b.resetChild();
+      await b.send("Page.navigate", { url: `http://127.0.0.1:${srv.address().port}/` }, b.sessionId);
+      for (let i = 0; i < 200 && !(b.hasChild() && await b.ev("window.ready === 1").catch(() => false)); i++) await sleep(50);
+      assert.ok(b.hasChild(), "renderer frame not attached");
+      const post = (u) => b.ev(`P.postMessage(${JSON.stringify(u)})`);
+      const inR = (expr) => b.ev(expr, true);
+      const until = async (expr, label) => {
+        for (let i = 0; i < 100; i++) {
+          if (await inR(expr)) return;
+          await sleep(50);
+        }
+        assert.fail(`${mode}: ${label}`);
+      };
+      const open = async (title) => {
+        await inR(`[...document.querySelectorAll(".conv")].find((r) => r.querySelector(".name").textContent === ${JSON.stringify(title)}).click()`);
+        await sleep(300); // the phone's slide
+      };
+      const typingAll = (on) => [
+        { t: "typing", convId: ana.id, sender: s[0], on }, ...s.map((x) => ({ t: "typing", convId: crew.id, sender: x, on })),
+      ];
+      const rows = `Object.fromEntries([...document.querySelectorAll(".conv")].map((r) => [r.querySelector(".name").textContent,
+        { h: r.getBoundingClientRect().height, anim: !!r.querySelector(".typing-anim.bare"), kind: !!r.querySelector(".kind") }]))`;
+      await post({ t: "layout", mode, touch });
+      await post({ t: "release", version: 0, channel: "release", signer: "ab".repeat(32) });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [ana, crew, ...rest] });
+      await until(`document.querySelectorAll(".conv").length === 6`, "rows drawn");
+      const before = await inR(rows);
+      for (const u of typingAll(true)) await post(u);
+      await until(`document.querySelectorAll(".conv .typing-anim.bare").length === 2`, "row animations");
+      const during = await inR(rows);
+      for (const t of ["Ana", "Crew"]) {
+        assert.deepEqual({ anim: during[t].anim, kind: during[t].kind }, { anim: true, kind: false }, `${mode}: ${t}'s row`);
+        assert.ok(Math.abs(during[t].h - before[t].h) <= 0.5, `${mode}: ${t}'s row keeps its height ${before[t].h} -> ${during[t].h}`);
+      }
+      assert.deepEqual({ anim: during["Chat 0"].anim, kind: during["Chat 0"].kind }, { anim: false, kind: true }, `${mode}: others keep their line`);
+      // Crew open: the bubble is the messages section's last child, with 3 avatars and "+2".
+      await open("Crew");
+      await post({ t: "messages", convId: crew.id, append: true, first: true, items: crewMsgs });
+      await until(`!!document.querySelector(".messages > .msg.in.typing")`, "the bubble");
+      await sleep(100);
+      const g = await inR(`(() => {
+        const sec = document.querySelector(".messages"), bub = sec.lastElementChild, app = document.querySelector(".app");
+        const r = bub.getBoundingClientRect(), dot = bub.querySelector(".dot"), rowDot = document.querySelector(".conv .typing-anim.bare .dot");
+        const rowAnim = document.querySelector(".conv .typing-anim.bare");
+        // Pitch from layout boxes (offsetLeft ignores the dots' scale animation).
+        const pitch = (a) => { const d = [...a.querySelectorAll(".dot")]; return [d[1].offsetLeft - d[0].offsetLeft, d[2].offsetLeft - d[1].offsetLeft]; };
+        // What is drawn: the phone shows Android's count and two avatars, desktop and tablet Desktop's.
+        const shown = (e) => getComputedStyle(e).display !== "none";
+        const items = [...bub.querySelectorAll(".typing-avs > .av")].filter(shown);
+        // Left to right on screen: the avatars and "+N" by their left edge.
+        const order = [...items].sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left)
+          .map((e) => e.classList.contains("typing-more") ? "+" : e.textContent || "?");
+        const bubBox = bub.querySelector(".bubble").getBoundingClientRect();
+        const mores = items.filter((e) => e.classList.contains("typing-more"));
+        const more = mores[0], newest = bub.querySelector(".typing-avs").lastElementChild;
+        // The drawn avatar just left of "+N" (its next drawn DOM sibling in the row-reverse box).
+        const left = items[items.indexOf(more) + 1];
+        const moreCover = left.getBoundingClientRect().right - more.getBoundingClientRect().left;
+        const mr = more.getBoundingClientRect();
+        const onTop = document.elementFromPoint(mr.left + mr.width / 2, mr.top + mr.height / 2) === more;
+        // Final review M1: the two leftmost avatars, at the middle of their overlap: which is drawn.
+        const avs = [...items].filter((e) => !e.classList.contains("typing-more"))
+          .sort((x, y) => x.getBoundingClientRect().left - y.getBoundingClientRect().left);
+        const [al, ar] = [avs[0].getBoundingClientRect(), avs[1].getBoundingClientRect()];
+        const hit = document.elementFromPoint((ar.left + al.right) / 2, al.top + al.height / 2);
+        const overlapTop = hit === avs[1] ? "right" : hit === avs[0] ? "left" : String(hit?.className);
+        return { last: bub.matches(".msg.in.typing"), avs: items.filter((e) => !e.classList.contains("typing-more")).length, mores: mores.length,
+          more: more.textContent, label: more.getAttribute("aria-label"), onTop, overlapTop, overlap: al.right - ar.left,
+          inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.width > 0,
+          sw: app.scrollWidth, cw: app.clientWidth, ssw: sec.scrollWidth, scw: sec.clientWidth,
+          dot: getComputedStyle(dot).width, rowDot: rowDot ? getComputedStyle(rowDot).width : null,
+          bubbleH: bub.querySelector(".bubble").getBoundingClientRect().height, title: bub.querySelector(".typing-anim").title,
+          rowW: rowAnim ? rowAnim.getBoundingClientRect().width : null, rowPitch: rowAnim ? pitch(rowAnim) : null, bubPitch: pitch(bub.querySelector(".typing-anim")),
+          order, moreNextToBubble: more.getBoundingClientRect().right > newest.getBoundingClientRect().right, gap: bubBox.left - more.getBoundingClientRect().right,
+          dotColor: getComputedStyle(dot).backgroundColor, rowDotColor: rowDot ? getComputedStyle(rowDot).backgroundColor : null,
+          moreBg: getComputedStyle(more).backgroundColor, moreColor: getComputedStyle(more).color, ring: getComputedStyle(newest).outlineWidth, ringStyle: getComputedStyle(newest).outlineStyle, moreCover,
+          dbg: [...bub.querySelector(".typing-avs").children].map((e) => [e.className, Math.round(e.getBoundingClientRect().left), Math.round(e.getBoundingClientRect().width)]).concat([["bubble", Math.round(bubBox.left), 0]]) };
+      })()`);
+      // Five typers: Desktop's 3 avatars and "+2"; on the phone Android's 2 avatars and "+3" in slot 3
+      // (ConversationTypingView.java L105-108).
+      assert.deepEqual({ last: g.last, avs: g.avs, mores: g.mores, more: g.more, label: g.label, inside: g.inside },
+        mode === "phone"
+          ? { last: true, avs: 2, mores: 1, more: "+3", label: "3 others are typing.", inside: true }
+          : { last: true, avs: 3, mores: 1, more: "+2", label: "2 others are typing.", inside: true }, `${mode}: ${JSON.stringify(g)}`);
+      assert.equal(g.sw, g.cw, `${mode}: no sideways scroll`);
+      assert.equal(g.ssw, g.scw, `${mode}: no sideways scroll in the messages`);
+      assert.equal(g.dot, mode === "phone" ? "10px" : "6px", `${mode}: dot size`);
+      // Desktop: the newest avatar leftmost, "+N" next to the bubble (TypingBubble L206-238).
+      assert.equal(g.order.at(-1), "+", `${mode}: "+N" next to the bubble ${JSON.stringify(g.order)}`);
+      assert.ok(g.moreNextToBubble, `${mode}: "+N" right of the avatars`);
+      if (mode === "phone") {
+        // Android: no ring; the count 12 px over the avatar before it, drawn on top.
+        assert.deepEqual([g.ring, g.ringStyle], ["0px", "none"], `${mode}: no avatar ring`);
+        assert.ok(Math.abs(g.moreCover - 12) <= 0.5, `${mode}: Android's 12 px overlap (${g.moreCover})`);
+        assert.ok(g.onTop, `${mode}: "+N" drawn on top`);
+        // Android lays the avatars out left to right, each later one drawn over the one before it
+        // (conversation_typing_view.xml L15-109): the right-hand avatar is on top.
+        assert.ok(g.overlap > 0, `${mode}: the avatars overlap (${g.overlap})`);
+        assert.equal(g.overlapTop, "right", `${mode}: the right-hand avatar drawn on top`);
+      } else {
+        // Desktop: the newest avatar leftmost and painted on top (TypingBubble L206-238).
+        assert.equal(g.overlapTop, "left", `${mode}: the leftmost (newest) avatar drawn on top`);
+        assert.equal(g.ring, "3px", `${mode}: the 3 px avatar ring`);
+        assert.ok(g.moreCover <= 4.5, `${mode}: "+N" readable (covered ${g.moreCover} px)`);
+      }
+      // Dark theme dots: Desktop's white; on the phone Android's tints (final review M8): the bubble's
+      // conversation_typing_indicator_foreground_tint_normal = signal_colorOnSurfaceVariant #BEBFC5
+      // (ConversationTypingView.java L78; values-night/dark_colors.xml L103; core/ui
+      // material3_colors_dark.xml L18), the row's signal_icon_tint_secondary = core_grey_25 #b9b9b9
+      // (conversation_list_item_view.xml L117; dark_colors.xml L31; core_colors.xml L26).
+      assert.deepEqual({ dot: g.dotColor, row: g.rowDotColor, bg: g.moreBg, fg: g.moreColor },
+        mode === "phone"
+          ? { dot: "rgb(190, 191, 197)", row: "rgb(185, 185, 185)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" }
+          : { dot: "rgb(255, 255, 255)", row: "rgb(255, 255, 255)", bg: "rgb(59, 59, 59)", fg: "rgb(185, 185, 185)" },
+        `${mode}: dark theme colours`);
+      if (mode !== "phone") {
+        assert.equal(g.rowDot, "6px", `${mode}: the row's dots`);
+        assert.equal(g.bubbleH, 32, `${mode}: Desktop's 32 px bubble`);
+        assert.ok(Math.abs(g.rowW - 38) <= 0.5, `${mode}: the row animation is 38 px wide (${g.rowW})`);
+        // 38 px with 1 px padding: (36 - 3 × 6) / 2 + 6 = 15 px from dot to dot, in the row and in the 30 px bubble (11 px).
+        assert.deepEqual(g.rowPitch, [15, 15], `${mode}: row dot pitch`);
+        assert.deepEqual(g.bubPitch, [11, 11], `${mode}: bubble dot pitch`);
+        // Desktop's CSS: the box's 8 px margin, and its `flex: 0 1 24px` spacer, which an empty item
+        // gets none of in Chromium's max-content width of the box (as in Desktop's own Chromium).
+        assert.ok(Math.abs(g.gap - 8) <= 0.5, `${mode}: "+N" to bubble ${g.gap} ${JSON.stringify(g.dbg)}`);
+      } else {
+        // Android: 10 px dots with 2 px margins, 14 px from dot to dot.
+        assert.deepEqual(g.bubPitch, [14, 14], `${mode}: Android's dot pitch`);
+      }
+      assert.equal(g.title, "Typing animation for this chat");
+      if (process.env.TYPING_SHOT) {
+        const shot = await b.send("Page.captureScreenshot", { format: "png" }, b.sessionId);
+        writeFileSync(join(process.env.TYPING_SHOT, `typing-${mode}.png`), Buffer.from(shot.data, "base64"));
+      }
+      // The light theme: a gray-05 / gray-60 "+N" (Desktop's).
+      await post({ t: "theme", mode: "light" });
+      await sleep(50);
+      const light = await inR(`(() => { const b = document.querySelector(".messages > .msg.in.typing"), more = [...b.querySelectorAll(".typing-more")].find((e) => getComputedStyle(e).display !== "none");
+        const row = document.querySelector(".conv .typing-anim.bare .dot");
+        return { dot: getComputedStyle(b.querySelector(".dot")).backgroundColor, row: getComputedStyle(row).backgroundColor,
+          bg: getComputedStyle(more).backgroundColor, fg: getComputedStyle(more).color }; })()`);
+      // Light: Desktop's gray-60; on the phone Android's signal_colorOnSurfaceVariant #545863 for
+      // both (light_colors.xml L29, L102; material3_colors_light.xml L18).
+      assert.deepEqual(light, mode === "phone"
+        ? { dot: "rgb(84, 88, 99)", row: "rgb(84, 88, 99)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }
+        : { dot: "rgb(94, 94, 94)", row: "rgb(94, 94, 94)", bg: "rgb(233, 233, 233)", fg: "rgb(94, 94, 94)" }, `${mode}: light theme`);
+      await post({ t: "theme", mode: "dark" });
+      if (mode === "phone") {
+        // The row's dots (the list is covered on the phone: measured all the same).
+        const rp = await inR(`(() => { const d = [...document.querySelector(".conv .typing-anim.bare").querySelectorAll(".dot")];
+          return [d[1].offsetLeft - d[0].offsetLeft, d[2].offsetLeft - d[1].offsetLeft]; })()`);
+        assert.deepEqual(rp, [14, 14], "phone: Android's row dot pitch");
+      }
+      // All off: the bubble and the row animations go.
+      for (const u of typingAll(false)) await post(u);
+      await until(`!document.querySelector(".typing-anim")`, "all typing gone");
+      assert.equal(await inR(`document.querySelectorAll(".conv .kind").length`), 6, `${mode}: every row has its line again`);
+      // bubble_shows_again_on_return: Ana open, then the list (back, or another chat), then Ana again.
+      await post({ t: "typing", convId: ana.id, sender: s[0], on: true });
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await until(`!!document.querySelector(".messages > .msg.in.typing")`, "Ana's bubble");
+      assert.equal(await inR(`document.querySelectorAll(".messages > .msg.in.typing .av").length`), 0, `${mode}: no avatars in a direct chat`);
+      if (mode === "phone") {
+        await inR(`document.querySelector(".nav-back").click()`);
+        await sleep(300);
+      } else await open("Crew");
+      await until(`!!document.querySelector(".conv .typing-anim.bare")`, "Ana's row keeps it");
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await until(`document.querySelector(".messages")?.lastElementChild?.matches(".msg.in.typing") === true`, "bubble_shows_again_on_return");
+      // lock_clears_typing_in_the_renderer: the pair screen, then chats again: no animation anywhere.
+      await post({ t: "screen", screen: "pair" });
+      await post({ t: "screen", screen: "chats" });
+      await post({ t: "conversations", complete: true, items: [ana, crew, ...rest] });
+      await until(`document.querySelectorAll(".conv").length === 6`, "rows after the lock");
+      await open("Ana");
+      await post({ t: "messages", convId: ana.id, append: true, first: true, items: anaMsgs });
+      await sleep(100);
+      assert.equal(await inR(`document.querySelectorAll(".typing-anim").length`), 0, `${mode}: lock_clears_typing_in_the_renderer`);
+    }
+  } finally {
+    await b?.close();
+    srv.close();
+  }
+});

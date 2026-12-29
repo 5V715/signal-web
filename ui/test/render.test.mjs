@@ -10196,3 +10196,375 @@ test("pictures_are_asked_pinned_first", () => {
   const ids = lastPictures(sent).ids;
   assert.ok(ids.length === 50 && ids[0] === "aci:q0" && ids[1] === "aci:q59", JSON.stringify(ids.slice(0, 3)));
 });
+
+// ---- typing indicators (Task 4) ---------------------------------------------------------------
+
+const TYPING_ALT = "Typing animation for this chat";
+const typers = (n) => Array.from({ length: n }, (_, i) => `0a1b2c3d-4e5f-4a6b-8c7d-${String(i).padStart(12, "0")}`);
+const clsOf = (e) => (e.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+
+test("typing_animation_has_three_dots_and_the_desktop_title", () => {
+  const { document } = installDom();
+  for (const variant of ["bubble", "row"]) {
+    const a = R.renderTypingAnimation(variant, document);
+    assert.ok(a.tagName === "DIV");
+    assert.deepEqual(clsOf(a), variant === "row" ? ["typing-anim", "bare"] : ["typing-anim"]);
+    assert.ok(a.getAttribute("title") === TYPING_ALT, variant);
+    assert.ok(a.getAttribute("aria-label") === TYPING_ALT, variant);
+    assert.ok(a.getAttribute("role") === "img", variant);
+    assert.deepEqual([...a.children].map((c) => c.getAttribute("class")), ["dot", "spacer", "dot second", "spacer", "dot third"]);
+    assert.ok(a.textContent === "", "no text");
+  }
+});
+
+test("typing_bubble_group_shows_three_avatars_and_overflow", () => {
+  const { document } = installDom();
+  const s = typers(5);
+  const names = new Map([[s[2], "Cleo"], [s[3], "dora"], [s[0], "Ana"]]);
+  const b = R.renderTypingBubble("group", s, names, document);
+  assert.deepEqual(clsOf(b), ["msg", "in", "typing"]);
+  const avs = [...b.querySelectorAll(".av:not(.typing-more)")];
+  assert.ok(avs.length === 3, "three avatars");
+  // Desktop's DOM (TypingBubble L206-238), shown right to left by row-reverse: the spacer, the
+  // "+N", then the newest three in arrival order. On screen: newest leftmost, ..., "+N" by the bubble.
+  const box = b.querySelector(".typing-avs");
+  // The phone's (CSS-only, `data-layout`): Android's "+(n−2)" with the two newest avatars
+  // (ConversationTypingView.java L105-108); the third avatar and Desktop's "+N" are not drawn there.
+  assert.deepEqual([...box.children].map((e) => e.getAttribute("class")),
+    ["typing-spacer", "av typing-more", "av typing-more phone", R.avatarClass(s[2]) + " not-phone", ...[s[3], s[4]].map((x) => R.avatarClass(x))]);
+  const phone = box.querySelector(".typing-more.phone");
+  assert.ok(phone.textContent === "+3" && phone.getAttribute("aria-label") === "3 others are typing.");
+  assert.ok(phone.getAttribute("role") === "img");
+  assert.deepEqual(avs.map((a) => a.textContent), ["C", "D", ""], "the initial of a known name, else blank");
+  for (const a of avs) assert.ok(a.getAttribute("aria-hidden") === "true");
+  const over = b.querySelector(".av.typing-more");
+  assert.ok(over && over.tagName === "SPAN");
+  assert.ok(over.textContent === "+2");
+  assert.ok(over.getAttribute("aria-label") === "2 others are typing.");
+  // Then the bubble with the animation, last.
+  const bubble = b.lastElementChild;
+  assert.deepEqual(clsOf(bubble), ["bubble"]);
+  assert.ok(bubble.children.length === 1 && bubble.firstElementChild.getAttribute("class") === "typing-anim");
+  // One extra: the singular copy.
+  const four = R.renderTypingBubble("group", typers(4), new Map(), document);
+  const one = four.querySelector(".av.typing-more");
+  assert.ok(one.textContent === "+1");
+  assert.ok(one.getAttribute("aria-label") === "1 other is typing.");
+  assert.ok(four.querySelector(".typing-more.phone").textContent === "+2");
+  assert.ok(four.querySelectorAll(".not-phone").length === 1);
+  // Three or fewer: no overflow.
+  const three = R.renderTypingBubble("group", typers(3), new Map(), document);
+  assert.ok(three.querySelector(".typing-more") === null);
+  assert.ok(three.querySelector(".not-phone") === null, "three or fewer: all of them on the phone too");
+  assert.ok(three.querySelectorAll(".av").length === 3);
+  const two = R.renderTypingBubble("group", typers(2), new Map(), document);
+  assert.ok(two.querySelectorAll(".av").length === 2);
+  // A direct chat: no avatars at all.
+  const direct = R.renderTypingBubble("direct", typers(1), names, document);
+  assert.ok(direct.querySelector(".av") === null);
+  assert.ok(direct.querySelector(".bubble > .typing-anim") !== null);
+});
+
+test("row_shows_the_animation_instead_of_the_kind", () => {
+  const { document } = installDom();
+  for (const c of [CONV, { id: "g:abc", kind: "group", title: "Crew", lastTs: 1, unread: 0, autoKeep: false, sendState: "ok" }]) {
+    const plain = R.renderConversationRow(c, false, () => {}, document);
+    assert.ok(plain.querySelector(".kind") !== null && plain.querySelector(".typing-anim") === null);
+    const row = R.renderConversationRow(c, false, () => {}, document, null, () => {}, true);
+    assert.ok(row.querySelector(".kind") === null, c.title);
+    const anim = row.querySelector(".col > .row > .typing-anim.bare");
+    assert.ok(anim !== null, c.title);
+    assert.ok(anim.getAttribute("title") === TYPING_ALT);
+  }
+  // The unread badge stays beside it.
+  const unread = R.renderConversationRow({ ...CONV, unread: 3 }, false, () => {}, document, null, () => {}, true);
+  const line = unread.querySelectorAll(".col > .row")[1];
+  assert.deepEqual([...line.children].map((e) => e.getAttribute("class")), ["typing-anim bare", "badge"]);
+  // Note to Self: typing never applies (no second line to replace).
+  const nts = R.renderConversationRow({ ...CONV, noteToSelf: true }, false, () => {}, document, null, () => {}, true);
+  assert.ok(nts.querySelector(".typing-anim") === null);
+});
+
+test("blocked_row_keeps_its_line", () => {
+  // The rows the renderer knows that Desktop draws with their own line before typing
+  // (ConversationListItem L136-149): a group invite (sendState "pending", Desktop's message
+  // request). Blocked chats and direct message requests never get a typing update (the core drops them).
+  const { document } = installDom();
+  const invite = { id: "g:inv", kind: "group", title: "Invite", lastTs: 1, unread: 0, autoKeep: false, sendState: "pending" };
+  const row = R.renderConversationRow(invite, false, () => {}, document, null, () => {}, true);
+  assert.ok(row.querySelector(".typing-anim") === null);
+  assert.ok(row.querySelector(".kind")?.textContent === "Group");
+});
+
+test("typing_dom_has_no_html_sinks", () => {
+  const { document } = installDom();
+  const ok = new Set(["class", "title", "aria-label", "aria-hidden", "role"]);
+  for (const p of XSS_PAYLOADS) {
+    const s = [p, ...typers(4)];
+    const b = R.renderTypingBubble("group", s, new Map([[p, p], [s[4], p], [s[3], p]]), document);
+    const els = elements(b);
+    assert.deepEqual(els.filter((e) => e.tagName !== "DIV" && e.tagName !== "SPAN").map((e) => e.tagName), [], p);
+    for (const e of els) for (const a of e.getAttributeNames()) assert.ok(ok.has(a), `${p}: attribute ${a}`);
+    // A name shows only as its initial, as text; the sender id only inside a fixed class name.
+    assert.ok(!b.textContent.includes("<"), p);
+    for (const av of b.querySelectorAll(".av:not(.typing-more)")) assert.ok([...av.textContent].length <= 1, p);
+  }
+  const src = readFileSync(new URL("../src/renderer/render.ts", import.meta.url), "utf8");
+  assert.ok(!/innerHTML|outerHTML|insertAdjacentHTML/.test(src));
+});
+
+/** The open chat of a renderer with a fake port; `sent` collects its actions. */
+function typingRenderer(convs, open) {
+  const { document, window } = installDom();
+  const parent = {};
+  let onMsg = null;
+  const h = M.startRenderer({ parent, addEventListener: (_t, fn) => { onMsg = fn; } }, document);
+  const sent = [];
+  onMsg({ source: parent, ports: [{ postMessage: (a) => sent.push(a) }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: convs });
+  const click = (e) => e.dispatchEvent(new window.Event("click"));
+  const rowOf = (title) => [...document.querySelectorAll(".conv")].find((e) => e.querySelector(".name")?.textContent === title);
+  const r = { h, document, sent, click, rowOf, open: (title) => click(rowOf(title)) };
+  if (open) r.open(open);
+  return r;
+}
+const ANA = { id: "aci:ana", kind: "direct", title: "Ana", lastTs: 2, unread: 0, autoKeep: false };
+const CREW = { id: "g:crew", kind: "group", title: "Crew", lastTs: 1, unread: 0, autoKeep: false, sendState: "ok" };
+const typingMsgs = (s) => [
+  { id: "s1.1", convId: CREW.id, sender: s[0], ts: 1, body: "hi", outgoing: false, status: "received", attachments: [], senderName: "Sam" },
+  { id: "s2.1", convId: CREW.id, sender: s[1], ts: 2, body: "yo", outgoing: false, status: "received", attachments: [], senderName: "Tia" },
+];
+const bubbleOf = (document) => document.querySelector(".messages > .msg.in.typing");
+
+test("renderer_shows_typing_in_the_row_and_the_open_chat", () => {
+  const s = typers(5);
+  const r = typingRenderer([ANA, CREW], "Crew");
+  r.h.apply({ t: "messages", convId: CREW.id, append: true, first: true, items: typingMsgs(s) });
+  assert.ok(bubbleOf(r.document) === null);
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  for (const x of s) r.h.apply({ t: "typing", convId: CREW.id, sender: x, on: true });
+  for (const t of ["Ana", "Crew"]) {
+    assert.ok(r.rowOf(t).querySelector(".typing-anim.bare") !== null, t);
+    assert.ok(r.rowOf(t).querySelector(".kind") === null, t);
+  }
+  const sec = r.document.querySelector(".messages");
+  const b = bubbleOf(r.document);
+  assert.ok(b !== null && sec.lastElementChild === b, "the bubble is the last child");
+  assert.ok(b.querySelectorAll(".av:not(.typing-more)").length === 3);
+  assert.ok(b.querySelector(".typing-more").textContent === "+2");
+  // Names from the loaded messages: s1 is Sam, s2 Tia; the newest three are s5, s4, s3 (no names).
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[4], on: false });
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[3], on: false });
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[2], on: false });
+  assert.deepEqual([...bubbleOf(r.document).querySelectorAll(".av")].map((a) => a.textContent), ["S", "T"]);
+  // A new message keeps the bubble last.
+  r.h.apply({ t: "messages", convId: CREW.id, append: true, items: [{ ...typingMsgs(s)[0], id: "s1.2", ts: 3 }] });
+  assert.ok(sec.lastElementChild === bubbleOf(r.document));
+  // All off: gone everywhere.
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[0], on: false });
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[1], on: false });
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: false });
+  assert.ok(bubbleOf(r.document) === null);
+  assert.ok(r.document.querySelector(".typing-anim") === null);
+  assert.ok(r.rowOf("Ana").querySelector(".kind") !== null);
+  // Typing never sends anything (no markRead, no notification path).
+  assert.deepEqual(r.sent.filter((a) => a.t === "markRead" && a.convId === ANA.id), []);
+});
+
+test("renderer_typing_is_bounded", () => {
+  const P_ = P;
+  const many = Array.from({ length: P_.MAX_TYPING_CHATS + 1 }, (_, i) => ({ id: "c" + i, kind: "direct", title: "Chat " + i, lastTs: i, unread: 0, autoKeep: false }));
+  const r = typingRenderer([...many, CREW]);
+  const s = typers(P_.MAX_TYPERS_PER_CHAT + 1);
+  for (const x of s) r.h.apply({ t: "typing", convId: CREW.id, sender: x, on: true });
+  r.open("Crew");
+  // 32 kept: 3 avatars and "+29"; the 33rd was dropped.
+  assert.ok(bubbleOf(r.document).querySelector(".typing-more").textContent === "+" + (P_.MAX_TYPERS_PER_CHAT - 3));
+  // A STARTED storm from one typer keeps one entry.
+  for (let i = 0; i < 100; i++) r.h.apply({ t: "typing", convId: CREW.id, sender: s[0], on: true });
+  assert.ok(bubbleOf(r.document).querySelector(".typing-more").textContent === "+" + (P_.MAX_TYPERS_PER_CHAT - 3));
+  // At most 64 chats: Crew plus 63 more; the 65th chat is dropped.
+  for (const c of many) r.h.apply({ t: "typing", convId: c.id, sender: s[0], on: true });
+  assert.ok(r.document.querySelectorAll(".conv .typing-anim").length === P_.MAX_TYPING_CHATS);
+  // Off frees a slot.
+  r.h.apply({ t: "typing", convId: "c0", sender: s[0], on: false });
+  r.h.apply({ t: "typing", convId: "c" + P_.MAX_TYPING_CHATS, sender: s[0], on: true });
+  assert.ok(r.rowOf("Chat " + P_.MAX_TYPING_CHATS).querySelector(".typing-anim") !== null);
+});
+
+test("bubble_shows_again_on_return", () => {
+  const s = typers(1);
+  const r = typingRenderer([ANA, CREW], "Ana");
+  r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [] });
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  assert.ok(bubbleOf(r.document) !== null);
+  assert.ok(bubbleOf(r.document).querySelector(".av") === null, "direct: no avatars");
+  r.open("Crew");
+  r.h.apply({ t: "messages", convId: CREW.id, append: true, first: true, items: [] });
+  assert.ok(bubbleOf(r.document) === null, "not in the other chat");
+  assert.ok(r.rowOf("Ana").querySelector(".typing-anim.bare") !== null, "the left chat's row keeps it");
+  r.open("Ana");
+  r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [] });
+  assert.ok(bubbleOf(r.document) !== null, "back: the bubble is there");
+});
+
+test("lock_clears_typing_in_the_renderer", () => {
+  const s = typers(2);
+  const r = typingRenderer([ANA, CREW], "Crew");
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  r.h.apply({ t: "typing", convId: CREW.id, sender: s[1], on: true });
+  assert.ok(r.document.querySelectorAll(".typing-anim").length === 3);
+  r.h.apply({ t: "screen", screen: "pair" });
+  r.h.apply({ t: "screen", screen: "chats" });
+  r.h.apply({ t: "conversations", items: [ANA, CREW] });
+  r.open("Crew");
+  assert.ok(r.document.querySelector(".typing-anim") === null);
+  // Removed chats drop their typers too.
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  r.h.apply({ t: "conversationRemoved", convId: ANA.id });
+  r.h.apply({ t: "conversations", items: [ANA] });
+  assert.ok(r.rowOf("Ana").querySelector(".typing-anim") === null);
+});
+
+test("error_notes_go_before_the_typing_bubble", () => {
+  // Final review M6: who types stays last; a note of the open chat goes before the bubble.
+  const s = typers(1);
+  const r = typingRenderer([ANA, CREW], "Ana");
+  r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [] });
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+  const section = r.document.querySelector(".messages");
+  assert.ok(section.lastElementChild === bubbleOf(r.document));
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "network error" });
+  assert.ok(section.lastElementChild === bubbleOf(r.document), "the bubble stays last");
+  const note = bubbleOf(r.document).previousElementSibling;
+  assert.ok(note.classList.contains("note") && note.textContent === "Message not sent: network error");
+  // Without a bubble, the note goes last as before.
+  r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: false });
+  assert.ok(bubbleOf(r.document) === null);
+  r.h.apply({ t: "error", where: "send", code: "failed", message: "again" });
+  assert.ok(section.lastElementChild.textContent === "Message not sent: again");
+});
+
+test("composer_reports_each_change_and_only_where_it_may_send", () => {
+  // Final review M4/M5: the renderer reports each change of the draft, as Desktop's editor calls
+  // onEditorStateChange on each one (CompositionInput L693-710); the shell runs Desktop's 100 ms
+  // draft debounce and 300 ms throttle on them, and the core decides what is sent.
+  const INVITE = { id: "g:inv", kind: "group", title: "Invite", lastTs: 0, unread: 0, autoKeep: false, sendState: "pending" };
+  const SELF = { id: "aci:self", kind: "direct", title: "x", lastTs: 0, unread: 0, autoKeep: false, noteToSelf: true };
+  const r = typingRenderer([ANA, CREW, INVITE, SELF], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  const type = (text) => typeIn(r.document, text);
+  const has = { t: "composing", convId: ANA.id, hasText: true };
+  const empty = { t: "composing", convId: ANA.id, hasText: false };
+  type("h");
+  type("he");
+  type("hel");
+  assert.deepEqual(comp(), [has, has, has], "each change, no time throttle here");
+  type("");
+  type("");
+  assert.deepEqual(comp().slice(3), [empty], "empty once per change to empty");
+  type("x");
+  assert.equal(comp().length, 5);
+  // While editing our message: reported too (Desktop passes onEditorStateChange while editing,
+  // CompositionArea L1415, and its draft path never checks draftEditMessage).
+  r.h.apply({ t: "messages", convId: ANA.id, append: true, first: true, items: [mine({ convId: ANA.id })] });
+  type("");
+  const n = comp().length;
+  key(r.document, ta(r.document), "ArrowUp");
+  assert.ok(r.document.querySelector(".compose-bar").hidden === false, "the edit bar shows");
+  assert.ok(ta(r.document).value === "my text", "editing our message");
+  type("my text!");
+  assert.deepEqual(comp().slice(n), [has], "reported while editing");
+  // A chat that may not send, and Note to Self: nothing.
+  r.open("Invite");
+  assert.ok(ta(r.document) === null, "an invite has no composer");
+  r.open("Note to Self");
+  assert.ok(ta(r.document) !== null, "Note to Self has a composer");
+  const m = comp().length;
+  type("hi");
+  type("");
+  assert.equal(comp().length, m, "nothing for Note to Self");
+});
+
+test("composer_reports_raw_changes_as_desktops_draft_check", () => {
+  // Desktop's saveDraft (composer.preload L1697-1722 @2ad75a9): a change of the raw (untrimmed)
+  // draft counts; whitespace only counts as empty and is reported once, on the change to empty.
+  // The report is exactly {t, convId, hasText}.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "  ");
+  assert.equal(comp().length, 0, "whitespace only: no text, nothing reported");
+  typeIn(r.document, "hi");
+  typeIn(r.document, "hi ");
+  typeIn(r.document, "hi ");
+  typeIn(r.document, "hi!");
+  assert.equal(comp().length, 3, "a trailing space is a change; the same value again is none");
+  for (const x of comp()) assert.deepEqual(x, { t: "composing", convId: ANA.id, hasText: true });
+  typeIn(r.document, " \n\t ");
+  assert.deepEqual(comp()[3], { t: "composing", convId: ANA.id, hasText: false }, "whitespace only is empty");
+  typeIn(r.document, "   ");
+  assert.equal(comp().length, 4, "empty once");
+});
+
+test("the_same_text_after_a_send_is_reported_again", () => {
+  // Re-review 4: a send empties the composer without an input event; the renderer's last-seen
+  // draft follows it, so typing the same short text again is a change.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "k");
+  key(r.document, ta(r.document), "Enter");
+  assert.equal(r.sent.filter((a) => a.t === "sendText").length, 1, "sent");
+  assert.equal(ta(r.document).value, "");
+  const n = comp().length;
+  typeIn(r.document, "k");
+  assert.deepEqual(comp().slice(n), [{ t: "composing", convId: ANA.id, hasText: true }], "reported again");
+});
+
+test("a_change_after_an_emoji_insert_is_reported", () => {
+  // Re-review 4: an emoji written by the picker is the renderer's last-seen draft, so a Backspace
+  // back to the text before it is a change.
+  const r = typingRenderer([ANA, CREW], "Ana");
+  const comp = () => r.sent.filter((a) => a.t === "composing");
+  typeIn(r.document, "hi");
+  click(r.document, emojiButton(r.document));
+  click(r.document, cellOf(r.document, FIRE));
+  assert.equal(ta(r.document).value, "hi" + FIRE, "inserted");
+  const n = comp().length;
+  typeIn(r.document, "hi");
+  assert.deepEqual(comp().slice(n), [{ t: "composing", convId: ANA.id, hasText: true }], "the Backspace is reported");
+});
+
+test("composing_reports_carry_nothing_derived_from_the_text", () => {
+  // Regression (re-review 2: a hash of the draft let the shell recover it): the reports depend
+  // only on the edit pattern, never on what the draft says. The same text in two renderers, and
+  // two different texts with the same edits, give identical reports.
+  const run = (texts) => {
+    const r = typingRenderer([ANA, CREW], "Ana");
+    for (const t of texts) typeIn(r.document, t);
+    return r.sent.filter((a) => a.t === "composing");
+  };
+  const one = run(["h", "he", "hel", "hell", "hello", ""]);
+  const two = run(["h", "he", "hel", "hell", "hello", ""]);
+  const other = run(["x", "xy", "xyz", "q", "qwert", " "]);
+  assert.ok(one.length === 6, JSON.stringify(one));
+  assert.deepEqual(two, one, "the same text in another renderer: the same reports");
+  assert.deepEqual(other, one, "other texts with the same edits: the same reports");
+  for (const w of ["hel", "hello"]) assert.ok(!JSON.stringify(one).includes(w), "no text: " + w);
+});
+
+test("typing_redraw_keeps_a_focused_row_focused", () => {
+  const s = typers(1);
+  const r = typingRenderer([ANA, CREW]);
+  const t = trackFocus(r.document);
+  try {
+    const old = r.rowOf("Crew");
+    Object.defineProperty(r.document, "activeElement", { get: () => old, configurable: true });
+    r.h.apply({ t: "typing", convId: ANA.id, sender: s[0], on: true });
+    const now = r.rowOf("Crew");
+    assert.ok(now !== old, "the rows were drawn anew");
+    assert.ok(t.last === now, "the focused row's new node takes the focus");
+  } finally {
+    t.restore();
+  }
+});

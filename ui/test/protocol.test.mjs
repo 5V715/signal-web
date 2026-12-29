@@ -5,7 +5,9 @@ import {
   parseRendererAction, parseWorkerEvent, parseViewUpdate, parseShellCommand, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreMediaBacklog, parseCoreLoadAnswer, parseCoreMediaLoadStatus, LIMITS, MAX_ATTACHMENT_BYTES,
   parseCoreReactionNotify, parseCoreNotificationText, NOTIFY_CONTENTS, parseConversation, MAX_PINNED,
+  parseCoreTyping, COMPOSING_MS, MAX_TYPERS_PER_CHAT, MAX_TYPING_CHATS,
 } from "../build/protocol.js";
+import { XSS_PAYLOADS } from "./xss-corpus.mjs";
 
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
 const msg = { id: "a.1", convId: "aci:1", sender: "a", ts: 1, body: "hi", outgoing: false, status: "received", attachments: [] };
@@ -2313,4 +2315,101 @@ test("voice_messages_are_exact_and_voice_comes_only_from_the_shell", () => {
   }
   // The core's code for a refused voice note is a known send error.
   assert.ok(parseWorkerEvent({ t: "attachmentSendFailed", convId: "aci:1", error: "bad voice note", notSaved: false }));
+});
+
+// ---- typing indicators (Task 4) ---------------------------------------------------------------
+
+const ACI = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+const coreTyping = (over = {}) => ({ type: "typing", convId: "g:abc", sender: ACI, on: true, ...over });
+
+/** Bad forms of a `{convId, sender, on}` message (`base` is the valid one, with its tag). */
+function typingBadForms(base) {
+  const getter = { ...base };
+  delete getter.sender;
+  Object.defineProperty(getter, "sender", { get: () => ACI, enumerable: true });
+  const inherited = Object.assign(Object.create({ on: true }), base);
+  delete inherited.on;
+  return [
+    ["extra key", { ...base, extra: 1 }],
+    ["on: 1", { ...base, on: 1 }],
+    ["on: \"true\"", { ...base, on: "true" }],
+    ["uppercase sender", { ...base, sender: ACI.toUpperCase() }],
+    ["PNI sender", { ...base, sender: "PNI:" + ACI }],
+    ["sender with braces", { ...base, sender: "{" + ACI + "}" }],
+    ["sender too short", { ...base, sender: ACI.slice(1) }],
+    ["sender not a string", { ...base, sender: 7 }],
+    ["empty convId", { ...base, convId: "" }],
+    ["over-long convId", { ...base, convId: "a".repeat(LIMITS.id + 1) }],
+    ["convId not a string", { ...base, convId: ["g:abc"] }],
+    ["missing on", (() => { const o = { ...base }; delete o.on; return o; })()],
+    ["inherited on", inherited],
+    ["getter sender", getter],
+  ];
+}
+
+test("parse_core_typing_is_strict", () => {
+  assert.deepEqual(parseCoreTyping(coreTyping()), { convId: "g:abc", sender: ACI, on: true });
+  assert.deepEqual(parseCoreTyping(coreTyping({ on: false, convId: "a".repeat(LIMITS.id) })),
+    { convId: "a".repeat(LIMITS.id), sender: ACI, on: false });
+  for (const [label, bad] of typingBadForms(coreTyping())) assert.equal(parseCoreTyping(bad), null, label);
+  assert.equal(parseCoreTyping(coreTyping({ type: "typingx" })), null, "another type");
+  assert.equal(parseCoreTyping({ convId: "g:abc", sender: ACI, on: true }), null, "no type");
+  assert.equal(parseCoreTyping({ ...coreTyping(), [Symbol("x")]: 1 }), null, "a symbol key");
+  for (const x of [null, undefined, "typing", 7, [coreTyping()], JSON.stringify(coreTyping())]) assert.equal(parseCoreTyping(x), null);
+  // The renderer's bounds and the shell's throttle are the plan's values.
+  assert.equal(COMPOSING_MS, 300);
+  assert.equal(MAX_TYPERS_PER_CHAT, 32);
+  assert.equal(MAX_TYPING_CHATS, 64);
+});
+
+test("typing_view_update_and_composing_action_are_strict", () => {
+  const upd = { t: "typing", convId: "g:abc", sender: ACI, on: true };
+  assert.deepEqual(parseViewUpdate(upd), upd);
+  assert.deepEqual(parseWorkerEvent(upd), upd);
+  assert.deepEqual(parseViewUpdate({ ...upd, on: false }), { ...upd, on: false });
+  for (const [label, bad] of typingBadForms(upd)) {
+    assert.equal(parseViewUpdate(bad), null, "view: " + label);
+    assert.equal(parseWorkerEvent(bad), null, "worker: " + label);
+  }
+  // Never in the other direction.
+  assert.equal(parseRendererAction(upd), null);
+  assert.equal(parseShellCommand(upd), null);
+  // Both directions are exactly {t, convId, hasText}: the renderer's report carries nothing
+  // else (no revision, no fingerprint, no text), and so does the shell's command to the worker.
+  const act = { t: "composing", convId: "g:abc", hasText: true };
+  assert.deepEqual(parseRendererAction(act), act);
+  assert.deepEqual(parseShellCommand(act), act);
+  assert.deepEqual(parseRendererAction({ ...act, hasText: false }), { ...act, hasText: false });
+  const inherited = Object.assign(Object.create({ hasText: true }), { t: "composing", convId: "g:abc" });
+  const getter = Object.defineProperty({ t: "composing", convId: "g:abc" }, "hasText", { get: () => true, enumerable: true });
+  for (const [label, bad] of [
+    ["hasText: \"yes\"", { ...act, hasText: "yes" }],
+    ["hasText: 1", { ...act, hasText: 1 }],
+    ["extra key", { ...act, extra: 1 }],
+    ["sender", { ...act, sender: ACI }],
+    ["text", { ...act, text: "hi" }],
+    ["rev", { ...act, rev: 1 }],
+    ["rev: 0", { ...act, rev: 0 }],
+    ["fp", { ...act, fp: 1 }],
+    ["empty convId", { ...act, convId: "" }],
+    ["over-long convId", { ...act, convId: "a".repeat(LIMITS.id + 1) }],
+    ["missing hasText", { t: "composing", convId: "g:abc" }],
+    ["missing convId", { t: "composing", hasText: true }],
+    ["inherited hasText", inherited],
+    ["getter hasText", getter],
+  ]) {
+    assert.equal(parseRendererAction(bad), null, "renderer: " + label);
+    assert.equal(parseShellCommand(bad), null, "shell: " + label);
+  }
+  assert.equal(parseViewUpdate(act), null);
+  assert.equal(parseWorkerEvent(act), null);
+});
+
+test("xss_corpus_in_typing_fields_is_rejected", () => {
+  assert.equal(XSS_PAYLOADS.length, 30);
+  for (const p of XSS_PAYLOADS) {
+    assert.equal(parseCoreTyping(coreTyping({ sender: p })), null, p);
+    assert.equal(parseViewUpdate({ t: "typing", convId: "g:abc", sender: p, on: true }), null, p);
+    assert.equal(parseWorkerEvent({ t: "typing", convId: "g:abc", sender: p, on: true }), null, p);
+  }
 });

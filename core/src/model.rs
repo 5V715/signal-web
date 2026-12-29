@@ -4078,6 +4078,26 @@ impl GroupSenderKeyRecord {
     }
 }
 
+/// [`Event::Typing`]: `sender` (a canonical ACI; equal to `conv_id` in a
+/// direct chat) started (`on`) or stopped typing in conversation
+/// `conv_id`. Serialized flat into the event (`convId`, `sender`, `on`);
+/// `Debug` prints `on` only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypingChange {
+    pub conv_id: String,
+    pub sender: String,
+    pub on: bool,
+}
+
+impl fmt::Debug for TypingChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypingChange")
+            .field("on", &self.on)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the receive pipeline reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -4173,6 +4193,9 @@ pub enum Event {
     PictureUpdated {
         conv_id: String,
     },
+    /// A typer started or stopped ([`TypingChange`], [`crate::typing`]).
+    /// Memory only: never stored, never notifies. `Debug` shows no id.
+    Typing(TypingChange),
     /// Someone else added a reaction to our outgoing message in `conv_id`
     /// (facts 5.11: live, or held and replayed in this session; never a
     /// removal, our own, a sync transcript or the history import), after

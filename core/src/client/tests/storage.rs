@@ -19,6 +19,7 @@ use crate::storage_service::proto::manifest_record::identifier::Type;
 use crate::storage_service::proto::storage_record::Record;
 use crate::storage_service::sync::{K_STORAGE_STATE, store_version};
 use crate::storage_service::tests::len_field;
+use crate::storage_service::typing::K_TYPING;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
@@ -34,7 +35,7 @@ fn on_big_stack(f: fn()) {
 }
 
 /// The master key the phone provisions ([`Phone::envelope_for`]).
-const MASTER: [u8; 32] = [9; 32];
+pub(super) const MASTER: [u8; 32] = [9; 32];
 /// The account's key after the phone rotated it.
 const OTHER: [u8; 32] = [0x5a; 32];
 /// The manifests' `recordIkm`.
@@ -60,7 +61,7 @@ fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
 }
 
 /// One record of a published manifest.
-enum Rec {
+pub(super) enum Rec {
     Contact {
         aci: Aci,
         blocked: bool,
@@ -75,26 +76,32 @@ enum Rec {
     },
     /// A record whose authenticated plaintext does not decode.
     Garbage,
-    /// The ACCOUNT record, with these pins only.
-    Account { pins: Vec<Pin> },
+    /// The ACCOUNT record, with this `typingIndicators` and these pins
+    /// only.
+    Account { typing: bool, pins: Vec<Pin> },
     /// An ACCOUNT identifier whose authenticated plaintext does not
     /// decode.
     GarbageAccount,
 }
 
 /// One pin of [`Rec::Account`].
-enum Pin {
+pub(super) enum Pin {
     Aci(Aci),
     Group([u8; 32]),
     /// An e164-only contact (hand-encoded: the trimmed proto has no e164).
     E164(&'static str),
 }
 
-/// The `StorageRecord` plaintext of an ACCOUNT record with `pins`.
-fn account_plaintext(pins: &[Pin]) -> Vec<u8> {
+/// The `StorageRecord` plaintext of an ACCOUNT record with `typing` and
+/// `pins`.
+fn account_plaintext(typing: bool, pins: &[Pin]) -> Vec<u8> {
     use proto::account_record::PinnedConversation;
     use proto::account_record::pinned_conversation::{Contact, Identifier};
-    let mut account = vec![];
+    let mut account = proto::AccountRecord {
+        typing_indicators: typing,
+        ..Default::default()
+    }
+    .encode_to_vec();
     for p in pins {
         let identifier = match p {
             Pin::Aci(aci) => Identifier::Contact(Contact {
@@ -113,6 +120,7 @@ fn account_plaintext(pins: &[Pin]) -> Vec<u8> {
                 pinned_conversations: vec![PinnedConversation {
                     identifier: Some(identifier),
                 }],
+                ..Default::default()
             }
             .encode_to_vec(),
         );
@@ -132,23 +140,39 @@ fn contact(aci: Aci, blocked: bool, whitelisted: bool, hidden: bool) -> Rec {
 }
 
 /// What [`publish`] put on the fake host, for the secrets test.
-struct Published {
+pub(super) struct Published {
     plaintexts: Vec<Vec<u8>>,
     sealed: Vec<Vec<u8>>,
+    /// The storage id of each record, in order.
+    raws: Vec<[u8; 16]>,
 }
 
 /// Put the manifest `version` with `recs` on the fake storage host,
 /// encrypted under `master` (the records replace all earlier ones).
-fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Published {
+pub(super) fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Published {
+    let raws: Vec<[u8; 16]> = recs.iter().map(|_| rand::random()).collect();
+    publish_as(w, master, version, recs, &raws)
+}
+
+/// [`publish`] with the storage id of each record given (an unchanged
+/// record keeps its id).
+fn publish_as(
+    w: &World,
+    master: &[u8; 32],
+    version: u64,
+    recs: &[Rec],
+    raws: &[[u8; 16]],
+) -> Published {
     let k = StorageKey::from_master(master);
     let mut ids = vec![];
     let mut items = HashMap::new();
     let mut out = Published {
         plaintexts: vec![],
         sealed: vec![],
+        raws: raws.to_vec(),
     };
-    for r in recs {
-        let raw: [u8; 16] = rand::random();
+    for (r, raw) in recs.iter().zip(raws) {
+        let raw = *raw;
         let (ty, plain) = match r {
             Rec::Contact {
                 aci,
@@ -187,7 +211,7 @@ fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Publishe
                 .encode_to_vec(),
             ),
             Rec::Garbage => (Type::Contact, vec![0xff; 7]),
-            Rec::Account { pins } => (Type::Account, account_plaintext(pins)),
+            Rec::Account { typing, pins } => (Type::Account, account_plaintext(*typing, pins)),
             Rec::GarbageAccount => (Type::Account, vec![0xff; 7]),
         };
         let value = seal(&k.item_key(&raw, Some(&IKM)), &plain);
@@ -220,7 +244,7 @@ fn publish(w: &World, master: &[u8; 32], version: u64, recs: &[Rec]) -> Publishe
 }
 
 /// A linked client with the fake storage service on.
-fn storage_chat() -> Chat {
+pub(super) fn storage_chat() -> Chat {
     let c = offline();
     c.e.world.storage.on.set(true);
     c
@@ -248,7 +272,7 @@ impl Chat {
     }
 
     /// The debounce passes: a wanted sync runs.
-    fn sync(&mut self) {
+    pub(super) fn sync(&mut self) {
         self.wait(500);
     }
 
@@ -257,7 +281,7 @@ impl Chat {
         futures::executor::block_on(crate::accept::get_acceptance(&store, key)).unwrap()
     }
 
-    fn blocked(&self) -> Blocked {
+    pub(super) fn blocked(&self) -> Blocked {
         let store = self.client.store().unwrap();
         futures::executor::block_on(crate::accept::load_blocked(&store)).unwrap()
     }
@@ -270,11 +294,13 @@ impl Chat {
             crate::storage_service::sync::StorageStateRecord::decode,
         ))
         .unwrap()
-        .map(
-            |crate::storage_service::sync::StorageStateRecord::V1 { manifest_version }| {
-                manifest_version
-            },
-        )
+        .map(|r| r.version())
+    }
+
+    /// The stored typing indicators setting (`None`: none read yet).
+    pub(super) fn typing(&self) -> Option<bool> {
+        let store = self.client.store().unwrap();
+        futures::executor::block_on(crate::storage_service::typing::load_typing(&store)).unwrap()
     }
 
     /// The stored pins (`None`: none read yet).
@@ -339,7 +365,7 @@ impl Chat {
 
     /// `content` as a sync message from our phone (`own`), handled and
     /// committed.
-    fn phone_sends(
+    pub(super) fn phone_sends(
         &mut self,
         own: &Alice,
         tx: &mpsc::UnboundedSender<WebSocketRequestMessage>,
@@ -371,12 +397,12 @@ impl Chat {
         );
     }
 
-    fn own_phone(&mut self) -> Alice {
+    pub(super) fn own_phone(&mut self) -> Alice {
         self.pool.run_until(Alice::own_phone(&self.phone))
     }
 }
 
-fn fetch_latest() -> sp::sync_message::Content {
+pub(super) fn fetch_latest() -> sp::sync_message::Content {
     use sp::sync_message::fetch_latest::Type;
     sp::sync_message::Content::FetchLatest(sp::sync_message::FetchLatest {
         r#type: Some(Type::StorageManifest as i32),
@@ -949,8 +975,8 @@ fn credentials_and_keys_never_reach_the_vault_or_events_run() {
     assert_eq!(c.version(), Some(3));
 
     // What the sync wrote: the two acceptance records, the block lists,
-    // the version and the pins (an empty list: the first applied manifest
-    // stores it), nothing else.
+    // the version, the pins (an empty list: the first applied manifest
+    // stores it) and the typing setting (off, likewise), nothing else.
     let store = c.client.store().unwrap();
     let allowed = [
         store.physical_key_for_test(NS_ACCEPT, &a_id),
@@ -958,15 +984,17 @@ fn credentials_and_keys_never_reach_the_vault_or_events_run() {
         store.physical_key_for_test(NS, crate::accept::K_BLOCKED),
         store.physical_key_for_test(NS, K_STORAGE_STATE),
         store.physical_key_for_test(NS, K_PINNED),
+        store.physical_key_for_test(NS, K_TYPING),
     ];
     let written: Vec<Vec<u8>> = c.e.backend.ops.borrow()[from..]
         .iter()
         .filter(|(op, _)| *op == "put")
         .map(|(_, k)| k.clone())
         .collect();
-    assert_eq!(written.len(), 5, "{written:?}");
+    assert_eq!(written.len(), 6, "{written:?}");
     assert!(written.iter().all(|k| allowed.contains(k)));
     assert_eq!(c.pinned(), Some(vec![]));
+    assert_eq!(c.typing(), Some(false));
 
     let k = StorageKey::from_master(&MASTER);
     let mut secrets: Vec<Vec<u8>> = vec![
@@ -991,6 +1019,7 @@ fn credentials_and_keys_never_reach_the_vault_or_events_run() {
         (NS, crate::accept::K_BLOCKED),
         (NS, K_STORAGE_STATE),
         (NS, K_PINNED),
+        (NS, K_TYPING),
     ] {
         let v = plain(ns, key);
         for s in &secrets {
@@ -1606,6 +1635,7 @@ fn account_record_pins_are_stored_and_reported_run() {
     // v3: the same flags, and the pins.
     let mut recs = flags();
     recs.push(Rec::Account {
+        typing: false,
         pins: vec![Pin::Group(g), Pin::Aci(me), Pin::Aci(a), Pin::Aci(unknown)],
     });
     publish(&c.e.world, &MASTER, 3, &recs);
@@ -1675,6 +1705,7 @@ fn pin_removed_on_phone_unpins_run() {
         &MASTER,
         3,
         &[Rec::Account {
+            typing: false,
             pins: vec![Pin::Aci(a), Pin::Aci(b)],
         }],
     );
@@ -1688,6 +1719,7 @@ fn pin_removed_on_phone_unpins_run() {
         &MASTER,
         4,
         &[Rec::Account {
+            typing: false,
             pins: vec![Pin::Aci(b)],
         }],
     );
@@ -1752,6 +1784,7 @@ fn unpinned_placeholder_is_removed_run() {
         &MASTER,
         3,
         &[Rec::Account {
+            typing: false,
             pins: vec![Pin::Aci(cc), Pin::Group(g), Pin::Aci(a), Pin::Aci(d)],
         }],
     );
@@ -1768,7 +1801,15 @@ fn unpinned_placeholder_is_removed_run() {
     let d_pinned = c.update_since(from, &d_id);
     assert_eq!(d_pinned["pinned"], 3);
     assert!(d_pinned.get("hidden").is_none(), "{d_pinned}");
-    publish(&c.e.world, &MASTER, 4, &[Rec::Account { pins: vec![] }]);
+    publish(
+        &c.e.world,
+        &MASTER,
+        4,
+        &[Rec::Account {
+            typing: false,
+            pins: vec![],
+        }],
+    );
     let from = c.events.borrow().len();
     c.phone_sends(&own, &tx, 1, fetch_latest());
     c.sync();
@@ -1820,6 +1861,7 @@ fn manifest_without_account_keeps_pins_run() {
         &MASTER,
         3,
         &[Rec::Account {
+            typing: true,
             pins: vec![Pin::Aci(a)],
         }],
     );
@@ -1828,6 +1870,7 @@ fn manifest_without_account_keeps_pins_run() {
     c.sync();
     let a_id = a.service_id_string();
     assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    assert_eq!(c.typing(), Some(true));
     publish(
         &c.e.world,
         &MASTER,
@@ -1839,6 +1882,7 @@ fn manifest_without_account_keeps_pins_run() {
     c.sync();
     assert_eq!(c.version(), Some(4));
     assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    assert_eq!(c.typing(), Some(true), "the setting stays too");
     assert!(!c.updated_since(from).contains(&a_id));
     c.pool.run_until(c.client.lock());
 }
@@ -1856,6 +1900,7 @@ fn undecodable_account_record_keeps_pins_run() {
         &MASTER,
         3,
         &[Rec::Account {
+            typing: false,
             pins: vec![Pin::Aci(a)],
         }],
     );
@@ -1905,6 +1950,7 @@ fn existing_install_reads_the_account_record_once_run() {
         &[
             contact(a, false, true, false),
             Rec::Account {
+                typing: false,
                 pins: vec![Pin::Aci(a)],
             },
         ],
@@ -1954,6 +2000,7 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
         &MASTER,
         3,
         &[Rec::Account {
+            typing: false,
             pins: vec![Pin::Group(g), Pin::E164(E164), Pin::Aci(a)],
         }],
     );
@@ -1963,18 +2010,20 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
     assert_eq!(c.version(), Some(3));
     assert_eq!(c.pinned(), Some(vec![group_id(&g), a.service_id_string()]));
 
-    // What the sync wrote: the version and the pins, nothing else.
+    // What the sync wrote: the version, the pins and the typing setting,
+    // nothing else.
     let store = c.client.store().unwrap();
     let allowed = [
         store.physical_key_for_test(NS, K_STORAGE_STATE),
         store.physical_key_for_test(NS, K_PINNED),
+        store.physical_key_for_test(NS, K_TYPING),
     ];
     let written: Vec<Vec<u8>> = c.e.backend.ops.borrow()[from..]
         .iter()
         .filter(|(op, _)| *op == "put")
         .map(|(_, k)| k.clone())
         .collect();
-    assert_eq!(written.len(), 2, "{written:?}");
+    assert_eq!(written.len(), 3, "{written:?}");
     assert!(written.iter().all(|k| allowed.contains(k)));
 
     let (b64, hexed) = (STANDARD.encode(g), crate::receive::hex(&g));
@@ -1986,7 +2035,7 @@ fn pinned_keys_never_reach_the_vault_or_events_run() {
     ];
     secrets.extend(published.plaintexts.iter().cloned());
     let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
-    for key in [K_STORAGE_STATE, K_PINNED] {
+    for key in [K_STORAGE_STATE, K_PINNED, K_TYPING] {
         let v = futures::executor::block_on(store.get_with(NS, key, |v| Ok(v.to_vec())))
             .unwrap()
             .unwrap();
@@ -2032,6 +2081,7 @@ fn pinned_group_known_only_from_storage_gets_a_row_run() {
             group(g),
             group(h),
             Rec::Account {
+                typing: false,
                 pins: vec![Pin::Group(g), Pin::Group(late)],
             },
         ],
@@ -2076,6 +2126,7 @@ fn pinned_group_known_only_from_storage_gets_a_row_run() {
             group(h),
             group(late),
             Rec::Account {
+                typing: false,
                 pins: vec![Pin::Group(g), Pin::Group(late)],
             },
         ],
@@ -2128,6 +2179,7 @@ fn blocked_pinned_chats_are_listed_run() {
                 whitelisted: false,
             },
             Rec::Account {
+                typing: false,
                 pins: vec![Pin::Aci(a), Pin::Aci(p), Pin::Group(g)],
             },
         ],
@@ -2194,6 +2246,7 @@ fn learned_group_writes_only_its_record_and_no_key_reaches_events_run() {
         &[
             rec(),
             Rec::Account {
+                typing: false,
                 pins: vec![Pin::Group(g)],
             },
         ],
@@ -2231,5 +2284,294 @@ fn learned_group_writes_only_its_record_and_no_key_reaches_events_run() {
     }
     assert!(!ev.as_bytes().windows(g.len()).any(|w| w == g));
     drop(store);
+    c.pool.run_until(c.client.lock());
+}
+
+// ---- The typing indicators setting (signal-facts §11.3) ----
+
+/// The `Configuration` sync of our phone with `typingIndicators`.
+pub(super) fn configuration(typing: Option<bool>) -> sp::sync_message::Content {
+    sp::sync_message::Content::Configuration(sp::sync_message::Configuration {
+        typing_indicators: typing,
+        ..Default::default()
+    })
+}
+
+/// The physical keys put in each commit of the test backend, from its
+/// `from`th op on (the last entry: puts not committed yet).
+fn commits_since(c: &Chat, from: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut out = vec![vec![]];
+    for (op, k) in &c.e.backend.ops.borrow()[from..] {
+        match *op {
+            "put" => out.last_mut().unwrap().push(k.clone()),
+            "flush" => out.push(vec![]),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn account_record_typing_setting_is_stored() {
+    on_big_stack(account_record_typing_setting_is_stored_run);
+}
+
+fn account_record_typing_setting_is_stored_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    put_direct_chat(&mut c, a);
+    assert_eq!(c.typing(), None);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[Rec::Account {
+            typing: true,
+            pins: vec![Pin::Aci(a)],
+        }],
+    );
+    let _tx = c.connect_pushing();
+    let from = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.typing(), Some(true));
+    assert_eq!(c.pinned(), Some(vec![a.service_id_string()]));
+    assert_eq!(c.version(), Some(3));
+    // In the one commit that holds the pins and the version.
+    let store = c.client.store().unwrap();
+    let key = |k: &str| store.physical_key_for_test(NS, k);
+    let commit: Vec<_> = commits_since(&c, from)
+        .into_iter()
+        .filter(|puts| puts.contains(&key(K_TYPING)))
+        .collect();
+    assert_eq!(commit.len(), 1, "{commit:?}");
+    assert!(commit[0].contains(&key(K_PINNED)));
+    assert!(commit[0].contains(&key(K_STORAGE_STATE)));
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn typing_setting_follows_the_phone() {
+    on_big_stack(typing_setting_follows_the_phone_run);
+}
+
+fn typing_setting_follows_the_phone_run() {
+    let mut c = storage_chat();
+    let rec = |typing| Rec::Account {
+        typing,
+        pins: vec![],
+    };
+    publish(&c.e.world, &MASTER, 3, &[rec(true)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(true));
+    publish(&c.e.world, &MASTER, 4, &[rec(false)]);
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.typing(), Some(false));
+    // Unchanged: not written again.
+    publish(&c.e.world, &MASTER, 5, &[rec(false)]);
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    let from = c.e.backend.ops.borrow().len();
+    c.sync();
+    assert_eq!(c.version(), Some(5));
+    let store = c.client.store().unwrap();
+    let typing_key = store.physical_key_for_test(NS, K_TYPING);
+    assert!(
+        commits_since(&c, from)
+            .iter()
+            .all(|puts| !puts.contains(&typing_key))
+    );
+    drop(store);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn existing_install_reads_typing_once() {
+    on_big_stack(existing_install_reads_typing_once_run);
+}
+
+fn existing_install_reads_typing_once_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let a_id = a.service_id_string();
+    // An install that synced version 3, with its pins, before the setting
+    // was read.
+    let store = c.client.store().unwrap();
+    c.pool.run_until(async {
+        store_version(&store, 3).await.unwrap();
+        crate::storage_service::pinned::store_pinned(&store, std::slice::from_ref(&a_id))
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    drop(store);
+    assert_eq!(c.typing(), None);
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[
+            contact(a, true, false, false),
+            Rec::Account {
+                typing: true,
+                pins: vec![Pin::Aci(a)],
+            },
+        ],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    // The latest manifest (not one after 3), then only its ACCOUNT record.
+    assert_eq!(
+        c.storage_lines(),
+        [
+            "GET /v1/storage/manifest HTTP/1.1",
+            "PUT /v1/storage/read HTTP/1.1"
+        ]
+    );
+    let body = c.e.world.storage.log.borrow()[1].2.clone();
+    let op = proto::ReadOperation::decode(&body[..]).unwrap();
+    assert_eq!(op.read_key.len(), 1);
+    assert_eq!(c.typing(), Some(true));
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    // The contact's flags were not applied (its record was not read).
+    assert!(!c.blocked().sender_blocked(&a, None));
+    // Once: the next sync asks for a manifest after 3 again.
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
+    assert_eq!(c.storage_lines().len(), 3);
+    c.pool.run_until(c.client.lock());
+}
+
+#[test]
+fn configuration_sync_then_storage_last_wins() {
+    on_big_stack(configuration_sync_then_storage_last_wins_run);
+}
+
+fn configuration_sync_then_storage_last_wins_run() {
+    let mut c = storage_chat();
+    let rec = |typing| Rec::Account {
+        typing,
+        pins: vec![],
+    };
+    publish(&c.e.world, &MASTER, 3, &[rec(false)]);
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(false));
+    // The Configuration sync, then the storage sync: off.
+    c.phone_sends(&own, &tx, 1, configuration(Some(true)));
+    assert_eq!(c.typing(), Some(true));
+    publish(&c.e.world, &MASTER, 4, &[rec(false)]);
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.typing(), Some(false));
+    // The storage sync, then the Configuration sync: on.
+    publish(&c.e.world, &MASTER, 5, &[rec(false)]);
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(5));
+    assert_eq!(c.typing(), Some(false));
+    c.phone_sends(&own, &tx, 4, configuration(Some(true)));
+    assert_eq!(c.typing(), Some(true));
+    // A Configuration sync without the field leaves it.
+    c.phone_sends(&own, &tx, 5, configuration(None));
+    assert_eq!(c.typing(), Some(true));
+    c.pool.run_until(c.client.lock());
+}
+
+/// Desktop merges a record only when its storage id is new
+/// (storage.preload.ts L2012-2017, L2449): an unchanged ACCOUNT record in
+/// a newer manifest does not undo a later Configuration sync.
+#[test]
+fn unchanged_account_record_keeps_the_configuration_setting() {
+    on_big_stack(unchanged_account_record_keeps_the_configuration_setting_run);
+}
+
+fn unchanged_account_record_keeps_the_configuration_setting_run() {
+    let mut c = storage_chat();
+    let a = v4_aci();
+    let a_id = a.service_id_string();
+    let recs = |pins: Vec<Pin>| {
+        vec![Rec::Account {
+            typing: false,
+            pins,
+        }]
+    };
+    let v3 = publish(&c.e.world, &MASTER, 3, &recs(vec![Pin::Aci(a)]));
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    c.sync();
+    assert_eq!(c.typing(), Some(false));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    c.phone_sends(&own, &tx, 1, configuration(Some(true)));
+    assert_eq!(c.typing(), Some(true));
+    // v4 with the same ACCOUNT record (same storage id): the setting stays.
+    publish_as(&c.e.world, &MASTER, 4, &recs(vec![Pin::Aci(a)]), &v3.raws);
+    c.phone_sends(&own, &tx, 2, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(4));
+    assert_eq!(c.typing(), Some(true));
+    assert_eq!(c.pinned(), Some(vec![a_id.clone()]));
+    // v5 with a changed ACCOUNT record (a new storage id): it wins.
+    publish(&c.e.world, &MASTER, 5, &recs(vec![]));
+    c.phone_sends(&own, &tx, 3, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(5));
+    assert_eq!(c.typing(), Some(false));
+    assert_eq!(c.pinned(), Some(vec![]));
+    // A manifest without an ACCOUNT record keeps a later Configuration
+    // sync's setting.
+    c.phone_sends(&own, &tx, 4, configuration(Some(true)));
+    publish(
+        &c.e.world,
+        &MASTER,
+        6,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    c.phone_sends(&own, &tx, 5, fetch_latest());
+    c.sync();
+    assert_eq!(c.version(), Some(6));
+    assert_eq!(c.typing(), Some(true));
+    c.pool.run_until(c.client.lock());
+}
+
+/// No ACCOUNT record and no Configuration sync: the first applied
+/// manifest stores off (Desktop's unset item reads as `false`), and the
+/// account counts as read, so the next sync asks for a newer manifest.
+#[test]
+fn manifest_without_account_stores_typing_off() {
+    on_big_stack(manifest_without_account_stores_typing_off_run);
+}
+
+fn manifest_without_account_stores_typing_off_run() {
+    let mut c = storage_chat();
+    publish(
+        &c.e.world,
+        &MASTER,
+        3,
+        &[contact(v4_aci(), false, true, false)],
+    );
+    let tx = c.connect_pushing();
+    let own = c.own_phone();
+    assert_eq!(c.typing(), None);
+    c.sync();
+    assert_eq!(c.version(), Some(3));
+    assert_eq!(c.typing(), Some(false));
+    c.phone_sends(&own, &tx, 1, fetch_latest());
+    c.sync();
+    assert_eq!(
+        c.storage_lines().last().unwrap(),
+        "GET /v1/storage/manifest/version/3 HTTP/1.1"
+    );
     c.pool.run_until(c.client.lock());
 }

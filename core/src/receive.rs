@@ -1407,6 +1407,47 @@ pub(crate) async fn titled_or_placeholder<B: KvBackend + Clone>(
     .await
 }
 
+/// The chat `id` as the core has it, cheaply: its stored conversation, or
+/// its untitled [`placeholder`] while `id` is in the stored pins; `None`
+/// otherwise (an unreadable record counts as none). Reads only.
+pub(crate) async fn known_chat<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    id: &str,
+) -> Result<Option<Conversation>, CoreError> {
+    match get_conversation(store, id).await {
+        Ok(Some(c)) => return Ok(Some(c)),
+        Ok(None) | Err(CoreError::Decode(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let pins = stored_pins(store).await?;
+    if pinned::pin_index(&pins, id).is_none() {
+        return Ok(None);
+    }
+    Ok(placeholder(id))
+}
+
+/// The kind of chat `id` when we may type there (signal-facts §11.2): a
+/// chat the core has ([`known_chat`]) that we accepted
+/// ([`conversation_accepted`]): never a message request (Desktop replaces
+/// its composer there, so it never types). `me`: our ACI service id
+/// string; `listed`: the session's listing cache
+/// ([`Receiver::sent_listed`]), so a chat without a `sentin` flag is
+/// listed once, not on each check. Reads only.
+pub(crate) async fn typing_chat<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    me: &str,
+    id: &str,
+    listed: Option<&SentListed>,
+) -> Result<Option<ConversationKind>, CoreError> {
+    let Some(c) = known_chat(store, id).await? else {
+        return Ok(None);
+    };
+    if !conversation_accepted(store, Some(me), &c, listed).await? {
+        return Ok(None);
+    }
+    Ok(Some(c.kind))
+}
+
 /// The placeholders of the stored pins not in `listed` (the stored
 /// conversations), in pin order ([`titled_placeholder`]). Reads only:
 /// nothing of them is stored.
@@ -1712,6 +1753,20 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// A storage sync was asked for since the last
     /// [`Self::take_storage_wanted`] (a `FetchLatest` or a `Keys` sync).
     storage_wanted: Cell<Option<StorageWanted>>,
+    /// Validated typing messages, the newest per (conversation, sender,
+    /// device), of at most [`crate::typing::MAX_TYPING`] (conversation,
+    /// sender) pairs; drained per envelope by the client's `serve`
+    /// ([`Self::take_typing_seen`]), which applies them after the batch's
+    /// commit. Memory only, never stored.
+    typing_seen: RefCell<Vec<crate::typing::TypingSeen>>,
+    /// A Configuration sync staged the typing setting since the last
+    /// [`Self::take_typing_changed`]; the client applies it after the
+    /// batch's commit.
+    typing_changed: Cell<bool>,
+    /// A Blocked sync or a message request response staged a change of
+    /// the block lists since the last [`Self::take_blocked_changed`]; the
+    /// client then drops the typers it hides.
+    blocked_changed: Cell<bool>,
 }
 
 /// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
@@ -1740,7 +1795,7 @@ fn decode_setting(bytes: &[u8]) -> Result<bool, CoreError> {
 }
 
 /// A `V1`-tagged `bool` record named `what` in its errors, strictly.
-fn decode_flag(what: &str, bytes: &[u8]) -> Result<bool, CoreError> {
+pub(crate) fn decode_flag(what: &str, bytes: &[u8]) -> Result<bool, CoreError> {
     match crate::model::record_layout(bytes) {
         crate::model::Layout::Version(crate::model::V1) => crate::model::exact(what, &bytes[1..]),
         crate::model::Layout::Version(tag) => Err(crate::model::unknown_version(what, tag)),
@@ -1821,6 +1876,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             read_receipts: Cell::new(false),
             provisioned_master: None,
             storage_wanted: Cell::new(None),
+            typing_seen: RefCell::new(vec![]),
+            typing_changed: Cell::new(false),
+            blocked_changed: Cell::new(false),
         })
     }
 
@@ -2006,6 +2064,44 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// [`Self::handle`].
     pub(crate) fn take_revisions_seen(&self) -> Vec<(String, u32)> {
         std::mem::take(&mut *self.revisions_seen.borrow_mut())
+    }
+
+    /// The typing messages validated since the last call (the newest per
+    /// typer and device, of at most [`crate::typing::MAX_TYPING`]
+    /// (conversation, sender) pairs); the queue is cleared. `serve` drains
+    /// it after each envelope and applies the batch after its commit.
+    pub(crate) fn take_typing_seen(&self) -> Vec<crate::typing::TypingSeen> {
+        std::mem::take(&mut *self.typing_seen.borrow_mut())
+    }
+
+    /// Whether a Configuration sync staged the typing setting since the
+    /// last call (cleared). Call after the envelopes' commit: the client
+    /// then applies the setting (`apply_typing_setting`).
+    pub(crate) fn take_typing_changed(&self) -> bool {
+        self.typing_changed.replace(false)
+    }
+
+    /// Whether the block lists were staged since the last call (a Blocked
+    /// sync, or a message request response that blocked or unblocked).
+    pub(crate) fn take_blocked_changed(&self) -> bool {
+        self.blocked_changed.replace(false)
+    }
+
+    /// The typing indicators setting
+    /// ([`crate::storage_service::typing`]): absent or undecodable is off,
+    /// Desktop's default. Read from the vault each time.
+    pub(crate) async fn typing_enabled(&self) -> Result<bool, CoreError> {
+        Ok(crate::storage_service::typing::load_typing(&self.store)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Store the typing setting (tests).
+    #[cfg(test)]
+    pub(crate) async fn set_typing_enabled(&self, on: bool) {
+        crate::storage_service::typing::store_typing(&self.store, on)
+            .await
+            .unwrap();
     }
 
     /// Whether a storage sync was asked for since the last call (by a
@@ -2725,18 +2821,26 @@ impl<B: KvBackend + Clone> Receiver<B> {
         d.received_ms = now_ms;
         d.has_server_ts = env.server_timestamp.is_some_and(|t| t > 0);
         let key = d.key(client_ts);
-        if d.was_encrypted && !d.replay {
-            // Before anything else: the ratchet has advanced, so this is the
-            // only copy of the plaintext if persisting fails below.
-            self.store.put(NS_UNPROCESSED, &key, &*d.plaintext).await?;
-        }
         let Ok(content) = sp::Content::decode(&d.plaintext[..]) else {
-            self.store.delete(NS_UNPROCESSED, &key).await?;
+            if d.replay {
+                self.store.delete(NS_UNPROCESSED, &key).await?;
+            }
             events.push(Event::DecryptionError {
                 sender: Some(d.sender),
             });
             return Ok(events);
         };
+        // Typing is never stored, not even here (signal-facts §11.1): a
+        // typing message lost to a failure below is not redelivered.
+        let typing = matches!(
+            content.content,
+            Some(sp::content::Content::TypingMessage(_))
+        );
+        if d.was_encrypted && !d.replay && !typing {
+            // Before anything else: the ratchet has advanced, so this is the
+            // only copy of the plaintext if persisting fails below.
+            self.store.put(NS_UNPROCESSED, &key, &*d.plaintext).await?;
+        }
         if !d.was_encrypted {
             // Only decryption-error receipts travel unencrypted; resend
             // requests are not supported in M1, anything else is dropped.
@@ -2756,7 +2860,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let _p = self.persist_lock.lock().await;
         events.extend(self.process_content(&d, client_ts, content).await?);
-        self.store.delete(NS_UNPROCESSED, &key).await?;
+        // A replay deletes its record, typing too: an older build stored
+        // every plaintext here before processing it.
+        if !typing || d.replay {
+            self.store.delete(NS_UNPROCESSED, &key).await?;
+        }
         Ok(events)
     }
 
@@ -2921,8 +3029,12 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 };
                 self.apply_receipts(&d.sender, status, &r.timestamp).await
             }
-            // Typing, calls, null, stories, decryption-error receipts:
-            // ignored in M1 (acked, no events).
+            Some(C::TypingMessage(tm)) => {
+                self.on_typing(d, client_ts, &tm).await?;
+                Ok(vec![])
+            }
+            // Calls, null, stories, decryption-error receipts: ignored in
+            // M1 (acked, no events).
             _ => Ok(vec![]),
         }
     }
@@ -2946,19 +3058,157 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             return Ok(true);
         }
+        if blocked.groups.is_empty() {
+            return Ok(false);
+        }
         let dm = match &content.content {
             Some(C::DataMessage(dm)) => Some(dm),
             Some(C::EditMessage(em)) => em.data_message.as_ref(),
+            // A typing message names the group by its identifier.
+            Some(C::TypingMessage(tm)) => {
+                return Ok(tm
+                    .group_id
+                    .as_deref()
+                    .and_then(|g| <&[u8; 32]>::try_from(g).ok())
+                    .is_some_and(|g| blocked.group_blocked(g)));
+            }
             _ => None,
         };
         let key = dm
             .and_then(|dm| dm.group_v2.as_ref())
             .and_then(|g| g.master_key.as_deref())
             .and_then(|k| <&[u8; 32]>::try_from(k).ok());
-        Ok(match key {
-            Some(k) if !blocked.groups.is_empty() => blocked.group_blocked(&group_identifier(k)),
-            _ => false,
-        })
+        Ok(key.is_some_and(|k| blocked.group_blocked(&group_identifier(k))))
+    }
+
+    /// Validate a typing message (Desktop `onTyping`, bg L2503-2593;
+    /// `MessageReceiver` L2919-2973; `notifyTyping`, conv L6191-6267) and
+    /// queue it ([`Self::take_typing_seen`]); a dropped one leaves nothing.
+    /// Blocked senders and groups were dropped before
+    /// ([`Self::is_blocked_content`]). Never writes: no conversation is
+    /// created. An absent or unknown action is a STOP, an empty `groupId`
+    /// is a direct chat (as Desktop). Dropped when the setting is off; from
+    /// our own account (any device); with a non-zero timestamp that is not
+    /// the envelope's; with a non-empty `groupId` that is not 32 bytes
+    /// (never shown in the 1:1 chat instead, DIFFERS); for a group not
+    /// stored, without a fetched state, that ended, that we are not a full
+    /// member of, that the sender is not a member of, or that is
+    /// announcement-only while the sender is no admin; for a direct chat
+    /// not stored; for a chat we have not accepted (a message request, an
+    /// invite: [`conversation_accepted`]). The queue keeps each typer's newest only, and at most
+    /// [`crate::typing::MAX_TYPING`] (conversation, sender) pairs.
+    async fn on_typing(
+        &self,
+        d: &Decrypted,
+        client_ts: u64,
+        tm: &sp::TypingMessage,
+    ) -> Result<(), CoreError> {
+        use crate::groups::state::MembershipStatus;
+        use sp::typing_message::Action;
+        if !self.typing_enabled().await? {
+            return Ok(());
+        }
+        let Some(sender) = Aci::parse_from_service_id_string(&d.sender) else {
+            return Ok(());
+        };
+        if sender == self.our_aci {
+            return Ok(());
+        }
+        // Desktop compares only when both are set and non-zero (MR L2927).
+        if tm
+            .timestamp
+            .filter(|&t| t != 0)
+            .is_some_and(|t| client_ts != 0 && t != client_ts)
+        {
+            return Ok(());
+        }
+        // `started: action === STARTED` (MR L2966-2968): anything else
+        // stops.
+        let started = tm.action.and_then(|a| Action::try_from(a).ok()) == Some(Action::Started);
+        // An empty `groupId` is absent (MR L2951, `groupId?.byteLength`).
+        let conv = match tm.group_id.as_deref().filter(|g| !g.is_empty()) {
+            None => {
+                let id = sender.service_id_string();
+                match get_conversation(&self.store, &id).await {
+                    Ok(Some(c)) if c.kind == ConversationKind::Direct => c,
+                    Ok(_) | Err(CoreError::Decode(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(gid) => {
+                let Ok(gid) = <&[u8; 32]>::try_from(gid) else {
+                    return Ok(());
+                };
+                let conv = match self.store.get::<String>(NS_GROUPIDX, &hex(gid)).await {
+                    Ok(Some(conv)) => conv,
+                    Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let state = match get_group(&self.store, &conv).await {
+                    Ok(Some(mut g)) => g.state.take(),
+                    Ok(None) | Err(CoreError::Decode(_)) => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let Some(s) = state else {
+                    return Ok(());
+                };
+                let Some(&(_, admin)) = s.members.iter().find(|(m, _)| *m == sender) else {
+                    return Ok(());
+                };
+                if s.terminated
+                    || !matches!(s.our_status, MembershipStatus::Member { .. })
+                    || (s.announcements_only && !admin)
+                {
+                    return Ok(());
+                }
+                // Its stored chat, or (none stored yet) the bare group id:
+                // only its id and kind are asked below.
+                match get_conversation(&self.store, &conv).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) | Err(CoreError::Decode(_)) => {
+                        let Some(c) = placeholder(&conv) else {
+                            return Ok(());
+                        };
+                        c
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        // Not in a chat we have not accepted (a direct message request, a
+        // group not accepted, an invite): Desktop's row shows "Message
+        // request" there, never the dots (ConversationListItem L136-151),
+        // and the bubble is hidden too (stricter than Desktop, DIFFERS:
+        // an unknown sender's activity is not surfaced). The same rule and
+        // cache as our own sends ([`typing_chat`]).
+        let own = self.our_aci_str();
+        if !conversation_accepted(&self.store, Some(&own), &conv, Some(self.sent_listed())).await? {
+            return Ok(());
+        }
+        let seen = crate::typing::TypingSeen {
+            conv_id: conv.id,
+            sender: sender.service_id_string(),
+            device: u32::from(d.device),
+            started,
+        };
+        let mut queue = self.typing_seen.borrow_mut();
+        // The same typer again: only its newest counts (it moves to the end).
+        queue.retain(|q| {
+            (q.conv_id.as_str(), q.sender.as_str(), q.device)
+                != (seen.conv_id.as_str(), seen.sender.as_str(), seen.device)
+        });
+        let pair_known = queue
+            .iter()
+            .any(|q| q.conv_id == seen.conv_id && q.sender == seen.sender);
+        let pairs = queue
+            .iter()
+            .map(|q| (q.conv_id.as_str(), q.sender.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if pair_known || pairs < crate::typing::MAX_TYPING {
+            queue.push(seen);
+        }
+        Ok(())
     }
 
     /// Validate a DataMessage the way Desktop's `processDataMessage` does and
@@ -3251,13 +3501,22 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 events.extend(self.on_sent(d, client_ts, sent).await?);
             }
             // Our phone's settings (Desktop `onConfiguration`,
-            // `background.preload.ts` L2470-2482): only the read receipt
-            // setting is kept, and it is always replaced, an absent field
-            // counting as off (`Boolean(readReceipts)`).
+            // `background.preload.ts` L2470-2501): the read receipt
+            // setting, always replaced, an absent field counting as off
+            // (`Boolean(readReceipts)`); and the typing indicators setting
+            // only when present (`typingIndicators === true || === false`,
+            // L2494-2496), the same record the storage sync writes from a
+            // new ACCOUNT record (signal-facts §11.3). A STARTED later in
+            // the batch reads the staged value at the gate (test
+            // `configuration_off_gates_typing_later_in_the_batch`).
             // (In this envelope's commit; the persist lock is held.)
             Some(sp::sync_message::Content::Configuration(c)) => {
                 self.store_read_receipts(c.read_receipts.unwrap_or(false))
                     .await?;
+                if let Some(on) = c.typing_indicators {
+                    crate::storage_service::typing::store_typing(&self.store, on).await?;
+                    self.typing_changed.set(true);
+                }
             }
             Some(sp::sync_message::Content::Contacts(c)) => {
                 if let Some(blob) = c.blob {
@@ -3271,6 +3530,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             }
             Some(sp::sync_message::Content::Blocked(b)) => {
                 accept::apply_blocked_sync(&self.store, &self.our_aci, &b).await?;
+                self.blocked_changed.set(true);
             }
             // Desktop `onFetchLatestSync` (`background.preload.ts`
             // L3795-3797): only the storage manifest is acted on.
@@ -3390,6 +3650,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         blocked.unblock_aci(&self.our_aci);
         if blocked != before {
             accept::store_blocked(&self.store, &blocked).await?;
+            self.blocked_changed.set(true);
         }
         if !applied.wipe {
             return Ok(vec![]);

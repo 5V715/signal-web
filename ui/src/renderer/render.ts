@@ -14,7 +14,7 @@ import { decodeBlurhash, previewSize } from "./blurhash.js";
 import { clampSpan, clampTo, linkButton, linkify, linkMatches, MAX_TEXT_BYTES, safeText } from "./text.js";
 import {
   ACTION_TEXT, ATTACH_AGAIN_TEXT, AUDIO_TEXT, DELETED_TEXT, DRAFT_TEXT, EDITED_TEXT, NOT_KEPT_TEXT, PENDING_TEXT, QUEUE_TEXT, QUOTE_ATTACHMENT_TEXT, QUOTE_TEXT,
-  EMOJI_TEXT, FORMAT_TEXT, NOTE_TO_SELF_TEXT, REACTION_TEXT, SPOILER_LABEL,
+  EMOJI_TEXT, FORMAT_TEXT, NOTE_TO_SELF_TEXT, REACTION_TEXT, SPOILER_LABEL, TYPING_TEXT,
 } from "./texts.js";
 import type { Draft, DraftSpan } from "./compose.js";
 import type { Quality } from "./clean.js";
@@ -1552,9 +1552,17 @@ export function renderListHead(text: string, doc: Document = document): HTMLHead
 }
 
 /** `picture`: the conversation's picture URL, or null (the initial only). */
+/**
+ * The chat-list row of `c`. `typing`: someone types in it (facts 11.4): Desktop's animation in
+ * place of the second line's text (ConversationListItem L136-151), except where that line comes
+ * first: a group invite (Desktop's message request line). The core sends no typing for a chat we
+ * have not accepted (a direct message request, an unaccepted group, an invite) and drops a
+ * blocked sender's or group's typers at once (facts 11.1), so those rows keep their line. Never
+ * in Note to Self.
+ */
 export function renderConversationRow(
   c: Conversation, selected: boolean, onPick: (id: string) => void, doc: Document = document,
-  picture: string | null = null, onBroken: (url: string) => void = () => {},
+  picture: string | null = null, onBroken: (url: string) => void = () => {}, typing = false,
 ): HTMLButtonElement {
   const b = el("button", selected ? "conv sel" : "conv", "", doc);
   b.setAttribute("type", "button");
@@ -1579,13 +1587,78 @@ export function renderConversationRow(
   // empty chat has none (`messageText || isUnread`, facts 6.16): only the unread badge, if any.
   if (!nts || badge) {
     const bottom = el("span", "row", "", doc);
-    if (!nts) bottom.appendChild(el("span", "kind", conversationKind(c), doc));
+    if (!nts && typing && c.sendState !== "pending") bottom.appendChild(renderTypingAnimation("row", doc));
+    else if (!nts) bottom.appendChild(el("span", "kind", conversationKind(c), doc));
     if (badge) bottom.appendChild(el("span", "badge", String(Math.min(c.unread, 999)), doc));
     col.appendChild(bottom);
   }
   b.append(av, col);
   b.addEventListener("click", () => onPick(c.id));
   return b;
+}
+
+/**
+ * Desktop's TypingAnimation (TypingAnimation.dom.tsx L21-47, facts 11.4): three dots with
+ * spacers, named by `icu:typingAlt` (title and label; role img, as it has no text). `row`: the
+ * chat list's opacity-only variant (class `bare`, Desktop's `typing-animation-bare`). Fixed classes only.
+ */
+export function renderTypingAnimation(variant: "bubble" | "row", doc: Document = document): HTMLDivElement {
+  // "bare", Desktop's own name: a "row" class would also match the list row's `.conv .row`.
+  const a = el("div", variant === "row" ? "typing-anim bare" : "typing-anim", "", doc);
+  a.setAttribute("role", "img");
+  a.setAttribute("title", TYPING_TEXT.alt);
+  a.setAttribute("aria-label", TYPING_TEXT.alt);
+  a.append(el("div", "dot", "", doc), el("div", "spacer", "", doc), el("div", "dot second", "", doc),
+    el("div", "spacer", "", doc), el("div", "dot third", "", doc));
+  return a;
+}
+
+/** Avatars a typing bubble shows before its "+N" (Desktop TypingBubble L19). */
+const TYPING_AVATARS = 3;
+
+/**
+ * Desktop's TypingBubble (TypingBubble.dom.tsx L206-238, facts 11.4): an incoming message row
+ * with, in a group, Desktop's DOM in a row-reverse box: a spacer, past TYPING_AVATARS typers a
+ * "+N" with Desktop's count label, then the avatars of the newest TYPING_AVATARS of `senders`
+ * in arrival order, each its colour and the initial of its name in `names` (else blank). On
+ * screen: the newest leftmost (painted on top), the older ones, "+N" next to the bubble; then
+ * the bubble with the animation. Names are text only; ids only choose a fixed colour class.
+ * The phone layout (CSS on `data-layout`, no new data) draws Android's instead past
+ * TYPING_AVATARS typers (ConversationTypingView.java L105-108): two avatars and a "+(n−2)" in
+ * slot 3; so a second count (`phone`) is built, and the oldest shown avatar is `not-phone`.
+ */
+export function renderTypingBubble(
+  kind: "direct" | "group", senders: readonly string[], names: ReadonlyMap<string, string>, doc: Document = document,
+): HTMLDivElement {
+  const row = el("div", "msg in typing", "", doc);
+  if (kind === "group" && senders.length > 0) {
+    const avs = el("div", "typing-avs", "", doc);
+    avs.appendChild(el("div", "typing-spacer", "", doc));
+    const shown = senders.slice(-TYPING_AVATARS);
+    const rest = senders.length - shown.length;
+    const count = (cls: string, n: number): void => {
+      const over = el("span", cls, TYPING_TEXT.plus(n), doc);
+      over.setAttribute("role", "img");
+      over.setAttribute("aria-label", TYPING_TEXT.overflow(n));
+      avs.appendChild(over);
+    };
+    if (rest > 0) {
+      count("av typing-more", rest);
+      count("av typing-more phone", rest + 1);
+    }
+    shown.forEach((s, i) => {
+      const name = names.get(s);
+      const cls = rest > 0 && i === 0 ? avatarClass(s) + " not-phone" : avatarClass(s);
+      const av = el("span", cls, name !== undefined ? initialOf(name) : "", doc);
+      av.setAttribute("aria-hidden", "true");
+      avs.appendChild(av);
+    });
+    row.appendChild(avs);
+  }
+  const bubble = el("div", "bubble", "", doc);
+  bubble.appendChild(renderTypingAnimation("bubble", doc));
+  row.appendChild(bubble);
+  return row;
 }
 
 /** Side of the QR drawing area in CSS px (`.qrbox` 264 px minus 2 × 12 px padding). */

@@ -2,7 +2,8 @@
 
 //! Send pipeline (1:1 text, sealed when possible, else identified; group
 //! texts in [`group`], always sealed; attachments in [`attachment`], which
-//! upload, then send their pointer through these same paths).
+//! upload, then send their pointer through these same paths; typing
+//! indicators in [`typing`], online-only).
 //!
 //! [`Sender::send_text`] builds `Content{DataMessage}`, pads it like Signal
 //! Desktop (`padMessage`), encrypts it for each device of the recipient
@@ -80,9 +81,10 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use libsignal_core::{Aci, ServiceId};
 use libsignal_protocol::{
-    CiphertextMessageType, DeviceId, IdentityKey, IdentityKeyStore, PreKeyBundle, ProtocolAddress,
-    PublicKey, SenderCertificate, SignalProtocolError, kem, message_encrypt, process_prekey_bundle,
-    sealed_sender_encrypt,
+    CiphertextMessageType, ContentHint, DeviceId, IdentityKey, IdentityKeyStore, PreKeyBundle,
+    ProtocolAddress, PublicKey, SenderCertificate, SignalProtocolError,
+    UnidentifiedSenderMessageContent, kem, message_encrypt, process_prekey_bundle,
+    sealed_sender_encrypt_from_usmc,
 };
 use prost::Message as _;
 use rand_core09::RngCore;
@@ -434,6 +436,22 @@ impl Drop for NotUrgent<'_> {
     }
 }
 
+/// Resets [`Sender::online`], [`Sender::not_urgent`] and
+/// [`Sender::implicit`] when dropped.
+pub(crate) struct OnlineOnly<'a> {
+    online: &'a Cell<bool>,
+    not_urgent: &'a Cell<bool>,
+    implicit: &'a Cell<bool>,
+}
+
+impl Drop for OnlineOnly<'_> {
+    fn drop(&mut self) {
+        self.online.set(false);
+        self.not_urgent.set(false);
+        self.implicit.set(false);
+    }
+}
+
 pub struct Sender<B: KvBackend + Clone, R: Requester> {
     receiver: Rc<Receiver<B>>,
     stores: ProtocolStores<B>,
@@ -454,8 +472,22 @@ pub struct Sender<B: KvBackend + Clone, R: Requester> {
     last_http_status: Cell<Option<u16>>,
     /// The 1:1 `PUT`s of the send in progress (ACI lock held) go with
     /// `urgent: false` (Desktop's receipts, `SendMessage.preload.ts`
-    /// L2729); set only by [`Sender::not_urgent`].
+    /// L2729); set only by [`Sender::not_urgent`] and
+    /// [`Sender::online_only`].
     not_urgent: Cell<bool>,
+    /// The `PUT`s of the send in progress (ACI lock held) go with
+    /// `online: true` (Desktop's typing messages, conv L1569-1572): the
+    /// server delivers them only to connected devices and never queues
+    /// them. Set only by [`Sender::online_only`]; a distribution message
+    /// always goes `online: false` ([`group`]).
+    online: Cell<bool>,
+    /// The sealed messages of the send in progress (ACI lock held) carry
+    /// `ContentHint::Implicit` (Desktop's typing messages, conv L1553,
+    /// L1566: a recipient that cannot decrypt one shows nothing), else
+    /// `Default`. Set only by [`Sender::online_only`]; the hint is the
+    /// send's, its distribution messages included (Desktop
+    /// `sendToGroupViaSenderKey`).
+    implicit: Cell<bool>,
     /// The session's unauthenticated chat (sealed sends); `None`: every
     /// send is identified.
     unauth: Option<Rc<dyn Requester>>,
@@ -538,6 +570,8 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             server_time: Rc::default(),
             last_http_status: Cell::new(None),
             not_urgent: Cell::new(false),
+            online: Cell::new(false),
+            implicit: Cell::new(false),
             unauth: None,
             stale_access: RefCell::default(),
             cert_failed_at: Cell::new(None),
@@ -866,6 +900,30 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     pub(crate) fn not_urgent(&self) -> NotUrgent<'_> {
         self.not_urgent.set(true);
         NotUrgent(&self.not_urgent)
+    }
+
+    /// The `PUT`s until the guard drops go with `online: true` and
+    /// `urgent: false` (1:1 and multi-recipient alike), and their sealed
+    /// messages with `ContentHint::Implicit` (Desktop's typing messages).
+    /// Call with the ACI lock held, as [`Self::not_urgent`].
+    pub(crate) fn online_only(&self) -> OnlineOnly<'_> {
+        self.online.set(true);
+        self.not_urgent.set(true);
+        self.implicit.set(true);
+        OnlineOnly {
+            online: &self.online,
+            not_urgent: &self.not_urgent,
+            implicit: &self.implicit,
+        }
+    }
+
+    /// The content hint of the send in progress ([`Self::implicit`]).
+    pub(crate) fn content_hint(&self) -> ContentHint {
+        if self.implicit.get() {
+            ContentHint::Implicit
+        } else {
+            ContentHint::Default
+        }
     }
 
     /// Ask our other devices (the primary) for a sync of `kind` (Desktop
@@ -1305,22 +1363,44 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
         now: SystemTime,
     ) -> Result<Vec<Outgoing>, CoreError> {
         let mut out = vec![];
+        let hint = self.content_hint();
+        let sender = ProtocolAddress::new(
+            cert.sender_uuid()
+                .map_err(|_| perr("sealed encrypt failed"))?
+                .to_owned(),
+            cert.sender_device_id()
+                .map_err(|_| perr("sealed encrypt failed"))?,
+        );
+        let err = |e| match e {
+            SignalProtocolError::UntrustedIdentity(_) => identity_changed(),
+            _ => perr("sealed encrypt failed"),
+        };
         for d in devices {
             let remote = ProtocolAddress::new(sid.to_owned(), *d);
-            let ct = sealed_sender_encrypt(
-                &remote,
-                cert,
+            // libsignal's `sealed_sender_encrypt` with the send's hint (it
+            // always uses `Default`).
+            let message = message_encrypt(
                 plaintext,
+                &remote,
+                &sender,
                 &mut self.stores.clone(),
                 &mut self.stores.clone(),
                 now,
                 &mut SystemRng,
             )
             .await
-            .map_err(|e| match e {
-                SignalProtocolError::UntrustedIdentity(_) => identity_changed(),
-                _ => perr("sealed encrypt failed"),
-            })?;
+            .map_err(err)?;
+            let usmc = UnidentifiedSenderMessageContent::new(
+                message.message_type(),
+                cert.clone(),
+                message.serialize().to_vec(),
+                hint,
+                None,
+            )
+            .map_err(err)?;
+            let ct = sealed_sender_encrypt_from_usmc(&remote, &usmc, &self.stores, &mut SystemRng)
+                .await
+                .map_err(err)?;
             let registration_id = self
                 .stores
                 .load_session_registration_id(&remote)
@@ -1484,7 +1564,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
                 "content": STANDARD.encode(&m.content),
             })).collect::<Vec<_>>(),
             "timestamp": ts,
-            "online": false,
+            "online": self.online.get(),
             "urgent": !self.not_urgent.get(),
         });
         let mut headers = vec!["content-type:application/json".to_owned()];
@@ -1577,6 +1657,7 @@ pub(crate) mod attachment;
 pub(crate) mod compose;
 pub(crate) mod group;
 pub(crate) mod queue;
+pub(crate) mod typing;
 pub use attachment::OutgoingAttachment;
 pub use group::GroupSendOutcome;
 
