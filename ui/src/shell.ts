@@ -11,6 +11,7 @@ import { browserNotifyEnv } from "./notifier.js";
 import { browserHistoryEnv, browserLayoutEnv } from "./nav.js";
 import { scriptUrl } from "./script-url.js";
 import { browserVoiceEnv } from "./voice.js";
+import { browserInstallStore, clearInstall } from "./install-reset.js";
 
 // The Worker and AudioWorklet URLs: scriptUrl (./script-url.ts), policy `signal-web-script-url`.
 // The renderer iframe: mountRenderer (./renderer-frame.ts), policy `signal-web-srcdoc`.
@@ -81,6 +82,11 @@ const env: ShellEnv = {
   }),
   // The microphone and the MP3 encoder worklet of this (top) page: voice notes, shell only.
   voice: browserVoiceEnv(window),
+  // "Load new build" (the shell decides when): remove this install, then open the installer.
+  resetInstall: () => clearInstall(browserInstallStore({
+    serviceWorker: navigator.serviceWorker, caches: globalThis.caches, indexedDB: globalThis.indexedDB, locks: navigator.locks,
+  })),
+  openInstaller: () => location.replace("/"),
 };
 
 void startShell(env);

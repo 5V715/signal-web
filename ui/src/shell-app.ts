@@ -66,14 +66,27 @@ export interface ShellEnv {
   history?: HistoryEnv;
   /** The top window's microphone and MP3 encoder worklet, for voice notes (default: none). */
   voice?: VoiceEnv;
+  /**
+   * Remove this install (clearInstall); true only if all of it went. Absent: no Load new build.
+   * Called once, after the session ended (the worker is terminated).
+   */
+  resetInstall?: () => Promise<boolean>;
+  /** Replace this page with the installer at '/' (location.replace). Absent: no Load new build. */
+  openInstaller?: () => void;
   /** Test seam: CORE_START_TIMEOUT_MS. */
   coreStartTimeoutMs?: number;
   /** Test seam: LOCK_GRACE_MS for a user lock. */
   lockGraceMs?: number;
 }
 
+/**
+ * What the shell shows: the renderer's screens, and the shell's own screens of "Load new build"
+ * (the renderer never shows those; its Screen and SCREENS are unchanged).
+ */
+export type ShellScreen = Screen | "newBuild" | "newBuildFailed";
+
 export interface ShellHandle {
-  readonly screen: Screen | null;
+  readonly screen: ShellScreen | null;
 }
 
 /**
@@ -176,10 +189,24 @@ export function saveFileName(raw: string | null): string {
   return ends(chars.slice(0, MAX_FILE_NAME - ext.length).join("") + ext) || "attachment";
 }
 
+type OwnScreen = "otherTab" | "integrityAlert" | "newBuild" | "newBuildFailed";
+
+/** The shell's own screens: title, text and the card's tone (trusted, static text). */
+const OWN_SCREENS: Readonly<Record<OwnScreen, readonly [string, string, "warn" | "danger"]>> = {
+  otherTab: ["signal-web is open in another tab",
+    "Only one tab can be connected at a time. Close this tab and use the other one.", "warn"],
+  integrityAlert: ["App code could not be verified",
+    "The app was not served by the verifying service worker, or a service worker update did not match the signed release. Do not pair with your vault. Close all signal-web tabs and report this.", "danger"],
+  newBuild: ["Loading the new build",
+    "signal-web is resetting on this device. The installer opens next; then pair with your vault again.", "warn"],
+  newBuildFailed: ["The new build could not be loaded",
+    "This install could not be removed. Clear this site's data in your browser's settings, then reload this page.", "danger"],
+};
+
 export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   const { doc } = env;
-  let screen: Screen | null = null;
-  let stopped = false; // otherTab / integrityAlert: final
+  let screen: ShellScreen | null = null;
+  let stopped = false; // otherTab / integrityAlert / newBuild: final
   let worker: WorkerPort | null = null;
   let renderer: RendererPort | null = null;
   /** Renderers told to "wipe" and not yet destroyed (ownScreen keeps their hidden frames). */
@@ -497,15 +524,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   applyTheme();
 
   // ---- shell-owned screens (trusted, static text) --------------------------
-  function ownScreen(s: "otherTab" | "integrityAlert"): void {
+  function ownScreen(s: OwnScreen): void {
     screen = s;
-    const [title, text] = s === "otherTab"
-      ? ["signal-web is open in another tab",
-        "Only one tab can be connected at a time. Close this tab and use the other one."]
-      : ["App code could not be verified",
-        "The app was not served by the verifying service worker, or a service worker update did not match the signed release. Do not pair with your vault. Close all signal-web tabs and report this."];
+    const [title, text, tone] = OWN_SCREENS[s];
     const card = doc.createElement("section");
-    card.className = "shell-card " + (s === "otherTab" ? "warn" : "danger");
+    card.className = "shell-card " + tone;
     card.setAttribute("role", "alert");
     const h = doc.createElement("h1");
     h.textContent = title;
@@ -522,10 +545,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     doc.body.prepend(card);
   }
 
-  function stop(s: "otherTab" | "integrityAlert"): void {
+  /**
+   * End the session for good and show the shell's screen `s`. Resolves once the worker is
+   * terminated: on its locked state (terminateOnLocked), after LOCK_GRACE_MS, or at once when
+   * there is none (and at once when already stopped). Only "newBuild" waits for it.
+   */
+  function stop(s: "otherTab" | "integrityAlert" | "newBuild"): Promise<void> {
     if (stopped) {
       if (s === "integrityAlert") ownScreen(s); // an alert always wins
-      return;
+      return Promise.resolve();
     }
     stopped = true;
     clearLockTimer();
@@ -534,12 +562,16 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     forgetSession();
     themeToDefault();
     const w = worker;
+    let gone = Promise.resolve();
     if (w) {
       w.post({ t: "lock" });
-      const t = setTimeout(() => w.terminate(), LOCK_GRACE_MS);
-      terminateOnLocked = () => { clearTimeout(t); w.terminate(); };
+      gone = new Promise<void>((resolve) => {
+        const t = setTimeout(() => { w.terminate(); resolve(); }, LOCK_GRACE_MS);
+        terminateOnLocked = () => { clearTimeout(t); w.terminate(); resolve(); };
+      });
     }
     ownScreen(s);
+    return gone;
   }
   let terminateOnLocked: (() => void) | null = null;
 
@@ -772,6 +804,80 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     overlay.appendChild(box);
     openDialog(overlay);
     input.focus?.();
+  }
+
+  // ---- load new build ----------------------------------------------------------
+  /**
+   * "Load new build" is offered only here, decided by the shell alone: in the tab that holds the
+   * connection lock (not stopped), on a CI install whose update the service worker refused for
+   * another signer or channel, with the browser's reset wired. Never on an owner release, never
+   * for a plain ("failed") refusal. Checked on the renderer's action and again on the confirm.
+   */
+  function newBuildAllowed(): boolean {
+    return !stopped && channel === "ci-ephemeral" && refused?.kind === "mismatch" &&
+      env.resetInstall !== undefined && env.openInstaller !== undefined;
+  }
+
+  /** The renderer asked for "Load new build": the shell's own confirmation, as confirmLink. */
+  function confirmNewBuild(): void {
+    if (dialog || !newBuildAllowed()) return;
+    const overlay = doc.createElement("div");
+    overlay.className = "overlay";
+    const box = doc.createElement("div");
+    box.className = "dialog";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "newbuild-title");
+    const h = doc.createElement("h2");
+    h.id = "newbuild-title";
+    h.textContent = "Load the build this server offers now?";
+    const body = doc.createElement("p");
+    body.textContent = "signal-web resets on this device and you pair with your vault again.";
+    const row = doc.createElement("div");
+    row.className = "actions";
+    const cancel = doc.createElement("button");
+    cancel.setAttribute("type", "button");
+    cancel.className = "cancel";
+    cancel.textContent = "Cancel";
+    const load = doc.createElement("button");
+    load.setAttribute("type", "button");
+    load.className = "danger";
+    load.textContent = "Load new build";
+    load.disabled = true;
+    setTimeout(() => { load.disabled = false; }, LINK_OPEN_DELAY_MS);
+    cancel.addEventListener("click", closeDialog);
+    load.addEventListener("click", () => {
+      if (load.disabled || dialog !== overlay) return;
+      closeDialog();
+      // The refusal may have changed, or the tab stopped, while the dialog was open.
+      if (newBuildAllowed()) void loadNewBuild();
+    });
+    overlay.addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") closeDialog(); });
+    row.append(cancel, load);
+    box.append(h, body, row);
+    overlay.appendChild(box);
+    openDialog(overlay);
+    cancel.focus?.();
+  }
+
+  /**
+   * End the session (as a lock does), then remove this install, then open the installer. Runs
+   * once: stop() makes the shell final, so no second confirm or action gets here. A reset that
+   * did not fully succeed (false or a rejection) shows newBuildFailed and stays, unless an
+   * integrity alert came meanwhile: the alert wins.
+   */
+  async function loadNewBuild(): Promise<void> {
+    const resetInstall = env.resetInstall!;
+    const openInstaller = env.openInstaller!;
+    await stop("newBuild");
+    let ok = false;
+    try {
+      ok = (await resetInstall()) === true;
+    } catch {
+      ok = false;
+    }
+    if (ok) openInstaller();
+    else if (screen !== "integrityAlert") ownScreen("newBuildFailed");
   }
 
   /**
@@ -1232,6 +1338,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         return;
       case "resetData":
         if (screen === "chats") confirmReset();
+        return;
+      case "loadNewBuild":
+        confirmNewBuild(); // it checks the gate itself (and again on the confirm)
         return;
       case "markRead":
         // The renderer's word is not enough: this page itself must be shown.

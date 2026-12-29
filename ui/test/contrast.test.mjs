@@ -155,7 +155,12 @@ test("the theme is never kept in browser storage", async () => {
       assert.ok(!/localStorage|sessionStorage|document\.cookie|\.open\(|\.put\(|\.add\(|\.transaction\(/.test(src), `${f} uses browser storage`);
       continue;
     }
-    assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(src), `${f} uses browser storage`);
+    // shell.ts hands the page's IndexedDB to browserInstallStore ("Load new build" deletes the
+    // service worker's database there), once and in exactly this form; nothing else.
+    const WIRING = "indexedDB: globalThis.indexedDB,";
+    const checked = f === "shell.ts" ? src.split(WIRING).join("") : src;
+    if (f === "shell.ts") assert.equal(src.split(WIRING).length, 2, "shell.ts wires IndexedDB once");
+    assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(checked), `${f} uses browser storage`);
   }
 });
 

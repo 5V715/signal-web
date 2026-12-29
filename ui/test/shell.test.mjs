@@ -51,10 +51,11 @@ function fakeHistory() {
   return h;
 }
 
-function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout, history, voice } = {}) {
+function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: "release", signer: SIG }), notify, layout, history, voice, resetInstall } = {}) {
   const { document } = installDom();
   const env = {
     ...(notify ? { notify } : {}),
+    ...(resetInstall ? { resetInstall } : {}),
     ...(voice ? { voice } : {}),
     ...(layout ? { layout } : {}),
     ...(history ? { history } : {}),
@@ -101,6 +102,8 @@ function fakeEnv({ lock = true, integrity = async () => ({ version: 7, channel: 
       return r;
     },
     openWindow: (u) => env.opened.push(u),
+    installerOpened: 0,
+    openInstaller: () => { env.installerOpened++; },
     blobs: [], revoked: [], clicks: [],
     objectUrls: {
       create: (b) => { env.blobs.push(b); return "blob:shell/" + env.blobs.length; },
@@ -654,6 +657,295 @@ test("a_refusal_recorded_before_this_page_loaded_is_shown_on_the_first_mount", a
   const env = fakeEnv({ integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: why }) });
   await S.startShell(env);
   assert.deepEqual(env.renderers[0].got.slice(0, 3), [DESKTOP, { t: "release", version: 7, channel: "release", signer: SIG }, { t: "buildRefused", ...why }]);
+});
+
+// ---- Load new build --------------------------------------------------------------------
+
+const CI_MISMATCH = Object.freeze({ kind: "mismatch", channel: "ci-ephemeral", signer: OTHER });
+
+/** A CI install whose update was refused for another signer: the shell offers "Load new build". */
+async function ciMismatch(opts = {}) {
+  const resets = [];
+  const env = fakeEnv({
+    integrity: opts.integrity ?? (async () => ({ version: 0, channel: "ci-ephemeral", signer: SIG, refused: CI_MISMATCH })),
+    ...(opts.noReset ? {} : {
+      resetInstall: () => {
+        resets.push(1);
+        return opts.reset ? opts.reset(env) : Promise.resolve(opts.ok ?? true);
+      },
+    }),
+  });
+  env.resets = resets;
+  if (opts.noInstaller) delete env.openInstaller;
+  const h = await S.startShell(env);
+  const [w] = env.workers;
+  const [r] = env.renderers;
+  return { env, w, r, h };
+}
+const newBuildDialog = (env) => env.doc.querySelector("[role=dialog][aria-labelledby=newbuild-title]");
+const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); await sleep(0); };
+/** Opens the dialog, waits out the click-through delay and confirms. */
+async function confirmNewBuild(env, r) {
+  r.act({ t: "loadNewBuild" });
+  const dlg = newBuildDialog(env);
+  assert.ok(dlg, "dialog open");
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  click(env, dlg.querySelector("button.danger"));
+}
+
+test("load_new_build_asks_in_a_shell_dialog_with_the_spec_text", async () => {
+  const { env, w, r } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  const focused = [];
+  const proto = env.doc.defaultView.HTMLElement.prototype;
+  const orig = proto.focus;
+  proto.focus = function () { focused.push(this); return orig?.call(this); };
+  try {
+    r.act({ t: "loadNewBuild" });
+  } finally {
+    proto.focus = orig;
+  }
+  const dlg = newBuildDialog(env);
+  assert.ok(dlg, "the shell's dialog");
+  assert.equal(dlg.getAttribute("aria-modal"), "true");
+  assert.equal(r.inert, true, "the renderer is inert under it");
+  assert.equal(dlg.querySelector("h2").id, "newbuild-title");
+  assert.equal(dlg.querySelector("h2").textContent, "Load the build this server offers now?");
+  assert.equal(dlg.querySelector("p").textContent, "signal-web resets on this device and you pair with your vault again.");
+  const ok = dlg.querySelector("button.danger");
+  const cancel = dlg.querySelector("button.cancel");
+  assert.equal(ok.textContent, "Load new build");
+  assert.equal(cancel.textContent, "Cancel");
+  assert.equal(ok.disabled, true, "disabled at once (no click-through)");
+  assert.ok(focused.length > 0 && focused.at(-1) === cancel, "focus starts on Cancel");
+  click(env, ok);
+  assert.equal(env.resets.length, 0, "a click while disabled does nothing");
+  assert.ok(!w.sent.some((c) => c.t === "lock"));
+  assert.ok(newBuildDialog(env) === dlg, "still open");
+  await sleep(S.LINK_OPEN_DELAY_MS + 50);
+  assert.equal(ok.disabled, false);
+});
+
+test("load_new_build_confirm_ends_the_session_then_resets_then_opens_the_installer", async () => {
+  const { env, w, r, h } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  assert.ok(newBuildDialog(env) === null, "the dialog closed");
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  assert.equal(env.resets.length, 0, "no reset before the worker is gone");
+  assert.equal(env.installerOpened, 0);
+  assert.match(env.doc.body.textContent, /Loading the new build/);
+  assert.match(env.doc.body.textContent, /signal-web is resetting on this device\. The installer opens next; then pair with your vault again\./);
+  assert.equal(env.doc.querySelector(".shell-card").classList.contains("warn"), true);
+  assert.equal(h.screen, "newBuild");
+  await sleep(0);
+  assert.ok(r.destroyed, "the session's renderer is gone");
+  w.emit({ t: "state", state: "pair" }); // lock acknowledged
+  await flush();
+  assert.ok(w.terminated);
+  assert.equal(env.resets.length, 1);
+  assert.equal(env.installerOpened, 1);
+  assert.equal(h.screen, "newBuild");
+});
+
+test("load_new_build_cancel_and_escape_change_nothing", async () => {
+  const { env, w, r, h } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  for (const how of ["cancel", "escape"]) {
+    r.act({ t: "loadNewBuild" });
+    const dlg = newBuildDialog(env);
+    assert.ok(dlg, how);
+    const ok = dlg.querySelector("button.danger");
+    if (how === "cancel") click(env, dlg.querySelector("button.cancel"));
+    else {
+      const ev = new env.doc.defaultView.Event("keydown");
+      ev.key = "Escape";
+      env.doc.querySelector(".overlay").dispatchEvent(ev);
+    }
+    assert.ok(newBuildDialog(env) === null, how);
+    assert.equal(r.inert, false, how);
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, ok); // a stale button of the closed dialog
+    await flush();
+    assert.equal(env.resets.length, 0, how);
+    assert.equal(env.installerOpened, 0, how);
+    assert.ok(!w.sent.some((c) => c.t === "lock"), how);
+    assert.equal(h.screen, "chats", how);
+  }
+});
+
+test("load_new_build_is_ignored_unless_ci_and_mismatch", async () => {
+  const cases = {
+    "a release install with a mismatch": { integrity: async () => ({ version: 7, channel: "release", signer: SIG, refused: { kind: "mismatch", channel: "release", signer: OTHER } }) },
+    "a CI install without a refusal": { integrity: async () => ({ version: 0, channel: "ci-ephemeral", signer: SIG }) },
+    "a mismatch replaced by a failed refusal": { failedAfter: true },
+    "a failed refusal only": { integrity: async () => ({ version: 0, channel: "ci-ephemeral", signer: SIG }), failedAfter: true },
+    "no resetInstall": { noReset: true },
+    "no openInstaller": { noInstaller: true },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const { env, w, r, h } = await ciMismatch(c);
+    w.emit({ t: "state", state: "chats" });
+    if (c.failedAfter) env.refusedCb({ kind: "failed" });
+    r.act({ t: "loadNewBuild" });
+    assert.ok(env.doc.querySelector("[role=dialog]") === null, name);
+    assert.equal(r.inert, false, name);
+    await flush();
+    assert.equal(env.resets.length, 0, name);
+    assert.equal(env.installerOpened ?? 0, 0, name);
+    assert.ok(!w.sent.some((c2) => c2.t === "lock"), name);
+    assert.equal(h.screen, "chats", name);
+  }
+  // A second loadNewBuild while the dialog is open: still exactly one dialog.
+  {
+    const { env, w, r } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "loadNewBuild" });
+    const first = newBuildDialog(env);
+    r.act({ t: "loadNewBuild" });
+    assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+    assert.ok(newBuildDialog(env) === first);
+  }
+  // Another shell dialog is open (a link): no second dialog.
+  {
+    const { env, w, r } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "openLink", url: "https://example.org/" });
+    r.act({ t: "loadNewBuild" });
+    assert.equal(env.doc.querySelectorAll("[role=dialog]").length, 1);
+    assert.ok(newBuildDialog(env) === null);
+  }
+  // Extra keys: dropped by the parser.
+  {
+    const { env, w, r } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "loadNewBuild", x: 1 });
+    assert.ok(env.doc.querySelector("[role=dialog]") === null);
+  }
+});
+
+test("load_new_build_confirm_rechecks_the_refusal", async () => {
+  {
+    const { env, w, r, h } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "loadNewBuild" });
+    const dlg = newBuildDialog(env);
+    env.refusedCb({ kind: "failed" }); // the refusal changed under the open dialog
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, dlg.querySelector("button.danger"));
+    assert.ok(newBuildDialog(env) === null, "the confirm only closes the dialog");
+    await flush();
+    assert.equal(env.resets.length, 0);
+    assert.equal(env.installerOpened, 0);
+    assert.ok(!w.sent.some((c) => c.t === "lock"));
+    assert.equal(h.screen, "chats", "not stopped");
+    w.emit({ t: "conversations", items: [] });
+    assert.deepEqual(r.got.at(-1), { t: "conversations", items: [] }, "the session goes on");
+  }
+  {
+    const { env, w, r } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "loadNewBuild" });
+    const ok = newBuildDialog(env).querySelector("button.danger");
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, ok);
+    click(env, ok); // a double click
+    w.emit({ t: "state", state: "pair" });
+    await flush();
+    click(env, ok);
+    await flush();
+    assert.equal(env.resets.length, 1);
+    assert.equal(env.installerOpened, 1);
+    assert.equal(w.sent.filter((c) => c.t === "lock").length, 1);
+  }
+});
+
+test("load_new_build_dialog_closes_on_lost_lock_and_does_nothing", async () => {
+  for (const how of ["lostLock", "alert"]) {
+    const { env, w, r, h } = await ciMismatch();
+    w.emit({ t: "state", state: "chats" });
+    r.act({ t: "loadNewBuild" });
+    const ok = newBuildDialog(env).querySelector("button.danger");
+    if (how === "lostLock") env.lostCb();
+    else env.alertCb();
+    assert.ok(newBuildDialog(env) === null, how);
+    assert.equal(h.screen, how === "lostLock" ? "otherTab" : "integrityAlert");
+    await sleep(S.LINK_OPEN_DELAY_MS + 50);
+    click(env, ok); // the stale confirm
+    r.act({ t: "loadNewBuild" });
+    w.emit({ t: "state", state: "pair" });
+    await flush();
+    assert.ok(env.doc.querySelector("[role=dialog]") === null, how);
+    assert.equal(env.resets.length, 0, how);
+    assert.equal(env.installerOpened, 0, how);
+    assert.equal(h.screen, how === "lostLock" ? "otherTab" : "integrityAlert");
+  }
+});
+
+test("load_new_build_failure_shows_the_failed_screen_and_stays", async () => {
+  for (const how of ["false", "rejects"]) {
+    const { env, w, r, h } = await ciMismatch(how === "false" ? { ok: false } : { reset: () => Promise.reject(new Error("boom")) });
+    w.emit({ t: "state", state: "chats" });
+    await confirmNewBuild(env, r);
+    w.emit({ t: "state", state: "pair" });
+    await flush();
+    assert.equal(env.resets.length, 1, how);
+    assert.match(env.doc.body.textContent, /The new build could not be loaded/, how);
+    assert.match(env.doc.body.textContent, /This install could not be removed\. Clear this site's data in your browser's settings, then reload this page\./, how);
+    assert.ok(!/Loading the new build/.test(env.doc.body.textContent), how);
+    assert.equal(env.doc.querySelector(".shell-card").classList.contains("danger"), true, how);
+    assert.equal(env.installerOpened, 0, how);
+    assert.equal(h.screen, "newBuildFailed", how);
+    // It stays: a later state, action or lost lock changes nothing.
+    w.emit({ t: "state", state: "chats" });
+    env.lostCb();
+    assert.equal(h.screen, "newBuildFailed", how);
+  }
+});
+
+test("an_integrity_alert_during_the_reset_is_not_replaced", async () => {
+  const { env, w, r, h } = await ciMismatch({
+    reset: (e) => new Promise((res) => setTimeout(() => { e.alertCb(); res(false); }, 5)),
+  });
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  w.emit({ t: "state", state: "pair" });
+  await sleep(20);
+  await flush();
+  assert.equal(env.resets.length, 1);
+  assert.equal(h.screen, "integrityAlert");
+  assert.match(env.doc.body.textContent, /could not be verified/);
+  assert.ok(!/could not be loaded/.test(env.doc.body.textContent));
+  assert.equal(env.installerOpened, 0);
+});
+
+test("load_new_build_works_from_the_pair_screen_without_a_session", async () => {
+  const { env, w, r, h } = await ciMismatch();
+  w.emit({ t: "state", state: "pair" });
+  await confirmNewBuild(env, r);
+  assert.deepEqual(w.sent.at(-1), { t: "lock" });
+  assert.equal(h.screen, "newBuild");
+  await flush();
+  assert.equal(env.resets.length, 0, "stop waits for the locked state (or the grace)");
+  w.emit({ t: "state", state: "pair" });
+  await flush();
+  assert.ok(w.terminated);
+  assert.equal(env.resets.length, 1);
+  assert.equal(env.installerOpened, 1);
+});
+
+test("load_new_build_waits_out_the_lock_grace_for_a_silent_worker", async () => {
+  const { env, w, r } = await ciMismatch();
+  w.emit({ t: "state", state: "chats" });
+  await confirmNewBuild(env, r);
+  await sleep(S.LOCK_GRACE_MS - 200);
+  assert.equal(env.resets.length, 0);
+  assert.ok(!w.terminated);
+  await sleep(300);
+  await flush();
+  assert.ok(w.terminated, "terminated after the grace");
+  assert.equal(env.resets.length, 1);
+  assert.equal(env.installerOpened, 1);
 });
 
 test("shell_posts_the_layout_first_on_mount_and_on_change_only", async () => {
