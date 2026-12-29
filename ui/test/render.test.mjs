@@ -11129,9 +11129,10 @@ test("closing_a_phone_card_focuses_the_next_close_never_a_decline", () => {
   }
 });
 
-test("widening_from_phone_with_a_focused_close_focuses_the_decline", () => {
-  // Off phone the Close control is display:none (renderer.css), so a redraw there must not hand
-  // the focus to it (it would drop to <body>): a focused Close or Decline goes to the new Decline.
+test("widening_from_phone_with_a_focused_close_never_focuses_the_decline", () => {
+  // Off phone the Close control is display:none (renderer.css), so a redraw there hands it no
+  // focus. A focused Close must not move to the Decline either: after a rotation or a resize the
+  // next Enter would decline that caller. It moves nowhere.
   const r = callRenderer("phone");
   const d = r.document;
   const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
@@ -11145,7 +11146,8 @@ test("widening_from_phone_with_a_focused_close_focuses_the_decline", () => {
     close().focus();
     r.h.apply({ t: "layout", mode: "desktop", touch: false });
     r.h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2, GROUP] });
-    assert.ok(tf.last === decline(), "a later redraw: the Decline");
+    assert.ok(tf.last !== decline(), "a later redraw: never the Decline");
+    assert.ok(tf.last !== close(), "nor the hidden Close");
     // The switch itself redraws: the dismissed card comes back while the next one's Close has focus.
     r.h.apply({ t: "layout", mode: "phone", touch: true });
     r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 4 }, g] });
@@ -11155,7 +11157,8 @@ test("widening_from_phone_with_a_focused_close_focuses_the_decline", () => {
     assert.ok(tf.last === close());
     r.h.apply({ t: "layout", mode: "tablet", touch: true });
     assert.ok(r.bar()?.querySelector(".call-title").textContent === "Lena B", "the dismissed card is back");
-    assert.ok(tf.last === decline(), "the layout redraw: the Decline");
+    assert.ok(tf.last !== decline(), "the layout redraw: never the Decline");
+    assert.ok(tf.last !== close(), "nor the hidden Close");
     assert.deepEqual(r.declines(), []);
   } finally {
     delete d.activeElement;
