@@ -1796,7 +1796,8 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         applyRings();
         return;
       case "declineFailed":
-        // A fixed code for a known chat; the ring (if still up) stays in the list.
+        // A fixed code for a known chat, whether or not it still rings: the core ends the ring
+        // before it sends, so a send failure comes after the list without it.
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "actionDone":

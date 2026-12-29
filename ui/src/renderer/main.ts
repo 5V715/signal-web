@@ -500,6 +500,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     chats?: HTMLElement;
     /** The app-wide incoming call bar's slot: a child of the chats screen, outside the list and the pane. */
     callSlot?: HTMLElement;
+    /** Beside it, the live region that says a failed Decline (empty otherwise). */
+    callStatus?: HTMLElement;
     /** The list's search field and the open chat's ← (phone only). */
     search?: HTMLInputElement; navBack?: HTMLButtonElement;
     /** The ⋮ of the list's top bar and of the open chat's header (hidden on desktop). */
@@ -1111,10 +1113,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     // The incoming call bar (plan R14): one for the whole app, whatever chat is open (or none);
     // fixed at the top, so it covers the content without moving it and adds no back level.
     const callSlot = el("div", "call-slot", "", doc);
-    shell.append(aside, pane, callSlot);
+    // A failed Decline is said here, for any known chat: the core ends the ring before it sends,
+    // so the bar is gone when the failure comes. A live region from the start (announced when
+    // filled), outside the panes, so it shows with no chat open and on the phone list too.
+    const callStatus = el("div", "call-status", "", doc);
+    callStatus.setAttribute("role", "status");
+    callStatus.setAttribute("aria-live", "polite");
+    shell.append(aside, pane, callSlot, callStatus);
     ui = {
       list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
-      side: aside, listTitle, lockLabel, listOverflow, chats: shell, search, callSlot,
+      side: aside, listTitle, lockLabel, listOverflow, chats: shell, search, callSlot, callStatus,
     };
     refreshLayout();
     refreshTheme();
@@ -1866,8 +1874,29 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    */
   let calls: readonly RingView[] = [];
   let declined: string | null = null;
-  /** The chat whose Decline failed last: the bar shows the error until another try or its ring ends. */
-  let callError: string | null = null;
+  /** The call status region's pending fill and its clearing (as the chat's toast). */
+  let callStatusTick: number | null = null;
+  let callStatusTimer: number | null = null;
+  /** Say `text` in the call status region ("" empties it): on the next tick, so a repeat is announced; emptied after TOAST_MS. */
+  function setCallStatus(text: string): void {
+    const t = ui.callStatus;
+    if (callStatusTick !== null) win.clearTimeout?.(callStatusTick);
+    if (callStatusTimer !== null) win.clearTimeout?.(callStatusTimer);
+    callStatusTick = null;
+    callStatusTimer = null;
+    if (!t) return;
+    t.textContent = "";
+    if (text === "") return;
+    if (!win.setTimeout) {
+      t.textContent = text;
+      return;
+    }
+    callStatusTick = win.setTimeout(() => {
+      callStatusTick = null;
+      t.textContent = text;
+      callStatusTimer = win.setTimeout?.(() => { callStatusTimer = null; t.textContent = ""; }, TOAST_MS) ?? null;
+    }, 0);
+  }
   let callDrawn: string | null = null;
   const ringingIn = (convId: string): boolean => calls.some((r) => r.convId === convId);
   /** The ring the bar shows: pickRing of the rings whose chat is in the list (null: none). */
@@ -1882,7 +1911,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const c = r !== null ? st.convs.get(r.convId) : undefined;
     const picture = r !== null ? pictures.url(r.convId) : null;
     const key = r === null || c === undefined ? "" :
-      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, declined === r.convId, callError === r.convId]);
+      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, declined === r.convId]);
     if (key === callDrawn) return;
     callDrawn = key;
     const focused = slot.contains(doc.activeElement);
@@ -1891,8 +1920,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       return;
     }
     const convId = r.convId;
-    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url),
-      callError === convId ? ACTION_TOAST.error : null);
+    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url));
     const btn = bar.querySelector<HTMLButtonElement>(".call-decline");
     if (btn && declined === convId) btn.disabled = true;
     slot.replaceChildren(bar);
@@ -1903,7 +1931,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const r = st.screen === "chats" ? shownRing() : null;
     if (r === null || declined === r.convId) return false;
     declined = r.convId;
-    callError = null;
+    setCallStatus(""); // a new try: the last failure's text goes
     send({ t: "declineCall", convId: r.convId });
     refreshCallBar();
     return true;
@@ -4725,7 +4753,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.screen !== "chats") {
           calls = [];
           declined = null;
-          callError = null;
+          setCallStatus("");
         }
         navQuiet++;
         try {
@@ -4859,18 +4887,20 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (st.screen !== "chats") return;
         calls = u.calls;
         // A Decline in flight stays pressed while its chat still rings (another chat's change
-        // must not allow a second one); its error goes with its ring.
+        // must not allow a second one).
         if (declined !== null && !ringingIn(declined)) declined = null;
-        if (callError !== null && !ringingIn(callError)) callError = null;
         refreshListKeepingFocus();
         refreshCallBar();
         return;
       case "declineFailed":
-        // Said in the bar itself (Desktop has no decline error), so it shows wherever the bar is.
-        if (st.screen !== "chats" || !ringingIn(u.convId)) return;
-        if (declined === u.convId) declined = null;
-        callError = u.convId;
-        refreshCallBar();
+        // Said in the chats screen's status region for any known chat (Desktop has no decline
+        // error): the core ended the ring before sending, so it is usually no longer listed.
+        if (st.screen !== "chats" || !st.convs.has(u.convId)) return;
+        if (declined === u.convId) {
+          declined = null; // an early refusal while it still rings: the button works again
+          refreshCallBar();
+        }
+        setCallStatus(ACTION_TOAST.error);
         return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);

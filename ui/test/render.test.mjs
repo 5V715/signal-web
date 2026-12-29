@@ -10685,7 +10685,7 @@ test("one_bar_for_the_whole_app", () => {
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
   r.h.apply({ t: "declineFailed", convId: GROUP.id, code: "send failed" });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
-  assert.ok(r.bar().querySelector(".call-error").textContent === "An error has occurred");
+  assert.ok(d.querySelector(".chats > .call-status").textContent === "An error has occurred");
   // Alt+Shift+D (not macOS) with the composer focused declines the shown ring (and is swallowed).
   r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
   const ta = d.querySelector(".composer textarea");
@@ -10873,36 +10873,77 @@ test("decline_shortcut_is_desktops_exactly", () => {
   assert.equal(r.declines().length, 1);
 });
 
-test("decline_error_shows_in_the_bar_wherever_it_is", () => {
-  // Fix round 1 (I1): no chat open on desktop and tablet, and the phone chat list.
-  for (const mode of ["desktop", "tablet", "phone"]) {
+test("decline_error_shows_in_the_chats_status_region", () => {
+  // Fix round 2 (I1, re-ruling): the core ends the ring before it sends the decline, so the
+  // renderer gets the list without the chat first, then declineFailed. A live region that exists
+  // from the start, at the chats level beside the call slot (outside .pane), says it for any
+  // known chat, whether or not it still rings: no chat open, a chat open, the phone list.
+  for (const [mode, open] of [["desktop", null], ["desktop", "Max"], ["tablet", null], ["phone", null], ["phone", "Max"]]) {
+    const label = `${mode}, ${open ?? "no chat"} open`;
     const r = callRenderer(mode);
+    const d = r.document;
+    const region = d.querySelector(".chats > .call-status");
+    assert.ok(region !== null, label + ": the region exists before any ring");
+    assert.ok(region.getAttribute("aria-live") === "polite" && region.getAttribute("role") === "status", label);
+    assert.ok(region.textContent === "", label);
+    assert.ok(region.closest(".pane") === null && region.closest(".side") === null, label + ": outside the panes");
+    assert.ok(region.previousElementSibling?.getAttribute("class") === "call-slot", label + ": beside the call slot");
+    if (open) {
+      r.open(open);
+      r.h.apply({ t: "messages", convId: CONV2.id, append: true, first: true, items: [] });
+    }
     r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
-    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": no error before a failure");
-    click(r.document, r.bar().querySelector(".call-decline"));
-    r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
-    const err = r.bar().querySelector(".call-error");
-    assert.ok(err !== null && err.textContent === "An error has occurred", mode);
-    assert.ok(err.closest(".call-bar-inner") !== null, mode + ": inside the bar");
-    assert.ok(!r.bar().querySelector(".call-decline").disabled, mode);
-    // Another try clears it; its ring's end takes it away.
-    click(r.document, r.bar().querySelector(".call-decline"));
-    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": cleared by the next Decline");
-    r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
-    assert.ok(r.bar().querySelector(".call-error") !== null);
+    click(d, r.bar().querySelector(".call-decline"));
+    // The real order: the ring ends (the core takes it before sending), then the failure.
     r.h.apply({ t: "ringing", calls: [] });
+    assert.ok(r.bar() === null, label + ": the bar is gone");
+    r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
+    assert.ok(d.querySelector(".chats > .call-status") === region, label + ": the same node (announced, not inserted)");
+    assert.ok(region.textContent === "An error has occurred", label);
+    assert.ok(region.children.length === 0, label + ": text only");
+    // The next Decline clears it.
     r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
-    assert.ok(r.bar().querySelector(".call-error") === null, mode + ": a new ring starts clean");
+    assert.ok(region.textContent === "An error has occurred", label + ": a new ring alone keeps it");
+    click(d, r.bar().querySelector(".call-decline"));
+    assert.ok(region.textContent === "", label + ": cleared by the next Decline");
   }
-  // A failure for a chat the bar does not show changes nothing there.
+  // A failure while the ring is still listed (an early "no call") shows too and re-enables the button.
   const r = callRenderer();
   r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
-  r.h.apply({ t: "declineFailed", convId: CONV2.id, code: "no call" });
+  click(r.document, r.bar().querySelector(".call-decline"));
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+  assert.ok(r.document.querySelector(".call-status").textContent === "An error has occurred");
+  assert.ok(!r.bar().querySelector(".call-decline").disabled);
+  // Not for an unknown chat, and the bar itself carries no error line.
+  const u = callRenderer();
+  u.h.apply({ t: "declineFailed", convId: "aci:unknown", code: "send failed" });
+  assert.ok(u.document.querySelector(".call-status").textContent === "");
   assert.ok(r.bar().querySelector(".call-error") === null);
-  // Text only: the bar's structure stays text nodes.
+});
+
+test("decline_status_clears_after_the_toast_time", () => {
+  // With timers (a browser): filled on the next tick (a repeat is announced again), emptied
+  // after the toast's time, as the chat's toast.
   const { document } = installDom();
-  const bar = R.renderCallBar(DIRECT_RING, CONV, null, () => {}, document, () => {}, "An error has occurred");
-  assert.ok(bar.querySelector(".call-error").getAttribute("role") === null, "the bar is the status region");
+  const parent = {};
+  let onMsg = null;
+  const timers = [];
+  const h = M.startRenderer({ parent, addEventListener: (t, fn) => { if (t === "message") onMsg = fn; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].fn = null; } }, document);
+  onMsg({ source: parent, ports: [{ postMessage: () => {} }] });
+  h.apply({ t: "screen", screen: "chats" });
+  h.apply({ t: "conversations", items: [CONV] });
+  const run = (ms) => { for (const t of timers.filter((x) => x.fn && x.ms === ms)) { const f = t.fn; t.fn = null; f(); } };
+  const region = document.querySelector(".call-status");
+  h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
+  assert.ok(region.textContent === "", "not before the tick");
+  run(0);
+  assert.ok(region.textContent === "An error has occurred");
+  const toastMs = timers.filter((x) => x.fn).map((x) => x.ms);
+  assert.deepEqual(toastMs, [4000]);
+  run(4000);
+  assert.ok(region.textContent === "", "cleared after the toast time");
 });
 
 test("a_new_ringing_list_keeps_an_in_flight_decline", () => {

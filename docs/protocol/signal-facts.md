@@ -5864,9 +5864,12 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
   - The bar takes no focus and plays no sound. The Decline is disabled once pressed, while its
     chat still rings (another chat's ring changing does not re-enable it), until its failure.
   - **DIFFERS: a decline error.** Desktop shows none (RingRTC ends the call locally and retries
-    the send, §12.7). signal-web says a failed Decline inside the bar, wherever it shows, as a
-    line under the call text with `icu:Toast--error` "An error has occurred", until another try
-    or the ring's end.
+    the send, §12.7). signal-web says a failed Decline with `icu:Toast--error` "An error has
+    occurred" in a live status region of the chats screen (beside the bar's slot, outside the
+    panes, present from the start), for any known chat whether or not it still rings: the core
+    ends the ring before it sends (§12.7), so the bar is gone when a send fails. It shows with no
+    chat open and on the phone list, clears after the toast's time and on the next Decline. The
+    bar itself carries no error line.
 - **Row marker, signal-web's own:** every ringing chat's row leads its second line with a
   handset named "Incoming call", before the typing dots or the kind; never in Note to Self.
 - **Call notification.** CONFIRMED as Desktop (CS `notifyForCall` L4761-4816, §12.4): none while
