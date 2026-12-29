@@ -2231,6 +2231,10 @@ impl Calls {
     }
 }
 
+fn is_tombstone(r: Option<crate::model::CallIndexRecord>) -> bool {
+    matches!(r, Some(crate::model::CallIndexRecord::Tombstone { .. }))
+}
+
 fn removed_json(conv: &str, id: &str) -> Value {
     json!({"type": "messageRemoved", "convId": conv, "messageId": id})
 }
@@ -2678,10 +2682,7 @@ fn delete_removes_a_line_for_good_run() {
     assert!(evs.contains(&removed_json(&aid, &m.id)), "{evs:?}");
     assert_eq!(ring_events(&evs), vec![ended_json(&aid)]);
     assert!(k.line_of(&aid, 1).is_none());
-    assert_eq!(
-        k.index(&aid, 1),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&aid, 1)));
     let store = k.store();
     let idx =
         k.c.pool
@@ -2707,10 +2708,7 @@ fn delete_removes_a_line_for_good_run() {
     assert!(line_events(&evs).is_empty(), "{evs:?}");
     assert!(ring_events(&evs).iter().all(|e| e["type"] != "callRinging"));
     assert!(k.lines(&aid).is_empty());
-    assert_eq!(
-        k.index(&aid, 1),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&aid, 1)));
     // A delete with no line: a tombstone; the offer then leaves nothing.
     k.sync(
         &own,
@@ -2724,10 +2722,7 @@ fn delete_removes_a_line_for_good_run() {
             CeEvent::Delete,
         ),
     );
-    assert_eq!(
-        k.index(&aid, 2),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&aid, 2)));
     k.send(&a, 0, 8, &offer(2, false), fresh(8));
     assert!(ring_events(&k.take()).is_empty());
     assert!(k.lines(&aid).is_empty());
@@ -2825,7 +2820,7 @@ fn only_a_delete_from_the_phone_leaves_a_tombstone_run() {
     k.lock();
 }
 
-/// Facts §12.6 (`onCallLogEventSync` L81-96; `clearCallHistory`
+/// Facts §12.6 (`onCallLogEventSync` CLEAR L41-56, the others L57-75; `clearCallHistory`
 /// L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099): CLEAR
 /// removes every line, in every chat, whose call-history timestamp is at
 /// or before the target's, each leaving a tombstone. The target is the
@@ -2893,14 +2888,8 @@ fn clear_removes_every_line_up_to_the_target_run() {
         (ids(&mut k, &aid), ids(&mut k, &bid)),
         (vec![3, 4], vec![5])
     );
-    assert_eq!(
-        k.index(&aid, 1),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
-    assert_eq!(
-        k.index(&bid, 2),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&aid, 1)));
+    assert!(is_tombstone(k.index(&bid, 2)));
     // A cleared call never comes back.
     k.sync(&own, 11, out(&pa, 1, 60));
     assert!(k.line_of(&aid, 1).is_none());
@@ -2921,10 +2910,7 @@ fn clear_removes_every_line_up_to_the_target_run() {
     // The call named, whatever the time.
     k.sync(&own, 15, call_log(LogType::Clear, 1, Some(&pb), Some(5)));
     assert!(ids(&mut k, &bid).is_empty());
-    assert_eq!(
-        k.index(&bid, 5),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&bid, 5)));
     k.lock();
 }
 
@@ -2963,6 +2949,8 @@ fn call_events_from_others_or_for_unknown_peers_are_dropped_run() {
         ..Default::default()
     };
     k.send(&a, 0, 1, &c, fresh(1));
+    // (From this device: `receive::tests::call_syncs_count_only_from_our_other_devices`;
+    // the harness cannot deliver an envelope from our own device.)
     // Our own ACI as the peer (Note to Self stored).
     k.chat(&me, ConversationKind::Direct, T0 - 1000, true);
     let mine = aci_bytes(&k.c.phone.aci);
@@ -3050,6 +3038,11 @@ fn call_events_from_others_or_for_unknown_peers_are_dropped_run() {
         k.sync(&own, n, ev);
         n += 1;
     }
+    // Nothing so far left a line or an index entry (checked before the
+    // control line below, which would hide one).
+    assert!(line_events(&k.take()).is_empty());
+    assert!(k.lines(&aid).is_empty());
+    assert!(k.index(&aid, 1).is_none());
     // A stranger with no chat; a group with no record.
     let s = k.alice();
     let sid = s.aci.service_id_string();
@@ -3140,10 +3133,7 @@ fn a_call_event_for_a_known_contact_without_a_chat_creates_it_run() {
         ),
     );
     assert!(k.conv(&aid).is_none());
-    assert_eq!(
-        k.index(&aid, 2),
-        Some(crate::model::CallIndexRecord::Tombstone)
-    );
+    assert!(is_tombstone(k.index(&aid, 2)));
     k.take();
     k.sync(
         &own,
@@ -3186,5 +3176,49 @@ fn a_call_event_for_a_known_contact_without_a_chat_creates_it_run() {
     assert!(k.conv(&gid).is_some());
     assert_eq!(k.conv(&gid).unwrap().expire_timer_s, Some(60));
     assert_eq!(k.status_of(&gid, 4), Some(CallStatus::Joined));
+    k.lock();
+}
+
+/// Review M6 (owner ruling): a tombstone keeps only its expiry day, the
+/// deletion's day (server time) + 45 days (Signal's server retention for
+/// queued messages: no older sync can arrive later). Until then it blocks
+/// the call; once that day is over the sweep removes it, and a later event
+/// makes a new line.
+#[test]
+fn a_tombstone_blocks_its_call_until_it_expires() {
+    on_big_stack(a_tombstone_blocks_its_call_until_it_expires_run);
+}
+
+fn a_tombstone_blocks_its_call_until_it_expires_run() {
+    const DAY: u64 = 86_400_000;
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    let peer = aci_bytes(&a.aci);
+    let ev = |e: CeEvent, ts: u64| call_event(&peer, 1, ts, CeType::AudioCall, Dir::Incoming, e);
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    let deleted = server(fresh(2));
+    k.sync(&own, 2, ev(CeEvent::Delete, fresh(2)));
+    assert_eq!(
+        k.index(&aid, 1),
+        Some(crate::model::CallIndexRecord::Tombstone {
+            expires_day: u32::try_from(deleted / DAY + 45).unwrap()
+        })
+    );
+    // 44 days on: swept, but kept; the call stays deleted.
+    push_timestamp(&k.tx, deleted + 44 * DAY);
+    k.pass(0);
+    k.pass(crate::expiry::SWEEP_INTERVAL_MS + 1000);
+    assert!(is_tombstone(k.index(&aid, 1)));
+    k.sync(&own, 3, ev(CeEvent::Accepted, fresh(3)));
+    assert!(k.lines(&aid).is_empty());
+    // 46 days on: the sweep removes it.
+    push_timestamp(&k.tx, deleted + 46 * DAY);
+    k.pass(0);
+    k.pass(crate::expiry::SWEEP_INTERVAL_MS + 1000);
+    assert_eq!(k.index(&aid, 1), None);
+    k.take();
+    k.sync(&own, 4, ev(CeEvent::Accepted, fresh(4)));
+    assert_eq!(k.status_of(&aid, 1), Some(CallStatus::Accepted));
     k.lock();
 }

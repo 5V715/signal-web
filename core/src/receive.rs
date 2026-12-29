@@ -3636,7 +3636,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 events.extend(Box::pin(self.on_call_event(d, &e)).await?);
             }
             Some(sp::sync_message::Content::CallLogEvent(e)) => {
-                events.extend(Box::pin(self.on_call_log_event(&e)).await?);
+                events.extend(Box::pin(self.on_call_log_event(d, &e)).await?);
             }
             _ => {}
         }

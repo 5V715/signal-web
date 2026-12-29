@@ -47,7 +47,8 @@
 //!   DELETE, and a `CallLogEvent` CLEAR for every line up to its target
 //!   ([`Receiver::on_call_log_event`]), remove lines and leave a
 //!   [`CallIndexRecord::Tombstone`], so no later event brings the call
-//!   back (plan R4).
+//!   back (plan R4) until the sweep removes it, 45 days after the
+//!   deletion's day (owner ruling).
 //!
 //! Every line write raises the chat's `last_ts`, never `unread` (lines are
 //! `Read`, plan R2), gives a new line the chat's timer (R6), stores a chat
@@ -219,7 +220,7 @@ pub(crate) async fn drop_call_index_of<B: KvBackend + Clone>(
         .await
     {
         Ok(Some(CallIndexRecord::Line { line_id, .. })) => line_id == m.id,
-        Ok(Some(CallIndexRecord::Tombstone) | None) => false,
+        Ok(Some(CallIndexRecord::Tombstone { .. }) | None) => false,
         // Unreadable: it can name nothing else; it goes.
         Err(CoreError::Decode(_)) => true,
         Err(e) => return Err(e),
@@ -775,7 +776,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 }
                 return Ok(vec![]);
             }
-            Some(CallIndexRecord::Tombstone) => return Ok(vec![]),
+            Some(CallIndexRecord::Tombstone { .. }) => return Ok(vec![]),
             None => {}
         }
         let (conv, names) = self.group_conversation(&target, &state).await?;
@@ -875,7 +876,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
         {
             Ok(r) => Ok(r),
             // An unreadable entry counts as a tombstone.
-            Err(CoreError::Decode(_)) => Ok(Some(CallIndexRecord::Tombstone)),
+            // (In memory only: such an entry is never written back.)
+            Err(CoreError::Decode(_)) => Ok(Some(CallIndexRecord::Tombstone { expires_day: 0 })),
             Err(e) => Err(e),
         }
     }
@@ -1194,7 +1196,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         };
         let conv_id = conv.id.clone();
         let done = match event {
-            None => self.delete_call(conv, &key).await?,
+            None => self.delete_call(conv, &key, d.received_ms).await?,
             Some(ev) => {
                 // R7: the peer for an incoming 1:1 call, else us.
                 let sender = if incoming && !group {
@@ -1310,14 +1312,16 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// asserts pass ([`fits`]), is removed ([`Self::remove_call_line`]) and
     /// a tombstone takes its index entry; with no entry (or one whose line
     /// is gone) only the tombstone is written, and no chat is stored. A
-    /// tombstone already there: nothing.
+    /// tombstone already there: nothing. `deleted_ms`: the sync's server
+    /// time, which dates the tombstone's expiry ([`Self::put_tombstone`]).
     async fn delete_call(
         &self,
         conv: Conversation,
         call: &CallKey<'_>,
+        deleted_ms: u64,
     ) -> Result<LineDone, CoreError> {
         let line_id = match self.call_index(&conv.id, call.call_id).await? {
-            Some(CallIndexRecord::Tombstone) => return Ok(LineDone::skipped()),
+            Some(CallIndexRecord::Tombstone { .. }) => return Ok(LineDone::skipped()),
             Some(CallIndexRecord::Line { line_id, .. }) => Some(line_id),
             None => None,
         };
@@ -1343,7 +1347,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 conversation: self.titled_event(conv.clone(), None).await?,
             });
         }
-        self.put_tombstone(&conv.id, call.call_id).await?;
+        self.put_tombstone(&conv.id, call.call_id, deleted_ms)
+            .await?;
         Ok(LineDone {
             events,
             applied: true,
@@ -1384,21 +1389,31 @@ impl<B: KvBackend + Clone> Receiver<B> {
         Ok(events)
     }
 
-    /// Mark call `call_id` of `conv_id` deleted for good (buffered): a
-    /// tombstone, nothing but its key (plan R4).
-    async fn put_tombstone(&self, conv_id: &str, call_id: u64) -> Result<(), CoreError> {
+    /// Mark call `call_id` of `conv_id` deleted (buffered): a tombstone,
+    /// nothing but its key and its expiry day, [`TOMBSTONE_DAYS`] after the
+    /// day of `deleted_ms` (server time; plan R4, owner ruling). With no
+    /// server time (0) none is written: the call is then forgotten as a
+    /// line gone by its timer is.
+    ///
+    /// [`TOMBSTONE_DAYS`]: crate::model::TOMBSTONE_DAYS
+    async fn put_tombstone(
+        &self,
+        conv_id: &str,
+        call_id: u64,
+        deleted_ms: u64,
+    ) -> Result<(), CoreError> {
+        let Some(t) = CallIndexRecord::tombstone_for(deleted_ms) else {
+            return Ok(());
+        };
         self.store
-            .put_encoded(
-                NS_CALLIDX,
-                &call_index_key(conv_id, call_id),
-                &CallIndexRecord::Tombstone.encode()?,
-            )
+            .put_encoded(NS_CALLIDX, &call_index_key(conv_id, call_id), &t.encode()?)
             .await
     }
 
     /// A `SyncMessage.CallLogEvent` from one of our own other devices (the
     /// caller checked; facts §12.6): Desktop's `onCallLogEventSync`
-    /// (L57-119). Only `CLEAR` does anything here: it finds its target
+    /// (CLEAR L41-56, MARKED_AS_READ* L57-72, CLEAR_IN_CONVERSATION
+    /// L73-75). Only `CLEAR` does anything here: it finds its target
     /// (`getCallHistoryForCallLogEventTarget`, `Server.node.ts`
     /// L5025-5099): with a peer and a call id, that call; with a peer only,
     /// the peer's newest call at or before `timestamp`; with no peer, the
@@ -1411,6 +1426,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// timestamp: nothing. The caller holds the persist lock.
     pub(super) async fn on_call_log_event(
         &self,
+        d: &Decrypted,
         ev: &sp::sync_message::CallLogEvent,
     ) -> Result<Vec<Event>, CoreError> {
         use sp::sync_message::call_log_event::Type;
@@ -1477,7 +1493,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Ok(_) | Err(CoreError::Decode(_)) => {}
                 Err(e) => return Err(e),
             }
-            self.put_tombstone(&conv_id, call_id).await?;
+            self.put_tombstone(&conv_id, call_id, d.received_ms).await?;
         }
         for conv_id in convs {
             if let Some(c) = get_conversation(&self.store, &conv_id).await? {

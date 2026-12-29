@@ -38,7 +38,7 @@
 //! | `ImportState` (`import/state`, [`crate::backup::state`]) | `V3` (adds the history window, its cutoff, `skipped_out_of_window`) | `V2` (window: everything), `V1` (`records_written = next_frame > 0`; window: everything) |
 //! | `BlockedRecord` (`client/blocked`, `accept` module) | `V1` (ACI, number and group block entries with their times, `live`) | none |
 //! | `KeysRecord` (`client/account-keys`, `storage_service::keys`) | `V1` (`Option<[u8; 32]>` master key, `Option<String>` account entropy pool of exactly 64 `[0-9a-z]`; the keys of the latest `Keys` sync) | none (unknown versions, an invalid pool and trailing bytes are errors) |
-//! | [`CallIndexRecord`] (namespace `callidx`, key `<conv id>/<call id decimal>`) | `V1` (`Option<String>` line id, `u64` call-history timestamp, `deleted` (a strict bool)), in exactly two shapes: a line `(Some(id), ts, false)` (id 1..=[`MAX_CALL_LINE_ID`] bytes) or a tombstone `(None, 0, true)` (nothing but its key) | none (no M1 layout; unknown versions, trailing bytes and any other shape are errors) |
+//! | [`CallIndexRecord`] (namespace `callidx`, key `<conv id>/<call id decimal>`) | `V1` (`Option<String>` line id, `u64` (a line's call-history timestamp, a tombstone's expiry day), `deleted` (a strict bool)), in exactly two shapes: a line `(Some(id), ts, false)` (id 1..=[`MAX_CALL_LINE_ID`] bytes) or a tombstone `(None, expiry day, true)` (its key and its expiry day, 1..=[`MAX_TOMBSTONE_DAY`]; swept once over) | none (no M1 layout; unknown versions, trailing bytes and any other shape are errors) |
 //! | [`ReadSyncQueue`] (`client/read-sync`) | `V1` | none |
 //! | [`ActionQueue`](crate::send::queue::ActionQueue) (`client/action-queue`) | `V4`: the `V3` entries + `delivered` (group members that have it) and `synced` (our devices have a transcript) | `V3` (the `V2` entries + `sync_owed`, a transcript to our own devices is still owed; read with no members, synced when reached and not owed), `V2` (+ read receipt entries), `V1` (entries: conversation, own timestamp, kind with target id and timestamp, a reaction's emoji and previous reaction, created / due times, attempts, pending member ACIs, reached), both read as not owed (unknown versions are errors; a damaged record of a known version is moved unchanged to `client/action-queue.quarantine.<n>` (its time in `<n>.at`, dropped when its entries' 24 h are over) and an empty queue starts; a newer version's record is never touched) |
 //! | [`GroupAuthRecord`] (namespace `groupauth`, key `current`) | `V1` (verified credentials: redemption day secs + credential response bytes) | none (unknown versions are errors; the credentials are refetched) |
@@ -4178,6 +4178,17 @@ pub(crate) fn call_index_key(conv_id: &str, call_id: u64) -> String {
     format!("{conv_id}/{call_id}")
 }
 
+/// Days a [`CallIndexRecord::Tombstone`] is kept after its deletion's day:
+/// Signal's server retention for queued messages (owner ruling, Task 4),
+/// after which no older sync about the call can still arrive.
+pub const TOMBSTONE_DAYS: u32 = 45;
+
+/// The last expiry day a tombstone may name (9999-12-31, days since the
+/// Unix epoch).
+pub const MAX_TOMBSTONE_DAY: u32 = 2_932_896;
+
+const DAY_MS: u64 = 86_400_000;
+
 /// One call of a conversation in the call index (namespace
 /// [`NS_CALLIDX`], key [`call_index_key`]: the conversation and the call
 /// id). Exactly one of two fixed shapes:
@@ -4188,20 +4199,22 @@ pub(crate) fn call_index_key(conv_id: &str, call_id: u64) -> String {
 ///   (every removal, `expiry::remove`).
 /// - [`Self::Tombstone`]: the call was deleted from our phone (a
 ///   `CallEvent` DELETE or a `CallLogEvent` CLEAR, plan R4): no later
-///   event recreates it. It holds nothing but its key: no line id, no
-///   time.
+///   event recreates it until it expires. It holds nothing but its key
+///   and its expiry day (days since the Unix epoch, server time:
+///   the deletion's day + [`TOMBSTONE_DAYS`], 1..=[`MAX_TOMBSTONE_DAY`]);
+///   never the call's time. The sweep removes it once that day is over
+///   ([`Self::tombstone_expired`]).
 ///
 /// Both are version `V1`: postcard discriminant 1 followed by
-/// `(Option<line id>, ts, deleted (bool byte 0/1))`, a line as
-/// `(Some(id), ts, false)`, a tombstone as exactly `(None, 0, true)`
-/// (the bytes `01 00 00 01`). There is no M1 layout: any other first
-/// byte, an unknown version, trailing bytes, a line id out of bounds and
-/// any other combination are errors. `Debug` redacts the line id (it
-/// names an ACI).
+/// `(Option<line id>, u64, deleted (bool byte 0/1))`, a line as
+/// `(Some(id), ts, false)`, a tombstone as exactly `(None, expiry day,
+/// true)`. There is no M1 layout: any other first byte, an unknown
+/// version, trailing bytes, a line id or day out of bounds and any other
+/// combination are errors. `Debug` redacts the line id and the day.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CallIndexRecord {
     Line { line_id: String, ts: u64 },
-    Tombstone,
+    Tombstone { expires_day: u32 },
 }
 
 impl fmt::Debug for CallIndexRecord {
@@ -4212,7 +4225,7 @@ impl fmt::Debug for CallIndexRecord {
                 .field("line_id", &"<redacted>")
                 .field("ts", ts)
                 .finish(),
-            Self::Tombstone => f.write_str("CallIndexRecord::Tombstone"),
+            Self::Tombstone { .. } => f.write_str("CallIndexRecord::Tombstone"),
         }
     }
 }
@@ -4220,18 +4233,39 @@ impl fmt::Debug for CallIndexRecord {
 impl CallIndexRecord {
     const WHAT: &str = "call index";
 
+    /// The tombstone of a call deleted at server time `deleted_ms`
+    /// (expiring [`TOMBSTONE_DAYS`] after its day). `None` without a time
+    /// (0) or past [`MAX_TOMBSTONE_DAY`].
+    pub fn tombstone_for(deleted_ms: u64) -> Option<Self> {
+        if deleted_ms == 0 {
+            return None;
+        }
+        let day = u32::try_from(deleted_ms / DAY_MS)
+            .ok()?
+            .checked_add(TOMBSTONE_DAYS)?;
+        (day <= MAX_TOMBSTONE_DAY).then_some(Self::Tombstone { expires_day: day })
+    }
+
+    /// Whether this is a tombstone whose expiry day is over at server time
+    /// `now_ms` (so it was kept at least [`TOMBSTONE_DAYS`] days).
+    pub fn tombstone_expired(&self, now_ms: u64) -> bool {
+        matches!(self, Self::Tombstone { expires_day } if now_ms / DAY_MS > u64::from(*expires_day))
+    }
+
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         let wire = match self {
-            Self::Line { line_id, ts } => {
-                if !line_id_in_bounds(line_id) {
-                    return Err(CoreError::Storage(format!(
-                        "{} record: out of bounds",
-                        Self::WHAT
-                    )));
-                }
+            Self::Line { line_id, ts } if line_id_in_bounds(line_id) => {
                 (Some(line_id.as_str()), *ts, false)
             }
-            Self::Tombstone => (None, 0, true),
+            Self::Tombstone { expires_day } if tombstone_day_in_bounds(*expires_day) => {
+                (None, u64::from(*expires_day), true)
+            }
+            _ => {
+                return Err(CoreError::Storage(format!(
+                    "{} record: out of bounds",
+                    Self::WHAT
+                )));
+            }
         };
         encode_tagged(Self::WHAT, V1, &wire)
     }
@@ -4246,10 +4280,17 @@ impl CallIndexRecord {
             (Some(line_id), ts, false) if line_id_in_bounds(&line_id) => {
                 Ok(Self::Line { line_id, ts })
             }
-            (None, 0, true) => Ok(Self::Tombstone),
+            (None, day, true) => match u32::try_from(day) {
+                Ok(d) if tombstone_day_in_bounds(d) => Ok(Self::Tombstone { expires_day: d }),
+                _ => Err(record_err(Self::WHAT, "out of bounds")),
+            },
             _ => Err(record_err(Self::WHAT, "out of bounds")),
         }
     }
+}
+
+fn tombstone_day_in_bounds(day: u32) -> bool {
+    (1..=MAX_TOMBSTONE_DAY).contains(&day)
 }
 
 /// Whether `id` fits a [`CallIndexRecord::Line`] (1..=[`MAX_CALL_LINE_ID`]
@@ -8911,16 +8952,20 @@ mod tests {
             line_id: "a.7".into(),
             ts: 300,
         };
-        for r in [line.clone(), CallIndexRecord::Tombstone] {
+        let tomb = CallIndexRecord::Tombstone {
+            expires_day: 20_045,
+        };
+        for r in [line.clone(), tomb.clone()] {
             let b = r.encode().unwrap();
             assert_eq!(CallIndexRecord::decode(&b).unwrap(), r);
         }
         let b = line.encode().unwrap();
         // Tag 1, Some, "a.7", ts varint 300, not deleted.
         assert_eq!(&b[..], &[1, 1, 3, b'a', b'.', b'7', 0xac, 0x02, 0][..]);
-        // A tombstone: tag 1, no line id, no time, deleted. Nothing else.
-        let t = CallIndexRecord::Tombstone.encode().unwrap();
-        assert_eq!(&t[..], &[1, 0, 0, 1][..]);
+        // A tombstone: tag 1, no line id, its expiry day (varint 20045),
+        // deleted. Nothing else.
+        let t = tomb.encode().unwrap();
+        assert_eq!(&t[..], &[1, 0, 0xcd, 0x9c, 0x01, 1][..]);
         let mut unknown = b.to_vec();
         unknown[0] = 2;
         assert!(CallIndexRecord::decode(&unknown).is_err(), "unknown tag");
@@ -8938,20 +8983,53 @@ mod tests {
         let mut flag = b.to_vec();
         *flag.last_mut().unwrap() = 2;
         assert!(CallIndexRecord::decode(&flag).is_err(), "deleted 2");
-        // Only the two fixed shapes: a tombstone never holds a line id or a
-        // time, a line is never deleted and always names its line.
+        // Only the two fixed shapes: a tombstone never holds a line id and
+        // its day is bounded; a line is never deleted and always names its
+        // line.
         let raw = |id: Option<&str>, ts: u64, deleted: bool| {
             encode_tagged("call index", V1, &(id, ts, deleted)).unwrap()
         };
         for (what, bytes) in [
-            ("tombstone with a time", raw(None, 5, true)),
-            ("tombstone with a line id", raw(Some("a.7"), 0, true)),
+            ("tombstone without a day", raw(None, 0, true)),
+            (
+                "tombstone past the last day",
+                raw(None, u64::from(MAX_TOMBSTONE_DAY) + 1, true),
+            ),
+            ("tombstone with a line id", raw(Some("a.7"), 20_045, true)),
             ("deleted line", raw(Some("a.7"), 300, true)),
             ("line without an id", raw(None, 300, false)),
             ("nothing", raw(None, 0, false)),
         ] {
             assert!(CallIndexRecord::decode(&bytes).is_err(), "{what}");
         }
+        for day in [0, MAX_TOMBSTONE_DAY + 1] {
+            assert!(
+                CallIndexRecord::Tombstone { expires_day: day }
+                    .encode()
+                    .is_err(),
+                "{day}"
+            );
+        }
+        let last = CallIndexRecord::Tombstone {
+            expires_day: MAX_TOMBSTONE_DAY,
+        };
+        assert_eq!(
+            CallIndexRecord::decode(&last.encode().unwrap()).unwrap(),
+            last
+        );
+        // The expiry day: the deletion's day (server time) + 45; none
+        // without a time or past the last day.
+        let day = 86_400_000;
+        assert_eq!(
+            CallIndexRecord::tombstone_for(20_000 * day + day - 1),
+            Some(tomb.clone())
+        );
+        assert_eq!(CallIndexRecord::tombstone_for(0), None);
+        assert_eq!(CallIndexRecord::tombstone_for(u64::MAX), None);
+        // Expired only once the expiry day is over: at least 45 days.
+        assert!(!tomb.tombstone_expired(20_045 * day + day - 1));
+        assert!(tomb.tombstone_expired(20_046 * day));
+        assert!(!line.tombstone_expired(u64::MAX), "a line never");
         // No M1 layout: a first byte >= 32 is no record.
         let mut m1 = vec![40u8];
         m1.extend_from_slice(&b[1..]);
@@ -8977,12 +9055,10 @@ mod tests {
             CallIndexRecord::decode(&edge.encode().unwrap()).unwrap(),
             edge
         );
-        // `Debug` redacts the line id; a tombstone shows only that it is one.
+        // `Debug` redacts the line id; a tombstone shows only that it is
+        // one (no day).
         assert!(!format!("{line:?}").contains("a.7"));
-        assert_eq!(
-            format!("{:?}", CallIndexRecord::Tombstone),
-            "CallIndexRecord::Tombstone"
-        );
+        assert_eq!(format!("{tomb:?}"), "CallIndexRecord::Tombstone");
         assert_eq!(NS_CALLIDX, "callidx");
         assert_eq!(call_index_key("g:ab", 1234), "g:ab/1234");
     }

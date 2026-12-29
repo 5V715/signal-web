@@ -46,7 +46,9 @@ use crate::kept::{
     self, KeptRecord, NS_KEEPQ, NS_KEPT, NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
 use crate::media;
-use crate::model::{Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus};
+use crate::model::{
+    CallIndexRecord, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, NS_CALLIDX,
+};
 use crate::receive::{
     NS_MSGIDX, get_conversation, get_message, msg_ns, put_conversation, put_message, titled,
 };
@@ -225,6 +227,27 @@ async fn track_with<B: KvBackend + Clone>(
     }
 }
 
+/// Delete every call tombstone whose expiry day is over at server time
+/// `now_server_ms` (buffered; [`CallIndexRecord::tombstone_expired`]: kept
+/// [`crate::model::TOMBSTONE_DAYS`] days after the deletion, owner ruling).
+/// How many went. An unreadable entry is left (it counts as a tombstone).
+async fn remove_expired_tombstones<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    now_server_ms: u64,
+) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for (key, rec) in store
+        .list_with_lenient(NS_CALLIDX, CallIndexRecord::decode)
+        .await?
+    {
+        if rec.tombstone_expired(now_server_ms) {
+            store.delete(NS_CALLIDX, &key).await?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Drop `m`'s index entries (timed and pending; buffered), for a message
 /// deleted outside the sweep.
 pub(crate) async fn untrack<B: KvBackend + Clone>(
@@ -254,6 +277,8 @@ pub(crate) struct Swept {
     pub cleared: Vec<Message>,
     /// Pending timers started.
     pub started: usize,
+    /// Expired call tombstones removed ([`remove_expired_tombstones`]).
+    pub tombstones: usize,
     /// A storage error reading a name record for a conversation's title.
     /// It comes after every write of the sweep (they stand); that
     /// conversation has no `ConversationUpdated` in `events`. Commit and
@@ -263,7 +288,7 @@ pub(crate) struct Swept {
 
 impl Swept {
     pub(crate) fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.started == 0
+        self.removed.is_empty() && self.started == 0 && self.tombstones == 0
     }
 }
 
@@ -341,6 +366,7 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
         }
         store.delete(NS_EXPIRY, &key).await?;
     }
+    out.tombstones = remove_expired_tombstones(store, now_server_ms).await?;
     // A reply removed later in the same sweep needs no update.
     out.cleared.retain(|r| !out.removed.contains(&r.id));
     // Every write first (unread fix-ups), then the titles: a storage error

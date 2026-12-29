@@ -181,7 +181,7 @@ Copy (D `_locales/en/messages.json`):
     - the `groupCallUpdate`'s sent timestamp;
     - the sync's `timestamp`.
   - If that id is already taken by another message, `ts + 1` is tried, up to 16 times; then the event is dropped.
-  - `callidx` maps `(conv id, call id)` to the line id and the call-history timestamp. That timestamp can move earlier (`groupCallUpdate`, a `CallEvent`, per `transitionTimestamp` CD L744-823); the line's own `ts` and id never change.
+  - `callidx` maps `(conv id, call id)` to the line id and the call-history timestamp. That timestamp moves per `transitionTimestamp` (CD L744-823), which only keeps it or takes the later one, so a `CallEvent` never moves it earlier; only a `groupCallUpdate` can (CD L1773-1777). The line's own `ts` and id never change. (Corrected in Task 4 fix round 1.)
   - Desktop takes `Date.now()` at ringing (CS L3797, L3908, L4012). signal-web never stores browser-clock times.
 - **R8 Hangups resolve lines; rings follow (changed 2026-12-29).**
   - A hangup or ring update applies to the line found by (sender's chat, call id) through `callidx`, as Desktop's call history does. It ends the matching ring, if one is up, whether or not a line is found (the line may be gone by its timer; RingRTC drives the ring). (Corrected in Task 4.)

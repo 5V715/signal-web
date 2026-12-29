@@ -13592,6 +13592,65 @@ fn a_request_offer_to_our_pni_leaves_nothing() {
     });
 }
 
+/// Facts §12.6: a `CallEvent` or `CallLogEvent` counts only as a sync
+/// from one of our own other devices (`on_sync_message`'s gate): not from
+/// a contact, not from this device.
+#[test]
+fn call_syncs_count_only_from_our_other_devices() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        let aid = a.service_id_string();
+        let c = Conversation {
+            id: aid.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        use sp::sync_message::call_event::{Direction, Event as E, Type};
+        let sync = || sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallEvent(
+                sp::sync_message::CallEvent {
+                    conversation_id: Some(uuid::Uuid::from(a).into_bytes().to_vec()),
+                    call_id: Some(1),
+                    timestamp: Some(T0),
+                    r#type: Some(Type::AudioCall as i32),
+                    direction: Some(Direction::Outgoing as i32),
+                    event: Some(E::Accepted as i32),
+                },
+            )),
+            ..Default::default()
+        };
+        let me = us.aci.service_id_string();
+        // From a contact; from this device.
+        let from_contact = decrypted_from(&aid);
+        let mut this_device = decrypted_from(&me);
+        this_device.device = DeviceId::try_from(OUR_DEVICE).unwrap();
+        for d in [from_contact, this_device] {
+            assert!(rx.on_sync_message(&d, T0, sync()).await.unwrap().is_empty());
+            assert!(us.messages(&aid).await.is_empty());
+            assert!(rx.take_call_ops().is_empty());
+        }
+        // From our other device (1): the line.
+        let evs = rx
+            .on_sync_message(&decrypted_from(&me), T0, sync())
+            .await
+            .unwrap();
+        assert_eq!(added(&evs).len(), 1);
+        assert_eq!(us.messages(&aid).await.len(), 1);
+    });
+}
+
 /// Desktop removes a call message from its cache before handling it
 /// (`MessageReceiver` L2851): its plaintext never reaches `unprocessed`.
 #[test]
