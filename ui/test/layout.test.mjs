@@ -484,3 +484,40 @@ test("call_bar_stacks_and_reads_like_desktop", () => {
   assert.equal(prop(".call-decline > svg", "width"), "24px");
   assert.equal(prop(".call-decline > svg", "height"), "24px");
 });
+
+test("row_menu_css_has_both_looks", () => {
+  // Desktop's context menu (and tablet's): a transparent full-window layer that catches the
+  // outside click, the box at --x / --y (main.ts openRowMenu, CSSOM only).
+  assert.equal(prop(".row-menu", "position"), "fixed");
+  assert.equal(prop(".row-menu", "inset"), "0");
+  assert.equal(prop(".row-menu", "background"), undefined, "a context menu dims nothing (no backdrop)");
+  assert.equal(prop(".row-menu .action-box", "position"), "fixed");
+  assert.equal(prop(".row-menu .action-box", "left"), "var(--x, 0px)");
+  assert.equal(prop(".row-menu .action-box", "top"), "var(--y, 0px)");
+  const rules = sectionRules();
+  // Tablet keeps the desktop box (the section's bottom-sheet .action-box rule would widen it).
+  assert.equal(valIn(rules, ":root[data-layout] .row-menu .action-box", "width"), "auto");
+  assert.equal(valIn(rules, ":root[data-layout] .row-menu .action-box", "border-radius"), prop(".row-menu .action-box", "border-radius"));
+  // The phone: Android's SignalContextMenu (signal_context_menu.xml minWidth 200dp, corner radius
+  // 18dp; signal_context_menu_item.xml padding 16/13dp, 24dp icon, 16dp gap, BodyLarge).
+  const P = ':root[data-layout="phone"] .row-menu';
+  assert.equal(valIn(rules, `${P} .action-box`, "min-width"), "200px");
+  assert.equal(valIn(rules, `${P} .action-box`, "border-radius"), "18px");
+  assert.equal(valIn(rules, `${P} .action-item`, "padding"), "13px 16px");
+  assert.equal(valIn(rules, `${P} .action-item`, "gap"), "16px");
+  assert.equal(valIn(rules, `${P} .action-item`, "font-size"), "16px");
+  assert.ok(parseFloat(valIn(rules, `${P} .action-item`, "min-height")) >= 48, "Android's 48 dp touch target");
+  assert.equal(valIn(rules, `${P} .action-item > svg`, "width"), "24px");
+  assert.equal(valIn(rules, `${P} .action-item > svg`, "height"), "24px");
+  // Theme variables only: no colour literal in any row-menu rule.
+  const all = [...RULES, ...rules].filter(([sels]) => sels.some((s) => s.includes(".row-menu")));
+  assert.ok(all.length >= 5, "the rules are there");
+  for (const [sels, decls] of all) {
+    for (const [k, v] of decls) {
+      assert.doesNotMatch(v, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i, `${sels.join(",")} ${k}`);
+      if (/^(color|background|background-color|border|border-color|outline|box-shadow)$/.test(k)) {
+        assert.match(v, /var\(--|^(transparent|none|0|inherit)$/, `${sels.join(",")} ${k}: ${v}`);
+      }
+    }
+  }
+});

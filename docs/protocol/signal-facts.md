@@ -4316,6 +4316,66 @@ The header menu (renderer `main.ts` `openOverflow`, `requestPin`, `PIN_TEXT`):
   limit text for `full` and "An error has occurred" (`icu:Toast--error`, L3415-3418) for
   `failed`, `unavailable` and `locked`.
 
+The chat list's row menu (renderer `main.ts` `rowGestures`, `openRowMenu`, `closeRowMenu`,
+`refreshRowMenu`; `render.ts` `pinIcon`; `renderer.css` `.row-menu`). Android at
+`c05596c69b6af86bd7383ff32c30090f6d80d0d2`, paths under `app/src/main/`:
+
+- **Desktop's chat-list context menu, CONFIRMED**
+  (`ts/components/leftPane/LeftPaneConversationListItemContextMenu.dom.tsx` L161-191, an
+  `AxoContextMenu` around the row; `ts/state/smart/LeftPaneConversationListItemContextMenu.preload.tsx`
+  L49-61, L99-100; `BaseConversationListItem.dom.tsx` L313-318; `LeftPane.preload.tsx`
+  L139-142): mark read or unread, then "Pin chat" (`icu:pinConversation`, symbol `pin`) or
+  "Unpin chat" (`icu:unpinConversation`, symbol `pin-slash`), then mute, folders, archive and
+  delete. No acceptance or block check: every listed row has it. signal-web: on desktop and
+  tablet a `contextmenu` on a row (a right click, the ContextMenu key, Shift+F10) opens a menu
+  with that one entry at the pointer, clamped inside the window; a keyboard menu (no pointer:
+  (0, 0) or button −1) opens under the row (signal-web's own rule). A touch long press on tablet
+  opens the same menu at the finger.
+- **Android's long-press popup, CONFIRMED** (`conversationlist/ConversationListFragment.java`
+  L1418-1420, L1422-1455, L1492-1494): a long press on a row opens a `SignalContextMenu` anchored
+  to the row, offset 12 dp / 12 dp; it lists Mark read or unread, "Pin"
+  (`ConversationListFragment_pin`, `res/values/strings.xml` L762, `symbol_pin_24`) or "Unpin"
+  (`ConversationListFragment_unpin`, L763, `symbol_pin_slash_24`), Mute, Select, folder,
+  Archive, Delete; the selection bar comes only after Select. Search rows (L2020,
+  `isFromSearch`) omit only Select and the folder entries (L1468, L1478). signal-web: on the
+  phone the long press (`LONG_PRESS_MS`, cancelled by a move past `MOVE_SLOP_PX`, so a scroll
+  opens nothing) opens a popup with the one entry and our own 24 px pin or pin-slash drawing,
+  12 px in from the row's start and 12 px under it; the release's click is swallowed, so the
+  chat does not open. Android's own `contextmenu` during the press opens it at once (one popup).
+- **The popup's metrics, CONFIRMED** (`components/menu/SignalContextMenu.kt` L43, L52, L57-111;
+  `res/layout/signal_context_menu.xml` L9; `res/layout/signal_context_menu_item.xml` L11-14,
+  L18-19, L27-29; `res/drawable/signal_context_menu_background.xml`; `res/values/dimens.xml`
+  L200): at least 200 dp wide, corners 18 dp on `signal_colorSurface2`, elevation 20; each item
+  padded 16 dp sideways and 13 dp up and down, a 24 dp icon and the title 16 dp after it in
+  `Signal.Text.BodyLarge` (`core/ui/src/main/res/values/text_styles.xml` L36-38, parent
+  Material 3 BodyLarge: 16 sp, INFERRED from Material, not in the repo), so 13 + 24 + 13 = 50 dp tall. Below the row, else
+  above it, else centred on it (`show`). signal-web: the same numbers in px on `--surface` with
+  a `--border` line. **DIFFERS:** no shadow (the renderer's colours are theme variables only)
+  and the row is not drawn selected while the popup shows (L1438 `setSelected`).
+- **The limit, CONFIRMED** (Desktop as for the header; Android `ConversationListFragment.java`
+  L1283-1300: `toPin.size() + pinnedCount > pinnedChatLimit` → the snackbar "You can only pin up
+  to %1$d chats", `conversation_list__you_can_only_pin_up_to_d_chats`, L4074, nothing pinned).
+  signal-web: the row menu runs the header's `requestPin`, so the same listed-pins count (a
+  pinned chat removed while open does not count), the same toast in the status region, and the
+  same in-flight map: while a request of the chat runs its entry is disabled and muted.
+- **Closing, signal-web:** Escape, a click outside, choosing the entry, a lock,
+  a wipe, a screen change, a layout change and a list redraw without the row (the chat removed,
+  or filtered out by the search) close it. A user close puts focus back on the row (its current
+  node after a redraw); choosing the entry does too. A redraw that keeps the row keeps the menu
+  open and updates its entry (label, icon, disabled).
+- **DIFFERS: only the Pin entry.** Desktop's menu and Android's popup also hold read or unread,
+  mute, archive, delete (Android: Select, folders); signal-web offers none of those yet, so each
+  menu has the one entry.
+- **DIFFERS: the desktop and tablet entry has no icon.** Desktop's items carry the `pin` /
+  `pin-slash` symbols; signal-web's desktop menus (row and header) show the label only. The
+  phone's popup has the icon, as Android's.
+- **DIFFERS: the header offers Pin for chats Desktop calls unaccepted** (above): signal-web's UI
+  has no acceptance flag, so both menus offer it for every listed chat.
+- **DIFFERS: no optimistic pin** (the owner, 2026-12-29). Desktop and Android show a pin at
+  once; signal-web shows it after the write is saved, when the core's conversation update comes.
+- **DIFFERS: a constant limit of 4** (`PIN_LIMIT`): neither Desktop's `global.pinnedChatLimit` nor
+  Android's `RemoteConfig.pinnedChatLimit()` is read, as signal-web reads no remote config.
+
 ## 8. Phone layout and installed app
 
 Spec: `docs/superpowers/specs/2026-12-23-mobile-pwa-design.md`; plan rulings R4-R6.

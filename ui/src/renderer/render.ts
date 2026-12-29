@@ -68,6 +68,21 @@ export function themeIcon(kind: "sun" | "moon", doc: Document = document): SVGEl
 }
 
 /**
+ * The pin icon of the phone's row menu (Android's symbol_pin_24 / symbol_pin_slash_24 are its
+ * model, this is our own drawing): a 24 px line pushpin in currentColor, "unpin" crossed by a
+ * slash. Decorative (the entry's label names it). Built element by element.
+ */
+export function pinIcon(kind: "pin" | "unpin", doc: Document = document): SVGElement {
+  const svg = svgEl("svg", {
+    viewBox: "0 0 24 24", width: "24", height: "24", fill: "none", stroke: "currentColor",
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round",
+    "aria-hidden": "true", focusable: "false", "data-icon": kind,
+  }, doc);
+  svg.appendChild(svgEl("path", { d: "M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6zM12 14v7" + (kind === "unpin" ? "M3 3l18 18" : "") }, doc));
+  return svg;
+}
+
+/**
  * The notification bell's icon, 20 px, currentColor, one path: the bell, plus a slash
  * ("bell-off"), a dot for the person ("bell-name") or two text lines ("bell-message"); kept
  * this simple so they stay apart at 20 px. Built element by element.

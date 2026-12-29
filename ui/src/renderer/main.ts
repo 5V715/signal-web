@@ -20,7 +20,7 @@ import {
 import {
   ATTACHMENT_ERROR_TEXT, MEDIA_TEXT, SIZE_STEPS, conversationKind, conversationTitle, el, historyText, imageType, mediaBackfillText, mediaCapText,
   mediaDaysLabel, mediaDoneText, mediaPeriodText, mediaLoadBytes, mediaPickDays, mediaPickSize, mediaProgressText, mediaSizeMax,
-  mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon,
+  mediaWindowText, renderAttachmentTile, renderConversationRow, renderMessage, renderQr, sizeAt, sizePos, themeIcon, bellIcon, pinIcon,
   sendStateOf, type MediaPick, type MediaTable, type TileView,
   renderSending, renderWaiting, updateSending, type FailedSendView, type SendingView, renderPendingText,
   attachIcon, officialBadge, renderDraft, renderAvatar, renderReactorList, reactorTabs, type RichHandlers,
@@ -234,6 +234,9 @@ export interface RendererWindow {
   getComputedStyle?(el: Element): { transitionDuration: string };
   /** The platform, for the style shortcuts' ⌘ or Ctrl (plan R10). Absent in tests: not macOS. */
   navigator?: { platform?: string };
+  /** The window's size, to keep the chat list's row menu inside it. Absent in tests: not clamped. */
+  innerWidth?: number;
+  innerHeight?: number;
 }
 
 /** Injected for tests: the photo codec (default: the browser's). */
@@ -529,6 +532,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
    * a wipe or a screen change answers nothing, so it clears this (memory only).
    */
   const pinsPending = new Map<string, boolean>();
+  /**
+   * The chat list's open row menu (Desktop's context menu; Android's long-press popup on the
+   * phone): its chat, its overlay and the row it was opened on (redrawn rows: found again by id).
+   * One sheet-level overlay like the others; memory only.
+   */
+  let rowMenu: { convId: string; node: HTMLElement; row: HTMLElement } | null = null;
 
   // ---- the back chain (phone and tablet) --------------------------------------------------
   // The shell owns the history; this renderer only says which levels it has open (navPush,
@@ -544,7 +553,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const out: NavLevel[] = [];
     if (st.current !== null) out.push("chat");
     if (viewer) out.push("viewer");
-    if (action || reactors || mediaDialog || emojiDialog || overflow) out.push("sheet");
+    if (action || reactors || mediaDialog || emojiDialog || overflow || rowMenu) out.push("sheet");
     return out;
   }
 
@@ -788,6 +797,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     endRowPress();
     quietly(() => {
       closeOverflow(false);
+      closeRowMenu(false);
       closeReactions("drop");
       closeAction("drop");
       closeEmojiDialog(false);
@@ -2117,6 +2127,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       rows.push(el("p", "muted pad", st.convs.size ? "No matches." : "No chats yet.", doc));
     }
     ui.list.replaceChildren(...rows);
+    refreshRowMenu();
   }
 
   function sortedMsgs(): Message[] {
@@ -3342,7 +3353,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
 
   function busy(): boolean {
-    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null || overflow !== null;
+    return action !== null || reactors !== null || viewer !== null || mediaDialog !== null || emojiDialog !== null || overflow !== null
+      || rowMenu !== null;
   }
 
   // ---- the top bars' menus: the list's ⋮ and the chat header's menu ------------------
@@ -3467,12 +3479,148 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     overflow = null;
     o.node.remove();
     o.opener.setAttribute("aria-expanded", "false");
-    if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action) root.inert = false;
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action && !rowMenu) root.inert = false;
     reportNav();
     if (!refocus) return;
     // The chat's header may have been drawn again meanwhile: its current ⋮.
     const back = doc.body.contains(o.opener) ? o.opener : o.kind === "list" ? ui.listOverflow : ui.chatOverflow;
     back?.focus?.();
+  }
+
+  // ---- the chat list's row menu (pin from web Task 6, facts 7.9) ----------------------------
+  // Desktop's chat-list context menu (LeftPaneConversationListItemContextMenu: right click, the
+  // ContextMenu key, Shift+F10) on desktop and tablet, with its one entry signal-web has, "Pin
+  // chat" / "Unpin chat", at the pointer. On the phone Android's long-press popup
+  // (ConversationListFragment L1422-1494, SignalContextMenu): "Pin" / "Unpin" with the pin icon,
+  // 12 px in from the row's start and 12 px under it. Every listed row, search results too.
+
+  /** Room kept between a clamped menu and the window's edge. */
+  const ROW_MENU_EDGE_PX = 8;
+  /** Android's SignalContextMenu offsets from the row (offsetX/offsetY 12 dp, L1492-1494). */
+  const ROW_MENU_OFFSET_PX = 12;
+
+  /** The chat whose drawn row `t` is in (the list's own rows only), or null. */
+  function rowConvOf(t: EventTarget | null): { convId: string; row: HTMLElement } | null {
+    const row = (t as HTMLElement | null)?.closest?.(".conv") as HTMLElement | null | undefined;
+    if (!row) return null;
+    for (const [convId, r] of rowEls) if (r === row) return { convId, row };
+    return null;
+  }
+
+  /** The row menu's entry for `convId` now: the layout's label, and on the phone its icon. */
+  function rowMenuEntry(convId: string): ActionEntry {
+    const pinned = isPinned(convId);
+    const phone = layout.mode === "phone";
+    const act = (): void => {
+      if (pinsPending.has(convId)) return; // disabled until its answer comes
+      closeRowMenu(true);
+      requestPin(convId);
+    };
+    if (!phone) return { label: pinned ? PIN_TEXT.unpin : PIN_TEXT.pin, act };
+    return { label: pinned ? PIN_TEXT.phoneUnpin : PIN_TEXT.phonePin, act, icon: () => pinIcon(pinned ? "unpin" : "pin", doc) };
+  }
+
+  /**
+   * Open the row menu of `convId` on `row`. `at`: the pointer (desktop and tablet open there);
+   * null (a keyboard menu) anchors it under the row. The phone always anchors it to the row.
+   */
+  function openRowMenu(convId: string, row: HTMLElement, at: { x: number; y: number } | null): void {
+    if (st.screen !== "chats" || busy() || rowEls.get(convId) !== row) return;
+    const box = renderActionMenu([rowMenuEntry(convId)], doc);
+    box.setAttribute("aria-label", LAYOUT_TEXT.moreOptions);
+    const overlay = el("div", "row-menu", "", doc);
+    // The click a long press's release sends to the layer now under the finger closes nothing
+    // (the capture listener takes it first in a browser).
+    overlay.addEventListener("click", (e) => {
+      if (e.target !== overlay) return;
+      if (takeSwallowedClick()) return;
+      closeRowMenu(true);
+    });
+    // Never the browser's menu over this one. It closes nothing: Android sends its own long-press
+    // contextmenu to the layer now under the finger, right after our timer opened the popup.
+    overlay.addEventListener("contextmenu", (e) => e.preventDefault());
+    modalKeys(overlay, () => closeRowMenu(true));
+    overlay.appendChild(box);
+    doc.body.appendChild(overlay);
+    root.inert = true;
+    rowMenu = { convId, node: overlay, row };
+    placeRowMenu(box, row, at);
+    refreshRowMenu();
+    box.querySelector<HTMLElement>("[role=menuitem]")?.focus?.();
+    reportNav();
+  }
+
+  /** Set the menu box's --x / --y: at the pointer, or by the row; clamped inside the window. */
+  function placeRowMenu(box: HTMLElement, row: HTMLElement, at: { x: number; y: number } | null): void {
+    const rectOf = (n: HTMLElement): DOMRect | null => typeof n.getBoundingClientRect === "function" ? n.getBoundingClientRect() : null;
+    const r = rectOf(row);
+    const own = rectOf(box);
+    const w = own?.width ?? 0;
+    const h = own?.height ?? 0;
+    let x: number;
+    let y: number;
+    if (layout.mode === "phone") {
+      // SignalContextMenu.show: under the row; above it when there is no room; else centred on it.
+      const top = r?.top ?? 0;
+      const bottom = r?.bottom ?? 0;
+      const ih = win.innerHeight ?? 0;
+      x = (r?.left ?? 0) + ROW_MENU_OFFSET_PX;
+      y = bottom + ROW_MENU_OFFSET_PX;
+      if (ih > 0 && y + h > ih) {
+        y = top - h - ROW_MENU_OFFSET_PX >= 0 ? top - h - ROW_MENU_OFFSET_PX : (top + bottom) / 2 - h / 2;
+      }
+    } else if (at !== null) {
+      x = at.x;
+      y = at.y;
+    } else {
+      x = r?.left ?? 0;
+      y = r?.bottom ?? 0;
+    }
+    // Inside the window (no size known, as in a test document: as computed).
+    const iw = win.innerWidth ?? 0;
+    const ih = win.innerHeight ?? 0;
+    if (iw > 0) x = Math.max(ROW_MENU_EDGE_PX, Math.min(x, iw - w - ROW_MENU_EDGE_PX));
+    if (ih > 0) y = Math.max(ROW_MENU_EDGE_PX, Math.min(y, ih - h - ROW_MENU_EDGE_PX));
+    box.style.setProperty("--x", `${Math.round(x)}px`);
+    box.style.setProperty("--y", `${Math.round(y)}px`);
+  }
+
+  /**
+   * After the list was drawn (or a pin answer): the row menu follows its chat's row (a redraw
+   * makes a new node), its pin state and whether a request is in flight; a chat no longer drawn
+   * (removed, filtered out) closes it.
+   */
+  function refreshRowMenu(): void {
+    const m = rowMenu;
+    if (!m) return;
+    const row = rowEls.get(m.convId);
+    if (!row) { closeRowMenu(false); return; }
+    m.row = row;
+    const item = m.node.querySelector<HTMLElement>("[role=menuitem]");
+    if (!item) return;
+    const e = rowMenuEntry(m.convId);
+    setEntryLabel(item, e.label);
+    const icon = item.querySelector("svg");
+    if (icon && e.icon) {
+      const next = e.icon();
+      next.setAttribute("aria-hidden", "true");
+      icon.replaceWith(next);
+    }
+    if (pinsPending.has(m.convId)) item.setAttribute("aria-disabled", "true");
+    else item.removeAttribute("aria-disabled");
+  }
+
+  /** Close the row menu; `refocus` (a user close): focus back on its row (its current node). */
+  function closeRowMenu(refocus: boolean): void {
+    const m = rowMenu;
+    if (!m) return;
+    rowMenu = null;
+    m.node.remove();
+    if (!viewer && !mediaDialog && !reactors && !emojiDialog && !action && !overflow) root.inert = false;
+    reportNav();
+    if (!refocus) return;
+    const row = rowEls.get(m.convId) ?? (doc.body.contains(m.row) ? m.row : null);
+    row?.focus?.();
   }
 
   function openMenu(msgId: string): void {
@@ -3564,8 +3712,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     id: string; node: HTMLElement; pointerId: number; x0: number; y0: number; timer: number | null;
     mode: "pending" | "swipe" | "scroll" | "pressed";
   } | null = null;
-  /** A press on a chat row (a long press opens nothing; it only swallows its click). */
-  let rowPress: { pointerId: number; x0: number; y0: number; timer: number | null } | null = null;
+  /** A press on a chat row (`convId`'s): a long press opens its row menu and swallows its click. */
+  let rowPress: { convId: string; pointerId: number; x0: number; y0: number; timer: number | null } | null = null;
   /** A long press fired: the click that follows its release is not a tap. */
   let swallowClick = false;
   /** The pointer of that long press, until its release (then the swallow lasts SWALLOW_MS). */
@@ -3718,16 +3866,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     openSheet(g.id);
   }
 
-  /** The chat list's long press: it swallows the click that follows, so the chat does not open. */
+  /**
+   * The chat list's gestures: a touch long press on a row opens its row menu (Android's popup on
+   * the phone) and swallows the click that follows, so the chat does not open; a move past
+   * MOVE_SLOP_PX first is a scroll (the browser's) and opens nothing. A contextmenu on a row (a
+   * right click, the ContextMenu key, Shift+F10; Android's own long press) opens it in every layout.
+   */
   function rowGestures(list: HTMLElement): void {
     list.addEventListener("pointerdown", (e) => {
       if (!touchPointer(e) || !newPress(e)) return;
-      if (!(e.target as HTMLElement | null)?.closest?.(".conv")) return;
-      const p: NonNullable<typeof rowPress> = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null };
+      const hit = rowConvOf(e.target);
+      if (!hit) return;
+      const p: NonNullable<typeof rowPress> = { convId: hit.convId, pointerId: e.pointerId, x0: e.clientX, y0: e.clientY, timer: null };
       rowPress = p;
       p.timer = win.setTimeout?.(() => {
         p.timer = null;
-        if (rowPress === p) armSwallow(p.pointerId);
+        if (rowPress === p) rowLongPress(p);
       }, LONG_PRESS_MS) ?? null;
     });
     list.addEventListener("pointermove", (e) => {
@@ -3738,7 +3892,33 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     for (const t of ["pointerup", "pointercancel"]) {
       list.addEventListener(t, (e) => { if (rowPress && (e as Partial<Pointer>).pointerId === rowPress.pointerId) endRowPress(); });
     }
-    list.addEventListener("contextmenu", (e) => { if (layout.touch) e.preventDefault(); });
+    list.addEventListener("contextmenu", (e) => {
+      const hit = rowConvOf(e.target);
+      // Outside a row: touch keeps the browser's menu away (as before); desktop leaves it alone.
+      if (!hit) {
+        if (layout.touch) e.preventDefault();
+        return;
+      }
+      e.preventDefault();
+      const p = rowPress;
+      if (p && p.convId === hit.convId) { rowLongPress(p); return; }
+      endRowPress();
+      // A finger still down (a press that started no gesture, as in the edge zone): the click
+      // of its release is swallowed as after a long press.
+      if (touchDown !== null) armSwallow(touchDown);
+      const m = e as MouseEvent;
+      // A keyboard menu has no pointer: (0, 0), or button -1.
+      const keyboard = m.button === -1 || (m.clientX === 0 && m.clientY === 0);
+      openRowMenu(hit.convId, hit.row, keyboard ? null : { x: m.clientX, y: m.clientY });
+    });
+  }
+
+  /** The row press `p` became a long press: its row's menu opens, the click of its release is swallowed. */
+  function rowLongPress(p: NonNullable<typeof rowPress>): void {
+    armSwallow(p.pointerId);
+    endRowPress();
+    const row = rowEls.get(p.convId);
+    if (row) openRowMenu(p.convId, row, { x: p.x0, y: p.y0 });
   }
 
   // The click a long press ends with (on the message, or on the sheet now under the finger) is
@@ -5105,6 +5285,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         pinsPending.delete(u.convId);
         if (st.screen !== "chats" || !st.convs.has(u.convId)) return;
         refreshPinEntry();
+        refreshRowMenu();
         setCallStatus(u.code === "full" ? PIN_TEXT.full : ACTION_TOAST.error);
         return;
       case "messageRemoved": {
@@ -5251,6 +5432,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       case "layout": {
         // Only the attributes: renderer.css switches on them (no inline style).
         const was = layout.mode;
+        const wasTouch = layout.touch;
         layout = { mode: u.mode, touch: u.touch };
         // The shell has no entries on desktop (it collapsed them); from desktop, the open
         // levels get theirs. Phone <-> tablet keeps them.
@@ -5267,6 +5449,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           // The touch sheet has no style without touch (renderer.css): it closes as by the user.
           if (action?.node.classList.contains("action-sheet")) closeAction("user");
         }
+        // The row menu's look and place are the layout's (Desktop's menu at the pointer, the
+        // phone's popup at the row): it goes with any layout change.
+        if (was !== u.mode || wasTouch !== u.touch) closeRowMenu(false);
         refreshLayout();
         // A card dismissed on phone shows again on tablet or desktop (their bar is unchanged).
         refreshCallBar();
