@@ -3731,7 +3731,7 @@ where
     /// else to that message (ours; the last of them to arrive, as the list
     /// keeps arrival order: a `sent_ts` is the reactor's own claim); else
     /// for the incoming message itself. [`NotifyOutcome::Fixed`]: the
-    /// setting is "No name or content" (or unreadable);
+    /// setting is "No name or content" (or the setting is unreadable);
     /// [`NotifyOutcome::Nothing`]: the message is a call-history line (at
     /// every setting), or it is missing, deleted or not
     /// incoming (for a reaction, not ours, or no reaction from someone else
@@ -3755,11 +3755,11 @@ where
         if content == NotifyContent::NoNameOrMessage {
             // A call-history line has no notification of its own at any
             // level (plan R11: the call's is the fixed "Incoming call").
-            // Anything else, an unreadable record too, is the fixed text.
+            // Anything else, a missing message too, is the fixed text; a
+            // record that cannot be read is an error, as at the other
+            // levels (the worker then shows the fixed text).
             let call = crate::receive::get_message(&store, conv_id, msg_id)
-                .await
-                .ok()
-                .flatten()
+                .await?
                 .is_some_and(|m| m.call.is_some());
             return Ok(if call {
                 NotifyOutcome::Nothing

@@ -934,8 +934,10 @@ pub(crate) async fn with_member_names<B: KvBackend + Clone>(
     if !m.outgoing && m.conv_id.starts_with("g:") {
         v.sender_name = Some(names.name(store, &m.sender).await);
     }
-    // An incoming group call line's creator, by name ("Unknown member" for
-    // one that does not parse; no lookup then).
+    // An incoming group call line's creator, by name, as a quote's author:
+    // `MemberNames::name` (`names::member_name`, with its cache), "Unknown
+    // member" for one that does not parse (no lookup then), "You" for our
+    // own ACI.
     if let Some(creator) = m.call.as_ref().and_then(|c| c.creator.as_deref()) {
         // Boxed: kept off the stack of the (large) receive futures.
         let name = Box::pin(quote_author_name(store, creator, names)).await;

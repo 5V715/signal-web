@@ -974,3 +974,47 @@ fn call_lines_have_no_notification_text() {
     }
     pool.run_until(client.lock());
 }
+
+/// At "No name or content" a record that cannot be read is an error, as at
+/// the other levels (never "not a line" by default); the error names no id
+/// and no content, and the worker shows the fixed text for it.
+#[test]
+fn unreadable_record_is_an_error_at_every_content_level() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let bob = random_aci().service_id_string();
+    accepted_direct(&mut pool, &client, &bob, &me);
+    let m = msg(&bob, &bob, T0 - 1_000, "secret plans", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        store
+            .put_encoded(&crate::receive::msg_ns(&bob), &m.id, &[10, 0xff])
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    for content in [
+        NotifyContent::NoNameOrMessage,
+        NotifyContent::NameOnly,
+        NotifyContent::NameAndMessage,
+    ] {
+        set(&mut pool, &client, content);
+        let r = pool.run_until(client.notification_outcome(&bob, &m.id, false));
+        let Err(err) = r else {
+            panic!("{content:?}: {r:?}")
+        };
+        let text = err.to_string();
+        assert!(
+            !text.contains(&bob) && !text.contains("secret") && !text.contains("1799"),
+            "{content:?}: {text}"
+        );
+        assert!(
+            pool.run_until(client.notification_text(&bob, &m.id, false))
+                .is_err(),
+            "{content:?}"
+        );
+    }
+    pool.run_until(client.lock());
+}

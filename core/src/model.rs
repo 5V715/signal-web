@@ -968,9 +968,12 @@ pub struct CallView {
     pub video: bool,
     pub incoming: bool,
     pub status: CallViewStatus,
-    /// An incoming group line's creator, by display name
-    /// ([`crate::names::member_name`]: "Unknown member" without a name;
-    /// never an id). [`MessageView::from`] leaves it `None`; the views the
+    /// An incoming group line's creator, by display name, as a quote's
+    /// author is named (`receive::quote_author_name`, through
+    /// [`crate::names::member_name`]): the contact's name, "Unknown member"
+    /// without one or for a creator that is no ACI, and "You" for our own
+    /// ACI (which a valid line never names: a creator is only on incoming
+    /// lines); never an id. [`MessageView::from`] leaves it `None`; the views the
     /// UI gets fill it ([`crate::receive::with_member_names`]). Left out of
     /// the JSON when `None`. `Debug` redacts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8765,6 +8768,12 @@ mod tests {
         b.quote = full_v6_message().quote;
         assert!(b.quote.is_some());
         bad.push(("a quote", b));
+        let mut b = direct.clone();
+        b.not_delivered = vec![Aci::from_uuid_bytes([7; 16])];
+        bad.push(("not delivered", b));
+        let mut b = direct.clone();
+        b.not_kept = Some(NotKept::Full);
+        bad.push(("not kept", b));
         bad.push(("pending group", call_line(true, CallStatus::Pending, None)));
         for status in [
             CallStatus::Ringing,
@@ -8796,6 +8805,16 @@ mod tests {
                 decode_message(&encode_v10_unchecked(m)).is_err(),
                 "read: {what}"
             );
+            // The control: the same record without its call line is valid,
+            // so the call line's own check is what refuses it.
+            let mut plain = m.clone();
+            plain.call = None;
+            assert!(encode_message(&plain).is_ok(), "control write: {what}");
+            assert_eq!(
+                decode_message(&encode_v10_unchecked(&plain)).unwrap(),
+                plain,
+                "control read: {what}"
+            );
         }
         // The edges are kept.
         let edge = "a".repeat(MAX_CALL_CREATOR_BYTES);
@@ -8823,6 +8842,30 @@ mod tests {
         assert!(!dbg.contains(ACI_A) && !dbg.contains(&u64::MAX.to_string()));
         let dbg = format!("{:?}", direct.call.unwrap());
         assert!(!dbg.contains("1234"), "{dbg}");
+    }
+
+    /// Each status's stored byte (postcard variant index): a reorder of
+    /// [`CallStatus`] would silently change stored lines.
+    #[test]
+    fn call_status_bytes_are_pinned() {
+        for (status, byte) in [
+            (CallStatus::Pending, 0u8),
+            (CallStatus::Accepted, 1),
+            (CallStatus::Missed, 2),
+            (CallStatus::Declined, 3),
+            (CallStatus::Ringing, 4),
+            (CallStatus::GenericGroupCall, 5),
+            (CallStatus::OutgoingRing, 6),
+            (CallStatus::Joined, 7),
+        ] {
+            assert_eq!(
+                postcard::to_allocvec(&status).unwrap(),
+                [byte],
+                "{status:?}"
+            );
+            assert_eq!(postcard::from_bytes::<CallStatus>(&[byte]).unwrap(), status);
+        }
+        assert!(postcard::from_bytes::<CallStatus>(&[8]).is_err());
     }
 
     #[test]
