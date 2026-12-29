@@ -271,6 +271,9 @@ test("release_install_signer_mismatch_warns_and_never_invites_clearing_site_data
   assert.match(b.textContent, /DEPLOY\.md|published/, "says how to check the expected fingerprint");
   assert.doesNotMatch(b.textContent, /to switch/i);
   assert.doesNotMatch(b.textContent, /Clear this site's data to/);
+  // the_banner_text_is_unchanged_by_the_button: the text is refusalText's, byte for byte.
+  assert.equal(b.querySelector(".build-text").textContent,
+    "WARNING: this server is offering code signed by a different key (release build, signer 99aa88bb77cc) than the one this app was installed with (signer ab12cd34ef56). Your installed version keeps running. Do not clear this site's data unless you trust that signer: clearing it would install whatever this server serves. Compare the signer above with the fingerprint the owner published (docs/DEPLOY.md).");
 });
 
 test("ci_install_mismatch_keeps_the_clear_site_data_advice", () => {
@@ -293,6 +296,53 @@ test("a_plain_install_failure_is_not_called_a_mismatch_and_gives_no_clearing_adv
     assert.doesNotMatch(t, /another build|different key|offered/i);
     assert.doesNotMatch(t, /Clear this site's data to/);
     assert.equal(channel === "release" ? bannerOf(document).hidden : false, false);
+    // the_banner_text_is_unchanged_by_the_button
+    const failed = "An update could not be installed (network, storage or verification problem). Your installed version keeps running. This message is no reason to clear this site's data.";
+    assert.equal(bannerOf(document).querySelector(".build-text").textContent,
+      channel === "ci-ephemeral" ? 'Unreleased CI build: signed with a throwaway key, not by the owner. Do not use it for real accounts.' + " " + failed : failed);
+  }
+});
+
+test("ci_install_mismatch_offers_load_new_build_and_sends_only_the_fixed_action", () => {
+  const { h, document, sent, click } = rendererWithPort();
+  h.apply({ t: "release", version: 0, channel: "ci-ephemeral", signer: SIG });
+  h.apply({ t: "screen", screen: "pair" });
+  h.apply({ t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: OTHER });
+  for (const screen of ["pair", "chats"]) {
+    if (screen === "chats") h.apply({ t: "screen", screen: "chats" });
+    const b = bannerOf(document);
+    const btn = button(document, "Load new build");
+    assert.ok(btn, `${screen}: the button is shown`);
+    assert.ok(b.contains(btn), `${screen}: inside the build banner`);
+    assert.equal(btn.className, "build-load");
+    assert.equal(btn.getAttribute("type"), "button");
+    assert.match(b.textContent, /Clear this site's data to switch\./);
+    sent.length = 0;
+    click(btn);
+    assert.deepEqual(sent, [{ t: "loadNewBuild" }], `${screen}: only the fixed action`);
+  }
+});
+
+test("no_load_new_build_on_a_release_install_or_a_failed_refusal", () => {
+  const cases = [
+    ["a release install with a mismatch", "release", [{ t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: OTHER }]],
+    ["a CI install with a failed refusal", "ci-ephemeral", [{ t: "buildRefused", kind: "failed" }]],
+    ["a CI install with no refusal", "ci-ephemeral", []],
+    ["a CI mismatch, then a failed refusal", "ci-ephemeral", [
+      { t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: OTHER }, { t: "buildRefused", kind: "failed" }]],
+  ];
+  for (const [label, channel, updates] of cases) {
+    const { h, document, sent } = rendererWithPort();
+    h.apply({ t: "release", version: 0, channel, signer: SIG });
+    h.apply({ t: "screen", screen: "pair" });
+    for (const [i, u] of updates.entries()) {
+      h.apply(u);
+      // The mismatch-then-failed case: the button was there, and the failed refusal takes it away.
+      if (i < updates.length - 1) assert.ok(button(document, "Load new build"), `${label}: shown for the mismatch first`);
+    }
+    assert.equal(button(document, "Load new build"), undefined, label);
+    assert.equal(bannerOf(document).querySelector(".build-load"), null, label);
+    assert.deepEqual(sent.filter((a) => a.t === "loadNewBuild"), [], label);
   }
 });
 

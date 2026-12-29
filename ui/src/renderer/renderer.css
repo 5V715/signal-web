@@ -747,8 +747,17 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .decide { display: flex; justify-content: center; gap: 12px; }
 
 /* Not an owner release (CI throwaway key), or another build was refused: always visible. */
-.build-banner { flex: none; background: var(--alert-solid); color: var(--on-primary); padding: 8px 14px; font-size: 14px; font-weight: 600; text-align: center; }
+.build-banner {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+  background: var(--alert-solid); color: var(--on-primary); padding: 8px 14px; font-size: 14px; font-weight: 600; text-align: center;
+}
 .build-banner[hidden] { display: none; }
+/* Load new build (a CI install that refused another build): on-primary on alert-solid, a 44 px target. */
+.build-banner .build-load {
+  min-height: 44px; padding: 0 14px; border: 1px solid var(--on-primary); border-radius: 10px;
+  background: transparent; color: var(--on-primary);
+}
+.build-banner .build-load:focus-visible { outline: 2px solid var(--on-primary); outline-offset: 2px; }
 
 /* Message actions (PR 4, facts 6.2-6.6). Every colour is a pair measured in
    test/contrast.test.mjs; every control is a 44 px target. */

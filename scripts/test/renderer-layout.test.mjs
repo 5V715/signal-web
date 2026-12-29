@@ -134,6 +134,8 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 360
         assert.deepEqual({ mode: shell.mode, touch: shell.touch }, { mode, touch }, `${label}: layoutOf`);
         await post({ t: "layout", mode: shell.mode, touch: shell.touch });
         await post({ t: "release", version: 0, channel, signer: "ab".repeat(32) });
+        // A CI install that refused another build: the banner carries its "Load new build" button.
+        if (channel === "ci-ephemeral") await post({ t: "buildRefused", kind: "mismatch", channel: "ci-ephemeral", signer: "cd".repeat(32) });
         await post({ t: "screen", screen: "chats" });
         await post({ t: "conversations", items: CONVS, complete: true });
         for (let i = 0; i < 100 && !await b.ev(`!!document.querySelector(".conv")`, true); i++) await sleep(50);
@@ -145,6 +147,13 @@ test("renderer_and_shell_are_never_taller_than_the_window", { skip, timeout: 360
         const shown = await b.ev(`({ banner: !document.querySelector(".build-banner").hidden, reactions: document.querySelectorAll(".messages .reactions").length })`, true);
         assert.equal(shown.reactions, 20, `${label}: the chat with reactions is open`);
         assert.equal(shown.banner, channel === "ci-ephemeral", `${label}: build banner shown exactly for a CI build`);
+        const load = await b.ev(`(() => { const n = document.querySelector(".build-banner .build-load"); return n ? n.getBoundingClientRect().height : null; })()`, true);
+        if (channel === "ci-ephemeral") {
+          assert.ok(load !== null, `${label}: the CI mismatch banner has its Load new build button`);
+          assert.ok(load >= 44, `${label}: Load new build is a 44 px target (${load})`);
+        } else {
+          assert.equal(load, null, `${label}: no Load new build on a release install`);
+        }
         // Phone: the 200 ms slide in, and the list inert under it (polled: CI runs Chromes in parallel).
         let g = await b.ev(PANES, true);
         for (const end = Date.now() + 5000; mode === "phone" && !(g.sideInert && g.pane.left === 0) && Date.now() < end;) {
