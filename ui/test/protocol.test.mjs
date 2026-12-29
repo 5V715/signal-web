@@ -2572,3 +2572,11 @@ test("the_cores_serialized_call_events_parse", () => {
   assert.deepEqual(lines[1].call, { group: true, video: true, incoming: true, status: "started", creatorName: "Ann" });
   assert.equal(lines[1].senderName, "Ann");
 });
+
+test("loadNewBuild_is_a_fixed_action_without_fields", () => {
+  assert.deepEqual(parseRendererAction({ t: "loadNewBuild" }), { t: "loadNewBuild" });
+  for (const bad of [{ t: "loadNewBuild", x: 1 }, { t: "loadNewBuild", confirm: true }, { t: "loadNewBuild", channel: "ci-ephemeral" }]) {
+    assert.equal(parseRendererAction(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(parseShellCommand({ t: "loadNewBuild" }), null, "never a worker command");
+});

@@ -504,6 +504,8 @@ export type RendererAction =
   | { t: "stopHistory" }
   /** Ask for the reset confirmation (a shell-owned dialog; nothing is deleted yet). */
   | { t: "resetData" }
+  /** Ask for the shell's "Load new build" confirmation (CI install, mismatch refusal only; the shell decides). */
+  | { t: "loadNewBuild" }
   /** The open conversation was seen (opened, or new messages while it is visible). */
   | { t: "markRead"; convId: string }
   /** Cancel the open/keep of attachment `index` of message `msgId` in progress. */
@@ -2721,6 +2723,7 @@ export function parseRendererAction(x: unknown): RendererAction | null {
     case "skipHistory":
     case "stopHistory":
     case "resetData":
+    case "loadNewBuild":
       return exactKeys(o, []) ? { t } : null;
     case "markRead": {
       if (!exactKeys(o, ["convId"])) return null;

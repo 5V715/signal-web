@@ -150,6 +150,11 @@ test("the theme is never kept in browser storage", async () => {
   assert.ok(files.length > 5);
   for (const f of files) {
     const src = readFileSync(new URL(f, dir), "utf8");
+    if (f === "install-reset.ts") {
+      // "Load new build" names IndexedDB only to delete the service worker's database; it never opens or writes one.
+      assert.ok(!/localStorage|sessionStorage|document\.cookie|\.open\(|\.put\(|\.add\(|\.transaction\(/.test(src), `${f} uses browser storage`);
+      continue;
+    }
     assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(src), `${f} uses browser storage`);
   }
 });
