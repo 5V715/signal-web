@@ -1925,17 +1925,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         applyRings();
         return;
       case "declineFailed":
-        // A fixed code for a known chat, whether or not it still rings: the core ends the ring
-        // before it sends, so a send failure comes after the list without it.
-        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
-        return;
-      case "pinFailed":
-        // A fixed code and the request's direction, for a known chat on the chats screen.
-        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
-        return;
       case "actionDone":
       case "actionFailed":
-        // Ids the renderer was given and fixed codes only; for any known chat (open or not).
+      case "pinFailed":
+        // Ids the renderer was given and fixed codes only (a pin's also its direction); for any
+        // known chat (open or not). A Decline's failure too, whether or not the chat still rings:
+        // the core ends the ring before it sends, so a send failure comes after the list without it.
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
       case "members": {

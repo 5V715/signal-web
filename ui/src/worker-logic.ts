@@ -255,20 +255,23 @@ export const SEND_FAILURE_TEXTS: readonly string[] = [
  * exactly one of ACTION_ERRORS, anything else (a panic, an unknown text) "send failed".
  */
 export function actionError(e: unknown): ActionError {
-  const m = e instanceof Error ? e.message : "";
-  return (ACTION_ERRORS as readonly string[]).includes(m) ? m as ActionError : "send failed";
+  return fixedCode(e, ACTION_ERRORS, "send failed");
 }
 
 /** Core rejection of declineCall -> exactly one of DECLINE_ERRORS (anything else: "send failed"). */
 export function declineError(e: unknown): DeclineError {
-  const m = e instanceof Error ? e.message : "";
-  return (DECLINE_ERRORS as readonly string[]).includes(m) ? m as DeclineError : "send failed";
+  return fixedCode(e, DECLINE_ERRORS, "send failed");
 }
 
 /** Core rejection of setPinned -> exactly one of PIN_ERRORS (anything else: "failed"). */
 export function pinError(e: unknown): PinError {
+  return fixedCode(e, PIN_ERRORS, "failed");
+}
+
+/** An Error whose message is exactly one of `codes` -> that code; anything else -> `fallback`. */
+function fixedCode<T extends string>(e: unknown, codes: readonly T[], fallback: T): T {
   const m = e instanceof Error ? e.message : "";
-  return (PIN_ERRORS as readonly string[]).includes(m) ? m as PinError : "failed";
+  return (codes as readonly string[]).includes(m) ? m as T : fallback;
 }
 
 /** Keeps as the core reads them (JSON, exactly start and from), or null for none. */
@@ -775,6 +778,8 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
     if (postedGen !== gen) { postedGen = gen; postedConvs = new Set(); }
     return postedConvs;
   };
+  /** Chat `id` is in the current generation's list: posted to the renderer and not removed since. */
+  const listed = (id: string): boolean => postedOf(generation).has(id) && !removedOf(generation).has(id);
   let flushQueued = false;
 
   /**
@@ -1988,6 +1993,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const pinned = cmd.t === "pinChat";
         if (!c) {
           post({ t: "pinFailed", convId, pinned, code: "locked" });
+          return;
+        }
+        // Only a chat of the current list is pinned (one removed on the phone is not); any
+        // known chat may be unpinned, as the account may still hold its pin.
+        if (pinned && !listed(convId)) {
+          post({ t: "pinFailed", convId, pinned, code: "failed" });
           return;
         }
         if (pinsInFlight.has(convId)) return;
