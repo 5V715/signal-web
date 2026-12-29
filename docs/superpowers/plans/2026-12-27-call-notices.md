@@ -35,6 +35,16 @@
 >   - The CallMessage proto lives at `core/proto/RingRtcSignaling.proto`.
 >   - Call sends go in a new `core/src/send/call.rs` (the `send/typing.rs` pattern).
 > - **Also covered:** chats Desktop handles specially (muted, unverified) cannot occur here, and the Desktop "Enable incoming calls" setting has no counterpart. Both are listed under DIFFERS (R13).
+> - **Owner answers (2026-12-29, second pass):**
+>   - **One bar for the whole app,** as Desktop's `IncomingCallBar`: it shows whatever chat is open (or none), and the caller's row gets the marker too. Task 6 now places it at the renderer's top level, outside the panes:
+>     - desktop and tablet: Desktop's look;
+>     - phone: Android's heads-up incoming-call card.
+>
+>     The bar shows one ring, picked as Desktop's `getRingingCall` picks it.
+>   - **No "Enable incoming calls" setting:** calls are always on (R13, unchanged).
+>   - **Known contacts with no stored chat now ring (R10 changed).** An offer, group ring, `groupCallUpdate` or `CallEvent` creates the conversation the way an incoming message does, but only when the caller is accepted for calls (a known contact) or the group has a group record. Strangers get no chat and nothing else.
+>
+>     DIFFERS from Desktop's "no conversation, ignore", because signal-web stores fewer conversations than Desktop. Facts §12.5 records it. Tasks 3 and 4 have the new tests.
 
 **Goal:** Calls to the account leave a trace as in Signal Desktop, without any audio or video:
 - an incoming call bar with Decline and "Answer on your phone";
@@ -178,10 +188,34 @@ Copy (D `_locales/en/messages.json`):
   - With no line it is ignored, and no line is created (RingRTC ignores a hangup for an unknown call).
   - A `Pending` line whose hangup never arrives stays `Pending` ("Incoming voice call", Desktop's text for it) until a `CallEvent` sync says more.
 - **R9 A `CallEvent` sync for a ringing call** (our phone answered or declined) ends the ring as well as updating the line. INFERRED: on Desktop, RingRTC's own hangups end it first.
-- **R10 Lines are created only in stored conversations** (`get_conversation` is `Some`; a pinned placeholder is not stored), as Desktop drops calls and syncs without a conversation (CS L3457-3461, `onCallEventSync` L25-31). History imports keep skipping call items (unchanged).
+- **R10 Calls in chats signal-web has not stored yet (owner, 2026-12-29).**
+  - **Desktop:** drops a call or sync when it has no conversation (CS L3457-3461, L3883-3889, L3697-3701; `onCallEventSync` L25-31). But Desktop has a conversation for every contact it learned of (contact sync, storage service). signal-web stores one only for a chat with messages, the history import, or a pin placeholder.
+  - **signal-web:** when an offer, group ring, `groupCallUpdate` or `CallEvent` has no stored conversation, it takes one from `conversation_for` (the path an incoming message uses). It goes on only when:
+    - **direct:** that chat is accepted for calls (`conversation_accepted_for_calls`). With no messages and `ignore_empty_convo`, that means a known contact: a system contact, profile sharing, or a message request response of ACCEPT;
+    - **group:** its group record and state are stored and it passes the group gate.
+  - **Then** the line write stores the conversation with `put_conversation` and emits `ConversationUpdated` (pinned placeholders included), as `store_message` does. The bar and the line appear.
+  - **Strangers** (direct, not accepted for calls, no stored chat): no conversation is created and nothing is stored or shown.
+  - **A stored chat that is a message request** keeps R5: a Missed line, no ring.
+  - DIFFERS (facts §12.5). History imports keep skipping call items (unchanged).
 - **R11 One call notification at a time (changed 2026-12-29).** It has its own fixed tag, `signal-web-call`, so it neither replaces nor is replaced by message notifications. It is raised again for each new ring and closed when no ring is left (answered elsewhere, declined, timed out, blocked, lock). It is never throttled by the message window.
 - **R12 Same phone:** no special case (spec).
-- **R13 Desktop branches with no input here (DIFFERS).** signal-web stores no mute state, no verified safety-number status and no "Enable incoming calls" setting. Those branches never apply: incoming calls behave as Desktop's defaults (unmuted, not unverified, setting on).
+- **R13 Desktop branches with no input here (DIFFERS).** signal-web stores no mute state, no verified safety-number status and no "Enable incoming calls" setting. Those branches never apply: incoming calls behave as Desktop's defaults (unmuted, not unverified, setting on). The owner confirmed on 2026-12-29: no setting, calls always on.
+- **R14 One app-wide bar (owner, 2026-12-29; replaces the spec's bar in the open chat).**
+  - **Shown:** one bar at the renderer's top level, whatever chat is open (or none).
+  - **Which ring:** the first ringing direct call, else the first group ring, in ring order, as Desktop's `getRingingCall` (D `ts/state/ducks/callingHelpers.std.ts` L30-95). Every ringing chat's row has the marker.
+  - **DIFFERS:** Desktop shows a group ring only once a peek finds someone else in the call (`isAnybodyElseInGroupCall`, L93). signal-web does not peek (R3), so it shows the ring at once.
+  - **Desktop and tablet:** Desktop's `IncomingCallBar` look (D `IncomingCallBar.dom.tsx` L311-374, `stylesheets/components/IncomingCallBar.scss` L7-184):
+    - fixed 22 px from the top, centred, up to 600 px wide, 70 px high, 8 px corners, `#3b3b3b`;
+    - a 48 px avatar, then the chat's title (bold, white) over the call text;
+    - a 40 px round Decline button in `#f44336` with the phone-down glyph and the tooltip "Decline";
+    - a 0.2 s slide-in, off under reduced motion;
+    - Ctrl/Alt+Shift+D declines, even in the composer (L295-308).
+
+    Desktop's accept buttons are replaced by the muted hint "Answer on your phone". Tablet keeps this look with 48 px touch targets.
+  - **Phone:** Signal Android rings with a heads-up `CallStyle.forIncomingCall` notification (avatar and name, the call text, a red Decline action; Android `webrtc/CallNotificationBuilder.java` L113-131 @ `c05596c6`). Its full-screen intent does not apply, because signal-web cannot answer. So on phone the bar is a card at the top of the screen: 8 px inset, full width, the avatar, the title, the call text and a red "Decline" button labelled with text, with the hint.
+    - The card's geometry is signal-web's own (INFERRED: `CallStyle` is drawn by the system).
+    - Copy stays Desktop's.
+    - It adds no back-chain level (facts §8.2).
 
 ## Review Focus
 
@@ -204,6 +238,8 @@ Cover each of these with a test in its owning task.
    - nothing is sent;
    - a Decline for it is refused;
    - an offer to our PNI leaves nothing at all.
+
+   A stranger with no stored chat gets nothing: no chat, no line (`a_stranger_without_a_chat_leaves_nothing`). A known contact with no stored chat gets the chat, the ring and the line (`a_known_contact_without_a_chat_rings_and_gets_the_chat`, R10).
 3. **Blocked senders and groups** (Task 3 `blocked_callers_leave_nothing_and_a_block_ends_their_ring`; Task 5 `decline_after_a_block_sends_nothing`):
    - Calls from a blocked contact or in a blocked group leave no line, ring or event.
    - A block arriving in a later envelope of the same batch, or in a later batch, ends that ring at once: `CallRingEnded`, the notification closes, and the line stays as it is.
@@ -377,6 +413,7 @@ Cover each of these with a test in its owning task.
     - `on_data_payload` L3354: `group_call_update`;
     - `wipe_history` L3679: drops the chat's `callidx` entries;
     - a new `conversation_accepted_for_calls` beside `conversation_accepted` L314;
+    - `conversation_for` L3971 (reused unchanged for chats not stored yet, R10);
     - `set_delivery_header_ms`, `take_call_ops`.
   - `core/src/calls.rs`: `Ring`, `Rings`, `RingOp`, `Batch`.
   - `core/src/model.rs`: `Event::CallRinging`, `Event::CallRingEnded`, `RingView`; `Event` is at L4108.
@@ -410,7 +447,7 @@ Cover each of these with a test in its owning task.
   - `serve` calls `s.receiver.set_delivery_header_ms(header)` before each `handle`, with the parsed `X-Signal-Timestamp` only (not the fallback `ts`). `handle` sets `d.age_ms = calls::message_age_ms(header, env.server_timestamp)` and `d.to_pni = scope == Scope::Pni`.
   - `take_call_ops() -> Vec<RingOp>` is taken after each `handle`, as `take_typing_seen` is. It is dropped when `handle` fails.
 - Receive rules (`Receiver::on_call_message(&self, d, cm) -> Result<Vec<Event>, CoreError>`). Blocked senders were dropped before (`is_blocked_content`). From our own ACI only `GroupResponse` counts.
-  - **Offer** from a contact in a stored direct chat (R10). The line is direct, incoming, video from the offer type, at `ts = d.received_ms`. If the call already has a `callidx` entry: nothing. Otherwise:
+  - **Offer** from a contact. Its chat is the stored one, or for a known contact the one `conversation_for` gives (R10). A stranger with no stored chat: nothing. The line is direct, incoming, video from the offer type, at `ts = d.received_ms`. If the call already has a `callidx` entry: nothing. Otherwise:
     - unaccepted (`conversation_accepted_for_calls`): a Missed line, but nothing at all when `d.to_pni` (R5);
     - `expired(d.age_ms)`: a Missed line;
     - else: a `Pending` line and `RingOp::Start` (`RING_TIMEOUT_MS`).
@@ -422,19 +459,20 @@ Cover each of these with a test in its owning task.
       - `Declined` → `LocalMissed`;
       - `Busy` → `LocalMissed`;
       - `NeedPermission` → ignored.
-  - **GroupRing** from a contact. The group is found through `NS_GROUPIDX` (hex of `group_id`). It passes the gate shared with `on_typing` (stored state, member, ringer a member, not terminated, announcements-only → admin), plus not blocked (`blocked.group_blocked`), accepted for calls, and a stored conversation. Failing any: nothing.
+  - **GroupRing** from a contact. The group is found through `NS_GROUPIDX` (hex of `group_id`). It passes the gate shared with `on_typing` (stored state, member, ringer a member, not terminated, announcements-only → admin), plus not blocked (`blocked.group_blocked`) and accepted for calls. Its conversation is the stored one or `conversation_for`'s (R10; the group record is required by the gate). Failing any: nothing.
     - Not cancelled, not expired: if no line yet, a `Ringing` line (group, incoming, creator = ringer, `ts = d.received_ms`) and `RingOp::Start` (`GROUP_RING_TIMEOUT_MS`).
     - Not cancelled but its id was cancelled before: no ring, the line event `LocalStarted`.
     - Cancelled or expired: `note_cancelled(ring_id)`, the line event `LocalMissed`, `RingOp::End`.
     - The cancelled ids are `Receiver` memory, the last 64.
   - **GroupResponse** only from our own ACI (another device): `note_cancelled`, `RingOp::End`. `Accepted` → `LocalAccepted`; `Declined` and `Busy` → `LocalMissed`. With no line, a line is created only for `Missed` (Desktop's transition from none).
   - **groupCallUpdate** in an incoming group `DataMessage`, checked before `payload` (it is never stored as a message), after `first_delivery`. Its call id comes from `call_id_from_era`:
-    - no line yet: created only when the group passes the gate, is accepted for calls, and (announcements-only →) the sender is an admin. It is `GenericGroupCall`, incoming, creator `None`, `ts = dm.timestamp`;
+    - no line yet: created only when the group passes the gate, is accepted for calls, and (announcements-only →) the sender is an admin, in its stored or new conversation (R10). It is `GenericGroupCall`, incoming, creator `None`, `ts = dm.timestamp`;
     - with a line: only an earlier `ts` replaces the `callidx` timestamp.
   - Every line write:
     - raises the conversation's `last_ts` to `max(last_ts, line ts)`, leaves `unread` alone and un-hides it as a message does (R2);
     - gives a new line the conversation's timer and `expires_at` (R6);
     - for a new outgoing line, writes the `sentin` flag (acceptance);
+    - stores a conversation that was not stored yet (R10), as `store_message` does;
     - emits `MessageUpdated` for an update or `MessageAdded` for a new line, plus `ConversationUpdated`;
     - goes through `put_message` and `callidx` in the envelope's commit.
 - Produces in `core/src/client.rs`:
@@ -456,7 +494,10 @@ Cover each of these with a test in its owning task.
 // Normal → Missed; Accepted(2) → Accepted; Declined(2) → Missed; Declined(our device) → still ringing, Pending; Busy(3) → Missed
 #[test] fn replays_and_reordering_keep_one_line_with_desktops_status()   // Review Focus 1: offer twice, hangup twice, hangup first, Accepted then Normal
 #[test] fn forged_call_signals_are_ignored()                              // Review Focus 1
-#[test] fn a_message_request_gets_a_missed_line_and_no_ring()            // Review Focus 2: unaccepted and empty direct → Missed, no ring, still a request; to our PNI → nothing
+#[test] fn a_message_request_gets_a_missed_line_and_no_ring()            // Review Focus 2: stored unaccepted chat and stored empty direct chat → Missed, no ring, still a request; to our PNI → nothing
+#[test] fn a_known_contact_without_a_chat_rings_and_gets_the_chat()       // Review Focus 2, R10: system contact / profile sharing, no conv record → ConversationUpdated (titled), Pending line, CallRinging
+#[test] fn a_stranger_without_a_chat_leaves_nothing()                      // Review Focus 2, R10: no contact trust, no conv record → no conversation stored, no line, no event
+#[test] fn a_group_ring_needs_the_group_record()                           // R10: a group with record and state but no conv record → chat stored, Ringing line; no group record → nothing
 #[test] fn blocked_callers_leave_nothing_and_a_block_ends_their_ring()   // Review Focus 3: blocked sender / group → nothing; a block sync in the same batch after the offer → CallRingEnded
 #[test] fn group_rings_ring_once_and_end_by_cancel_response_or_timeout()  // Review Focus 4
 // ring → Ringing + RingView{ringer, others ≤ 2, count}; ringer cancel → Missed; own-ACI response Accepted → Accepted;
@@ -470,8 +511,8 @@ Cover each of these with a test in its owning task.
 #[test] fn lock_drops_rings_and_keeps_lines()   // Review Focus 5: CallRingEnded for each, line Pending, no PUT
 ```
 
-- [ ] **Step 2: Run** `cargo test -p signal-web-core empty_direct_chat_is_not an_offer_rings a_burst_after hangups_end replays_and forged_call a_message_request blocked_callers group_rings a_cancelled_ring group_call_update call_lines_clear a_direct_ring lock_drops_rings`. Expected: FAIL.
-- [ ] **Step 3: Implement** the Interfaces. Facts §12.5: the receive rules.
+- [ ] **Step 2: Run** `cargo test -p signal-web-core empty_direct_chat_is_not an_offer_rings a_burst_after hangups_end replays_and forged_call a_message_request a_known_contact_without a_stranger_without a_group_ring_needs blocked_callers group_rings a_cancelled_ring group_call_update call_lines_clear a_direct_ring lock_drops_rings`. Expected: FAIL.
+- [ ] **Step 3: Implement** the Interfaces. Facts §12.5: the receive rules, with R10 recorded as DIFFERS (Desktop: no conversation → ignored, CS L3457-3461, L3883-3889, L3697-3701; signal-web stores fewer conversations than Desktop, which has one for every contact it learned of, so a known contact's chat is created instead).
 - [ ] **Step 4: Run** the step 2 command and the core checks; the existing typing tests must still pass. Expected: PASS.
 - [ ] **Step 5: Commit** `core: incoming call notices, rings and call-history lines`, with the trailers.
 
@@ -487,9 +528,9 @@ Cover each of these with a test in its owning task.
 - Consumes: Tasks 1-3 (`RingOp::End`, the line write rules).
 - Produces: `Receiver::on_call_event(&self, ev: &sp::sync_message::CallEvent) -> Result<Vec<Event>, CoreError>`. It is accepted only from our own other devices (the existing check at the top of `on_sync_message`).
   - Conversation (`conv_of_call_peer`):
-    - `AUDIO_CALL`/`VIDEO_CALL`: `conversation_id` is 16 bytes, an ACI that is not ours, and a stored direct conversation;
-    - `GROUP_CALL`: 32 bytes found in `NS_GROUPIDX`, with a stored conversation;
-    - `AD_HOC_CALL`, `UNKNOWN_TYPE`, an unknown direction or event, a missing `call_id` or `timestamp`, or an unknown conversation: dropped (R10).
+    - `AUDIO_CALL`/`VIDEO_CALL`: `conversation_id` is 16 bytes and an ACI that is not ours; its stored direct conversation, or for a known contact (accepted for calls) the one `conversation_for` gives (R10);
+    - `GROUP_CALL`: 32 bytes found in `NS_GROUPIDX`, with a stored group record; its stored conversation or `conversation_for`'s (R10);
+    - `AD_HOC_CALL`, `UNKNOWN_TYPE`, an unknown direction or event, a missing `call_id` or `timestamp`, a stranger, or a group with no record: dropped (R10).
   - Events: `ACCEPTED` → `RemoteAccepted`; `NOT_ACCEPTED` → `RemoteNotAccepted`; `OBSERVED` → `RemoteObserved`; `DELETE` removes the line (`MessageRemoved`) and writes the tombstone.
   - A tombstoned call id is never recreated.
   - A stored line whose `video`/`group` or `incoming` differs from the event is left alone, except a group line with no creator, which may turn outgoing.
@@ -517,7 +558,8 @@ Cover each of these with a test in its owning task.
 #[test] fn clear_removes_every_line_up_to_the_target()
 // lines at ts 10, 20, 30 in two chats; CLEAR with timestamp 25 (no call id, no peer) → 10 and 20 removed, 30 kept;
 // tombstones written; CLEAR with a peer only picks that chat's target; MARKED_AS_READ and CLEAR_IN_CONVERSATION change nothing
-#[test] fn call_events_from_others_or_for_unknown_peers_are_dropped()   // from a contact, from this device, our own ACI as peer, AD_HOC, unknown chat
+#[test] fn call_events_from_others_or_for_unknown_peers_are_dropped()   // from a contact, from this device, our own ACI as peer, AD_HOC, a stranger with no chat, a group with no record
+#[test] fn a_call_event_for_a_known_contact_without_a_chat_creates_it()   // R10: outgoing AUDIO ACCEPTED to a system contact with no conv record → chat stored, outgoing line
 ```
 
 - [ ] **Step 2: Run** `cargo test -p signal-web-core call_events_from a_call_event_for delete_removes clear_removes`. Expected: FAIL.
@@ -597,12 +639,12 @@ Cover each of these with a test in its owning task.
     - `declineCall` passes only for a chat in the last list;
     - lock teardown;
   - `ui/src/notifier.ts`: `CALL_TEXT`, `CALL_TAG`, `setCalls`;
-  - `ui/src/renderer/main.ts`: the bar in the open pane, the row marker, call lines in the timeline, no actions on them (`actionsFor` L3042);
+  - `ui/src/renderer/main.ts`: the app-wide bar at the top level of the chats screen (R14), the row marker, the Ctrl/Alt+Shift+D shortcut, call lines in the timeline, no actions on them (`actionsFor` L3042);
   - `ui/src/renderer/render.ts`: `renderCallBar`, `renderCallLine`, and `renderConversationRow` L1563 gains `ringing`;
   - `ui/src/renderer/texts.ts`: `CALL_TEXT_UI`, `callLineText`, `groupRingText`;
-  - `ui/src/renderer/renderer.css`;
+  - `ui/src/renderer/renderer.css`: the desktop rules, plus `:root[data-layout="tablet"]` and `:root[data-layout="phone"]` rules (the phone-and-tablet block's prefix convention, L1003-1005);
   - `docs/protocol/signal-facts.md` §12.8.
-- Test: `ui/test/{protocol,worker,shell,notifier,render}.test.mjs`
+- Test: `ui/test/{protocol,worker,shell,notifier,render,layout}.test.mjs`
 
 **Interfaces:**
 - Consumes: Tasks 2-5 (`CallView` JSON, the events, `declineCall`).
@@ -624,11 +666,28 @@ Cover each of these with a test in its owning task.
   - `export function callLineText(v: CallView): string`: Desktop's mapping (Researched values; R3 for groups);
   - `export function groupRingText(r: RingView): string`: the five `incomingGroupCall__ringing-*` strings by `othersCount` (0, 1, 2, 3, more), with `remaining = othersCount − 2` and "1 other" / "# others".
 - Produces in `render.ts`:
-  - `renderCallBar(r: RingView, onDecline: () => void, doc): HTMLDivElement`: `div.call-bar` with `role="status"`, holding the text, `button.call-decline` "Decline" and the muted hint "Answer on your phone". Text nodes only.
+  - `renderCallBar(r: RingView, c: Conversation, picture: string | null, onDecline: () => void, doc): HTMLDivElement`. Text nodes only. It builds Desktop's structure (R14):
+    - `div.call-bar` with `role="status"`, holding `div.call-bar-inner`;
+    - `renderAvatar` (48 px) of the ringing chat;
+    - `span.call-title`: `conversationTitle(c)`;
+    - `span.call-text`: `CALL_TEXT_UI.incomingVoice`/`incomingVideo`, or `groupRingText(r)`;
+    - the muted hint `span.call-hint` "Answer on your phone";
+    - `button.call-decline`: on desktop and tablet a round icon button (`aria-label` and `title` "Decline", phone-down glyph `aria-hidden`); on phone it also shows the text "Decline" (the CSS decides, the DOM is the same).
+  - `pickRing(calls: readonly RingView[]): RingView | null`: the first direct ring, else the first group ring (Desktop `getRingingCall`).
   - `renderCallLine(m: Message, now: number, doc): HTMLDivElement`: `div.call-line` with an icon (missed/declined use the missed variant; a video or phone glyph, `aria-hidden`), `callLineText` and `formatTime(m.ts, now)` (L163).
   - `renderConversationRow(…, typing = false, ringing = false)`: with `ringing`, a `span.call-marker` (`aria-label` "Incoming call", a phone glyph) leads the second row, before the typing dots or the kind. In Note to Self it is never shown.
 - main.ts:
-  - The bar sits at the top of the open chat's pane while its `convId` is in the last `ringing` list. The phone layout puts the same bar at the top of the chat view. A Decline click sends `{ t: "declineCall", convId }` and disables the button until the next `ringing` update.
+  - One bar for the whole app (R14):
+    - Where: a slot that is a direct child of the chats screen, outside `.side` and `.pane`, so it shows whatever chat is open (or none) and on the chat list in the phone layout.
+    - What: `pickRing` of the last `ringing` list, or nothing; it is redrawn on each `ringing` update and on its chat's `conversations` update.
+    - Decline: a click, or Ctrl/Alt+Shift+D (also with the composer focused, as Desktop; only while a bar is shown), sends `{ t: "declineCall", convId }` and disables the button until the next `ringing` update.
+    - The bar adds no back-chain level and takes no focus when it appears.
+  - Layout (`renderer.css`):
+    - desktop: Desktop's `IncomingCallBar` values (R14): `position: fixed; top: 22px`, centred, `max-width: 600px`, `height: 70px`, `border-radius: 8px`, `#3b3b3b`, white text, a 40 px `#f44336` round Decline, and the 0.2 s slide-in (none under `prefers-reduced-motion`);
+    - tablet: the same look, with 48 px touch targets;
+    - phone: Android's heads-up call card, a top card inset 8 px, full width, with the Decline button labelled.
+
+    The bar is sized in px or %, never by the viewport (`layout.test.mjs` `renderer_sizes_nothing_by_the_viewport`), and covers the top of the content without moving it.
   - A message with `call` renders `renderCallLine`, with no "…" menu, long-press sheet, swipe reply, reactions or quote. `entriesOf` gives `[]`, and `actionsFor` gives `{}`.
   - A `declineFailed` shows `ACTION_TOAST.error` (`texts.ts` L263).
 
@@ -651,14 +710,22 @@ test("decline_passes_only_for_a_ringing_known_chat", ...)   // Review Focus 2
 test("lock_while_ringing_clears_the_bar_and_the_notification", ...)   // Review Focus 5: renderer gets ringing [], notification closed
 // render.test.mjs
 test("bar_shows_desktops_text_decline_and_the_hint_without_sound", ...)
-// audio ring → "Incoming voice call", "Decline", "Answer on your phone"; the bar holds no <audio>/<video>; group ring with
-// othersCount 4 → "Ann is calling you, Bo, Cy, and 2 others"; click → sent { t: "declineCall", convId }
+// audio ring → title, "Incoming voice call", "Decline" (aria-label), "Answer on your phone"; the bar holds no <audio>/<video>;
+// group ring with othersCount 4 → "Ann is calling you, Bo, Cy, and 2 others"; click → sent { t: "declineCall", convId }
+test("one_bar_for_the_whole_app", ...)
+// R14: a ring for chat B shows the bar with chat A open, with no chat open, and on the phone chat list; the bar is outside
+// .side and .pane; rings [group g, direct d] → the bar shows d (pickRing); d ends → g; Ctrl+Shift+D with the composer
+// focused → declineCall for the shown ring; no ring → Ctrl+Shift+D does nothing
+// layout.test.mjs
+test("call_bar_uses_desktops_geometry_and_androids_card_on_phone", ...)
+// .call-bar: position fixed, top 22px; .call-bar-inner max-width 600px, height 70px, border-radius 8px;
+// :root[data-layout="phone"] .call-bar: top 8px, the inner card full width; no vh/vw anywhere
 test("ringing_rows_get_the_marker_and_lose_it_when_it_ends", ...)
 test("call_lines_read_like_desktop_and_take_no_actions", ...)
 // table: every CallView combination → callLineText per the Researched values; a line has no .msg-actions and long press does nothing
 ```
 
-- [ ] **Step 2: Run** `npm run --prefix ui build && node --test --test-concurrency=1 ui/test/protocol.test.mjs ui/test/worker.test.mjs ui/test/notifier.test.mjs ui/test/shell.test.mjs ui/test/render.test.mjs`. Expected: FAIL.
-- [ ] **Step 3: Implement** the Interfaces. Facts §12.8: the UI rulings R1 to R3 and R11, and the copy table.
+- [ ] **Step 2: Run** `npm run --prefix ui build && node --test --test-concurrency=1 ui/test/protocol.test.mjs ui/test/worker.test.mjs ui/test/notifier.test.mjs ui/test/shell.test.mjs ui/test/render.test.mjs ui/test/layout.test.mjs`. Expected: FAIL.
+- [ ] **Step 3: Implement** the Interfaces. Facts §12.8: the UI rulings R1 to R3, R11 and R14, and the copy table.
 - [ ] **Step 4: Run** the step 2 command and all checks, including `scripts/check-sinks.sh`. Expected: PASS.
-- [ ] **Step 5: Commit** `ui: incoming call bar, chat marker, anonymous call notification and call-history lines`, with the trailers.
+- [ ] **Step 5: Commit** `ui: app-wide incoming call bar, chat marker, anonymous call notification and call-history lines`, with the trailers.

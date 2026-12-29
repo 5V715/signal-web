@@ -15,14 +15,21 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
 ## Goals
 
 ### 1. Call notices (no audio or video)
-- **Incoming call bar.** When a 1:1 call offer arrives for an open conversation, a bar at the top of that chat shows:
+- **Incoming call bar.** When a 1:1 call offer arrives, one bar for the whole app shows, whatever chat is open (owner, 2026-12-29; as Desktop's `IncomingCallBar`). It holds:
+  - the chat's avatar and title;
   - "Incoming voice call" or "Incoming video call";
   - a **Decline** button;
   - the hint "Answer on your phone".
+
+  It has Desktop's look on desktop and tablet. On phone it takes the form of Signal Android's heads-up incoming-call card (the full-screen call screen does not apply: signal-web cannot answer). With several rings it shows the one Desktop would show; the others are visible through their row markers.
 - **No ringtone,** in signal-web or anywhere else. The primary phone rings anyway.
 - **Bar clears** when the call ends, is answered elsewhere, is declined, or times out.
 - **Notification.** If notifications are on, a system notification reads only "Incoming call", with no name and no voice/video distinction. This follows the anonymous message-notification rule; the bell's notification style still applies.
-- **Chat list.** A chat with a ringing call shows a call marker in its row.
+- **Chat list.** A chat with a ringing call shows a call marker in its row, as well as the bar.
+- **Always on.** No "Enable incoming calls" setting (owner, 2026-12-29); calls behave as Desktop's default.
+- **Known contacts with no chat yet.** A call from a known contact (a system contact, a contact we share our profile with, or an accepted message request), or a group ring in a group signal-web has a record of, shows even if signal-web has no conversation for it yet. The conversation is created as an incoming message creates it, so the bar and the line appear (owner, 2026-12-29).
+  - Strangers and message requests follow the acceptance rules: no conversation is created for a stranger, and nothing shows.
+  - This differs from Desktop, which ignores a call with no conversation. Desktop has a conversation for every contact it knows, while signal-web stores fewer conversations.
 - **Call-history line.** Afterwards a line goes into the conversation, as in Desktop:
   - "Missed voice call", "Missed video call", "Incoming voice call", "Outgoing video call" and so on, with the time;
   - "Declined" when we declined it.
@@ -31,7 +38,7 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
 - **Decline** does what Desktop does when the user declines on a linked device:
   - the caller gets the hangup it expects (declined on another device);
   - our own other devices stop ringing, through the sync Desktop sends.
-- **Group calls.** A group call shows the same bar and line ("Group call started"), without Decline unless Desktop offers one for group rings.
+- **Group calls.** A group call shows the same bar and line ("Group call started"; the plan uses Desktop's actual strings), without Decline unless Desktop offers one for group rings (it does).
 
 ### 2. Voice notes
 - **Playing received ones.** An attachment flagged as a voice message plays inline:
@@ -125,6 +132,7 @@ Signal Desktop is the reference for behaviour and copy ("Desktop wins"). The pho
 - **Group calls get the ring bar only,** cleared by ring cancel, ring timeout or a decline, plus the "Group call started" line from `groupCallUpdate`. There is no peek of the calling server: no new endpoint and no new credential use.
 - **Browsers that can't record the required format** show the microphone button disabled, with the tooltip "Your browser can't record voice messages". Playback still works wherever the browser can decode the audio.
 - **Same phone:** the bar and notification stay as specified, because signal-web cannot tell it runs on the primary phone.
+- **(Owner, 2026-12-29) Calls:** one app-wide incoming-call bar (Desktop's look; on phone, Android's heads-up call card), with the row marker as well. No "Enable incoming calls" setting. Calls from known contacts, and group rings in known groups, show even without a stored chat: it is created as for an incoming message. Strangers get nothing.
 - **(Owner, 2026-12-27: "Go with a") How styles look while typing:** a styled mirror layer behind the textarea renders the draft with its styles. It is built only from text nodes and offsets, never HTML: no new sinks, and Trusted Types unchanged. The textarea stays the input. Its text is transparent and the caret stays visible, so mentions, emoji completion and drafts keep working unchanged.
 
 ## Left to the builder (verify against Desktop's source and report)
