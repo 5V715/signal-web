@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startWorker, qrRows, PAGE_SIZE, EMOJI_WRITE_MS } from "../build/worker-logic.js";
 import { LIMITS, MAX_ATTACHMENT_BYTES, MAX_SEND_ATTACHMENT_BYTES as MAX_SEND } from "../build/protocol.js";
+import * as P from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -3524,19 +3525,27 @@ test("ring_events_become_one_full_ringing_list", async () => {
   let n = out.length;
   core.emit(coreRing("a"));
   core.emit({ type: "callRinging", convId: "g:b", ring: { kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 } });
-  const g = { convId: "g:b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 };
+  // Each ring gets the worker's own opaque number (final review M3): 1, 2, … in this session.
+  const g = { convId: "g:b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1, seq: 2 };
   assert.deepEqual(out.slice(n), [
-    { t: "ringing", calls: [{ convId: "a", kind: "audio" }] },
-    { t: "ringing", calls: [{ convId: "a", kind: "audio" }, g] },
+    { t: "ringing", calls: [{ convId: "a", kind: "audio", seq: 1 }] },
+    { t: "ringing", calls: [{ convId: "a", kind: "audio", seq: 1 }, g] },
   ]);
-  // A new ring in a ringing chat replaces it in place; an end removes it.
+  // A new ring in a ringing chat replaces it in place, with a new number; an end removes it.
   n = out.length;
   core.emit(coreRing("a", "video"));
   core.emit({ type: "callRingEnded", convId: "a" });
   assert.deepEqual(out.slice(n), [
-    { t: "ringing", calls: [{ convId: "a", kind: "video" }, g] },
+    { t: "ringing", calls: [{ convId: "a", kind: "video", seq: 3 }, g] },
     { t: "ringing", calls: [g] },
   ]);
+  // The same ring again (the chat's older ring after a Decline looks the same): a new number,
+  // so the list differs and the renderer sees that the chat's ring changed.
+  n = out.length;
+  core.emit({ type: "callRinging", convId: "g:b", ring: { kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 } });
+  assert.deepEqual(out.slice(n), [{ t: "ringing", calls: [{ ...g, seq: 4 }] }]);
+  // Every posted list passes the boundary's strict parser.
+  for (const e of ringings(out)) assert.deepEqual(P.parseWorkerEvent(e), e);
   // Malformed, unknown ends and call ids: nothing at all.
   n = out.length;
   for (const bad of [

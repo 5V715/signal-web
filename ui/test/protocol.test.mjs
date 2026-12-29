@@ -2422,8 +2422,10 @@ const callLine = (call, over = {}) => ({
   id: "p.5", convId: "aci:1", sender: "p", ts: 5, body: "", outgoing: false, status: "read", attachments: [], call, ...over,
 });
 const groupLine = (call, over = {}) => callLine(call, { convId: "g:abc", senderName: "Ann", ...over });
-const audioRing = { convId: "aci:1", kind: "audio" };
-const groupRing = { convId: "g:abc", kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 };
+const audioRing = { convId: "aci:1", kind: "audio", seq: 1 };
+const groupRing = { convId: "g:abc", kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4, seq: 2 };
+/** A ring as the core's event carries it: without the worker's `seq`. */
+const coreView = ({ seq: _seq, ...r }) => r;
 
 test("call_views_and_rings_are_exact", () => {
   // Lines: every valid status of each kind; creatorName only on an incoming group line.
@@ -2476,21 +2478,30 @@ test("call_views_and_rings_are_exact", () => {
   assert.deepEqual(ringing([audioRing, groupRing]), { t: "ringing", calls: [audioRing, groupRing] });
   assert.deepEqual(ringing([]), { t: "ringing", calls: [] });
   assert.deepEqual(parseWorkerEvent({ t: "ringing", calls: [groupRing] }), { t: "ringing", calls: [groupRing] });
-  const many = Array.from({ length: 17 }, (_, i) => ({ convId: "c" + i, kind: "video" }));
+  const many = Array.from({ length: 17 }, (_, i) => ({ convId: "c" + i, kind: "video", seq: i + 1 }));
   assert.equal(ringing(many.slice(0, 16)).calls.length, 16);
   for (const [label, bad] of [
     ["17 calls", many],
-    ["a duplicate chat", [audioRing, { ...audioRing, kind: "video" }]],
+    ["a duplicate chat", [audioRing, { ...audioRing, kind: "video", seq: 3 }]],
+    // Final review M3: the worker's opaque ring number, strictly a positive safe integer, one per ring.
+    ["no seq", [coreView(audioRing)]],
+    ["seq 0", [{ ...audioRing, seq: 0 }]],
+    ["a negative seq", [{ ...audioRing, seq: -1 }]],
+    ["a fractional seq", [{ ...audioRing, seq: 1.5 }]],
+    ["an unsafe seq", [{ ...audioRing, seq: 2 ** 53 }]],
+    ["a string seq", [{ ...audioRing, seq: "1" }]],
+    ["a group ring without seq", [coreView(groupRing)]],
+    ["a duplicate seq", [audioRing, { ...groupRing, seq: audioRing.seq }]],
     ["others of 3", [{ ...groupRing, others: ["Bo", "Cy", "Di"] }]],
     ["too few others", [{ ...groupRing, others: ["Bo"] }]],
     ["ringerName on an audio ring", [{ ...audioRing, ringerName: "Ann" }]],
-    ["others on a video ring", [{ convId: "c", kind: "video", others: [] }]],
-    ["a group ring without its ringer", [{ convId: "g:abc", kind: "group", others: [], othersCount: 0 }]],
+    ["others on a video ring", [{ convId: "c", kind: "video", others: [], seq: 1 }]],
+    ["a group ring without its ringer", [{ convId: "g:abc", kind: "group", others: [], othersCount: 0, seq: 1 }]],
     ["a negative count", [{ ...groupRing, others: [], othersCount: -1 }]],
     ["a fractional count", [{ ...groupRing, othersCount: 2.5 }]],
     ["an empty name", [{ ...groupRing, others: ["", "Cy"] }]],
     ["a long name", [{ ...groupRing, ringerName: "x".repeat(LIMITS.memberName + 1) }]],
-    ["kind busy", [{ convId: "c", kind: "busy" }]],
+    ["kind busy", [{ convId: "c", kind: "busy", seq: 1 }]],
     ["a call id", [{ ...audioRing, callId: "1" }]],
     ["not a list", { 0: audioRing }],
   ]) assert.equal(ringing(bad), null, label);
@@ -2515,12 +2526,14 @@ test("call_views_and_rings_are_exact", () => {
   // The core's events, as the worker reads them.
   const coreRing = (convId, ring, over = {}) => ({ type: "callRinging", convId, ring, ...over });
   const none = { ringerName: null, others: [], othersCount: 0 };
-  assert.deepEqual(parseCoreCallRinging(coreRing("aci:1", { kind: "audio", ...none })), audioRing);
+  assert.deepEqual(parseCoreCallRinging(coreRing("aci:1", { kind: "audio", ...none })), coreView(audioRing));
   assert.deepEqual(parseCoreCallRinging(coreRing("aci:1", { kind: "video", ...none })), { convId: "aci:1", kind: "video" });
-  assert.deepEqual(parseCoreCallRinging(coreRing("g:abc", { kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 })), groupRing);
+  assert.deepEqual(parseCoreCallRinging(coreRing("g:abc", { kind: "group", ringerName: "Ann", others: ["Bo", "Cy"], othersCount: 4 })), coreView(groupRing));
   for (const [label, bad] of [
     ["a callId key", coreRing("aci:1", { kind: "audio", ...none }, { callId: "42" })],
     ["a ringId in the ring", coreRing("aci:1", { kind: "audio", ...none, ringId: "1" })],
+    ["a seq from the core", coreRing("aci:1", { kind: "audio", ...none, seq: 1 })],
+    ["a seq beside the ring", coreRing("aci:1", { kind: "audio", ...none }, { seq: 1 })],
     ["a name on a direct ring", coreRing("aci:1", { kind: "audio", ...none, ringerName: "Ann" })],
     ["others on a direct ring", coreRing("aci:1", { kind: "video", ...none, others: ["Bo"], othersCount: 1 })],
     ["no ringer on a group ring", coreRing("g:abc", { kind: "group", ...none })],

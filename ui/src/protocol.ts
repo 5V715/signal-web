@@ -248,17 +248,27 @@ export const MAX_RINGS = 16;
 export const MAX_RING_NAMES = 2;
 
 /**
- * A ringing call (core `Event::CallRinging`, facts 12): the chat and what the bar shows, never
- * a call id, ring id or ACI. Direct rings carry only `kind`; a group ring (only) carries the
- * ringer's name, the first MAX_RING_NAMES other members' names and how many other members
- * there are (`others.length` is min(MAX_RING_NAMES, othersCount)).
+ * A ringing call as the core reports it (core `Event::CallRinging`, facts 12): the chat and what
+ * the bar shows, never a call id, ring id or ACI. Direct rings carry only `kind`; a group ring
+ * (only) carries the ringer's name, the first MAX_RING_NAMES other members' names and how many
+ * other members there are (`others.length` is min(MAX_RING_NAMES, othersCount)).
  */
-export interface RingView {
+export interface CoreRing {
   convId: string;
   kind: RingKind;
   ringerName?: string;
   others?: string[];
   othersCount?: number;
+}
+
+/**
+ * A ring of a `ringing` list: the core's ring and `seq`, the worker's own opaque number for it
+ * (final review M3): 1, 2, … per session, one per `callRinging` it takes, so a chat's next ring
+ * differs from the last even when it looks the same. It counts rings only: never the call id,
+ * ring id or anything derived from them. A positive safe integer, unique in a list.
+ */
+export interface RingView extends CoreRing {
+  seq: number;
 }
 
 /** The fixed reasons a Decline fails (core `client::DECLINE_ERRORS`). */
@@ -2279,23 +2289,26 @@ function ringName(x: unknown): string | null {
 }
 
 /**
- * A ring as the UI sees it, strictly: exactly `convId` and `kind` for "audio" or "video";
- * for "group" also `ringerName`, `others` (exactly min(MAX_RING_NAMES, othersCount) names) and
- * `othersCount` (an integer 0..LIMITS.notDelivered, a group's member bound).
+ * A ring as the UI sees it, strictly: exactly `convId`, `kind` and `seq` (1..MAX_SAFE_INTEGER)
+ * for "audio" or "video"; for "group" also `ringerName`, `others` (exactly
+ * min(MAX_RING_NAMES, othersCount) names) and `othersCount` (an integer 0..LIMITS.notDelivered,
+ * a group's member bound).
  */
 export function parseRingView(x: unknown): RingView | null {
   const o = rec(x);
   if (!o) return null;
   const convId = str(o, "convId", LIMITS.id);
   const kind = oneOf(o, "kind", RING_KINDS);
-  if (convId === null || kind === null) return null;
-  if (kind !== "group") return shapeKeys(o, ["convId", "kind"]) ? { convId, kind } : null;
-  if (!shapeKeys(o, ["convId", "kind", "ringerName", "others", "othersCount"])) return null;
-  return groupRingOf(convId, own(o, "ringerName"), own(o, "others"), own(o, "othersCount"));
+  const seq = own(o, "seq");
+  if (convId === null || kind === null || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) return null;
+  if (kind !== "group") return shapeKeys(o, ["convId", "kind", "seq"]) ? { convId, kind, seq } : null;
+  if (!shapeKeys(o, ["convId", "kind", "ringerName", "others", "othersCount", "seq"])) return null;
+  const g = groupRingOf(convId, own(o, "ringerName"), own(o, "others"), own(o, "othersCount"));
+  return g ? { ...g, seq } : null;
 }
 
 /** A group ring's names and count, checked as parseRingView says. */
-function groupRingOf(convId: string, ringer: unknown, others: unknown, count: unknown): RingView | null {
+function groupRingOf(convId: string, ringer: unknown, others: unknown, count: unknown): CoreRing | null {
   const ringerName = ringName(ringer);
   if (ringerName === null || !Array.isArray(others) || typeof count !== "number" || !Number.isSafeInteger(count) ||
     count < 0 || count > LIMITS.notDelivered || others.length !== Math.min(MAX_RING_NAMES, count)) return null;
@@ -2308,15 +2321,17 @@ function groupRingOf(convId: string, ringer: unknown, others: unknown, count: un
   return { convId, kind: "group", ringerName, others: names, othersCount: count };
 }
 
-/** A `ringing` list: at most MAX_RINGS rings, one per chat. */
+/** A `ringing` list: at most MAX_RINGS rings, one per chat, each `seq` once. */
 function ringsOf(x: unknown): RingView[] | null {
   if (!Array.isArray(x) || x.length > MAX_RINGS) return null;
   const out: RingView[] = [];
   const seen = new Set<string>();
+  const seqs = new Set<number>();
   for (const r of x) {
     const v = parseRingView(r);
-    if (v === null || seen.has(v.convId)) return null;
+    if (v === null || seen.has(v.convId) || seqs.has(v.seq)) return null;
     seen.add(v.convId);
+    seqs.add(v.seq);
     out.push(v);
   }
   return out;
@@ -2326,9 +2341,9 @@ function ringsOf(x: unknown): RingView[] | null {
  * The core's `callRinging` event (facts 12), as the worker reads it: exactly `type`, `convId`
  * and `ring` (exactly `kind`, `ringerName`, `others`, `othersCount`): a direct ring with
  * `ringerName` null, no others and a count of 0; a group ring as parseRingView. Anything
- * else (a call id, an extra key): null.
+ * else (a call id, a `seq`, an extra key): null. The worker numbers it (RingView.seq).
  */
-export function parseCoreCallRinging(x: unknown): RingView | null {
+export function parseCoreCallRinging(x: unknown): CoreRing | null {
   const o = rec(x);
   if (!o || !onlyKeys(o, ["type", "convId", "ring"]) || own(o, "type") !== "callRinging") return null;
   const convId = str(o, "convId", LIMITS.id);

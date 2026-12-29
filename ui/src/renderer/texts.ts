@@ -433,6 +433,8 @@ export const CALL_TEXT_UI = Object.freeze({
   decline: "Decline",
   answerOnPhone: "Answer on your phone",
   marker: "Incoming call",
+  /** icu:close: the phone card's close control (final review M5; hides the card, the ring goes on). */
+  close: "Close",
 });
 
 /**

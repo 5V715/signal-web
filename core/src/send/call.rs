@@ -66,6 +66,9 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
     /// so the order is Desktop's). The ring blocked by the time the ACI
     /// lock is held ([`ring_hidden`]): [`ERR_NO_CALL`], nothing sent and
     /// `then` not run. A failed send: its error, `then` not run.
+    ///
+    /// `then` runs while the ACI lock is held: it must not take that lock
+    /// or send (the mutex is not re-entrant, so either would deadlock).
     pub(crate) async fn send_call_message<T>(
         &self,
         dest: &Aci,

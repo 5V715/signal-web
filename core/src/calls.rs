@@ -630,7 +630,7 @@ impl Rings {
             .collect()
     }
 
-    /// End every ring (the connection ended); one `CallRingEnded` per chat.
+    /// End every ring (the session ended: lock or unlink); one `CallRingEnded` per chat.
     pub(crate) fn clear_all(&mut self) -> Vec<Event> {
         let all: std::collections::BTreeSet<String> = self
             .rings

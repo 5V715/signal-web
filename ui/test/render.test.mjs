@@ -10571,7 +10571,7 @@ test("typing_redraw_keeps_a_focused_row_focused", () => {
 
 // ---- call notices (Task 6) ---------------------------------------------------------------------
 
-const DIRECT_RING = { convId: CONV.id, kind: "audio" };
+const DIRECT_RING = { convId: CONV.id, kind: "audio", seq: 1 };
 const callAttrs = new Set(["class", "title", "aria-label", "aria-hidden", "role", "type", "dir"]);
 
 test("bar_shows_desktops_text_decline_and_the_hint_without_sound", () => {
@@ -10619,7 +10619,7 @@ test("bar_shows_desktops_text_decline_and_the_hint_without_sound", () => {
     assert.ok(b.querySelector(".call-text").textContent.includes("is calling you"), p);
   }
   // pickRing: the first direct ring, else the first group ring (Desktop getRingingCall).
-  const gr = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0 };
+  const gr = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
   assert.ok(R.pickRing([]) === null);
   assert.deepEqual(R.pickRing([gr, DIRECT_RING, { convId: CONV2.id, kind: "video" }]), DIRECT_RING);
   assert.deepEqual(R.pickRing([gr, { ...gr, convId: "g:x" }]), gr);
@@ -10647,7 +10647,7 @@ test("one_bar_for_the_whole_app", () => {
   for (const mode of ["desktop", "tablet", "phone"]) {
     const r = callRenderer(mode);
     const d = r.document;
-    const ring2 = { convId: CONV2.id, kind: "video" };
+    const ring2 = { convId: CONV2.id, kind: "video", seq: 3 };
     const tf = trackFocus(d);
     try {
       r.h.apply({ t: "ringing", calls: [ring2] });
@@ -10669,7 +10669,7 @@ test("one_bar_for_the_whole_app", () => {
   }
   const r = callRenderer();
   const d = r.document;
-  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0 };
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
   r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
   assert.ok(r.bar().querySelector(".call-title").textContent === "Lena", "pickRing: the direct ring first");
   r.h.apply({ t: "ringing", calls: [g] });
@@ -10680,7 +10680,7 @@ test("one_bar_for_the_whole_app", () => {
   click(d, r.bar().querySelector(".call-decline"));
   assert.deepEqual(r.declines(), [{ t: "declineCall", convId: GROUP.id }]);
   assert.ok(r.bar().querySelector(".call-decline").disabled);
-  // A failure re-enables it and says so in the bar itself (fix round 1, I1).
+  // A failure re-enables it and says so in the chats screen's status region (fix round 2, I1).
   r.open("Lena");
   r.h.apply({ t: "messages", convId: CONV.id, append: true, first: true, items: [] });
   r.h.apply({ t: "declineFailed", convId: GROUP.id, code: "send failed" });
@@ -10737,7 +10737,7 @@ test("ringing_rows_get_the_marker_and_lose_it_when_it_ends", () => {
   assert.ok(R.renderConversationRow(CONV, false, () => {}, document).querySelector(".call-marker") === null);
   // In the renderer: every ringing chat's row, and gone when its ring ends.
   const r = callRenderer();
-  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0 };
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
   r.h.apply({ t: "ringing", calls: [DIRECT_RING, g] });
   for (const t of ["Lena", "Team"]) assert.ok(r.rowOf(t).querySelector(".call-marker") !== null, t);
   assert.ok(r.rowOf("Max").querySelector(".call-marker") === null);
@@ -10907,11 +10907,11 @@ test("decline_error_shows_in_the_chats_status_region", () => {
     click(d, r.bar().querySelector(".call-decline"));
     assert.ok(region.textContent === "", label + ": cleared by the next Decline");
   }
-  // A failure while the ring is still listed (an early "no call") shows too and re-enables the button.
+  // A failure while the ring is still listed (an early "locked") shows too and re-enables the button.
   const r = callRenderer();
   r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
   click(r.document, r.bar().querySelector(".call-decline"));
-  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "locked" });
   assert.ok(r.document.querySelector(".call-status").textContent === "An error has occurred");
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
   // Not for an unknown chat, and the bar itself carries no error line.
@@ -10950,7 +10950,7 @@ test("a_new_ringing_list_keeps_an_in_flight_decline", () => {
   // Fix round 1 (M6): another chat's ring changing does not re-enable the pressed Decline, so no
   // second decline (and no spurious "no call") can go while the first is in flight.
   const r = callRenderer();
-  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0 };
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
   r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
   click(r.document, r.bar().querySelector(".call-decline"));
   r.h.apply({ t: "ringing", calls: [DIRECT_RING, g] });
@@ -10961,6 +10961,133 @@ test("a_new_ringing_list_keeps_an_in_flight_decline", () => {
   r.h.apply({ t: "ringing", calls: [g] });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
   // Its chat rings again later: a new ring, enabled.
-  r.h.apply({ t: "ringing", calls: [g, DIRECT_RING] });
+  r.h.apply({ t: "ringing", calls: [g, { ...DIRECT_RING, seq: 5 }] });
   assert.ok(!r.bar().querySelector(".call-decline").disabled);
+});
+
+test("a_second_ring_in_the_same_chat_can_be_declined", () => {
+  // Final review M3: after a Decline the core rings the chat's older ring (two members ringing
+  // one group); the worker numbers it anew, so the chat's ring changed and Decline works again.
+  for (const mode of ["desktop", "phone"]) {
+    const r = callRenderer(mode);
+    const first = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 1 };
+    const second = { ...first, ringerName: "Bo", seq: 2 };
+    r.h.apply({ t: "ringing", calls: [first] });
+    r.h.apply({ t: "ringing", calls: [second] });
+    click(r.document, r.bar().querySelector(".call-decline"));
+    assert.ok(r.bar().querySelector(".call-decline").disabled, mode + ": in flight");
+    // The declined ring ends; the older one rings on, the same view under a new number.
+    r.h.apply({ t: "ringing", calls: [{ ...first, seq: 3 }] });
+    const btn = r.bar().querySelector(".call-decline");
+    assert.ok(!btn.disabled, mode + ": the chat's ring changed: Decline works again");
+    click(r.document, btn);
+    assert.deepEqual(r.declines(), [{ t: "declineCall", convId: GROUP.id }, { t: "declineCall", convId: GROUP.id }], mode);
+    // The same list again (the same number): still in flight.
+    r.h.apply({ t: "ringing", calls: [{ ...first, seq: 3 }] });
+    assert.ok(r.bar().querySelector(".call-decline").disabled, mode + ": the same ring stays pressed");
+  }
+});
+
+test("a_no_call_decline_failure_shows_nothing", () => {
+  // Final review M4: the caller hung up between the list and the core's take; the call is over,
+  // so nothing is said (Desktop shows nothing). The other codes still say "An error has occurred".
+  const r = callRenderer();
+  const region = r.document.querySelector(".chats > .call-status");
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  click(r.document, r.bar().querySelector(".call-decline"));
+  r.h.apply({ t: "ringing", calls: [] });
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+  assert.ok(region.textContent === "", "the status region stays empty");
+  assert.ok(r.bar() === null);
+  // Still listed (an early "no call"): nothing said, and the button works again.
+  r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 2 }] });
+  click(r.document, r.bar().querySelector(".call-decline"));
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+  assert.ok(region.textContent === "");
+  assert.ok(!r.bar().querySelector(".call-decline").disabled);
+  // An earlier error's text is not left standing by a later "no call" either.
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "send failed" });
+  assert.ok(region.textContent === "An error has occurred");
+  click(r.document, r.bar().querySelector(".call-decline"));
+  r.h.apply({ t: "declineFailed", convId: CONV.id, code: "no call" });
+  assert.ok(region.textContent === "");
+});
+
+test("the_phone_card_can_be_dismissed_and_a_new_ring_shows_it_again", () => {
+  // Final review M5: Android's heads-up call card can be swiped away while it keeps ringing. On
+  // phone the card has a close control ("Close") and swipes up; either hides the card only: the
+  // ring, its row marker and the Decline path stay, nothing is sent, no back level is taken.
+  const r = callRenderer("phone");
+  const d = r.document;
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  const close = r.bar().querySelector("button.call-dismiss");
+  assert.ok(close !== null, "a close control");
+  assert.ok(close.getAttribute("aria-label") === "Close" && close.getAttribute("title") === "Close");
+  assert.ok(close.getAttribute("type") === "button");
+  assert.ok(close.querySelector("svg").getAttribute("aria-hidden") === "true");
+  const before = r.sent.length;
+  click(d, close);
+  assert.ok(r.bar() === null, "the card is hidden");
+  assert.ok(r.rowOf("Lena").querySelector(".call-marker") !== null, "the row marker stays");
+  assert.deepEqual(r.sent.slice(before), [], "nothing sent, no back level");
+  // The same ring (the same list, a title change): still hidden.
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  r.h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2, GROUP] });
+  assert.ok(r.bar() === null, "the same ring stays dismissed");
+  // A new ring in another chat shows the card again, with that ring.
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING, g] });
+  assert.ok(r.bar()?.querySelector(".call-title").textContent === "Team", "a new ring: the card again");
+  // Swipe up dismisses it too; a short or downward move does not.
+  const inner = () => r.bar().querySelector(".call-bar-inner");
+  const drag = (node, y1, { id = 1 } = {}) => {
+    pointer(node, "pointerdown", { x: 100, y: 60, id });
+    pointer(node, "pointermove", { x: 100, y: y1, id });
+    pointer(node, "pointerup", { x: 100, y: y1, id });
+  };
+  drag(inner(), 50);
+  assert.ok(r.bar() !== null, "a short move keeps it");
+  drag(inner(), 120, { id: 2 });
+  assert.ok(r.bar() !== null, "a downward move keeps it");
+  // A swipe that starts on the Decline neither dismisses nor declines.
+  drag(r.bar().querySelector(".call-decline"), 0, { id: 3 });
+  assert.ok(r.bar() !== null);
+  drag(inner(), 0, { id: 4 });
+  assert.ok(r.bar() === null, "swiped up: hidden");
+  assert.ok(r.rowOf("Team").querySelector(".call-marker") !== null, "its marker stays");
+  assert.deepEqual(r.declines(), [], "dismissing is no Decline");
+  // The same chat's next ring (a new number) shows the card again.
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING, { ...g, seq: 3 }] });
+  assert.ok(r.bar()?.querySelector(".call-title").textContent === "Team");
+  // A ring that ended and rings again later is new too.
+  click(d, r.bar().querySelector(".call-dismiss"));
+  r.h.apply({ t: "ringing", calls: [] });
+  r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 4 }] });
+  assert.ok(r.bar()?.querySelector(".call-title").textContent === "Lena B");
+  // The Decline still works on a shown card.
+  click(d, r.bar().querySelector(".call-decline"));
+  assert.deepEqual(r.declines(), [{ t: "declineCall", convId: CONV.id }]);
+});
+
+test("desktop_and_tablet_bars_are_not_dismissed", () => {
+  // Desktop behaviour is unchanged: no dismissing (the control is hidden by the CSS, and a click
+  // or swipe there does nothing); a card dismissed on phone shows again on a wider layout.
+  for (const mode of ["desktop", "tablet"]) {
+    const r = callRenderer(mode);
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+    click(r.document, r.bar().querySelector(".call-dismiss"));
+    const inner = r.bar().querySelector(".call-bar-inner");
+    pointer(inner, "pointerdown", { x: 100, y: 60 });
+    pointer(inner, "pointermove", { x: 100, y: 0 });
+    pointer(inner, "pointerup", { x: 100, y: 0 });
+    assert.ok(r.bar() !== null, mode);
+  }
+  const r = callRenderer("phone");
+  r.h.apply({ t: "ringing", calls: [DIRECT_RING] });
+  click(r.document, r.bar().querySelector(".call-dismiss"));
+  assert.ok(r.bar() === null);
+  r.h.apply({ t: "layout", mode: "tablet", touch: true });
+  assert.ok(r.bar() !== null, "tablet shows the bar");
+  r.h.apply({ t: "layout", mode: "phone", touch: true });
+  assert.ok(r.bar() === null, "back on phone: still dismissed");
 });

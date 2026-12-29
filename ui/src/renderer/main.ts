@@ -1119,6 +1119,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const callStatus = el("div", "call-status", "", doc);
     callStatus.setAttribute("role", "status");
     callStatus.setAttribute("aria-live", "polite");
+    watchCardSwipe(callSlot);
     shell.append(aside, pane, callSlot, callStatus);
     ui = {
       list, listStatus, pill, pane, footer: foot, themeToggle, notifyToggle, notifyNote, notifyStatus, history, media, mediaEntry,
@@ -1868,12 +1869,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
   /**
    * Calls (facts 12.8): the shell's last `ringing` list (known chats, ring order). Shown only:
-   * the bar shows pickRing of it, every ringing chat's row the marker. `declined`: the chat whose
-   * Decline went (its button stays disabled until the next `ringing` update or its failure).
-   * `callDrawn`: what the bar shows now (redrawn only when it changes).
+   * the bar shows pickRing of it, every ringing chat's row the marker. `declined`: the ring
+   * (chat and the worker's `seq`) whose Decline went; its button stays disabled while that chat
+   * still rings that same ring, until a `ringing` list gives the chat another ring (or none) or
+   * the Decline fails. `dismissed`: the rings ("convId seq") whose phone card was dismissed
+   * (final review M5; phone only, the ring and marker stay). `callDrawn`: what the bar shows now
+   * (redrawn only when it changes).
    */
   let calls: readonly RingView[] = [];
-  let declined: string | null = null;
+  let declined: { convId: string; seq: number } | null = null;
+  const dismissed = new Set<string>();
+  const ringKey = (r: RingView): string => `${r.convId} ${r.seq}`;
   /** The call status region's pending fill and its clearing (as the chat's toast). */
   let callStatusTick: number | null = null;
   let callStatusTimer: number | null = null;
@@ -1899,9 +1905,16 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
   let callDrawn: string | null = null;
   const ringingIn = (convId: string): boolean => calls.some((r) => r.convId === convId);
-  /** The ring the bar shows: pickRing of the rings whose chat is in the list (null: none). */
+  /** Whether `d`'s chat still rings that same ring (its `seq`). */
+  const stillRings = (d: { convId: string; seq: number }): boolean =>
+    calls.some((r) => r.convId === d.convId && r.seq === d.seq);
+  /**
+   * The ring the bar shows: pickRing of the rings whose chat is in the list, on phone without
+   * the dismissed ones (null: none).
+   */
   function shownRing(): RingView | null {
-    return pickRing(calls.filter((r) => st.convs.has(r.convId)));
+    const phone = layout.mode === "phone";
+    return pickRing(calls.filter((r) => st.convs.has(r.convId) && !(phone && dismissed.has(ringKey(r)))));
   }
   /** Draw the bar for shownRing() (or nothing) when what it shows changed; a focused Decline keeps the focus. */
   function refreshCallBar(): void {
@@ -1910,8 +1923,9 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const r = shownRing();
     const c = r !== null ? st.convs.get(r.convId) : undefined;
     const picture = r !== null ? pictures.url(r.convId) : null;
+    const pressed = declined !== null && r !== null && declined.convId === r.convId && declined.seq === r.seq;
     const key = r === null || c === undefined ? "" :
-      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, declined === r.convId]);
+      JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, pressed]);
     if (key === callDrawn) return;
     callDrawn = key;
     const focused = slot.contains(doc.activeElement);
@@ -1920,21 +1934,56 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       return;
     }
     const convId = r.convId;
-    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url));
+    const bar = renderCallBar(r, c, picture, () => declineShown(), doc, (url) => brokenPicture(convId, url),
+      () => dismissShown());
     const btn = bar.querySelector<HTMLButtonElement>(".call-decline");
-    if (btn && declined === convId) btn.disabled = true;
+    if (btn && pressed) btn.disabled = true;
     slot.replaceChildren(bar);
     if (focused) btn?.focus?.();
   }
   /** Decline the call the bar shows (its button or Ctrl/Alt+Shift+D): once, until the next update. */
   function declineShown(): boolean {
     const r = st.screen === "chats" ? shownRing() : null;
-    if (r === null || declined === r.convId) return false;
-    declined = r.convId;
+    if (r === null || (declined !== null && declined.convId === r.convId && declined.seq === r.seq)) return false;
+    declined = { convId: r.convId, seq: r.seq };
     setCallStatus(""); // a new try: the last failure's text goes
     send({ t: "declineCall", convId: r.convId });
     refreshCallBar();
     return true;
+  }
+  /**
+   * Dismiss the phone card (its close control or a swipe up, final review M5; Android's heads-up
+   * call card): the card hides, the ring, its row marker and the shortcut's target stay as they
+   * are, nothing is sent. Phone only: Desktop and tablet keep their bar.
+   */
+  function dismissShown(): void {
+    const r = st.screen === "chats" && layout.mode === "phone" ? shownRing() : null;
+    if (r === null) return;
+    dismissed.add(ringKey(r));
+    refreshCallBar();
+  }
+  /** The phone card's swipe: a primary pointer down on the card (not on its buttons). */
+  let cardSwipe: { pointerId: number; x0: number; y0: number } | null = null;
+  /** How far up a release must be from the press to dismiss the card (and more up than sideways). */
+  const CARD_SWIPE_PX = 32;
+  function watchCardSwipe(slot: HTMLElement): void {
+    type P = Event & { pointerId?: number; clientX?: number; clientY?: number; isPrimary?: boolean };
+    slot.addEventListener("pointerdown", (e: P) => {
+      cardSwipe = null;
+      const t = e.target as Element | null;
+      if (layout.mode !== "phone" || e.isPrimary === false || !t || typeof t.closest !== "function" ||
+        t.closest(".call-bar-inner") === null || t.closest("button") !== null) return;
+      if (typeof e.pointerId !== "number" || typeof e.clientX !== "number" || typeof e.clientY !== "number") return;
+      cardSwipe = { pointerId: e.pointerId, x0: e.clientX, y0: e.clientY };
+    });
+    slot.addEventListener("pointerup", (e: P) => {
+      const g = cardSwipe;
+      cardSwipe = null;
+      if (!g || e.pointerId !== g.pointerId || typeof e.clientX !== "number" || typeof e.clientY !== "number") return;
+      const up = g.y0 - e.clientY;
+      if (up >= CARD_SWIPE_PX && up > Math.abs(e.clientX - g.x0)) dismissShown();
+    });
+    slot.addEventListener("pointercancel", () => { cardSwipe = null; });
   }
   /** Redraw the rows keeping a focused one focused (updates that come unasked: typing, rings). */
   function refreshListKeepingFocus(): void {
@@ -4753,6 +4802,7 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         if (u.screen !== "chats") {
           calls = [];
           declined = null;
+          dismissed.clear();
           setCallStatus("");
         }
         navQuiet++;
@@ -4886,9 +4936,12 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Calls (facts 12.8): shown only, never a badge, unread change or notification here.
         if (st.screen !== "chats") return;
         calls = u.calls;
-        // A Decline in flight stays pressed while its chat still rings (another chat's change
-        // must not allow a second one).
-        if (declined !== null && !ringingIn(declined)) declined = null;
+        // A Decline in flight stays pressed while its chat still rings that ring (another
+        // chat's change must not allow a second one); the chat's next ring (a new `seq`, as
+        // the core rings its older ring after a Decline) can be declined (final review M3).
+        if (declined !== null && !stillRings(declined)) declined = null;
+        // A dismissed card stays dismissed only while its ring rings.
+        for (const k of [...dismissed]) if (!calls.some((r) => ringKey(r) === k)) dismissed.delete(k);
         refreshListKeepingFocus();
         refreshCallBar();
         return;
@@ -4896,11 +4949,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
         // Said in the chats screen's status region for any known chat (Desktop has no decline
         // error): the core ended the ring before sending, so it is usually no longer listed.
         if (st.screen !== "chats" || !st.convs.has(u.convId)) return;
-        if (declined === u.convId) {
+        if (declined?.convId === u.convId) {
           declined = null; // an early refusal while it still rings: the button works again
           refreshCallBar();
         }
-        setCallStatus(ACTION_TOAST.error);
+        // "no call": the caller hung up first; the call is over, so nothing is said (final
+        // review M4; Desktop shows nothing).
+        if (u.code !== "no call") setCallStatus(ACTION_TOAST.error);
         return;
       case "messageRemoved": {
         queue.forget(u.convId, u.messageId);
@@ -5063,6 +5118,8 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
           if (action?.node.classList.contains("action-sheet")) closeAction("user");
         }
         refreshLayout();
+        // A card dismissed on phone shows again on tablet or desktop (their bar is unchanged).
+        refreshCallBar();
         if (was === "desktop" && u.mode !== "desktop") reportNav();
         return;
       }

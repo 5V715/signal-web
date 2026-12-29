@@ -2145,14 +2145,9 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   }
 
   /**
-   * The worker is locking (a user lock, unlink, reset): nothing of the account stays on screen
-   * meanwhile. The renderer that showed it is wiped and replaced at once by a fresh one, which
-   * shows its neutral "Loading..." (no screen) until the worker confirms the lock with the pair
-   * screen, or forceLock terminates it: "locked" is never shown while the keys may remain.
-   */
-  /**
    * Give the renderer and the notifier the known chats of the worker's latest ringing list (on
-   * the chats screen only), when it changed: the renderer draws the bar and markers, the
+   * the chats screen only), when it changed (a chat's next ring
+   * is a change: its `seq` is new): the renderer draws the bar and markers, the
    * notifier raises the call notification for a new one (R11).
    */
   function applyRings(): void {
@@ -2164,6 +2159,12 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     notifier.setCalls(next.map((r) => r.convId));
   }
 
+  /**
+   * The worker is locking (a user lock, unlink, reset): nothing of the account stays on screen
+   * meanwhile. The renderer that showed it is wiped and replaced at once by a fresh one, which
+   * shows its neutral "Loading..." (no screen) until the worker confirms the lock with the pair
+   * screen, or forceLock terminates it: "locked" is never shown while the keys may remain.
+   */
   function clearForLock(): void {
     if (screen !== "chats" && screen !== "link") return;
     armLockTimer();

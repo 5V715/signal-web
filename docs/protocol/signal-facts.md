@@ -5491,9 +5491,13 @@ ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
   the event is dropped. `callidx` maps (conversation, call id) to the line id and the
   call-history timestamp; that timestamp moves per `transitionTimestamp` (a `CallEvent` can
   only keep it or move it later), and only a `groupCallUpdate` can move it earlier (CD
-  `updateLocalHistoryFromGroupCallUpdateMessage` L1773-1777 ignores a later one); the line's own `ts` and id never change (CD `saveCallHistory`
-  keeps `prevMessage.timestamp`, L1348). DIFFERS: Desktop takes `Date.now()` at ringing (CS
-  L3797, L3908, L4012); signal-web never stores browser-clock times.
+  `updateLocalHistoryFromGroupCallUpdateMessage` L1773-1777 ignores a later one); the line's own
+  `ts` and id never change (CD `saveCallHistory` keeps `prevMessage.timestamp`, L1348).
+  DIFFERS: Desktop takes `Date.now()` at ringing (CS L3797, L3908, L4012); signal-web dates a
+  line, and starts its disappearing timer, with the same received time as every message takes
+  (`d.received_ms`): the envelope's `serverTimestamp`, else the delivery's `X-Signal-Timestamp`,
+  else the server-offset estimate, and the local clock only as the receive path's last resort,
+  as for every message (final review M1).
 - **Hangups resolve lines, rings follow (plan R8).** A hangup or ring update applies to the line
   found by (sender's chat, call id) through `callidx`, as Desktop's call history does, then
   ends the matching ring if one is up. With no line it is ignored and none is created (INFERRED
@@ -5580,7 +5584,8 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   chat (test `a_message_request_gets_a_missed_line_and_no_ring`); the chat stays a request (its
   line is now a message: no longer empty). The line takes the sender's timestamp, as Desktop's
   history does (`eventTimestamp = envelope.timestamp`), so a requester can date it, and raise
-  the chat's `last_ts`, as it likes; every other line takes server time (R7). INFERRED, no
+  the chat's `last_ts`, as it likes; every other line takes the received time every message
+  takes (R7: server time, the local clock only as the receive path's last resort). INFERRED, no
   DIFFERS: an offer without an id leaves nothing; Desktop's `assertDev` (L3481) only logs in a
   release build, but `getCallDetailsFromEndedDirectCall` then calls `callId.toString()` (CD
   L555) and `parseStrict` checks the details, so it most likely throws and records nothing
@@ -5633,8 +5638,11 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   (Task 4), a block (a Blocked sync, a message request response or a storage sync: the ring of a
   blocked caller or ringer, or in a blocked group, ends after that commit, its line stays), the
   60 s timeout (the line goes Missed under the ACI and persist locks, committed before
-  `callRingEnded`), or the end of the connection (lock included: every ring ends, lines stay,
-  nothing is sent). At most 16 rings are kept; the oldest goes first.
+  `callRingEnded`), or the end of the session (lock or unlink: every ring ends, lines stay,
+  nothing is sent). A reconnect is not an end: as on Desktop, whose RingRTC ring does not depend
+  on the chat websocket, the rings and their 60 s timeouts run on through it (the ring worker
+  lives as long as the session, final review M2; test `a_reconnect_keeps_the_ring`). At most 16
+  rings are kept; the oldest goes first.
 - **DIFFERS, calls in chats not stored yet (R10, owner 2026-12-29).** Desktop drops a call when
   it has no conversation (CS L3457-3461, L3697-3701, L3883-3889; `onCallEventSync` L25-31), but
   it has a conversation for every contact it learned of (contact sync, storage service);
@@ -5703,8 +5711,9 @@ from this device (Desktop accepts sync messages only from our own account). Test
   throwing transition, and not for a tombstoned call) ends the call's ring, if one is up. On
   Desktop RingRTC's own hangups end it first.
 - **DELETE, CONFIRMED** (CD `transitionDirectCallStatus`/`transitionGroupCallStatus` → Deleted,
-  L831-839, L904-912; `saveCallHistory` removes the message, L1238-1282): through the same asserts (a
-  delete of another type or direction leaves the line), the line is removed as the sweep removes
+  L831-839, L904-912; `saveCallHistory` removes the message, L1238-1282): through the same
+  asserts (a delete of another type or direction leaves the line), the line is removed as the
+  sweep removes
   a message (`expiry::remove`, `MessageRemoved`, `ConversationUpdated`) and a tombstone takes its
   `callidx` entry. With no line, only the tombstone is written (Desktop saves a Deleted history
   row) and no chat is stored. Desktop never transitions a Deleted call again; until its
@@ -5730,8 +5739,8 @@ from this device (Desktop accepts sync messages only from our own account). Test
   CLEAR sets its timestamp to `Date.now()`, `Server.node.ts` L4877-4887; `markCallHistoryDeleted`
   L4910-4919). Cost: a deleted call's sync arriving after 45 days would make a line again.
 - **`CallLogEvent`, CONFIRMED** (`ts/util/onCallLogEventSync.preload.ts`: CLEAR L41-56,
-  MARKED_AS_READ and MARKED_AS_READ_IN_CONVERSATION L57-72, CLEAR_IN_CONVERSATION L73-75; `Server.node.ts`
-  `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099;
+  MARKED_AS_READ and MARKED_AS_READ_IN_CONVERSATION L57-72, CLEAR_IN_CONVERSATION L73-75;
+  `Server.node.ts` `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099;
   `CallDisposition.std.ts` `callLogEventNormalizeSchema` L330-337): only CLEAR changes history.
   Its target is the call named by peer and call id; else the newest call of the peer (with a
   peer) or of all (without one; a call id without a peer counts as none) at or before
@@ -5839,9 +5848,10 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
   passes a renderer's `declineCall` only for a chat of the list it last forwarded; the worker
   answers a failure with `declineFailed` and one of the core's three codes.
 - **One bar for the whole app, CONFIRMED as Desktop with R14** (D `IncomingCallBar.dom.tsx`
-  L311-374; `stylesheets/components/IncomingCallBar.scss` L7-184; `ts/state/ducks/callingHelpers.std.ts`
-  `getRingingCall` L30-95): the bar is drawn at the renderer's top level, outside the list and the
-  pane, whatever chat is open. It shows the first ringing direct call, else the first group ring.
+  L311-374; `stylesheets/components/IncomingCallBar.scss` L7-184;
+  `ts/state/ducks/callingHelpers.std.ts` `getRingingCall` L30-95): the bar is drawn at the
+  renderer's top level, outside the list and the pane, whatever chat is open. It shows the first
+  ringing direct call, else the first group ring.
   Desktop look on desktop and tablet: fixed 22 px from the top, centred, at most 600 px wide,
   70 px high, 8 px corners, `#3b3b3b`; a 48 px avatar, the chat's title (bold, white) over the
   call text (white, up to 2 lines, scss L60-68); a 40 px round `#f44336` Decline with a 24 px
@@ -5861,15 +5871,30 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
     `webrtc/CallNotificationBuilder.java` L113-131), which the system draws. signal-web draws it
     as a card at the top, 8 px inset, full width, with the avatar, the title, the call text, the
     hint and a red Decline button labelled "Decline". It adds no back level (§8.2).
+  - **Phone: the card can be put away, as Android's heads-up can be swiped away while it rings
+    (owner ruling, final review M5).** A swipe up on the card (at least 32 px, more up than
+    sideways, not starting on a button) or its close control (top right, 48 px, `icu:close`
+    "Close") hides the card only: the ring, its row marker and the notification stay, nothing is
+    sent and no back level is taken. That ring stays hidden while it rings; a new ring (another
+    chat's, or the same chat's next ring) shows the card again. Desktop and tablet are unchanged:
+    no close control, no swipe, and a card hidden on phone shows there.
   - The bar takes no focus and plays no sound. The Decline is disabled once pressed, while its
-    chat still rings (another chat's ring changing does not re-enable it), until its failure.
+    chat still rings that same ring (another chat's ring changing does not re-enable it), until
+    its failure. Each ring of the worker's `ringing` list carries `seq`, the worker's own opaque
+    number for it (1, 2, … per session, one per `callRinging`; never the call id or anything of
+    it; checked strictly at the boundary: a positive safe integer, unique in the list). After a
+    Decline the core rings the chat's older ring (`Rings::after_end`), which the worker numbers
+    anew, so that second ring can be declined at once (final review M3).
   - **DIFFERS: a decline error.** Desktop shows none (RingRTC ends the call locally and retries
     the send, §12.7). signal-web says a failed Decline with `icu:Toast--error` "An error has
     occurred" in a live status region of the chats screen (beside the bar's slot, outside the
     panes, present from the start), for any known chat whether or not it still rings: the core
     ends the ring before it sends (§12.7), so the bar is gone when a send fails. It shows with no
     chat open and on the phone list, clears after the toast's time and on the next Decline. The
-    bar itself carries no error line.
+    bar itself carries no error line. A `no call` failure (the caller hung up before the core
+    took the ring) says nothing: the call is over, as on Desktop (final review M4). On the phone
+    the toast sits 56 px from the bottom, above the release line (`.side-foot`), never over it
+    (final review M6).
 - **Row marker, signal-web's own:** every ringing chat's row leads its second line with a
   handset named "Incoming call", before the typing dots or the kind; never in Note to Self.
 - **Call notification.** CONFIRMED as Desktop (CS `notifyForCall` L4761-4816, §12.4): none while

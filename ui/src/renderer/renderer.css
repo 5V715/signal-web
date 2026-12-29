@@ -1046,6 +1046,8 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 .call-decline:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 .call-decline-label { display: none; }
 .call-decline > svg { width: 24px; height: 24px; }
+/* The phone card's close control (final review M5): phone only; Desktop and tablet have none. */
+.call-dismiss { display: none; }
 @keyframes call-bar-in {
   from { transform: translateY(-100px); opacity: 0; }
   to { transform: none; opacity: 1; }
@@ -1225,3 +1227,18 @@ button.quote:focus-visible { outline: 2px solid var(--accent); outline-offset: 2
 :root[data-layout="phone"] .call-hint { grid-area: hint; align-self: center; }
 :root[data-layout="phone"] .call-decline { grid-area: decline; width: auto; height: 48px; padding: 0 20px; border-radius: 24px; }
 :root[data-layout="phone"] .call-decline-label { display: inline; font-size: 14px; font-weight: 600; }
+/* Android's heads-up card can be put away while it rings (final review M5): a swipe up (the card
+   takes vertical moves itself) or its close control, at the top right over the card's corner.
+   Either hides the card only; the ring and its row marker stay. */
+:root[data-layout="phone"] .call-bar-inner { position: relative; touch-action: pan-x; }
+:root[data-layout="phone"] .call-dismiss {
+  display: flex; align-items: center; justify-content: center; position: absolute; top: 0; right: 0;
+  width: 48px; height: 48px; padding: 0; border: 0; border-radius: 16px; background: none; color: #c6c6c6; cursor: pointer;
+}
+:root[data-layout="phone"] .call-dismiss > svg { width: 20px; height: 20px; }
+/* The title and call text keep clear of the close control. */
+:root[data-layout="phone"] .call-body { padding-right: 32px; }
+:root[data-layout="phone"] .call-dismiss:focus-visible { outline: 2px solid #fff; outline-offset: -4px; }
+/* The decline-error toast sits above the trusted release line (.side-foot, about 43 px) on the
+   phone list, never over it (final review M6). */
+:root[data-layout="phone"] .call-status { bottom: 56px; }

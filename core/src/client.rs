@@ -7465,7 +7465,22 @@ where
         r
     }
 
+    /// The session's connection loop ([`Self::connection_loop`]) and, beside
+    /// it for the whole session, the ring worker: rings outlive a
+    /// reconnect (signal-facts §12.5; Desktop's RingRTC ring does not
+    /// depend on the chat websocket) and end only with the session (lock,
+    /// unlink).
     async fn run(self: &Rc<Self>, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
+        let over = Signal::default();
+        let connections = async {
+            self.connection_loop(s, stop, sink).await;
+            over.fire();
+        };
+        // Boxed: it holds the ring timeout's write path.
+        futures::future::join(connections, Box::pin(self.ring_worker(s, sink, &over))).await;
+    }
+
+    async fn connection_loop(self: &Rc<Self>, s: &Rc<Session<B>>, stop: &Signal, sink: &EventSink) {
         let mut backoff = Backoff::new();
         loop {
             // The `groupidx` backfill if unlock could not finish it (a
@@ -7550,11 +7565,7 @@ where
                 futures::future::join5(
                     self.group_worker(s, groups_rx, &served),
                     self.picture_worker(s, sink, &served),
-                    futures::future::join(
-                        self.typing_worker(s, sink, &served),
-                        // Boxed: it holds the ring timeout's write path.
-                        Box::pin(self.ring_worker(s, sink, &served)),
-                    ),
+                    self.typing_worker(s, sink, &served),
                     // Boxed: it holds the send paths, a large future.
                     Box::pin(self.action_worker(s, &served)),
                     // Boxed: kept off the connection future's stack.
@@ -7962,14 +7973,16 @@ where
         }
     }
 
-    /// While the connection is up (`ended` not fired): rings time out at
-    /// their deadlines (RingRTC's 60 s), as `typing_expiry` expires typers.
-    /// Each due ring's line goes Missed under the ACI and the persist lock
-    /// ([`Receiver::ring_timed_out`], as `sweep_once`), committed, then its
-    /// `MessageUpdated`, `ConversationUpdated` and `CallRingEnded` go to
-    /// `sink` (the ring ends even when the write fails: its line stays as
-    /// it was). At the end of the connection (lock included) every ring
-    /// ends at once and the lines stay as they are; nothing is sent.
+    /// For the whole session (`ended`: its connection loop is over), not
+    /// one connection: rings time out at their deadlines (RingRTC's 60 s),
+    /// as `typing_expiry` expires typers, also while offline or
+    /// reconnecting. Each due ring's line goes Missed under the ACI and the
+    /// persist lock ([`Receiver::ring_timed_out`], as `sweep_once`),
+    /// committed, then its `MessageUpdated`, `ConversationUpdated` and
+    /// `CallRingEnded` go to `sink` (the ring ends even when the write
+    /// fails: its line stays as it was). At the end of the session (lock,
+    /// unlink) every ring ends at once and the lines stay as they are;
+    /// nothing is sent.
     async fn ring_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
         let mut seen = s.rings_wake.count();
         loop {

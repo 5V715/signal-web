@@ -549,9 +549,12 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   /**
    * Calls (facts 12.8): what rings now, per chat, in ring order (core callRinging until its
    * callRingEnded), at most MAX_RINGS. Memory only; every change posts the full `ringing` list.
-   * Cleared with the generation (a lock ends every ring: the list goes empty).
+   * Cleared with the generation (a lock ends every ring: the list goes empty). `ringSeq`: the
+   * last ring's number (RingView.seq, final review M3): it counts the rings taken this session,
+   * never a call id or anything of one (the core's event has none), and restarts with it.
    */
   const rings = new Map<string, RingView>();
+  let ringSeq = 0;
   const postRings = (): void => { post({ t: "ringing", calls: [...rings.values()] }); };
   /** A new generation: everything of the old session's sends is forgotten. Returns it. */
   const bumpGeneration = (): number => {
@@ -559,6 +562,7 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       rings.clear();
       postRings();
     }
+    ringSeq = 0;
     for (const v of voiceSends) post({ t: "attachmentSendFailed", convId: v.convId, error: "locked", notSaved: false });
     voiceSends.clear();
     progressAt.clear();
@@ -892,10 +896,11 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
       }
       case "callRinging": {
         // Strict: no call id ever passes. A ring in a chat that rings already replaces it in
-        // place; past MAX_RINGS chats a new one is dropped (its end then changes nothing).
+        // place, under a new number (so the chat's ring changed, even when it looks the same);
+        // past MAX_RINGS chats a new one is dropped (its end then changes nothing).
         const r = parseCoreCallRinging(e);
         if (r === null || (!rings.has(r.convId) && rings.size >= MAX_RINGS)) return;
-        rings.set(r.convId, r);
+        rings.set(r.convId, { ...r, seq: ++ringSeq });
         postRings();
         return;
       }

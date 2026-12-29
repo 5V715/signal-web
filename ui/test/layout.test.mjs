@@ -438,6 +438,30 @@ test("call_bar_uses_desktops_geometry_and_androids_card_on_phone", () => {
   assert.deepEqual(viewport, []);
 });
 
+test("the_phone_card_has_its_close_control_and_desktop_none", () => {
+  // Final review M5: the close control shows on phone only (Desktop and tablet are unchanged),
+  // with a 48 px touch target; the card takes vertical swipes itself (no page scroll under it).
+  assert.equal(prop(".call-dismiss", "display"), "none", "desktop and tablet: no close control");
+  assert.equal(prop(':root[data-layout="phone"] .call-dismiss', "display"), "flex");
+  assert.equal(prop(':root[data-layout="phone"] .call-dismiss', "width"), "48px");
+  assert.equal(prop(':root[data-layout="phone"] .call-dismiss', "height"), "48px");
+  assert.equal(prop(':root[data-layout="phone"] .call-bar-inner', "touch-action"), "pan-x");
+  assert.equal(prop(':root[data-layout="tablet"] .call-dismiss', "display"), undefined);
+  // The title and call text keep clear of it (it sits over the card's top right corner).
+  assert.equal(prop(':root[data-layout="phone"] .call-body', "padding-right"), "32px");
+});
+
+test("the_phone_decline_toast_sits_above_the_footer", () => {
+  // Final review M6: the trusted release line (.side-foot) is never covered, not even partly.
+  // Its height: two paddings, one line (at most 1.5 x its font size) and its border.
+  const pad = Number.parseFloat(prop(".side-foot", "padding"));
+  const font = Number.parseFloat(prop(".side-foot", "font-size"));
+  const footer = 2 * pad + 1.5 * font + 1;
+  const bottom = Number.parseFloat(prop(':root[data-layout="phone"] .call-status', "bottom"));
+  assert.ok(bottom >= footer + 8, `phone toast bottom ${bottom}px >= footer ${footer}px + 8px`);
+  assert.equal(prop(".call-status", "bottom"), "24px", "desktop and tablet are unchanged");
+});
+
 test("call_bar_stacks_and_reads_like_desktop", () => {
   // Fix round 1 (M3): Desktop's $z-index-calling (101) is below its modal host (102) and context
   // menu (125): every renderer overlay (modals, sheets, menus at z-index 100+) covers the bar.

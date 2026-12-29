@@ -4,8 +4,9 @@
 //! `CallMessage` leaves call-history lines in the batch's commit and rings
 //! that the session keeps in memory, applied after that commit; rings end
 //! by a hangup, a cancel, our own device's response, a block, RingRTC's
-//! 60 s timeout, the end of the connection or a Decline here. Nothing is
-//! sent except a Decline's hangup or ring response and its sync.
+//! 60 s timeout, the end of the session (lock, unlink; not a reconnect)
+//! or a Decline here. Nothing is sent except a Decline's hangup or ring
+//! response and its sync.
 
 use super::actions::{Chat, offline};
 use super::*;
@@ -234,6 +235,24 @@ impl Calls {
         self.c.pool.run_until_stalled();
         self.tx = tx;
         self.take();
+    }
+
+    /// The server drops the connection; the loop reconnects after its
+    /// 1 s backoff with a new push channel. The events so far are kept.
+    fn reconnect(&mut self) {
+        let w = self.c.e.world.clone();
+        let opens = w.opens.borrow().len();
+        let (tx, rx) = mpsc::unbounded();
+        w.close_on_push_end.set(true);
+        let old = std::mem::replace(&mut self.tx, tx);
+        drop(old);
+        self.c.pool.run_until_stalled();
+        *w.pushes.borrow_mut() = Some(rx);
+        w.close_on_push_end.set(false);
+        self.pass(1000);
+        assert!(w.opens.borrow().len() > opens, "reconnected");
+        push_timestamp(&self.tx, SERVER_NOW);
+        self.c.pool.run_until_stalled();
     }
 
     /// Lock, unlock and connect again.
@@ -1552,6 +1571,36 @@ fn lock_drops_rings_and_keeps_lines_run() {
     k.c.relock_and_connect();
     assert_eq!(k.statuses(&aid), vec![CallStatus::Pending]);
     assert_eq!(k.statuses(&gid), vec![CallStatus::Ringing]);
+    k.lock();
+}
+
+/// Final review M2: a reconnect is not the end of the session. As on
+/// Desktop (RingRTC's ring is independent of the chat websocket), the
+/// rings survive it: no `callRingEnded`, the timeout still runs from the
+/// offer, and a Decline after it still finds the ring.
+#[test]
+fn a_reconnect_keeps_the_ring() {
+    on_big_stack(a_reconnect_keeps_the_ring_run);
+}
+
+fn a_reconnect_keeps_the_ring_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let (b, bid) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&b, 1, 2, &offer(2, false), fresh(2));
+    assert_eq!(ring_events(&k.take()).len(), 2);
+    k.reconnect();
+    assert!(ring_events(&k.take()).is_empty(), "rings kept");
+    // The Decline still finds a's ring after the reconnect.
+    k.c.pool.run_until(k.c.client.decline_call(&aid)).unwrap();
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    // b's ring still times out 60 s after it began (1 s passed).
+    k.pass(RING_TIMEOUT_MS - 1000 - 1);
+    assert!(ring_events(&k.take()).is_empty());
+    k.pass(1);
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&bid)]);
+    assert_eq!(k.statuses(&bid), vec![CallStatus::Missed]);
     k.lock();
 }
 

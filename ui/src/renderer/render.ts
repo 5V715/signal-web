@@ -1603,7 +1603,7 @@ export function renderConversationRow(
 // ---- calls (facts 12.8) ----------------------------------------------------------------------
 
 /** The call glyphs: a handset, a handset hung up (the Decline), a camera; our own drawings. */
-export type CallGlyph = "phone" | "phone-down" | "video";
+export type CallGlyph = "phone" | "phone-down" | "video" | "close";
 const HANDSET = "M6.6 3.2l3 3.4-1.9 2.2a12.5 12.5 0 0 0 7.5 7.5l2.2-1.9 3.4 3-1.5 2.3c-.4.6-1.1.9-1.8.8C10.4 19.7 4.3 13.6 3.5 6.5c-.1-.7.2-1.4.8-1.8z";
 
 /**
@@ -1621,6 +1621,8 @@ export function callIcon(kind: CallGlyph, doc: Document = document, missed = fal
     svg.appendChild(svgEl("path", { d: "M15.5 10.5l6-3.5v10l-6-3.5z" }, doc));
   } else if (kind === "phone-down") {
     svg.appendChild(svgEl("path", { d: HANDSET, fill: "currentColor", transform: "rotate(135 12 12)" }, doc));
+  } else if (kind === "close") {
+    svg.appendChild(svgEl("path", { d: "M6 6l12 12M18 6L6 18" }, doc));
   } else {
     // Struck through, the handset is drawn as an outline so the stroke shows across it.
     svg.appendChild(svgEl("path", { d: HANDSET, fill: missed ? "none" : "currentColor" }, doc));
@@ -1656,11 +1658,13 @@ export function ringText(r: RingView): string {
  * in place of Desktop's accept buttons, and the round red Decline (a phone-down glyph, named and
  * titled "Decline"; on phone its label shows too: the CSS decides, the DOM is the same). Text
  * nodes only; no sound or media element. A polite status region: it takes no focus. A failed
- * Decline is said by the chats screen's own status region (the ring is gone by then).
+ * Decline is said by the chats screen's own status region (the ring is gone by then). On phone
+ * only (the CSS shows it), a close control named "Close" (`onDismiss`, final review M5): it
+ * hides Android's heads-up card, as a swipe up does there; the ring goes on.
  */
 export function renderCallBar(
   r: RingView, c: Conversation, picture: string | null, onDecline: () => void, doc: Document = document,
-  onBroken: (url: string) => void = () => {},
+  onBroken: (url: string) => void = () => {}, onDismiss: () => void = () => {},
 ): HTMLDivElement {
   const bar = el("div", "call-bar", "", doc);
   bar.setAttribute("role", "status");
@@ -1685,7 +1689,13 @@ export function renderCallBar(
   label.setAttribute("aria-hidden", "true");
   decline.append(callIcon("phone-down", doc), label);
   decline.addEventListener("click", () => onDecline());
-  inner.append(av, body, hint, decline);
+  const dismiss = el("button", "call-dismiss", "", doc);
+  dismiss.setAttribute("type", "button");
+  dismiss.setAttribute("aria-label", CALL_TEXT_UI.close);
+  dismiss.setAttribute("title", CALL_TEXT_UI.close);
+  dismiss.appendChild(callIcon("close", doc));
+  dismiss.addEventListener("click", () => onDismiss());
+  inner.append(av, body, hint, decline, dismiss);
   bar.appendChild(inner);
   return bar;
 }

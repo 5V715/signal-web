@@ -5781,8 +5781,8 @@ test("shell_forwards_typing_for_known_chats_only", async () => {
 
 // ---- call notices (Task 6) ---------------------------------------------------------------------
 
-const ringA = { convId: "a", kind: "audio" };
-const ringB = { convId: "b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 };
+const ringA = { convId: "a", kind: "audio", seq: 1 };
+const ringB = { convId: "b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1, seq: 2 };
 const ringingOf = (r) => r.got.filter((u) => u.t === "ringing");
 
 test("decline_passes_only_for_a_ringing_known_chat", async () => {
@@ -5794,7 +5794,7 @@ test("decline_passes_only_for_a_ringing_known_chat", async () => {
   r.act({ t: "declineCall", convId: "a" });
   assert.deepEqual(declines(), []);
   // An unknown chat's ring is never forwarded, so its Decline is refused too.
-  w.emit({ t: "ringing", calls: [ringA, { convId: "stranger", kind: "audio" }] });
+  w.emit({ t: "ringing", calls: [ringA, { convId: "stranger", kind: "audio", seq: 9 }] });
   assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [ringA] });
   r.act({ t: "declineCall", convId: "stranger" });
   r.act({ t: "declineCall", convId: "b" }); // known, not ringing
@@ -5813,10 +5813,10 @@ test("decline_passes_only_for_a_ringing_known_chat", async () => {
   // The notifier got the known ids only, and nothing about the ring reached a message path.
   assert.deepEqual(notify.shown.map((x) => x.text), [{ title: "Signal", body: "Incoming call" }]);
   // A ring for a chat the list did not have yet shows once the chat is known.
-  w.emit({ t: "ringing", calls: [{ convId: "late", kind: "video" }] });
+  w.emit({ t: "ringing", calls: [{ convId: "late", kind: "video", seq: 10 }] });
   assert.deepEqual(ringingOf(r).at(-1).calls, []);
   w.emit(convs("a", "b", "late"));
-  assert.deepEqual(ringingOf(r).at(-1).calls, [{ convId: "late", kind: "video" }]);
+  assert.deepEqual(ringingOf(r).at(-1).calls, [{ convId: "late", kind: "video", seq: 10 }]);
   r.act({ t: "declineCall", convId: "late" });
   assert.deepEqual(declines().at(-1), { t: "declineCall", convId: "late" });
 });
@@ -5869,4 +5869,22 @@ test("rings_reach_the_renderer_on_the_chats_screen_only", async () => {
   assert.deepEqual(ringingOf(r), [{ t: "ringing", calls: [ringA] }]);
   w.emit({ t: "ringing", calls: [ringB] });
   assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [ringB] });
+  // Final review M3: the same chat's next ring (a new number, the same view) is a change and
+  // goes on, so the renderer can re-enable that chat's Decline; it raises no second notification.
+  const n = ringingOf(r).length;
+  w.emit({ t: "ringing", calls: [{ ...ringB, seq: 3 }] });
+  assert.equal(ringingOf(r).length, n + 1);
+  assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [{ ...ringB, seq: 3 }] });
+  // A ring without its number is refused at the boundary.
+  w.emit({ t: "ringing", calls: [{ convId: "a", kind: "audio" }] });
+  assert.equal(ringingOf(r).length, n + 1);
+});
+
+test("the_same_chats_next_ring_is_no_new_notification", async () => {
+  const { notify, w, r } = await notifyChats("granted");
+  w.emit({ t: "notifySetting", on: true });
+  w.emit({ t: "ringing", calls: [ringA] });
+  w.emit({ t: "ringing", calls: [{ ...ringA, seq: 5 }] });
+  assert.deepEqual(ringingOf(r).at(-1), { t: "ringing", calls: [{ ...ringA, seq: 5 }] });
+  assert.equal(notify.shown.length, 1);
 });

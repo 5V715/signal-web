@@ -89,21 +89,16 @@ fn age_follows_desktop() {
 
 #[test]
 fn classify_reads_offers_hangups_and_group_rings() {
-    let cm = |f: fn(&mut sp::CallMessage)| {
-        let mut m = sp::CallMessage::default();
-        f(&mut m);
-        classify(&m, 1)
-    };
     // Offers.
     assert_eq!(
-        cm(|m| m.offer = Some(offer(Some(7), true, Some(vec![1])))),
+        cm_with(|m| m.offer = Some(offer(Some(7), true, Some(vec![1])))),
         vec![CallSignal::Offer {
             call_id: 7,
             video: true
         }]
     );
     assert_eq!(
-        cm(|m| m.offer = Some(offer(Some(7), false, Some(vec![1])))),
+        cm_with(|m| m.offer = Some(offer(Some(7), false, Some(vec![1])))),
         vec![CallSignal::Offer {
             call_id: 7,
             video: false
@@ -111,7 +106,7 @@ fn classify_reads_offers_hangups_and_group_rings() {
     );
     // No type is audio (`type || AudioCall`); an unknown type is not video.
     assert_eq!(
-        cm(|m| {
+        cm_with(|m| {
             let mut o = offer(Some(7), false, Some(vec![1]));
             o.r#type = None;
             m.offer = Some(o);
@@ -122,7 +117,7 @@ fn classify_reads_offers_hangups_and_group_rings() {
         }]
     );
     assert_eq!(
-        cm(|m| {
+        cm_with(|m| {
             let mut o = offer(Some(7), false, Some(vec![1]));
             o.r#type = Some(2);
             m.offer = Some(o);
@@ -133,35 +128,41 @@ fn classify_reads_offers_hangups_and_group_rings() {
         }]
     );
     assert_eq!(
-        cm(|m| m.offer = Some(offer(Some(0), true, Some(vec![1])))),
+        cm_with(|m| m.offer = Some(offer(Some(0), true, Some(vec![1])))),
         vec![]
     );
     assert_eq!(
-        cm(|m| m.offer = Some(offer(None, true, Some(vec![1])))),
+        cm_with(|m| m.offer = Some(offer(None, true, Some(vec![1])))),
         vec![]
     );
-    assert_eq!(cm(|m| m.offer = Some(offer(Some(7), true, None))), vec![]);
     assert_eq!(
-        cm(|m| m.offer = Some(offer(Some(7), true, Some(vec![])))),
+        cm_with(|m| m.offer = Some(offer(Some(7), true, None))),
+        vec![]
+    );
+    assert_eq!(
+        cm_with(|m| m.offer = Some(offer(Some(7), true, Some(vec![])))),
         vec![]
     );
 
     // Hangups.
     assert_eq!(
-        cm(|m| m.hangup = Some(hangup(Some(7), None, None))),
+        cm_with(|m| m.hangup = Some(hangup(Some(7), None, None))),
         vec![CallSignal::Hangup {
             call_id: 7,
             kind: HangupKind::Normal,
             device_id: 0
         }]
     );
-    assert_eq!(cm(|m| m.hangup = Some(hangup(Some(0), None, None))), vec![]);
     assert_eq!(
-        cm(|m| m.hangup = Some(hangup(None, Some(1), Some(3)))),
+        cm_with(|m| m.hangup = Some(hangup(Some(0), None, None))),
         vec![]
     );
     assert_eq!(
-        cm(|m| m.hangup = Some(hangup(Some(7), Some(1), Some(3)))),
+        cm_with(|m| m.hangup = Some(hangup(None, Some(1), Some(3)))),
+        vec![]
+    );
+    assert_eq!(
+        cm_with(|m| m.hangup = Some(hangup(Some(7), Some(1), Some(3)))),
         vec![CallSignal::Hangup {
             call_id: 7,
             kind: HangupKind::Accepted,
@@ -192,7 +193,7 @@ fn classify_reads_offers_hangups_and_group_rings() {
 
     // Both in one message, in RingRTC's order.
     assert_eq!(
-        cm(|m| {
+        cm_with(|m| {
             m.hangup = Some(hangup(Some(8), None, None));
             m.offer = Some(offer(Some(7), false, Some(vec![1])));
         }),
@@ -259,8 +260,8 @@ fn classify_reads_offers_hangups_and_group_rings() {
             vec![h8.clone()]
         );
     }
-    // A hangup after an opaque without data is still read (the opaque is
-    // last in RingRTC's order, so nothing follows it).
+    // An opaque without data stops the reading, but the hangup before it
+    // (in RingRTC's order) was already read.
     assert_eq!(
         cm_with(|m| {
             m.opaque = Some(sp::call_message::Opaque {
@@ -273,7 +274,7 @@ fn classify_reads_offers_hangups_and_group_rings() {
     );
     // Answer, ICE and busy produce nothing.
     assert_eq!(
-        cm(|m| {
+        cm_with(|m| {
             m.answer = Some(sp::call_message::Answer {
                 id: Some(7),
                 opaque: Some(vec![1]),
@@ -713,7 +714,7 @@ fn rings_are_bounded_oldest_first() {
     assert_eq!(due[0].conv_id, "c0");
     assert_eq!(r.ended("c0"), ended("c0"));
     assert_eq!(r.next_due(), Some(RING_TIMEOUT_MS));
-    // An evicted ring still ends with the connection.
+    // An evicted ring still ends with the session.
     r.apply(RingOp::Start(ring("newer", 100, RingKind::Audio)), 0);
     let all = r.clear_all();
     assert_eq!(all.len(), MAX_RINGS + 1, "c1 evicted, then every chat");
