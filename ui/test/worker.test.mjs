@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startWorker, qrRows, PAGE_SIZE, EMOJI_WRITE_MS } from "../build/worker-logic.js";
 import { LIMITS, MAX_ATTACHMENT_BYTES, MAX_SEND_ATTACHMENT_BYTES as MAX_SEND } from "../build/protocol.js";
+import * as P from "../build/protocol.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const conv = { id: "aci:1", kind: "direct", title: "Lena", lastTs: 5, unread: 2, autoKeep: false };
@@ -3511,4 +3512,122 @@ test("worker_passes_composing_for_the_open_chat_only", async () => {
   await h({ t: "lock" });
   await h({ t: "composing", convId: "aci:1", hasText: true });
   assert.equal(composings().length, 3, "locked: no call");
+});
+
+// ---- call notices (Task 6) ---------------------------------------------------------------------
+
+const NONE = { ringerName: null, others: [], othersCount: 0 };
+const coreRing = (convId, kind = "audio") => ({ type: "callRinging", convId, ring: { kind, ...NONE } });
+const ringings = (out) => out.filter((e) => e.t === "ringing");
+
+test("ring_events_become_one_full_ringing_list", async () => {
+  const { core, out, h } = await boot();
+  let n = out.length;
+  core.emit(coreRing("a"));
+  core.emit({ type: "callRinging", convId: "g:b", ring: { kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 } });
+  // Each ring gets the worker's own opaque number (final review M3): 1, 2, … in this session.
+  const g = { convId: "g:b", kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1, seq: 2 };
+  assert.deepEqual(out.slice(n), [
+    { t: "ringing", calls: [{ convId: "a", kind: "audio", seq: 1 }] },
+    { t: "ringing", calls: [{ convId: "a", kind: "audio", seq: 1 }, g] },
+  ]);
+  // A new ring in a ringing chat replaces it in place, with a new number; an end removes it.
+  n = out.length;
+  core.emit(coreRing("a", "video"));
+  core.emit({ type: "callRingEnded", convId: "a" });
+  assert.deepEqual(out.slice(n), [
+    { t: "ringing", calls: [{ convId: "a", kind: "video", seq: 3 }, g] },
+    { t: "ringing", calls: [g] },
+  ]);
+  // The same ring again (the chat's older ring after a Decline looks the same): a new number,
+  // so the list differs and the renderer sees that the chat's ring changed.
+  n = out.length;
+  core.emit({ type: "callRinging", convId: "g:b", ring: { kind: "group", ringerName: "Ann", others: ["Bo"], othersCount: 1 } });
+  assert.deepEqual(out.slice(n), [{ t: "ringing", calls: [{ ...g, seq: 4 }] }]);
+  // Every posted list passes the boundary's strict parser.
+  for (const e of ringings(out)) assert.deepEqual(P.parseWorkerEvent(e), e);
+  // Malformed, unknown ends and call ids: nothing at all.
+  n = out.length;
+  for (const bad of [
+    { ...coreRing("c"), callId: "42" },
+    { type: "callRinging", convId: "c", ring: { kind: "audio", ...NONE, ringId: "9" } },
+    { type: "callRinging", convId: "c", ring: { kind: "busy", ...NONE } },
+    { type: "callRingEnded", convId: "nobody" },
+    { type: "callRingEnded", convId: "g:b", callId: "1" },
+  ]) core.emit(bad);
+  assert.deepEqual(out.slice(n), []);
+  // At most MAX_RINGS chats: a 17th is dropped, and so is its end.
+  for (let i = 0; i < 20; i++) core.emit(coreRing("r" + i));
+  assert.equal(ringings(out).at(-1).calls.length, 16);
+  n = out.length;
+  core.emit({ type: "callRingEnded", convId: "r19" });
+  assert.deepEqual(out.slice(n), []);
+  // Nothing about a ring notifies.
+  assert.deepEqual(out.filter((e) => e.t === "incoming"), []);
+  // A lock ends every ring: an empty list, and a late event of the old session posts nothing.
+  const emitOld = core.emit;
+  n = out.length;
+  await h({ t: "lock" });
+  await tick();
+  assert.deepEqual(ringings(out.slice(n)), [{ t: "ringing", calls: [] }]);
+  n = out.length;
+  emitOld(coreRing("a"));
+  await tick();
+  assert.deepEqual(ringings(out.slice(n)), []);
+});
+
+test("call_lines_never_notify_or_send_receipts", async () => {
+  // Review Focus 5: a call line arrives as messageAdded; at every level (the "count" one posts
+  // without asking the core) it is shown and never an incoming post or a text request.
+  const line = (id) => msg({ id, body: "", status: "read", call: { group: false, video: false, incoming: true, status: "missed" } });
+  for (const content of ["count", "name", "message"]) {
+    const core = fakeCore();
+    core.client.content = content;
+    core.client.notify = true;
+    core.client.text = JSON.stringify({ title: "Bob", body: "never asked" });
+    const out = [];
+    startWorker(core, "wss://relay.example", "https://app.example", (e) => out.push(e));
+    await settle();
+    core.emit({ type: "messageAdded", message: line("p.1") });
+    core.emit({ type: "messageUpdated", message: line("p.1") });
+    await settle();
+    const shown = out.filter((e) => e.t === "messages");
+    assert.equal(shown.length, 2, content);
+    assert.deepEqual(shown[0].items[0].call, { group: false, video: false, incoming: true, status: "missed" });
+    assert.deepEqual(out.filter((e) => e.t === "incoming"), [], content);
+    assert.equal(textCalls(core).length, 0, content);
+    // Nothing is sent for it: no read mark, no receipt path.
+    assert.ok(!core.calls.some((c) => c[0] === "markConversationRead"), content);
+    // An ordinary message still notifies.
+    core.emit({ type: "messageAdded", message: msg({ id: "a.9" }) });
+    await settle();
+    assert.equal(out.filter((e) => e.t === "incoming").length, 1, content);
+  }
+});
+
+test("decline_goes_to_the_core_and_fails_with_fixed_codes", async () => {
+  const { core, out, h } = await boot();
+  const declines = [];
+  let answer = async () => null;
+  core.client.declineCall = (c) => { declines.push(c); return answer(c); };
+  await h({ t: "declineCall", convId: "a" });
+  assert.deepEqual(declines, ["a"]);
+  assert.deepEqual(out.filter((e) => e.t === "declineFailed"), [], "success posts nothing (the ring ends by its event)");
+  for (const [msg_, code] of [["no call", "no call"], ["locked", "locked"], ["send failed", "send failed"],
+    ["vault: aci 0a1b secret", "send failed"], [null, "send failed"]]) {
+    answer = async () => { throw msg_ === null ? "x" : new Error(msg_); };
+    const n = out.length;
+    await h({ t: "declineCall", convId: "a" });
+    assert.deepEqual(out.slice(n), [{ t: "declineFailed", convId: "a", code }]);
+  }
+  // Malformed: never reaches the core.
+  await h({ t: "declineCall", convId: "a", callId: "1" });
+  assert.equal(declines.length, 6);
+  // Locked: answered "locked" without a core.
+  await h({ t: "lock" });
+  await tick();
+  const n = out.length;
+  await h({ t: "declineCall", convId: "a" });
+  assert.deepEqual(out.slice(n).filter((e) => e.t === "declineFailed"), [{ t: "declineFailed", convId: "a", code: "locked" }]);
+  assert.equal(declines.length, 6);
 });

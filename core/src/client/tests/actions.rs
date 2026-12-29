@@ -5,7 +5,7 @@
 //! or sent, applied locally as the receive path applies our other device's
 //! action, then sent through the vault-backed retry queue.
 
-use super::compose::{is_err, message_puts, msg, put_group_with, put_msg};
+use super::compose::{call_line, is_err, message_puts, msg, put_group_with, put_msg};
 use super::*;
 use crate::model::{ConversationKind, Message, MessageStatus, Reaction, Revision};
 use crate::send::queue::{ActionEntry, ActionKind, ActionQueue, MAX_ACTIONS, backoff_ms};
@@ -3212,5 +3212,56 @@ fn an_edit_with_styles_keeps_a_mention_without_the_spoiler_that_starts_there() {
         Some(&[]),
     )));
     assert_eq!(c.stored(&g).ranges, vec![mention]);
+    c.pool.run_until(c.client.lock());
+}
+
+/// Call-history lines are no messages: no reply quotes one, and no
+/// reaction, edit or delete for everyone names one (plan R4), whichever
+/// way the line goes. Nothing is stored, queued or sent.
+#[test]
+fn call_lines_take_no_reply_reaction_edit_or_delete() {
+    let mut c = connected();
+    let me = c.me();
+    let bob = c.bob.clone();
+    let incoming = call_line(&bob, &bob, T0 - 1000, None);
+    c.put(&incoming);
+    // An outgoing line: our own id, as the receiver names one.
+    let mut outgoing = call_line(&bob, &me, T0 - 900, None);
+    outgoing.call.as_mut().unwrap().incoming = false;
+    outgoing.call.as_mut().unwrap().status = crate::model::CallStatus::Accepted;
+    c.put(&outgoing);
+    let gid = put_group_with(&mut c.pool, &c.client, [3; 32], c.phone.aci, &[], &[]);
+    let group = call_line(&gid, &me, T0 - 800, None);
+    put_msg(&mut c.pool, &c.client, &group, ConversationKind::Group);
+    let before = message_puts(&c.e.world);
+    for line in [&incoming, &outgoing, &group] {
+        let stored = c.stored(line);
+        for emoji in [THUMBS, HEART] {
+            let r = c
+                .pool
+                .run_until(c.client.send_reaction(&line.id, emoji, false));
+            assert!(is_err(&r, ERR_BAD_TARGET), "react {}: {r:?}", line.ts);
+            let r = c
+                .pool
+                .run_until(c.client.send_reaction(&line.id, emoji, true));
+            assert!(is_err(&r, ERR_BAD_TARGET), "unreact {}: {r:?}", line.ts);
+        }
+        let r = c.pool.run_until(c.client.send_edit(&line.id, "x", &[]));
+        assert!(is_err(&r, ERR_BAD_TARGET), "edit {}: {r:?}", line.ts);
+        let r = c.pool.run_until(c.client.send_delete(&line.id));
+        assert!(is_err(&r, ERR_BAD_TARGET), "delete {}: {r:?}", line.ts);
+        let r = c.pool.run_until(
+            c.client
+                .send_text(&line.conv_id, "re", Some(&line.id), &[], &[]),
+        );
+        assert!(
+            is_err(&r, crate::client::ERR_BAD_REPLY),
+            "reply {}: {r:?}",
+            line.ts
+        );
+        assert_eq!(c.stored(line), stored, "unchanged");
+    }
+    assert_eq!(message_puts(&c.e.world), before, "nothing was sent");
+    assert!(c.queue().entries.is_empty(), "nothing was queued");
     c.pool.run_until(c.client.lock());
 }

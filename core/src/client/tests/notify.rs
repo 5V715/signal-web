@@ -7,7 +7,7 @@
 //! and `util/getNotificationDataForMessage`), and never a spoiler's or a
 //! view-once message's content.
 
-use super::compose::{image, msg, put_group_with, put_msg};
+use super::compose::{call_line, image, msg, put_group_with, put_msg};
 use super::*;
 use crate::model::{
     BodyRange, ContactNames, ConversationKind, NotifyContent, NotifyContentRecord, Reaction, Style,
@@ -913,4 +913,108 @@ fn reset_data_wipes_the_notify_content_setting() {
         pool.run_until(fresh.get_notify_content()).unwrap(),
         NotifyContent::NoNameOrMessage
     );
+}
+
+/// A call-history line is no message: it has no notification of its own at
+/// any content level (the call's notification is the fixed one, plan R11).
+#[test]
+fn call_lines_have_no_notification_text() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let bob = random_aci();
+    let bob_id = bob.service_id_string();
+    name(&mut pool, &client, &bob_id, "Bob");
+    accepted_direct(&mut pool, &client, &bob_id, &me);
+    let direct = call_line(&bob_id, &bob_id, T0 - 1_000, None);
+    put_msg(&mut pool, &client, &direct, ConversationKind::Direct);
+    let gid = put_group_with(
+        &mut pool,
+        &client,
+        [6; 32],
+        phone.aci,
+        &[bob],
+        &[Some("Bob")],
+    );
+    let group = call_line(&gid, &bob_id, T0 - 900, Some(&bob_id));
+    put_msg(&mut pool, &client, &group, ConversationKind::Group);
+    // A message beside them still notifies (the control).
+    let m = msg(&bob_id, &bob_id, T0 - 800, "hello", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    for content in [
+        NotifyContent::NoNameOrMessage,
+        NotifyContent::NameOnly,
+        NotifyContent::NameAndMessage,
+    ] {
+        set(&mut pool, &client, content);
+        for line in [&direct, &group] {
+            for reaction in [false, true] {
+                assert!(
+                    text(&mut pool, &client, line, reaction).is_none(),
+                    "{content:?}"
+                );
+                assert_eq!(
+                    pool.run_until(client.notification_outcome(&line.conv_id, &line.id, reaction))
+                        .unwrap(),
+                    crate::notify::NotifyOutcome::Nothing,
+                    "{content:?}"
+                );
+            }
+        }
+        let want = if content == NotifyContent::NoNameOrMessage {
+            None
+        } else {
+            Some(())
+        };
+        assert_eq!(
+            text(&mut pool, &client, &m, false).map(|_| ()),
+            want,
+            "{content:?}"
+        );
+    }
+    pool.run_until(client.lock());
+}
+
+/// At "No name or content" a record that cannot be read is an error, as at
+/// the other levels (never "not a line" by default); the error names no id
+/// and no content, and the worker shows the fixed text for it.
+#[test]
+fn unreadable_record_is_an_error_at_every_content_level() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let me = phone.aci.service_id_string();
+    let bob = random_aci().service_id_string();
+    accepted_direct(&mut pool, &client, &bob, &me);
+    let m = msg(&bob, &bob, T0 - 1_000, "secret plans", false);
+    put_msg(&mut pool, &client, &m, ConversationKind::Direct);
+    let store = client.store().unwrap();
+    pool.run_until(async {
+        store
+            .put_encoded(&crate::receive::msg_ns(&bob), &m.id, &[10, 0xff])
+            .await
+            .unwrap();
+        store.flush().await.unwrap();
+    });
+    for content in [
+        NotifyContent::NoNameOrMessage,
+        NotifyContent::NameOnly,
+        NotifyContent::NameAndMessage,
+    ] {
+        set(&mut pool, &client, content);
+        let r = pool.run_until(client.notification_outcome(&bob, &m.id, false));
+        let Err(err) = r else {
+            panic!("{content:?}: {r:?}")
+        };
+        let text = err.to_string();
+        assert!(
+            !text.contains(&bob) && !text.contains("secret") && !text.contains("1799"),
+            "{content:?}: {text}"
+        );
+        assert!(
+            pool.run_until(client.notification_text(&bob, &m.id, false))
+                .is_err(),
+            "{content:?}"
+        );
+    }
+    pool.run_until(client.lock());
 }

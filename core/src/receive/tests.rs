@@ -357,6 +357,7 @@ fn text_message_creates_conversation_and_message() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(m[0], MessageView::from(&expected));
@@ -498,6 +499,7 @@ fn sync_sent_is_stored_outgoing() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1131,18 +1133,19 @@ fn legacy_m1_records_are_read_and_rewritten_as_v1() {
         assert_eq!(up[0].status, MessageStatus::Delivered);
         assert!(up[0].attachments.is_empty());
 
-        // Rewritten as the current MessageRecord::V9 (M1 fields kept,
-        // received_ts = ts, no timers).
+        // Rewritten as the current MessageRecord::V10 (M1 fields kept,
+        // received_ts = ts, no timers, no call line).
         let raw = us
             .store
             .get_with(&format!("msg/{}", b.aci()), &id, |v| Ok(v.to_vec()))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(raw[0], 9, "V9 tag");
-        let crate::model::MessageRecord::V9(m) = crate::model::MessageRecord::decode(&raw).unwrap()
+        assert_eq!(raw[0], 10, "V10 tag");
+        let crate::model::MessageRecord::V10(m) =
+            crate::model::MessageRecord::decode(&raw).unwrap()
         else {
-            panic!("rewritten as V9");
+            panic!("rewritten as V10");
         };
         assert!(m.not_delivered.is_empty());
         assert_eq!((m.expires_in_ms, m.expires_at), (None, None));
@@ -1219,6 +1222,7 @@ fn receipt_timestamps_are_capped_per_envelope() {
                 deleted: false,
                 delete_failed: None,
                 delivered_some: None,
+                call: None,
                 edit_failed: None,
             };
             put_message(&us.store, &m).await.unwrap();
@@ -1380,6 +1384,7 @@ fn attachment_only_message_is_stored() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -1623,6 +1628,7 @@ fn sent_sync_keeps_attachments() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         assert_eq!(added(&ev), vec![MessageView::from(&expected)]);
@@ -2098,6 +2104,8 @@ fn decrypted_plaintext_is_zeroized_on_drop() {
         was_encrypted: true,
         received_ms: 0,
         has_server_ts: false,
+        age_ms: 0,
+        to_pni: false,
         replay: false,
     };
     zeroizing(&d.plaintext);
@@ -4160,6 +4168,7 @@ fn sender_test_message(conv: &str, sender: &str, ts: u64, outgoing: bool) -> Mes
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }
@@ -8630,9 +8639,10 @@ fn an_expired_original_wipes_the_copied_quotes_of_its_replies() {
         orig.expires_at = Some(T0 + 10);
         put_message(&us.store, &orig).await.unwrap();
         crate::expiry::track(&us.store, &orig).await.unwrap();
-        let out = crate::expiry::sweep_with(&us.store, T0 + 20, 1024, "")
-            .await
-            .unwrap();
+        let out =
+            crate::expiry::sweep_with(&us.store, T0 + 20, 1024, "", &std::cell::Cell::default())
+                .await
+                .unwrap();
         assert_eq!(out.removed, vec![orig.id.clone()]);
         for (author, ts) in [(a.aci(), T0 + 1), (us.aci_str(), T0 + 2)] {
             let m = stored(&us, &a.aci(), &author, ts).await;
@@ -9620,6 +9630,8 @@ fn decrypted_from(sender: &str) -> Decrypted {
         was_encrypted: true,
         received_ms: T0,
         has_server_ts: true,
+        age_ms: 0,
+        to_pni: false,
         replay: false,
     }
 }
@@ -10325,9 +10337,9 @@ fn an_edit_keeps_the_ranges_of_the_version_it_replaces() {
             }],
             "the original's ranges stay with it"
         );
-        // And they survive the record (V9).
+        // And they survive the record (V10).
         let bytes = crate::model::encode_message(&m).unwrap();
-        assert_eq!(bytes[0], 9, "V9 tag");
+        assert_eq!(bytes[0], 10, "V10 tag");
         assert_eq!(crate::model::decode_message(&bytes).unwrap(), m);
     });
 }
@@ -10501,6 +10513,7 @@ async fn our_reply<B: KvBackend + Clone>(
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     };
     put_message(store, &m).await.unwrap();
@@ -13527,5 +13540,310 @@ fn configuration_off_gates_typing_later_in_the_batch() {
         assert!(rx.take_typing_seen().is_empty());
         rx.commit().await.unwrap();
         assert!(rx.take_typing_changed());
+    });
+}
+
+/// Plan R5, Desktop `handleCallingMessage` L3463-3474: an offer in a
+/// request chat that came to our PNI leaves nothing at all (the same offer
+/// to our ACI leaves a Missed line).
+#[test]
+fn a_request_offer_to_our_pni_leaves_nothing() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci().service_id_string();
+        let c = Conversation {
+            id: a.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        let cm = sp::CallMessage {
+            offer: Some(sp::call_message::Offer {
+                id: Some(3),
+                r#type: Some(0),
+                opaque: Some(vec![1]),
+            }),
+            ..Default::default()
+        };
+        let mut d = decrypted_from(&a);
+        d.to_pni = true;
+        assert!(rx.on_call_message(&d, T0, &cm).await.unwrap().is_empty());
+        assert!(rx.take_call_ops().is_empty());
+        assert!(us.messages(&a).await.is_empty());
+        d.to_pni = false;
+        let evs = rx.on_call_message(&d, T0, &cm).await.unwrap();
+        assert_eq!(added(&evs).len(), 1);
+        assert!(rx.take_call_ops().is_empty(), "no ring");
+        let m = us.messages(&a).await;
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            m[0].call.as_ref().unwrap().status,
+            crate::calls::CallStatus::Missed
+        );
+    });
+}
+
+/// Facts §12.6: a `CallEvent` or `CallLogEvent` counts only as a sync
+/// from one of our own other devices (`on_sync_message`'s gate): not from
+/// a contact, not from this device.
+#[test]
+fn call_syncs_count_only_from_our_other_devices() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        let aid = a.service_id_string();
+        let c = Conversation {
+            id: aid.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        use sp::sync_message::call_event::{Direction, Event as E, Type};
+        let sync = || sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallEvent(
+                sp::sync_message::CallEvent {
+                    conversation_id: Some(uuid::Uuid::from(a).into_bytes().to_vec()),
+                    call_id: Some(1),
+                    timestamp: Some(T0),
+                    r#type: Some(Type::AudioCall as i32),
+                    direction: Some(Direction::Outgoing as i32),
+                    event: Some(E::Accepted as i32),
+                },
+            )),
+            ..Default::default()
+        };
+        let me = us.aci.service_id_string();
+        // From a contact; from this device.
+        let from_contact = decrypted_from(&aid);
+        let mut this_device = decrypted_from(&me);
+        this_device.device = DeviceId::try_from(OUR_DEVICE).unwrap();
+        for d in [from_contact, this_device] {
+            assert!(rx.on_sync_message(&d, T0, sync()).await.unwrap().is_empty());
+            assert!(us.messages(&aid).await.is_empty());
+            assert!(rx.take_call_ops().is_empty());
+        }
+        // From our other device (1): the line.
+        let evs = rx
+            .on_sync_message(&decrypted_from(&me), T0, sync())
+            .await
+            .unwrap();
+        assert_eq!(added(&evs).len(), 1);
+        assert_eq!(us.messages(&aid).await.len(), 1);
+    });
+}
+
+/// Review N1: a tombstone is dated only by a real server time. A DELETE
+/// or CLEAR whose envelope has no server timestamp (`received_ms` is then
+/// the header's time or the browser clock) removes the line and writes no
+/// tombstone; with one, the tombstone expires 45 days after its day.
+#[test]
+fn a_delete_without_a_server_time_writes_no_tombstone() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci();
+        let aid = a.service_id_string();
+        let c = Conversation {
+            id: aid.clone(),
+            kind: ConversationKind::Direct,
+            title: "t".into(),
+            last_ts: T0 - 1000,
+            unread: 0,
+            auto_keep: false,
+            expire_timer_s: None,
+            expire_timer_version: 0,
+            send_state: None,
+            hidden: None,
+            note_to_self: None,
+            pinned: None,
+        };
+        put_conversation(&us.store, &c).await.unwrap();
+        use sp::sync_message::call_event::{Direction, Event as E, Type};
+        let ev = |call_id: u64, e: E| sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallEvent(
+                sp::sync_message::CallEvent {
+                    conversation_id: Some(uuid::Uuid::from(a).into_bytes().to_vec()),
+                    call_id: Some(call_id),
+                    timestamp: Some(T0 + call_id),
+                    r#type: Some(Type::AudioCall as i32),
+                    direction: Some(Direction::Outgoing as i32),
+                    event: Some(e as i32),
+                },
+            )),
+            ..Default::default()
+        };
+        let clear = sp::SyncMessage {
+            content: Some(sp::sync_message::Content::CallLogEvent(
+                sp::sync_message::CallLogEvent {
+                    r#type: Some(sp::sync_message::call_log_event::Type::Clear as i32),
+                    timestamp: Some(T0 + 2),
+                    conversation_id: None,
+                    call_id: None,
+                },
+            )),
+            ..Default::default()
+        };
+        let me = us.aci.service_id_string();
+        let index = |id: u64| {
+            let key = crate::model::call_index_key(&aid, id);
+            let store = us.store.clone();
+            async move {
+                store
+                    .get_with(
+                        crate::model::NS_CALLIDX,
+                        &key,
+                        crate::model::CallIndexRecord::decode,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let with_ts = decrypted_from(&me);
+        let mut no_ts = decrypted_from(&me);
+        no_ts.has_server_ts = false;
+        for id in [1, 2, 3] {
+            rx.on_sync_message(&with_ts, T0, ev(id, E::Accepted))
+                .await
+                .unwrap();
+        }
+        assert_eq!(us.messages(&aid).await.len(), 3);
+        // DELETE without a server time: the line goes, no tombstone.
+        let evs = rx
+            .on_sync_message(&no_ts, T0, ev(1, E::Delete))
+            .await
+            .unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Event::MessageRemoved { .. }))
+        );
+        assert_eq!(index(1).await, None);
+        // CLEAR without one (up to call 2): its lines go, no tombstones.
+        rx.on_sync_message(&no_ts, T0, clear.clone()).await.unwrap();
+        assert_eq!(us.messages(&aid).await.len(), 1);
+        assert_eq!(index(2).await, None);
+        // With a server time: a tombstone dated by it.
+        rx.on_sync_message(&with_ts, T0, ev(3, E::Delete))
+            .await
+            .unwrap();
+        assert_eq!(
+            index(3).await,
+            crate::model::CallIndexRecord::tombstone_for(with_ts.received_ms)
+        );
+        assert!(us.messages(&aid).await.is_empty());
+    });
+}
+
+/// Desktop removes a call message from its cache before handling it
+/// (`MessageReceiver` L2851): its plaintext never reaches `unprocessed`.
+#[test]
+fn call_plaintext_never_reaches_unprocessed() {
+    block_on(async {
+        let us = us().await;
+        let log = PutLog {
+            inner: us.backend.clone(),
+            puts: Rc::default(),
+        };
+        let lstore = Rc::new(EncryptedStore::unlock(log.clone(), "pw").await.unwrap());
+        let lstores = ProtocolStores::new(lstore.clone(), IdentityScope::Aci, us.identity, 1234);
+        let rx = Receiver::new(lstore.clone(), us.aci, OUR_DEVICE, lstores, None)
+            .unwrap()
+            .with_trust_roots(vec![us.root.public_key]);
+        let a = alice().await;
+        establish(&a, &us, 0).await;
+        take_from(&rx, &a, &us, text("hi", T0 - 1000), T0 - 1000).await;
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&lstore, &a.aci(), &acc)
+            .await
+            .unwrap();
+        let from = log.puts.borrow().len();
+        let offer = sp::Content {
+            content: Some(sp::content::Content::CallMessage(sp::CallMessage {
+                offer: Some(sp::call_message::Offer {
+                    id: Some(4),
+                    r#type: Some(0),
+                    opaque: Some(vec![1]),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ev = take_from(&rx, &a, &us, offer, T0).await;
+        assert_eq!(added(&ev).len(), 1, "{ev:?}");
+        assert_eq!(rx.take_call_ops().len(), 1, "a ring queued");
+        let key = lstore.physical_key_for_test(NS_UNPROCESSED, &format!("{}.1.{T0}", a.aci()));
+        assert!(!log.puts.borrow()[from..].contains(&key), "never written");
+    });
+}
+
+/// Maximum security (Task 3 fix round 1): removing a call line by the
+/// shared removal path (`expiry::remove`: the disappearing timer's sweep,
+/// a wipe, and every later delete of a line) deletes its `callidx` entry
+/// too, so nothing of the call outlives its line.
+#[test]
+fn removing_a_call_line_deletes_its_index_entry() {
+    block_on(async {
+        let us = us().await;
+        let rx = us.receiver();
+        let a = random_aci().service_id_string();
+        let acc = accept::Acceptance {
+            response: Some(accept::MrrType::Accept),
+            ..Default::default()
+        };
+        accept::put_acceptance(&us.store, &a, &acc).await.unwrap();
+        let cm = sp::CallMessage {
+            offer: Some(sp::call_message::Offer {
+                id: Some(3),
+                r#type: Some(0),
+                opaque: Some(vec![1]),
+            }),
+            ..Default::default()
+        };
+        rx.on_call_message(&decrypted_from(&a), T0, &cm)
+            .await
+            .unwrap();
+        let key = crate::model::call_index_key(&a, 3);
+        let idx = |s: Rc<EncryptedStore<MemoryBackend>>| {
+            let key = key.clone();
+            async move {
+                s.get_with(
+                    crate::model::NS_CALLIDX,
+                    &key,
+                    crate::model::CallIndexRecord::decode,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(idx(us.store.clone()).await.is_some());
+        let m = us.messages(&a).await.pop().unwrap();
+        let mut swept = expiry::Swept::default();
+        expiry::remove(&us.store, &m, 1024, &mut swept)
+            .await
+            .unwrap();
+        assert!(us.messages(&a).await.is_empty());
+        assert!(idx(us.store.clone()).await.is_none());
     });
 }

@@ -40,6 +40,7 @@ pub(super) fn msg(conv: &str, sender: &str, ts: u64, body: &str, outgoing: bool)
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }
@@ -51,6 +52,27 @@ pub(super) fn conv_record(id: &str, kind: ConversationKind) -> Conversation {
 }
 
 /// Store `m` (and its conversation, `kind`) as the receive path would.
+/// A call-history line in `conv` from `sender` at `ts` (direct: Missed;
+/// group: started by `creator`), as the receiver stores one.
+pub(super) fn call_line(conv: &str, sender: &str, ts: u64, creator: Option<&str>) -> Message {
+    let group = conv.starts_with("g:");
+    let mut m = msg(conv, sender, ts, "", false);
+    m.status = MessageStatus::Read;
+    m.call = Some(crate::model::CallLine {
+        call_id: 4242,
+        group,
+        video: true,
+        incoming: true,
+        status: if group {
+            crate::model::CallStatus::GenericGroupCall
+        } else {
+            crate::model::CallStatus::Missed
+        },
+        creator: creator.map(Into::into),
+    });
+    m
+}
+
 pub(super) fn put_msg(pool: &mut LocalPool, client: &C, m: &Message, kind: ConversationKind) {
     let store = client.store().unwrap();
     pool.run_until(async {
@@ -1173,5 +1195,57 @@ fn a_caption_carries_its_styles_and_a_bad_one_uploads_nothing() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.ranges, vec![style_range(0, 3, Style::Italic)]);
+    pool.run_until(client.lock());
+}
+
+#[test]
+fn call_line_views_name_the_creator_never_an_id() {
+    let (mut pool, e) = env();
+    let (client, phone) = pool.run_until(link(&e));
+    let (bob, carol) = (random_aci(), random_aci());
+    let (bob_id, carol_id) = (bob.service_id_string(), carol.service_id_string());
+    let gid = put_group_with(
+        &mut pool,
+        &client,
+        [9; 32],
+        phone.aci,
+        &[bob, carol],
+        &[Some("Bob"), None],
+    );
+    let named = call_line(&gid, &bob_id, T0 - 300, Some(&bob_id));
+    let unnamed = call_line(&gid, &carol_id, T0 - 200, Some(&carol_id));
+    let forged = call_line(&gid, &carol_id, T0 - 150, Some("not an aci"));
+    let unknown = call_line(&gid, &bob_id, T0 - 100, None);
+    for m in [&named, &unnamed, &forged, &unknown] {
+        put_msg(&mut pool, &client, m, ConversationKind::Group);
+    }
+    let page = pool.run_until(client.messages(&gid, u64::MAX, 10)).unwrap();
+    let v: Value = serde_json::from_str(&page).unwrap();
+    let calls: Vec<&Value> = v.as_array().unwrap().iter().map(|m| &m["call"]).collect();
+    assert_eq!(calls[0]["creatorName"], json!("Bob"));
+    assert_eq!(calls[1]["creatorName"], json!("Unknown member"));
+    assert_eq!(calls[2]["creatorName"], json!("Unknown member"));
+    assert!(calls[3].get("creatorName").is_none(), "no creator: no name");
+    for c in &calls {
+        assert_eq!(c["status"], json!("started"));
+        let s = c.to_string();
+        assert!(
+            !s.contains(&bob_id) && !s.contains(&carol_id) && !s.contains("4242"),
+            "{s}"
+        );
+    }
+    // A direct line has neither.
+    let direct = call_line(&bob_id, &bob_id, T0 - 50, None);
+    put_msg(&mut pool, &client, &direct, ConversationKind::Direct);
+    let v: Value = serde_json::from_str(
+        &pool
+            .run_until(client.messages(&bob_id, u64::MAX, 10))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        v[0]["call"],
+        json!({"group": false, "video": true, "incoming": true, "status": "missed"})
+    );
     pool.run_until(client.lock());
 }

@@ -12,6 +12,12 @@ export const NOTIFY_TITLE = "Signal";
 export const NOTIFY_BODY = "New Message";
 /** One tag: each notification replaces the previous one in the OS, they never pile up. */
 export const NOTIFY_TAG = "signal-web";
+/**
+ * Calls (facts 12.8): the one fixed call notification, at every content level (never a name,
+ * number or call type), under its own tag so it neither replaces nor is replaced by a message
+ * notification. Silent: signal-web plays no ringtone or call sound.
+ */
+export const CALL_TAG = "signal-web-call";
 /** At most one notification per this window; later messages replace it once it ends. */
 export const NOTIFY_WINDOW_MS = 5000;
 
@@ -22,6 +28,9 @@ export interface NotifyText { readonly title: string; readonly body: string }
 
 /** The fixed text (No name or content). */
 export const FIXED_TEXT: NotifyText = Object.freeze({ title: NOTIFY_TITLE, body: NOTIFY_BODY });
+
+/** The call notification's fixed text (Desktop's title without a name; signal-web's body). */
+export const CALL_TEXT: NotifyText = Object.freeze({ title: NOTIFY_TITLE, body: "Incoming call" });
 
 /** What notifications show (protocol `NotifyContent`, facts 6.13). */
 export type NotifyLevel = "count" | "name" | "message";
@@ -43,8 +52,11 @@ export interface NotifyEnv {
   permission(): NotifyPermission;
   /** Ask the browser; rejects if it refuses (e.g. no user activation) or there is no API. */
   request(): Promise<"default" | "granted" | "denied">;
-  /** Show `text` (title and body only); `onClick` runs on its click. null: it could not be shown. */
-  show(text: NotifyText, onClick: () => void): { close(): void } | null;
+  /**
+   * Show `text` (title and body only); `onClick` runs on its click. null: it could not be shown.
+   * `call`: the call notification (CALL_TAG, silent) instead of a message's (NOTIFY_TAG).
+   */
+  show(text: NotifyText, onClick: () => void, call?: boolean): { close(): void } | null;
   /** The tab is not visible. */
   hidden(): boolean;
   focus(): void;
@@ -114,12 +126,13 @@ export function browserNotifyEnv(g: {
       }
       if (p && typeof (p as Promise<string>).then === "function") (p as Promise<string>).then(take, refuse);
     }),
-    show: (text, onClick) => {
+    show: (text, onClick, call = false) => {
       if (!N) return null;
       let n: NotificationLike;
       try {
-        // Title and body only; no data, icon, image, badge, actions or timestamp.
-        n = new N(text.title, { body: text.body, tag: NOTIFY_TAG, silent: false });
+        // Title and body only; no data, icon, image, badge, actions or timestamp. A call's is
+        // silent (Desktop's `notifyForCall` passes `silent: true`; no ringtone here).
+        n = new N(text.title, { body: text.body, tag: call ? CALL_TAG : NOTIFY_TAG, silent: call });
       } catch {
         return null; // e.g. a browser that only allows them from a service worker (Android)
       }
@@ -153,6 +166,13 @@ export class Notifier {
   private gen = 0;
   /** A failed show was reported in this session (reported once). */
   private failReported = false;
+  /** The chats of the last setCalls list (a ring new since then raises the call notification). */
+  private calls: ReadonlySet<string> = new Set();
+  /** The shown call notification, and the chat its click opens (the newest ringing one). */
+  private callShown: { close(): void } | null = null;
+  private callChat: string | null = null;
+  /** While a call notification's click is handled: the chat clickedChat() reports. */
+  private clicking: string | null = null;
 
   /**
    * `onClicked`: a current notification was clicked (read the chat with clickedChat()).
@@ -217,9 +237,60 @@ export class Notifier {
     }
   }
 
-  /** The chat of the latest notified message (null: none, or forgotten). */
+  /** The chat of the latest notified message, or of the clicked call notification (null: none, or forgotten). */
   clickedChat(): string | null {
-    return this.chat;
+    return this.clicking ?? this.chat;
+  }
+
+  /**
+   * Every chat a call rings in now, in ring order (the shell's filtered `ringing` list; R11).
+   * A chat new since the last list raises CALL_TEXT under CALL_TAG (replacing the call
+   * notification shown), whatever the content level and outside the message window: only
+   * while on, with the permission granted and the tab hidden (Desktop shows none while its
+   * window is active). Its click opens the chat of the ring that raised it (the newest new one).
+   * An empty list closes it.
+   */
+  setCalls(convIds: readonly string[]): void {
+    const before = this.calls;
+    this.calls = new Set(convIds);
+    if (convIds.length === 0) {
+      this.closeCall();
+      return;
+    }
+    const fresh = convIds.filter((c) => !before.has(c));
+    if (fresh.length === 0) return;
+    if (!this.enabled || this.env.permission() !== "granted" || !this.env.hidden()) return;
+    this.closeCall();
+    const gen = this.gen;
+    let mine: { close(): void } | null = null;
+    mine = this.env.show(CALL_TEXT, () => this.callClicked(gen, mine), true);
+    this.callShown = mine;
+    // Desktop opens the ring the notification was raised for: the newest new one (ring order).
+    this.callChat = mine === null ? null : fresh[fresh.length - 1]!;
+    if (mine === null && !this.failReported) {
+      this.failReported = true;
+      this.onFailed();
+    }
+  }
+
+  private closeCall(): void {
+    this.callShown?.close();
+    this.callShown = null;
+    this.callChat = null;
+  }
+
+  private callClicked(gen: number, n: { close(): void } | null): void {
+    if (gen !== this.gen || !this.enabled || n === null || n !== this.callShown) return;
+    const chat = this.callChat;
+    this.env.focus();
+    this.closeCall();
+    if (chat === null) return;
+    this.clicking = chat;
+    try {
+      this.onClicked();
+    } finally {
+      this.clicking = null;
+    }
   }
 
   /**
@@ -273,6 +344,8 @@ export class Notifier {
     this.failReported = false;
     if (this.timer !== null) this.env.clearTimer(this.timer);
     this.timer = null;
+    this.closeCall();
+    this.calls = new Set();
   }
 
   private fire(): void {

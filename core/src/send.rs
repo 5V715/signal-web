@@ -753,6 +753,7 @@ impl<B: KvBackend + Clone, R: Requester> Sender<B, R> {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
 
@@ -1654,6 +1655,7 @@ fn is_identity_changed(e: &CoreError) -> bool {
 
 pub(crate) mod action;
 pub(crate) mod attachment;
+pub(crate) mod call;
 pub(crate) mod compose;
 pub(crate) mod group;
 pub(crate) mod queue;

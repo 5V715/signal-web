@@ -1,0 +1,49 @@
+// Vendored subset of RingRTC protobuf/protobuf/signaling.proto (tag v2.78.1, the version
+// Signal-Desktop 2ad75a9d pins): `CallMessage.RingIntention` and `CallMessage.RingResponse`
+// are copied unmodified, with their field numbers, from L82-111. `group_call_message = 1`
+// and its `import "group_call.proto"` are omitted (prost skips the field when decoding), and
+// so are all other messages.
+/*
+ * Copyright 2019-2021 Signal Messenger, LLC
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+syntax = "proto2";
+
+// Messages sent over the signaling channel
+
+package signaling;
+
+// A generic calling message that is opaque to the application but interpreted by RingRTC.
+// A serialized one of these goes into the "Opaque" field in the CallingMessage variant
+// in Signal protocol messages.
+message CallMessage {
+  message RingIntention {
+    enum Type {
+      RING = 0;
+      CANCELLED = 1;
+    }
+
+    optional bytes group_id = 1;
+    optional Type type = 2;
+    // This is signed so it fits in a SQLite integer column.
+    optional sfixed64 ring_id = 3;
+  }
+
+  message RingResponse {
+    enum Type {
+      RINGING = 0;
+      ACCEPTED = 1;
+      DECLINED = 2;
+      BUSY = 3;
+    }
+
+    optional bytes group_id = 1;
+    optional Type type = 2;
+    // This is signed so it fits in a SQLite integer column.
+    optional sfixed64 ring_id = 3;
+  }
+
+  optional RingIntention ring_intention = 2;
+  optional RingResponse ring_response = 3;
+}

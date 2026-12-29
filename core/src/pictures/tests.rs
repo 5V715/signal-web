@@ -1803,6 +1803,7 @@ impl Fixture {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         self.pool

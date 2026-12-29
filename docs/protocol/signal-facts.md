@@ -5329,6 +5329,632 @@ Desktop files under `ts/components/`; Android under `app/src/main/res/` and
   section's last child: a "Message not sent" or other error note of the open chat is inserted
   before the bubble (test `error_notes_go_before_the_typing_bubble`).
 
+## 12. Call notices
+
+Spec: `docs/superpowers/specs/2026-12-27-calls-voice-styles-design.md` (goal 1, approach (a):
+notices only, no audio or video). Plan: `docs/superpowers/plans/2026-12-27-call-notices.md`.
+Desktop `signalapp/Signal-Desktop` @ `2ad75a9dd52da7ff64b042232400183c406ed4a3`
+(8.42.0-alpha.1), which pins `@signalapp/ringrtc` `2.78.1` (`package.json` L136); RingRTC
+`signalapp/ringrtc` tag `v2.78.1`; Android `signalapp/Signal-Android` @
+`c05596c69b6af86bd7383ff32c30090f6d80d0d2`. Short names: "RR" is RingRTC, "CD" Desktop's
+`ts/util/callDisposition.preload.ts`, "CS" Desktop's `ts/services/calling.preload.ts`, "MR"
+Desktop's `ts/textsecure/MessageReceiver.preload.ts`. The pure part (classification, age, call
+ids, status and timestamp transitions) is `core/src/calls.rs`, tests in
+`core/src/calls/tests.rs`.
+
+### 12.1 Call messages: wire format and classification
+
+- **Before, signal-web dropped calls**: `process_content` ended in `_ => Ok(vec![])`
+  (`core/src/receive.rs` at `927e288`, L3035-3038).
+- **Wire format, CONFIRMED** (`core/proto/SignalService.proto` L111, L124-187):
+  `Content.callMessage = 3`; `CallMessage { offer 1 { id, type (AUDIO 0, VIDEO 1), opaque },
+  answer 2, iceUpdate 3, busy 5, hangup 7 { id, type (NORMAL 0, ACCEPTED 1, DECLINED 2, BUSY 3,
+  NEED_PERMISSION 4), deviceId }, destinationDeviceId 9, opaque 10 { data, urgency } }`.
+- **Group rings ride in `opaque.data`, CONFIRMED** (RR `protobuf/protobuf/signaling.proto`
+  L82-111): a RingRTC `signaling.CallMessage { ring_intention 2 { group_id, type (RING 0,
+  CANCELLED 1), ring_id sfixed64 }, ring_response 3 { group_id, type (RINGING 0, ACCEPTED 1,
+  DECLINED 2, BUSY 3), ring_id } }`. signal-web vendors only these two messages
+  (`core/proto/RingRtcSignaling.proto`); `group_call_message = 1` and its import are left out.
+  INFERRED (no effect on rings): RingRTC fails the whole decode on a malformed
+  `group_call_message`, signal-web skips that field, so such a payload with a well-formed ring
+  in it still rings here.
+- **Destination device, CONFIRMED** (RR `src/node/ringrtc/Service.ts` L1814-1820): a message
+  whose `destinationDeviceId` is set (truthy, so not 0) and not ours is dropped (test
+  `classify_reads_offers_hangups_and_group_rings`).
+- **Desktop filters the fields first, CONFIRMED** (CS `protoToCallingMessage` L439-489, called
+  at L3537): an offer or answer counts only with a truthy `id` and a truthy `opaque`, an ICE
+  candidate only with both, busy and hangup only with a truthy `id`; anything else is left out
+  and the rest is still read. Ids are truthy-checked, so call id 0 is no offer and no hangup.
+  An unknown offer type is audio, video only for `OFFER_VIDEO_CALL` (L397-413); an unknown
+  hangup type is `Normal` (L415-437); the hangup device is `deviceId || 0`. So RingRTC's early
+  returns for an offer or answer without `opaque`, or ICE without candidates or id (RR
+  `Service.ts` L1822-1906), never fire from Desktop: an offer without `opaque` plus a hangup
+  gives the hangup (test `classify_reads_offers_hangups_and_group_rings`).
+- **Field order, CONFIRMED** (RR `Service.ts` L1822-1955): offer, answer, ICE, hangup, busy,
+  opaque, each on its own; an `opaque` without `data` is dropped (it is the last field).
+  Answers, ICE and busy carry nothing signal-web shows.
+- **signal-web rule: an empty offer `opaque` drops the offer.** INFERRED: Desktop's truthiness
+  check passes an empty `Uint8Array` on, and RingRTC then fails to parse it; signal-web drops
+  that offer at once and reads the other fields.
+- **Opaque decode, CONFIRMED** (RR `src/rust/src/core/call_manager.rs`
+  `handle_received_call_message` L1977-2088): a ring intention is matched first (a malformed
+  one hides any ring response in the same payload); it needs a group id, a known type and a
+  ring id. A ring response needs the same, counts only from our own ACI (L2039-2050, checked
+  by the receiver), and `RINGING` is ignored (L2062-2064). signal-web bound: `opaque.data` of
+  at most 4096 bytes (`MAX_OPAQUE_BYTES`); a longer payload, and garbage, gives nothing
+  (INFERRED: a ring payload is under 60 bytes).
+- **signal-web rule: a group id is exactly 32 bytes.** RingRTC takes any group id; a ring
+  intention or response whose group id is not 32 bytes (the length of a v2 group id) gives
+  nothing (tests with 31 and 33 bytes in `classify_reads_offers_hangups_and_group_rings`).
+- **Call ids of group calls, CONFIRMED**: a ring's call id is `ring_id` as `u64` (RR
+  `Service.ts` `callIdFromRingId` L18-20, `BigInt.asUintN(64, …)`). From an era id: 16 hex
+  digits (Rust `u64::from_str_radix`) give that number, 0 becoming −1 (`u64::MAX`); anything
+  else gives the first 8 bytes of SHA-256(era), little-endian (RR `src/rust/src/core/
+  group_call.rs` `RingId::from_era_id` L97-116; `src/rust/src/electron.rs` `callIdFromEra`
+  L3347-3351). signal-web refuses era ids over 128 bytes (`MAX_ERA_ID_BYTES`; test
+  `era_and_ring_ids_match_ringrtc`).
+- **Redaction**: the classified signals' `Debug` prints the variant and its kind only, never a
+  call id, ring id, group id or device id (test `signals_debug_hides_ids`).
+
+### 12.2 Age, timeouts and hangups
+
+- **Message age, CONFIRMED** (MR `#calculateMessageAge` L779-789, called with
+  `request.timestamp` L436-441): `floor((X-Signal-Timestamp − envelope.serverTimestamp) / 1000)`
+  s, and 0 when either is missing or zero or the delivery is not later. signal-web keeps it in
+  ms and floors only for the expiry check (`message_age_ms`, `expired`; test
+  `age_follows_desktop`).
+- **Expired offers, CONFIRMED** (RR `call_manager.rs` `MAX_MESSAGE_AGE` L68, `validate_offer`
+  L338-345: `age > 60 s`; CD `endedReasonToEvent` L401-424, `ReceivedOfferExpired` → Missed): an
+  offer 61 s old or more (60.9 s floors to 60 and is not) rings nowhere and leaves a Missed
+  line; Desktop dates it `Date.now() − age` (CS L4010-4013). A group ring that old is
+  `ExpiredRequest` (RR L1993-1994) → Missed (CD `ringUpdateToEvent` L457-465).
+- **Ring timeouts, CONFIRMED**: 1:1 rings end after 60 s (RR `TIME_OUT_PERIOD` L69,
+  `start_timeout_timer` L1724; `Timeout` → Missed), group rings after 60 s
+  (`INCOMING_GROUP_CALL_RING_TIME`, default `TIME_OUT_PERIOD`, L71-80) → `ExpiredRequest` →
+  Missed.
+- **Cache and blocks, CONFIRMED** (MR `#handleCallingMessage` L2845-2866): call messages leave
+  the unprocessed cache before they are handled; a blocked sender's are dropped.
+- **Hangups a callee receives, CONFIRMED** (RR `src/rust/src/core/call_fsm.rs` L636-711; CD
+  L401-424): `NORMAL` (the caller hung up) → `RemoteHangup` → Missed; `ACCEPTED` with a device
+  → Accepted; `DECLINED` with a device → Missed; `BUSY` with a device → Missed. A hangup naming
+  our own device id is ignored (L641-647). `NEED_PERMISSION` to a callee is "unexpected" and
+  handled like `NORMAL` (L703-706).
+- **Group ring updates, CONFIRMED** (RR `call_manager.rs` L1977-2088; CD `ringUpdateToEvent`
+  L457-465; CS L3797-3814): `Requested` → Ringing (or, cancelled before, Started); the
+  `CANCELLED` of the sender (`CancelledByRinger`), `ExpiredRequest` and our own device's
+  `DECLINED`/`BUSY` → Missed; our own device's `ACCEPTED` → `Started` (CS L3803-3810 keeps only
+  Missed from `ringUpdateToEvent`, anything else not ringing is `Started`). The event's ringer
+  is the message's sender: the canceller, and for a response **us** (RR L2076-2082 passes the
+  sender), so its direction is outgoing (CD `getCallDirectionFromRingerId` L509-520). (Corrects
+  the plan's "own `ACCEPTED` → Accepted".)
+- **"ringerId must be same", CONFIRMED** (CD `transitionCallHistory` L666-690, the throw
+  caught at L1090-1097: the line is left as it is): an update whose ringer differs from a known
+  ringer of the line (an incoming line's creator; us for an outgoing one), or whose direction
+  differs, changes nothing, unless the line is an incoming `GenericGroupCall` with no ringer
+  (`isGroupCallHistoryWithUnknownCreator`, L588-595), which takes the event's direction and
+  ringer (`nextRingerId`, L728). The ring still ends and the id is still noted.
+- **Group ring checks, CONFIRMED** (CS `#handleGroupCallRingUpdate` L3680-3751): the group is
+  stored, not blocked, accepted (`ignoreEmptyConvo`), not left, we and the ringer are members,
+  not terminated; announcements-only → the ringer is an admin. Failing any: nothing at all.
+  Outcome (CS L3753-3824): `Requested` and not cancelled before → rings, whatever line the
+  call has (`shouldRing` looks only at the cancelled ids, busy, mute and the setting), line
+  event Ringing; `Requested` but cancelled before → no ring, line event Started; any other
+  update notes the ring id as cancelled, ends the ring, and the line event is as above.
+- **DIFFERS, nothing is sent automatically (plan R5).** Desktop's RingRTC answers an offer
+  while another call rings with `Busy`, and one from an unaccepted chat with `NeedPermission`
+  (CS L3462-3530); Desktop cancels a group ring as `Busy` while busy and re-cancels a ring
+  cancelled before (CS L3756-3759). signal-web cannot take calls and sends none of these: each
+  would stop the phone ringing or tell the caller something false. A second ring shows a second
+  bar and marker. An unaccepted chat (`ignoreEmptyConvo`) gets a Missed line and no bar or
+  notification; an offer to our PNI is ignored entirely (CS L3463-3474).
+- **DIFFERS, Desktop branches with no input here (plan R13).** Desktop: a muted chat → Missed
+  and no ring; an unverified safety number → Missed; "Enable incoming calls" off → offers and
+  group rings dropped (CS L3421-3426, L3768-3778, L3902-3925, L3927-3953). signal-web stores no
+  mute state, no verified status and no such setting, so incoming calls behave as Desktop's
+  defaults (unmuted, not unverified, setting on). The owner confirmed on 2026-12-29: no
+  setting, calls always on.
+
+### 12.3 Call history: lines, statuses and timestamps
+
+- **Status transitions, CONFIRMED** (CD `transitionDirectCallStatus` L825-895,
+  `transitionGroupCallStatus` L897-982), ported verbatim as `calls::transition` (test
+  `transitions_are_desktops`):
+  - direct: an accept → Accepted; Accepted stays; `NOT_ACCEPTED` → Declined if Declined, else
+    Missed; `OBSERVED` throws; Missed → Missed; Declined → Declined; our hangup → Declined
+    (incoming) or Missed (outgoing); the remote's hangup → Missed (incoming) or Declined
+    (outgoing); started or ringing → Pending;
+  - group: Accepted stays; `NOT_ACCEPTED` and `OBSERVED` throw; an accept → Joined (from none
+    or GenericGroupCall), Accepted (from Ringing, Missed or Declined), unchanged (Joined,
+    OutgoingRing); started → GenericGroupCall; ringing → Ringing (incoming) or OutgoingRing;
+    then as direct for missed, declined and the two hangups.
+
+  A throw is `None` in signal-web: the event is ignored. `Deleted` is handled apart (plan R4);
+  `MissedNotificationProfile` is never made locally (`ts/types/CallDisposition.std.ts`
+  L69-70) and `Unknown` is backup only, so neither exists here.
+- **Timestamps, CONFIRMED** (CD `transitionTimestamp` L744-823), ported as
+  `calls::transition_ts` (test `call_timestamps_follow_transition_timestamp`): with no history
+  the event's; Accepted, Joined and OutgoingRing move only for a remote accept, Declined only
+  for a remote not-accepted, each to the later of the two; Pending, GenericGroupCall, Ringing
+  and Missed always take the later one.
+- **A mismatching event is ignored, CONFIRMED** (CD `transitionCallHistory` L656-742): a stored
+  line's call id, peer, type and mode must match, and its direction too, except that a group
+  line with an unknown creator (incoming, `GenericGroupCall`, no ringer:
+  `isGroupCallHistoryWithUnknownCreator` L585-594) may turn outgoing. A failed assert leaves the
+  history as it is (`updateLocalCallHistory` L1089-1099). signal-web checks the type only where
+  the event names one (a `CallEvent`; a hangup carries none); the direction is the `CallEvent`'s,
+  or for a group ring update its ringer's (ours: outgoing) (`receive::call::fits`).
+- **Line identity (plan R7).** A line's id is `"<sender>.<ts>"`, like any message. The sender is
+  the peer (1:1 incoming), our ACI (outgoing), the ringer (group ring), the `groupCallUpdate`
+  sender, or the `CallEvent` peer (direct) or our ACI (group). `ts` is the call's timestamp: the
+  offer's or ring's envelope server time, the `groupCallUpdate`'s sent timestamp, or the sync's
+  `timestamp`. If that id is taken by another message, `ts + 1` is tried, up to 16 times; then
+  the event is dropped. `callidx` maps (conversation, call id) to the line id and the
+  call-history timestamp; that timestamp moves per `transitionTimestamp` (a `CallEvent` can
+  only keep it or move it later), and only a `groupCallUpdate` can move it earlier (CD
+  `updateLocalHistoryFromGroupCallUpdateMessage` L1773-1777 ignores a later one); the line's own
+  `ts` and id never change (CD `saveCallHistory` keeps `prevMessage.timestamp`, L1348).
+  DIFFERS: Desktop takes `Date.now()` at ringing (CS L3797, L3908, L4012); signal-web dates a
+  line, and starts its disappearing timer, with the same received time as every message takes
+  (`d.received_ms`): the envelope's `serverTimestamp`, else the delivery's `X-Signal-Timestamp`,
+  else the server-offset estimate, and the local clock only as the receive path's last resort,
+  as for every message (final review M1).
+- **Hangups resolve lines, rings follow (plan R8).** A hangup or ring update applies to the line
+  found by (sender's chat, call id) through `callidx`, as Desktop's call history does, then
+  ends the matching ring if one is up. With no line it is ignored and none is created (INFERRED
+  from RingRTC ignoring a hangup for an unknown call). A `Pending` line whose hangup never
+  arrives stays `Pending` ("Incoming voice call", Desktop's text for it) until a `CallEvent`
+  sync says more.
+- **Saving a line, CONFIRMED** (CD `saveCallHistory` L1218-1408): lines are
+  `readStatus: Read` (L1353; never in the unread count, `ts/sql/Server.node.ts`
+  `getTotalUnreadForConversation` L4665-4692); every save raises `active_at` to
+  `max(active_at, call timestamp)` (L1390-1395); a new outgoing line counts as a sent message
+  (`incrementSentMessageCount`, L1374-1381; acceptance, `ts/util/isConversationAccepted.dom.ts`
+  L42-80), an incoming one as a message; no notification. A line has no source, so it clears
+  no typer (L1344-1360; `ts/models/conversations.preload.ts` `onNewMessage` L1606-1624).
+- **UNCONFIRMED, disappearing lines**: behind remote config `desktop.disappearingCalls.beta`/
+  `.prod` (CD L1316-1340).
+
+### 12.4 Syncs, decline and the notification (Desktop's values)
+
+- **`groupCallUpdate`, CONFIRMED** (`ts/messages/handleDataMessage.preload.ts` L371-382,
+  `handleGroupCallUpdateMessage` L842-903; CD `getCallDetailsFromGroupCallUpdate` L596-614,
+  `updateLocalHistoryFromGroupCallUpdateMessage` L1719-1793): `DataMessage.groupCallUpdate
+  { eraId }` is handled instead of the message (nothing else of it is stored). It creates a
+  group line (GenericGroupCall, incoming, creator unknown) only when incoming, the group is
+  accepted (`ignoreEmptyConvo`), and (announcements-only →) the sender is an admin. An existing
+  line only takes an earlier call timestamp; its message keeps its own (L1348).
+- **`CallEvent` sync, CONFIRMED** (CD `getCallEventForProto` L207-279; L656-742, L825-982;
+  `ts/util/onCallEventSync.preload.ts` L20-32): types AUDIO, VIDEO, GROUP, AD_HOC; directions
+  INCOMING, OUTGOING; events ACCEPTED, NOT_ACCEPTED, DELETE, OBSERVED; an unknown value throws
+  (ignored). Transitions as local events; DELETE removes the line for good. No conversation →
+  dropped.
+- **`CallLogEvent`, CONFIRMED** (`ts/util/onCallLogEventSync.preload.ts` L41-79;
+  `ts/sql/Server.node.ts` `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget`
+  L5025-5099): `CLEAR` deletes every line with a call timestamp `<=` the target's; the target is
+  by call id and peer, else the newest call of that peer (or of all, with no peer) at or before
+  `timestamp`. `MARKED_AS_READ*` touch only the calls tab; `CLEAR_IN_CONVERSATION` is
+  unsupported.
+- **Decline a 1:1 call, CONFIRMED** (CS `declineDirectCall` L2572-2586 → RR `Service.ts`
+  `decline` L2051-2058, L2505-2507 → `call_manager.rs` `handle_hangup` L1560-1570;
+  `signaling.rs` `Hangup::Normal => (Normal, None)` L357; `Service.ts` `deviceId || 0` L966;
+  `src/rust/src/native.rs` "always broadcast" L641; CS `#handleOutgoingSignaling` urgent rule
+  L3842-3844): `CallMessage.hangup { id, type HANGUP_NORMAL, deviceId 0 }` to all the caller's
+  devices (no `destinationDeviceId`), `urgent: false`. The caller then sends `HANGUP_DECLINED`
+  with our device id to our other devices, which stops their ringing (`call_fsm.rs` L685-690).
+  The local line becomes Declined (our hangup, incoming). With other devices, Desktop sends
+  `SyncMessage.CallEvent { conversationId: peer ACI (16 bytes), callId, type AUDIO_CALL or
+  VIDEO_CALL, direction INCOMING, event NOT_ACCEPTED, timestamp }`, `urgent: false`, padded;
+  only statuses with a proto event sync (Declined → NOT_ACCEPTED; Missed, Pending, Ringing
+  none) (CD `transitionDirectCallStatus` L825-895, `statusToProto` L317-339,
+  `getBytesForPeerId` L344-357, `getProtoForCallHistory` L376-399, `updateRemoteCallHistory`
+  L1410-1462).
+- **Decline a group ring, CONFIRMED** (`ts/components/IncomingCallBar.dom.tsx` L228-240,
+  L271-273, L343-346; `ts/state/ducks/calling.preload.ts` L1435-1446; CS `declineGroupCall`
+  L2588-2610, `#handleSendCallMessage` L3591-3605; RR `call_manager.rs` `cancel_group_ring`
+  L832-876): group rings offer Decline; it sends the opaque `CallMessage { ring_response
+  { group_id, ring_id, type DECLINED } }` to our own ACI with urgency `HANDLE_IMMEDIATELY`
+  (`urgent: true`), and changes no history and syncs no `CallEvent` (no
+  `LocalCallEvent.Declined` is ever emitted).
+- **Call notification, CONFIRMED** (CS `notifyForCall` L4761-4816): none while the window is
+  active; with no name, title "Signal", body "Incoming voice call" or "Incoming video call",
+  `silent: true`. signal-web's own body is "Incoming call" (spec).
+
+### 12.5 Receiving calls in signal-web: rings and lines
+
+The receiver's part is `core/src/receive/call.rs`; the rings are `calls::Rings` in the
+session, applied by the client's `serve` after the batch's commit (as typing, §11). Tests:
+`core/src/client/tests/calls.rs`, `core/src/receive/tests.rs`
+(`a_request_offer_to_our_pni_leaves_nothing`, `call_plaintext_never_reaches_unprocessed`),
+`core/src/accept/tests.rs` (`empty_direct_chat_is_not_accepted_for_calls`),
+`core/src/calls/tests.rs`.
+
+- **Acceptance for calls, CONFIRMED** (`ts/util/isConversationAccepted.dom.ts` L64-67; asked
+  with `ignoreEmptyConvo: true` at CS L3465, L3722 and `handleDataMessage.preload.ts` L891): an
+  empty direct chat is not accepted for that alone; an empty whitelisted group still is
+  (`accept::is_accepted_with`, `receive::conversation_accepted_for_calls`).
+- **Cache, CONFIRMED** (MR L2851): call messages never reach `unprocessed`; one lost to a
+  failure before its commit is not redelivered (as typing).
+- **Message requests, CONFIRMED** (CS `handleCallingMessage` L3463-3526): Desktop acts on the
+  raw proto offer, before RingRTC sees the message: in a chat not accepted for calls, an offer
+  that came to our PNI is ignored (L3467-3473); any other offer, whatever its opaque, its
+  `destinationDeviceId` or its id's value, records one Missed line (`LocalCallEvent.Missed`,
+  L3507) dated `envelope.timestamp`, the sent time (L3499), and the message ends there (L3526:
+  nothing else of it, a hangup beside the offer included, is read). Desktop also sends
+  `NeedPermission` here; signal-web does not (R5). signal-web mirrors this for a stored direct
+  chat (test `a_message_request_gets_a_missed_line_and_no_ring`); the chat stays a request (its
+  line is now a message: no longer empty). The line takes the sender's timestamp, as Desktop's
+  history does (`eventTimestamp = envelope.timestamp`), so a requester can date it, and raise
+  the chat's `last_ts`, as it likes; every other line takes the received time every message
+  takes (R7: server time, the local clock only as the receive path's last resort). INFERRED, no
+  DIFFERS: an offer without an id leaves nothing; Desktop's `assertDev` (L3481) only logs in a
+  release build, but `getCallDetailsFromEndedDirectCall` then calls `callId.toString()` (CD
+  L555) and `parseStrict` checks the details, so it most likely throws and records nothing
+  too. DIFFERS: an envelope without a timestamp (0) leaves nothing; Desktop would date the line
+  0.
+- **Offers.** A contact's offer goes to its stored chat, or (R10) to a new one. A call already
+  indexed leaves nothing (one line per call). Older than 60 s (§12.2):
+  a Missed line, no ring. Otherwise a `Pending` line at the envelope's server time and a ring
+  for 60 s. From our own ACI, only a group ring response counts (offers, hangups and rings
+  are ignored).
+- **Hangups (R8).** One naming our own device id with a type other than `NORMAL` is ignored
+  (RR `call_fsm.rs` L640-646: propagated back to us); otherwise the line of (the sender's chat,
+  call id) follows `NORMAL`/`NEED_PERMISSION` → `LocalRemoteHangup`, `ACCEPTED` →
+  `LocalAccepted`, `DECLINED`/`BUSY` → `LocalMissed`, and its ring ends. With no index entry
+  the line part is ignored, and the ring still ends (RingRTC drives it; the line may be gone by
+  its timer). A hangup from anyone else names their own chat, never another's ring.
+  INFERRED: in a chat not accepted for calls a hangup is ignored, so a request's Missed line
+  stays Missed (Desktop handled the offer raw and never gave it to RingRTC, which ignores a
+  hangup for a call it does not know).
+- **Group rings** follow §12.2 (checks, outcomes, the ringer rule). **DIFFERS, cancelled ring
+  ids stay in memory only** (the newest 64, cleared on lock and wipe), for minimal stored data:
+  Desktop persists them (`processGroupCallRingCancellation`,
+  `wasGroupCallRingPreviouslyCanceled`). So after a re-lock, a ring id re-sent within its 60 s
+  age rings again, even for a call already answered on the phone; within a session it makes no
+  difference. A ring rings even when its call already has a line:
+  the era id and the ring id give the same call id (RR `group_call.rs` `RingId::from_era_id`),
+  and the caller's `groupCallUpdate` often comes first; its "started" line turns `Ringing` and
+  takes the ringer as its creator. The same ring again while it rings shows no second bar. A
+  member's cancel of another member's ring ends the ring and notes the id, and leaves that
+  ringer's line as it is. Our own device's response ends the ring and notes the id; a line of
+  another ringer stays (`Ringing`); a "started" line with no creator turns outgoing; with no
+  line, an outgoing line (from our ACI, no creator: an outgoing line has none) is created:
+  `GenericGroupCall` for an accept, Missed for a decline or busy. The bar's names: the ringer's,
+  then the first two other members in member order (not the ringer, not us), and the count of
+  the others (Desktop `IncomingCallBar` L105-200).
+- **`groupCallUpdate`** (§12.4): checked as a message (timestamp, first delivery), in a group
+  whose state is stored, that has not ended, with us and the sender as members
+  (`handleDataMessage.preload.ts` L336-349, L866-871); creating needs the full group gate and
+  acceptance for calls. Its line's id is the sender's sent timestamp.
+- **Lines are never targets** (plan R4, a signal-web rule). A reaction, an edit or a delete
+  for everyone naming a line, a delivery or read receipt for one and a read sync for one are
+  skipped without an error or a write (`locate_target`, the edit lookup, `apply_receipts`,
+  `read_one`), so no failed write makes the server redeliver; a reply quoting a line is stored
+  with its quote not found. Test `call_lines_are_never_targets`, with a hostile group member
+  aiming at its own `groupCallUpdate` line (its id is the member's sent timestamp).
+- **Wipes.** A chat wiped on the phone (§7.3) loses its lines with its messages and its
+  `callidx` entries: a later event for one of its calls finds nothing (test
+  `wiping_a_chat_forgets_its_calls`).
+- **Rings end** by a hangup, the ringer's cancel, our own device's response or a `CallEvent`
+  (Task 4), a block (a Blocked sync, a message request response or a storage sync: the ring of a
+  blocked caller or ringer, or in a blocked group, ends after that commit, its line stays), the
+  60 s timeout (the line goes Missed under the ACI and persist locks, committed before
+  `callRingEnded`), or the end of the session (lock or unlink: every ring ends, lines stay,
+  nothing is sent). A reconnect is not an end: as on Desktop, whose RingRTC ring does not depend
+  on the chat websocket, the rings and their 60 s timeouts run on through it (the ring worker
+  lives as long as the session, final review M2; test `a_reconnect_keeps_the_ring`). At most 16
+  rings are kept; the oldest goes first.
+- **DIFFERS, calls in chats not stored yet (R10, owner 2026-12-29).** Desktop drops a call when
+  it has no conversation (CS L3457-3461, L3697-3701, L3883-3889; `onCallEventSync` L25-31), but
+  it has a conversation for every contact it learned of (contact sync, storage service);
+  signal-web stores one only for a chat with messages, the history import or a pin
+  placeholder. So an offer from a known contact (accepted for calls: a system contact, profile
+  sharing or an accepted request) or a group ring or `groupCallUpdate` in a group whose record
+  and state are stored creates the conversation as an incoming message does (a new group chat
+  takes the group's timer). A stranger (direct, not accepted for calls, no stored chat) gets
+  nothing: no conversation, no line, no event.
+- **Lines and timers (R6, UNCONFIRMED in Desktop: remote config).** A new line takes its chat's
+  timer, started at its received time: the same received-time chain as every message (§12.3,
+  `d.received_ms`; the local clock only as the receive path's last resort). Maximum security
+  (owner ruling, Task 3 fix round 1): every removal of a line (its timer, a wipe, a delete from
+  the phone; `expiry::remove` → `receive::drop_call_index_of`) deletes its `callidx` entry too,
+  so no call id, line id or call time outlives the line. A line gone by its timer or a wipe
+  leaves nothing, and a later event for that call can make a new line. Only a delete from the
+  phone leaves a tombstone, which holds nothing but its key and its expiry day (§12.6).
+- **Saving a line** (CD `saveCallHistory` L1390-1400): every save, an update too, raises the
+  chat's `last_ts` to the call-history timestamp and un-hides a chat deleted on the phone.
+- **The 16-ring bound**: a ring dropped past it ends as its timeout would: its line goes Missed
+  (`calls::Rings`, the ring worker). A wipe of the chat ends its rings in envelope order
+  (`RingOp::EndConv` in the batch): a call after the wipe in the same batch still rings.
+
+### 12.6 Calls from the phone: `CallEvent` and `CallLogEvent`
+
+The receiver's part is `Receiver::on_call_event` and `on_call_log_event` in
+`core/src/receive/call.rs`, reached from `on_sync_message`, so only from our own ACI and never
+from this device (Desktop accepts sync messages only from our own account). Tests:
+`core/src/client/tests/calls.rs` (`call_events_from_the_phone_create_and_update_lines`,
+`a_creator_less_line_that_is_not_started_keeps_its_direction`,
+`a_call_event_for_a_ringing_call_ends_the_ring`, `delete_removes_a_line_for_good`,
+`only_a_delete_from_the_phone_leaves_a_tombstone`, `clear_removes_every_line_up_to_the_target`,
+`call_events_from_others_or_for_unknown_peers_are_dropped`,
+`a_call_event_for_a_known_contact_without_a_chat_creates_it`,
+`a_tombstone_blocks_its_call_until_it_expires`), `core/src/receive/tests.rs`
+(`call_syncs_count_only_from_our_other_devices`,
+`a_delete_without_a_server_time_writes_no_tombstone`), `core/src/expiry/tests.rs`
+(`a_tombstone_only_sweep_is_not_empty`, `tombstones_expire_once_per_server_day`) and
+`core/src/model.rs` (`call_index_record_is_strict`).
+
+- **Parsing, CONFIRMED** (CD `getCallEventForProto` L207-279; `ts/types/CallDisposition.std.ts`
+  `callEventNormalizeSchema` L285-307, `conversationPeerIdInBytesSchema` L262-275): types
+  AUDIO_CALL, VIDEO_CALL, GROUP_CALL and AD_HOC_CALL, directions INCOMING and OUTGOING, events
+  ACCEPTED, NOT_ACCEPTED, DELETE and OBSERVED; any other value throws (the event is ignored). A
+  direct peer is the 16-byte ACI, a group one the group id. The synced history has no ringer and
+  no starter (`ringerId: null`, `startedById: null`, L268-269).
+  - signal-web drops AD_HOC_CALL (no call links here), a missing call id, timestamp, type,
+    direction, event or peer, a direct peer that is not 16 bytes or is our own ACI, and a group
+    peer that is not 32 bytes. DIFFERS: a call id or timestamp of 0 is dropped too (Desktop's
+    `longToStringSchema` takes 0; RingRTC never makes a 1:1 call id 0, §12.1).
+- **Conversation (R10, DIFFERS as §12.5).** Desktop drops an event without a conversation
+  (`ts/util/onCallEventSync.preload.ts` L20-32). signal-web takes the stored chat; with none
+  stored, a new one only for a known contact (accepted for calls) or for a group whose record is
+  stored (a new group chat takes the group's timer). A stranger or a group without a record gets
+  nothing. Like Desktop, a stored chat needs no acceptance and no block check here (the phone
+  says what happened).
+- **ACCEPTED, NOT_ACCEPTED, OBSERVED, CONFIRMED** (`updateCallHistoryFromRemoteEvent` CD
+  L1464-1479 → `updateLocalCallHistory` L1050-1115): `RemoteAccepted`, `RemoteNotAccepted`,
+  `RemoteObserved` through Desktop's asserts (§12.3) and transitions (`calls::transition`; a
+  direct OBSERVED and a group NOT_ACCEPTED or OBSERVED throw: ignored). The call-history
+  timestamp follows `transitionTimestamp`. A missing line is created at the event's `timestamp`
+  (R7: id `<peer>.<ts>` for an incoming 1:1 call, else `<our ACI>.<ts>`), with the event's
+  direction and type and no creator: a synced outgoing group line has no ringer, as on Desktop,
+  so it shows "You started a video call" (R3), and a member's later ring for that call leaves
+  it ours (the direction assert). A new outgoing line counts as sent in (§12.3).
+- **The ring ends (plan R9, INFERRED).** An event that applied (not ignored by an assert or a
+  throwing transition, and not for a tombstoned call) ends the call's ring, if one is up. On
+  Desktop RingRTC's own hangups end it first.
+- **DELETE, CONFIRMED** (CD `transitionDirectCallStatus`/`transitionGroupCallStatus` → Deleted,
+  L831-839, L904-912; `saveCallHistory` removes the message, L1238-1282): through the same
+  asserts (a delete of another type or direction leaves the line), the line is removed as the
+  sweep removes
+  a message (`expiry::remove`, `MessageRemoved`, `ConversationUpdated`) and a tombstone takes its
+  `callidx` entry. With no line, only the tombstone is written (Desktop saves a Deleted history
+  row) and no chat is stored. Desktop never transitions a Deleted call again; until its
+  tombstone expires, nothing makes a line for the call again (offer, hangup, ring,
+  `groupCallUpdate`, `CallEvent`, ring timeout). A group ring for it still rings, as on Desktop
+  (`shouldRing` looks only at cancelled ring ids, CS L3757-3801).
+- **The tombstone (plan R4, signal-web's record; expiry: owner ruling, Task 4 fix round 1).**
+  `CallIndexRecord::Tombstone` holds nothing but its key (conversation id, call id) and its
+  expiry day: the day (server time) of the sync that deleted the call + 45 days, Signal's
+  server retention for queued messages, after which no older sync about the call can still
+  arrive. Never the call's time, never a line id. The decoder accepts only it (day
+  1..=`MAX_TOMBSTONE_DAY`) and the live shape (`call_index_record_is_strict`), and `Debug`
+  shows only that it is one. The sweep (`expiry::sweep_with`) removes a tombstone once its
+  expiry day is over, so each is kept at least 45 days and then forgotten (test
+  `a_tombstone_blocks_its_call_until_it_expires`). It looks at the tombstones at most once per
+  server day, on that day's first sweep, not every 60 s (`expire_tombstones_daily`, test
+  `tombstones_expire_once_per_server_day`). Only a real server time dates a tombstone: a DELETE
+  or CLEAR whose envelope has no server timestamp (its time is then the request header's or the
+  browser clock) still removes the lines but writes none, as `receive/delete.rs` asserts a
+  server timestamp (test `a_delete_without_a_server_time_writes_no_tombstone`).
+  Only a DELETE or a CLEAR writes one; a wipe drops a chat's tombstones with its other entries
+  (§12.5). DIFFERS: Desktop keeps the whole history row with the status Deleted for good (a
+  CLEAR sets its timestamp to `Date.now()`, `Server.node.ts` L4877-4887; `markCallHistoryDeleted`
+  L4910-4919). Cost: a deleted call's sync arriving after 45 days would make a line again.
+- **`CallLogEvent`, CONFIRMED** (`ts/util/onCallLogEventSync.preload.ts`: CLEAR L41-56,
+  MARKED_AS_READ and MARKED_AS_READ_IN_CONVERSATION L57-72, CLEAR_IN_CONVERSATION L73-75;
+  `Server.node.ts` `clearCallHistory` L4824-4908, `getCallHistoryForCallLogEventTarget` L5025-5099;
+  `CallDisposition.std.ts` `callLogEventNormalizeSchema` L330-337): only CLEAR changes history.
+  Its target is the call named by peer and call id; else the newest call of the peer (with a
+  peer) or of all (without one; a call id without a peer counts as none) at or before
+  `timestamp`. No target: nothing. Then every call of every chat whose call-history timestamp is
+  at or before the target's is deleted: its line removed (`MessageRemoved`, one
+  `ConversationUpdated` per chat) and a tombstone written. MARKED_AS_READ and
+  MARKED_AS_READ_IN_CONVERSATION touch only Desktop's calls tab (none here; lines are already
+  read, R2); CLEAR_IN_CONVERSATION is unsupported (L73-75): nothing.
+  - The peer is the 16-byte ACI's chat or the 32-byte group's; any other peer is a call link's
+    room id, which signal-web has none of: nothing.
+  - DIFFERS: a tombstoned call is never a target, because it keeps no time. On Desktop a
+    Deleted row keeps its deletion time (`Date.now()`, `Server.node.ts` L4877-4887, L4910-4919)
+    and counts as a call. So a CLEAR naming a deleted call clears every line up to its deletion
+    there and nothing here, and a CLEAR with a peer only can pick that peer's deleted row as the
+    newest at or before `timestamp`, which widens the clear to other chats' lines up to the
+    deletion time. signal-web picks only live lines, so it clears less in those cases.
+  - CONFIRMED: a missing type or timestamp does nothing: `callLogEventNormalizeSchema`
+    (`CallDisposition.std.ts` L330-337) has a non-nullable `type` and `targetTimestamp`, so
+    Desktop's parse throws.
+  - A CLEAR does not end a ring, as on Desktop (it does not touch RingRTC); a ring of a cleared
+    call times out with no line.
+
+### 12.7 Declining a call here
+
+`Client::decline_call` (`core/src/client.rs`), the sends in `core/src/send/call.rs`, the line
+write `Receiver::ring_declined` (`core/src/receive/call.rs`); wasm `declineCall`. Tests:
+`core/src/client/tests/calls.rs` (`declining_*`, `decline_*`, `a_failed_*`, `a_block_while_*`).
+
+- **Which ring, CONFIRMED** (CS `declineDirectCall` L2572-2586, `declineGroupCall` L2588-2610):
+  Desktop declines the call of the chat. signal-web takes the chat's newest ring
+  (`calls::Rings::take`) and ends it at once (`CallRingEnded`, or `CallRinging` with the chat's
+  next ring). Nothing rings there: `"no call"`, nothing sent. A caller, ringer or group blocked by
+  then (a block the batch did not see): `"no call"`, nothing sent; the caller, ringer and group
+  are checked again under the ACI lock right before the hangup or the ring response goes (as
+  typing sends, §11.2).
+- **1:1, CONFIRMED** (§12.4; RR `Service.ts` `onSendHangup` L957-972 `deviceId || 0`,
+  `sendSignaling` L994-1022: `destinationDeviceId` only when not broadcast, L1001-1004;
+  `call_manager.rs` `handle_hangup` L1560-1570; D `ts/util/callingMessageToProto.node.ts` hangup
+  L76-83, no `opaque` without an urgency L25-39; `ts/jobs/helpers/sendCallingMessage.preload.ts`
+  L119-135 → `SendMessage.preload.ts` `sendCallingMessage` L2606-2640, `ContentHint.Default`):
+  `Content { callMessage { hangup { id, type HANGUP_NORMAL, deviceId 0 } } }` to every device of
+  the caller, sealed when possible else identified, `urgent: false`, `online: false`. Then the line
+  takes Desktop's local `Hangup` event (CD `endedReasonToEvent` L401-424, `LocalHangup` →
+  `Hangup`; CS L4099-4118): an incoming line goes Declined, an Accepted one stays Accepted. Its
+  call-history time moves per `transitionTimestamp` to the decline's time (Desktop `Date.now()`,
+  CS L4105; here Signal server time, R7, kept when not known). Only a line that is now Declined
+  is synced: `SyncMessage.CallEvent { conversationId: the caller's 16-byte ACI, callId,
+  timestamp: the call-history time, type AUDIO_CALL or VIDEO_CALL, direction INCOMING, event
+  NOT_ACCEPTED }`, padded, `urgent: false` (CD `updateRemoteCallHistory` L1410-1462, L1454), to our
+  own other devices; none, nothing sent (Desktop `doWeHaveOtherDevices`, L1420-1425).
+- **Order: Desktop's, CONFIRMED** (CD `transitionDirectCallStatus` L846-852, L867-871): the
+  ACI lock the hangup is sent under is held through the line write and its commit, so no
+  envelope is handled between the two. The line goes Declined and the NOT_ACCEPTED sync goes,
+  as on Desktop at the decline. A caller's `ACCEPTED` hangup (the call taken on the phone) that
+  arrived meanwhile is handled after, and turns the line Accepted (Accepted always wins, R8);
+  the phone keeps its Accepted line on our NOT_ACCEPTED sync (the same transition).
+- **Group, CONFIRMED** (§12.4; RR `call_manager.rs` `cancel_group_ring` L832-876; CS
+  `#handleSendCallMessage` L3591-3605, `#handleOutgoingSignaling` L3842-3844;
+  `callingMessageToProto.node.ts` L34-39): `Content { callMessage { opaque { data: RingRTC
+  CallMessage { ringResponse { groupId, ringId, type DECLINED } }, urgency HANDLE_IMMEDIATELY } } }`
+  to our own ACI (our other devices only), `urgent: true`. No line change, no `CallEvent`.
+- **Own devices identified, CONFIRMED** (`ts/util/getSendOptions.preload.ts` L83-84: "We never
+  send sync messages or to our own account as sealed sender"): the group response and the sync
+  go identified, so no content hint travels (it rides only inside a sealed-sender envelope).
+- **Errors**: exactly `"no call"`, `"locked"` (locked, unlinked, wiped, an uncommitted session,
+  rejected credentials) or `"send failed"` (`client::DECLINE_ERRORS`); the wasm promise resolves
+  `null` or rejects with one of them. Once the hangup went out, a line write that fails for any
+  other reason is not an error (the caller has the decline; a retry would find no ring): the
+  decline resolves, the line stays as it was and no sync goes.
+- **DIFFERS: a declined group ring never rings again.** Desktop's decline records no
+  cancellation (ducks `ts/state/ducks/calling.preload.ts` L1435-1446 only dispatches
+  `CANCEL_INCOMING_GROUP_CALL_RING`; `processGroupCallRingCancellation` runs only at CS L3776),
+  and RingRTC's `cancel_group_ring` only removes the outstanding ring, so a later ring intention
+  with that id rings again (`call_manager.rs` L1990-2010, `start_group_ring`). signal-web notes the
+  ring id cancelled (memory only, plan): a replay of it records the "started" status on its line
+  (as any ring id cancelled before, CS L3757-3814) and does not ring.
+- **DIFFERS: a failed send changes no line.** On Desktop RingRTC ends the call locally at the
+  decline, so the line goes Declined whatever the send's outcome. Here a hangup that did not go
+  out leaves the line as it was (Pending: "Incoming voice call"), so it never claims a decline the
+  caller did not get. The ring stays ended either way (the bar does not come back).
+- **DIFFERS: the hangup is not retried.** Desktop sends it through `conversationJobQueue` (CS
+  L3851-3856; `sendCallingMessage.preload.ts` L136-152, `handleMultipleSendErrors` with
+  `isFinalAttempt`/`timeRemaining`), which retries until `OUTGOING_SIGNALING_WAIT`. Here one
+  attempt is made; a failure is `"send failed"`.
+- **DIFFERS: the sync is not retried.** Desktop queues it in its job queue
+  (`singleProtoJobQueue`, CD L1440-1455), which retries. A failed sync here is dropped and the
+  decline still succeeds (the hangup went out, the line is written).
+- **DIFFERS: no PNI signature.** No `pniSignatureMessage` is added to the hangup (Desktop
+  `addPniSignatureMessageToProto`, `SendMessage.preload.ts` L2625-2629), as for every 1:1 send
+  here.
+
+### 12.8 The UI: bar, marker, notification and lines
+
+The worker's ring list (`ui/src/worker-logic.ts`), the shell's forwarding and Decline gate
+(`ui/src/shell-app.ts`), the call notification (`ui/src/notifier.ts`), the renderer's bar,
+marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Messages:
+`ui/src/protocol.ts` (`CallView`, `RingView`, `ringing`, `declineCall`, `declineFailed`). Tests:
+`ui/test/{protocol,worker,notifier,shell,render,layout}.test.mjs` (the call notices sections).
+
+- **What crosses, signal-web's own.** The core's `callRinging`/`callRingEnded` become one
+  `ringing` list: the full list each time, in ring order, at most 16, one per chat; `[]` after a
+  lock. A ring carries the chat and its kind; a group ring also the ringer's name, the first two
+  other members' names and how many others there are. Never a call id, ring id or ACI (every
+  parser is exact, both sides). The shell forwards only known chats, on the chats screen, and
+  passes a renderer's `declineCall` only for a chat of the list it last forwarded; the worker
+  answers a failure with `declineFailed` and one of the core's three codes.
+- **One bar for the whole app, CONFIRMED as Desktop with R14** (D `IncomingCallBar.dom.tsx`
+  L311-374; `stylesheets/components/IncomingCallBar.scss` L7-184;
+  `ts/state/ducks/callingHelpers.std.ts` `getRingingCall` L30-95): the bar is drawn at the
+  renderer's top level, outside the list and the pane, whatever chat is open. It shows the first
+  ringing direct call, else the first group ring.
+  Desktop look on desktop and tablet: fixed 22 px from the top, centred, at most 600 px wide,
+  70 px high, 8 px corners, `#3b3b3b`; a 48 px avatar, the chat's title (bold, white) over the
+  call text (white, up to 2 lines, scss L60-68); a 40 px round `#f44336` Decline with a 24 px
+  phone-down glyph (L165-168) and the tooltip "Decline"; a 0.2 s slide-in from 100 px above
+  (L174-183), off under reduced motion. The shortcut is Control+Shift+D on macOS and
+  Alt+Shift+D elsewhere, with exactly those modifiers (`getControlOrAltKey`,
+  `ts/hooks/useKeyboardShortcuts.dom.tsx` L11-13, through tinykeys), also in the composer
+  (L295-308). Stacking: Desktop's `$z-index-calling` (101) is below its modal host (102) and
+  context menu (125) (`stylesheets/_variables.scss` L147-152), so here every renderer modal, sheet
+  and menu covers the bar. Tablet: 48 px touch targets.
+  - **DIFFERS: no accept buttons.** Desktop's are replaced by the muted hint "Answer on your
+    phone" (signal-web cannot take calls).
+  - **DIFFERS: a group ring shows at once.** Desktop shows it only once a peek finds someone else
+    in the call (`isAnybodyElseInGroupCall`, L93); signal-web does not peek (R3).
+  - **Phone, INFERRED geometry:** Android rings with a heads-up `CallStyle.forIncomingCall`
+    notification (avatar and name, the call text, a red Decline action; Android
+    `webrtc/CallNotificationBuilder.java` L113-131), which the system draws. signal-web draws it
+    as a card at the top, 8 px inset, full width, with the avatar, the title, the call text, the
+    hint and a red Decline button labelled "Decline". It adds no back level (§8.2).
+  - **Phone: the card can be put away, as Android's heads-up can be swiped away while it rings
+    (owner ruling, final review M5).** A swipe up on the card (at least 32 px, more up than
+    sideways, not starting on a button) or its close control (top right, 48 px, `icu:close`
+    "Close") hides the card only: the ring, its row marker and the notification stay, nothing is
+    sent and no back level is taken. That ring stays hidden while it rings; a new ring (another
+    chat's, or the same chat's next ring) shows the card again; an older ring of the chat
+    ending leaves it hidden (the core emits nothing then: the chat's ring did not change). The
+    card and the Decline shortcut then take the next ring not hidden, or none: a hidden ring
+    has no Decline until it ends (DIFFERS: Android keeps one in the shade). A Close hands the
+    focus to the next card's Close, never its Decline; with no card left, to the ring's row (the
+    search field if it is not listed), or with a chat open to its ←. Desktop and tablet are
+    unchanged: no close control, no swipe, and a card hidden on phone shows there.
+  - The bar takes no focus and plays no sound. The Decline is disabled once pressed, while its
+    chat still rings that same ring (another chat's ring changing does not re-enable it), until
+    its failure. Each ring of the worker's `ringing` list carries `seq`, the worker's own opaque
+    number for it (1, 2, … per session, one per `callRinging`; never the call id or anything of
+    it; checked strictly at the boundary: a positive safe integer, unique in the list). After a
+    Decline the core rings the chat's older ring (`Rings::after_end`), which the worker numbers
+    anew, so that second ring can be declined at once (final review M3).
+  - **DIFFERS: a decline error.** Desktop shows none (RingRTC ends the call locally and retries
+    the send, §12.7). signal-web says a failed Decline with `icu:Toast--error` "An error has
+    occurred" in a live status region of the chats screen (beside the bar's slot, outside the
+    panes, present from the start), for any known chat whether or not it still rings: the core
+    ends the ring before it sends (§12.7), so the bar is gone when a send fails. It shows with no
+    chat open and on the phone list, clears after the toast's time and on the next Decline. The
+    bar itself carries no error line. A `no call` failure (the caller hung up before the core
+    took the ring) says nothing: the call is over, as on Desktop (final review M4). On the phone
+    the toast sits 56 px from the bottom, above the release line (`.side-foot`), never over it
+    (final review M6).
+- **Row marker, signal-web's own:** every ringing chat's row leads its second line with a
+  handset named "Incoming call", before the typing dots or the kind; never in Note to Self.
+- **Call notification.** CONFIRMED as Desktop (CS `notifyForCall` L4761-4816, §12.4): none while
+  the page is visible (Desktop: while its window is active; focus is not tracked, as for
+  messages), only with notifications on and permitted, silent, and a click opens the chat of
+  the ring that raised it (Desktop passes that ring's `conversationId`, L4803-4814).
+  DIFFERS (R11, signal-web's own):
+  - the text is always title "Signal", body "Incoming call", at every content level (Desktop
+    shows the caller's name from its NameOnly level up, and the body "Incoming voice call" /
+    "Incoming video call");
+  - it has its own tag `signal-web-call`, so it neither replaces nor is replaced by a message
+    notification, and is never held by the message window;
+  - it is raised for every ring new since the last list (Desktop notifies once, from the shown
+    bar, `IncomingCallBar.dom.tsx` L245-250) and closed when no ring is left (a lock too).
+- **Lines never notify, CONFIRMED** (CD `saveCallHistory` L1218-1408): a call line arrives as
+  `messageAdded` but the worker posts no `incoming` for it at any content level (at "count" it
+  would not ask the core).
+- **Line texts, CONFIRMED** (D `ts/util/callingNotification.std.ts`
+  `getDirectCallNotificationText` L36-99, `getGroupCallNotificationText` L101-145, with R3;
+  `_locales/en/messages.json`):
+
+  | Line | Text (icu key) |
+  |---|---|
+  | direct, incoming, pending or accepted | "Incoming voice call" / "Incoming video call" (`icu:incomingAudioCall` L5165, `icu:acceptedIncomingAudioCall` L5125; video L5169, L5129) |
+  | direct, outgoing, pending or accepted | "Outgoing voice call" / "Outgoing video call" (`icu:outgoingAudioCall` L5173, `icu:acceptedOutgoingAudioCall` L5141; video L5177, L5145) |
+  | direct, incoming, declined | "Declined voice call" / "Declined video call" (`icu:declinedIncomingAudioCall` L5117 / L5121) |
+  | direct, incoming, missed | "Missed voice call" / "Missed video call" (`icu:missedIncomingAudioCall` L5133 / L5137) |
+  | direct, outgoing, missed or declined | "Unanswered voice call" / "Unanswered video call" (`icu:missedOrDeclinedOutgoingAudioCall` L5149 / L5153) |
+  | group, ringing, started or joined | "You started a video call" (outgoing, `…started-by-you` L5361); "{name} started a video call" (a known creator, `icu:calling__call-notification__started` L5365); else "A video call was started" (`…started-by-someone` L5357) |
+  | group, missed / declined | "Missed video call" (`icu:CallHistory__DescriptionVideoCall--Missed` L12014) / "Declined video call" (`…--Declined` L12022) |
+  | group, accepted | "Incoming video call" / "Outgoing video call" (`icu:acceptedIncomingVideoCall` / `icu:acceptedOutgoingVideoCall`) |
+
+  The direction is the line's `incoming`, never its sender (a synced incoming group line has our
+  ACI as its sender). R1: Desktop has no "Group call started"; its strings are used. DIFFERS
+  (R3): no "The video call has ended" (it needs a peek).
+- **Bar texts, CONFIRMED** (D `IncomingCallBar.dom.tsx` `GroupCallMessage` L105-200): "Incoming
+  voice call" / "Incoming video call" for a direct ring; for a group ring by the other members
+  it rings: "{ringer} is calling you" (`icu:incomingGroupCall__ringing-you` L5181), "… you and
+  {otherMember}" (L5185), "… you, {first}, and {second}" (L5189), "… you, {first}, {second}, and
+  1 other" (L5193), "… you, {first}, {second}, and {remaining} others" (L5197, remaining = others
+  − 2). "Decline" is `icu:declineCall` (L5113).
+- **No actions on lines (R4):** the renderer offers none itself (no "…" menu, long-press sheet,
+  swipe reply, reaction or quote), though it offers a reaction on every other incoming live
+  message; the core refuses each too.
+  - **DIFFERS: no call button.** Desktop's line has a "Call back", "Call again" or "Join" button
+    (`ts/components/conversation/CallingNotification.dom.tsx` `renderCallingNotificationButton`);
+    signal-web cannot place or join calls, so it has none. Nor does it draw Desktop's " · "
+    separator before the time: the time stands on its own, as in signal-web's other rows.
+- **Lines are read and order the chat (R2), CONFIRMED** (CD `saveCallHistory` L1353, L1374-1381,
+  L1390-1395): a line is stored read, so it never counts as unread, gets no read receipt or read
+  sync and never shows a badge; every line write raises the chat's `last_ts` (its place in the
+  list), as a message does. The UI adds nothing: the row's order and badge come from the core's
+  conversation as for any message.
+
 ---
 
 ## Design deltas

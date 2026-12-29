@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Notifier, browserNotifyEnv, NOTIFY_WINDOW_MS, NOTIFY_TITLE, NOTIFY_BODY } from "../build/notifier.js";
+import { Notifier, browserNotifyEnv, NOTIFY_WINDOW_MS, NOTIFY_TITLE, NOTIFY_BODY, CALL_TEXT, CALL_TAG, NOTIFY_TAG } from "../build/notifier.js";
 
 const FIXED = { title: NOTIFY_TITLE, body: NOTIFY_BODY };
 
@@ -12,8 +12,8 @@ function fakeEnv({ perm = "granted" } = {}) {
     perm, isHidden: true, t: T0, shown: [], focused: 0, timers: [],
     permission: () => env.perm,
     request: async () => env.perm,
-    show(text, onClick) {
-      const n = { text: { ...text }, onClick, closed: false, close() { n.closed = true; } };
+    show(text, onClick, call = false) {
+      const n = { text: { ...text }, onClick, call, closed: false, close() { n.closed = true; } };
       env.shown.push(n);
       return n;
     },
@@ -434,4 +434,147 @@ test("a_removed_chat_takes_its_notifications_back", () => {
   assert.equal(n.clickedChat(), null);
   env.advance(NOTIFY_WINDOW_MS);
   assert.equal(env.shown.length, 2, "nothing trails");
+});
+
+// ---- call notices (Task 6) ---------------------------------------------------------------------
+
+test("a_call_notification_is_always_anonymous", () => {
+  // Review Focus 5: "Signal" / "Incoming call" under its own tag at every content level, only
+  // while the page is hidden; never delayed by the message window, never replaced by a message.
+  assert.deepEqual(CALL_TEXT, { title: "Signal", body: "Incoming call" });
+  assert.ok(Object.isFrozen(CALL_TEXT));
+  assert.equal(CALL_TAG, "signal-web-call");
+  assert.notEqual(CALL_TAG, NOTIFY_TAG);
+  for (const level of ["count", "name", "message"]) {
+    const { env, n } = setup();
+    n.restrict(level);
+    n.setCalls(["aci:secret"]);
+    assert.equal(env.shown.length, 1, level);
+    assert.deepEqual(env.shown[0].text, CALL_TEXT, level);
+    assert.equal(env.shown[0].call, true, "the call tag, not the message one");
+  }
+  // None while the page is visible (Desktop: none while its window is active), and that ring
+  // is not raised later either: only a ring new since the last list.
+  {
+    const { env, n } = setup();
+    env.isHidden = false;
+    n.setCalls(["a"]);
+    assert.equal(env.shown.length, 0, "visible: none");
+    env.isHidden = true;
+    n.setCalls(["a"]);
+    assert.equal(env.shown.length, 0, "the same ring: none");
+    n.setCalls(["a", "b"]);
+    assert.equal(env.shown.length, 1, "a new ring: one");
+    n.setCalls(["a", "b"]);
+    n.setCalls(["b"]);
+    assert.equal(env.shown.length, 1, "nothing new: none");
+    assert.equal(env.open().length, 1, "it stays while a ring is left");
+    n.setCalls([]);
+    assert.equal(env.open().length, 0, "setCalls([]) closes it");
+    n.setCalls(["b"]);
+    assert.equal(env.shown.length, 2, "after the list emptied, a ring is new again");
+  }
+  // A message window in progress does not delay it; a message does not replace it, nor it a message.
+  {
+    const { env, n } = setup();
+    n.onIncoming("m1", null, false, "m1.1", { title: "Ann", body: "hi" });
+    n.onIncoming("m1", null, false, "m1.2", { title: "Ann", body: "again" }); // pending in the window
+    n.setCalls(["c1"]);
+    assert.equal(env.shown.length, 2, "shown at once");
+    assert.deepEqual(env.shown[1].text, CALL_TEXT);
+    assert.ok(!env.shown[0].closed, "the message notification stays");
+    env.advance(NOTIFY_WINDOW_MS);
+    assert.equal(env.shown.length, 3, "the trailing message notification");
+    assert.ok(!env.shown[1].closed, "a message does not replace the call notification");
+    assert.equal(env.shown[2].call, false);
+    // A second new ring replaces the call one only.
+    n.setCalls(["c1", "c2"]);
+    assert.ok(env.shown[1].closed && !env.shown[2].closed);
+    assert.equal(env.open().filter((x) => x.call).length, 1, "one call notification at a time");
+    // Forgetting messages and chats leaves it.
+    n.forget("m1.2");
+    n.forgetChat("m1");
+    assert.equal(env.open().filter((x) => x.call).length, 1);
+  }
+  // Off, no permission: none. Off or clear() close it.
+  {
+    const { env, n } = setup({ perm: "denied" });
+    n.setCalls(["a"]);
+    assert.equal(env.shown.length, 0, "no permission");
+    const off = setup();
+    off.n.setEnabled(false);
+    off.n.setCalls(["a"]);
+    assert.equal(off.env.shown.length, 0, "off");
+    const on = setup();
+    on.n.setCalls(["a"]);
+    on.n.setEnabled(false);
+    assert.equal(on.env.open().length, 0, "switching off closes it");
+    const locked = setup();
+    locked.n.setCalls(["a"]);
+    locked.n.clear();
+    assert.equal(locked.env.open().length, 0, "a lock closes it");
+  }
+  // Its click opens the newest ringing chat, as a message notification opens its chat.
+  {
+    const { env, n, clicks } = setup();
+    n.onIncoming("m1", null, false);
+    n.setCalls(["a", "b"]);
+    env.shown[1].onClick();
+    assert.deepEqual(clicks(), ["b"]);
+    assert.equal(env.focused, 1);
+    assert.ok(env.shown[1].closed);
+    assert.equal(n.clickedChat(), "m1", "the message notification's chat is kept");
+    env.shown[1].onClick();
+    assert.deepEqual(clicks(), ["b"], "a closed one does nothing");
+    const stale = setup();
+    stale.n.setCalls(["a"]);
+    const old = stale.env.shown[0];
+    stale.n.clear();
+    stale.n.setEnabled(true);
+    old.onClick();
+    assert.deepEqual(stale.clicks(), [], "an earlier session's does nothing");
+  }
+  // A failed show is reported as a message's is (once per session).
+  {
+    const { env, n, failed } = setup();
+    env.show = () => null;
+    n.setCalls(["a"]);
+    n.onIncoming("m", null, false);
+    assert.equal(failed(), 1);
+  }
+  // The browser's: title and body only, its own tag, silent (no ringtone or call sound).
+  const made = [];
+  class FakeNotification {
+    static permission = "granted";
+    static requestPermission() { return Promise.resolve("granted"); }
+    constructor(title, options) { this.title = title; this.options = options; made.push(this); }
+    close() {}
+  }
+  const benv = browserNotifyEnv({ Notification: FakeNotification, doc: { visibilityState: "hidden" }, win: { focus() {} } });
+  const bn = new Notifier(benv);
+  bn.setEnabled(true);
+  bn.restrict("message");
+  bn.setCalls(["aci:secret-id"]);
+  assert.equal(made.length, 1);
+  assert.equal(made[0].title, "Signal");
+  assert.deepEqual(made[0].options, { body: "Incoming call", tag: "signal-web-call", silent: true });
+  bn.onIncoming("aci:x", null, false);
+  assert.deepEqual(made[1].options, { body: "New Message", tag: "signal-web", silent: false });
+});
+
+test("a_call_notification_click_opens_the_ring_that_raised_it", () => {
+  // Fix round 1 (M2): Desktop's notifyForCall opens the notified ring's chat. A ring that is
+  // new but not last (a chat that became known later, inserted in ring order) is the one.
+  const { env, n, clicks } = setup();
+  n.setCalls(["a"]);
+  n.setCalls(["late", "a"]);
+  assert.equal(env.shown.length, 2);
+  env.shown[1].onClick();
+  assert.deepEqual(clicks(), ["late"]);
+  // Several new at once: the newest of them (the last new one in ring order).
+  const two = setup();
+  two.n.setCalls(["a"]);
+  two.n.setCalls(["x", "a", "y"]);
+  two.env.shown[1].onClick();
+  assert.deepEqual(two.clicks(), ["y"]);
 });

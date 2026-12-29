@@ -1218,6 +1218,7 @@ fn sample_message(conv: &str, author: &str, ts: u64) -> crate::model::Message {
         deleted: false,
         delete_failed: None,
         delivered_some: None,
+        call: None,
         edit_failed: None,
     }
 }

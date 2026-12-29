@@ -211,7 +211,69 @@ export interface Message {
    * listed only for a member still in the group.
    */
   editRanges?: EditRangeView[];
+  /**
+   * A call-history line (core `CallView`, facts 12): fixed fields only, never a call id or an
+   * ACI. With it the message is a line, not a bubble: `body` is "", no attachments, quote,
+   * ranges or reactions, never deleted, edited or ours (`outgoing` false: the direction is
+   * `call.incoming`, never the sender), status "read". It takes no action of any kind.
+   */
+  call?: CallView;
 }
+
+/** Every `CallView` status (core `CallViewStatus`, camelCase). */
+export const CALL_STATUSES = ["pending", "accepted", "missed", "declined", "ringing", "started", "joined"] as const;
+export type CallStatus = typeof CALL_STATUSES[number];
+/** What a direct line may be (core `call_line_valid`); a group line is anything but pending. */
+export const DIRECT_CALL_STATUSES: readonly CallStatus[] = Object.freeze(["pending", "accepted", "missed", "declined"] as const);
+
+/**
+ * Mirrors core/src/model.rs `CallView` (JSON, camelCase): a call line's kind, direction and
+ * status. `creatorName`: an incoming group line's creator, by display name (1..LIMITS.memberName),
+ * only there and only when known.
+ */
+export interface CallView {
+  group: boolean;
+  video: boolean;
+  incoming: boolean;
+  status: CallStatus;
+  creatorName?: string;
+}
+
+/** The ring kinds (core `RingView.kind`). */
+export const RING_KINDS = ["audio", "video", "group"] as const;
+export type RingKind = typeof RING_KINDS[number];
+/** Rings the worker keeps and a `ringing` list carries (at most; one per chat). */
+export const MAX_RINGS = 16;
+/** The other members a group ring names (Desktop `IncomingCallBar` names the first two). */
+export const MAX_RING_NAMES = 2;
+
+/**
+ * A ringing call as the core reports it (core `Event::CallRinging`, facts 12): the chat and what
+ * the bar shows, never a call id, ring id or ACI. Direct rings carry only `kind`; a group ring
+ * (only) carries the ringer's name, the first MAX_RING_NAMES other members' names and how many
+ * other members there are (`others.length` is min(MAX_RING_NAMES, othersCount)).
+ */
+export interface CoreRing {
+  convId: string;
+  kind: RingKind;
+  ringerName?: string;
+  others?: string[];
+  othersCount?: number;
+}
+
+/**
+ * A ring of a `ringing` list: the core's ring and `seq`, the worker's own opaque number for it
+ * (final review M3): 1, 2, … per session, one per `callRinging` it takes, so a chat's next ring
+ * differs from the last even when it looks the same. It counts rings only: never the call id,
+ * ring id or anything derived from them. A positive safe integer, unique in a list.
+ */
+export interface RingView extends CoreRing {
+  seq: number;
+}
+
+/** The fixed reasons a Decline fails (core `client::DECLINE_ERRORS`). */
+export const DECLINE_ERRORS = ["no call", "locked", "send failed"] as const;
+export type DeclineError = typeof DECLINE_ERRORS[number];
 
 /** A stored range of the newest body (see Message.editRanges). */
 export interface EditRangeView {
@@ -512,6 +574,11 @@ export type RendererAction =
    * from the text. Only a report: the shell debounces and bounds it, the core decides what is sent.
    */
   | { t: "composing"; convId: string; hasText: boolean }
+  /**
+   * Calls (facts 12.8): the user declined the call ringing in `convId` (the bar's Decline or
+   * Ctrl/Alt+Shift+D). The shell passes it on only for a chat of its last `ringing` list.
+   */
+  | { t: "declineCall"; convId: string }
   /** The pictures of the drawn rows plus the open chat (see PicturesRequest). */
   | PicturesRequest;
 
@@ -877,7 +944,15 @@ export type ViewUpdate =
    * Typing indicators (core `typing`): `sender` (a canonical ACI) started (`on`) or stopped
    * typing in known chat `convId`. Shown only, never notifies; nothing about it is stored.
    */
-  | { t: "typing"; convId: string; sender: string; on: boolean };
+  | { t: "typing"; convId: string; sender: string; on: boolean }
+  /**
+   * Calls (facts 12.8): every call ringing now, in ring order (the full list each time, at most
+   * MAX_RINGS, one per chat; [] when none rings). Memory only: never stored, never a call id.
+   * The shell forwards only known chats, on the chats screen.
+   */
+  | { t: "ringing"; calls: RingView[] }
+  /** The Decline of `convId` failed with a fixed code; the renderer shows its error toast. */
+  | { t: "declineFailed"; convId: string; code: DeclineError };
 
 /**
  * "unlinked": the primary removed this device; the local store was wiped.
@@ -895,7 +970,7 @@ type Forwarded = Extract<ViewUpdate, {
     "attachmentError" | "keepCapReached" | "historyProgress" | "messageRemoved" | "conversationRemoved" | "historyAction" |
     "historyHalted" | "mediaBacklog" | "mediaBackfill" | "mediaLoadProgress" | "mediaLoadDone" | "mediaLoadState" | "retryDone" |
     "attachmentSendStarted" | "attachmentProgress" | "attachmentSendDone" | "attachmentSendFailed" | "picture" |
-    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing";
+    "actionDone" | "actionFailed" | "members" | "textSendDone" | "textSendFailed" | "typing" | "ringing" | "declineFailed";
 }>;
 
 export type WorkerEvent =
@@ -1013,7 +1088,9 @@ export type ShellCommand =
   /** The stored pictures of known conversations (PicturesRequest); answered with "picture" updates. */
   | PicturesRequest
   /** The open chat's composer has text or became empty (the core's typing throttle decides what is sent). */
-  | { t: "composing"; convId: string; hasText: boolean };
+  | { t: "composing"; convId: string; hasText: boolean }
+  /** Decline the call ringing in `convId` (only one the shell knows rings); a failure answers "declineFailed". */
+  | { t: "declineCall"; convId: string };
 
 /** What the user types to confirm a reset (core `RESET_CONFIRM`). */
 export const RESET_CONFIRM = "RESET";
@@ -1741,8 +1818,10 @@ const CONVERSATION_OPTIONAL = ["expireTimerS", "sendState", "noteToSelf", "pinne
 const MESSAGE_KEYS = ["id", "convId", "sender", "ts", "body", "outgoing", "status", "attachments"] as const;
 const MESSAGE_OPTIONAL = [
   "notDelivered", "notDeliveredNames", "notKept", "senderName", "edited", "deleted", "ranges", "quote", "reactions",
-  "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete", "editAnyTime", "editRanges",
+  "deleteFailed", "editFailed", "canReact", "canEdit", "canDelete", "editAnyTime", "editRanges", "call",
 ] as const;
+/** What a call line may carry besides MESSAGE_KEYS and `call` (a group line's sender name). */
+const CALL_LINE_OPTIONAL = ["senderName", "call"] as const;
 /** Every `RangeView` kind (core `RangeKind`). */
 export const RANGE_KINDS = ["mention", "spoiler", "bold", "italic", "strikethrough", "monospace"] as const;
 const QUOTE_KEYS = ["authorName", "text", "state"] as const;
@@ -2170,7 +2249,129 @@ export function parseMessage(x: unknown): Message | null {
     if (r === null || m.canEdit !== true) return null;
     m.editRanges = r;
   }
+  if (keys.includes("call")) {
+    // A line is nothing but its call (core `call_line_valid`): no body, attachments, quote,
+    // ranges, reactions or flags, never ours or deleted, stored as read.
+    const call = parseCallView(own(o, "call"));
+    if (call === null || !shapeKeys(o, MESSAGE_KEYS, CALL_LINE_OPTIONAL) || body !== "" || attachments.length > 0 ||
+      outgoing || status !== "read" || call.group !== convId.startsWith("g:")) return null;
+    m.call = call;
+  }
   return m;
+}
+
+/**
+ * A call line's `CallView`, strictly: exactly `group`, `video`, `incoming` and `status` (a
+ * direct line only pending, accepted, missed or declined; a group line never pending), and
+ * `creatorName` (1..LIMITS.memberName) only on an incoming group line.
+ */
+export function parseCallView(x: unknown): CallView | null {
+  const o = rec(x);
+  if (!o || !shapeKeys(o, ["group", "video", "incoming", "status"], ["creatorName"])) return null;
+  const group = bool(o, "group");
+  const video = bool(o, "video");
+  const incoming = bool(o, "incoming");
+  const status = oneOf(o, "status", CALL_STATUSES);
+  if (group === null || video === null || incoming === null || status === null) return null;
+  if (group ? status === "pending" : !DIRECT_CALL_STATUSES.includes(status)) return null;
+  const v: CallView = { group, video, incoming, status };
+  if (Reflect.ownKeys(o).includes("creatorName")) {
+    const name = str(o, "creatorName", LIMITS.memberName);
+    if (name === null || !group || !incoming) return null;
+    v.creatorName = name;
+  }
+  return v;
+}
+
+/** A member name as a ring names it: 1..LIMITS.memberName code units. */
+function ringName(x: unknown): string | null {
+  return typeof x === "string" && x.length >= 1 && x.length <= LIMITS.memberName ? x : null;
+}
+
+/**
+ * A ring as the UI sees it, strictly: exactly `convId`, `kind` and `seq` (1..MAX_SAFE_INTEGER)
+ * for "audio" or "video"; for "group" also `ringerName`, `others` (exactly
+ * min(MAX_RING_NAMES, othersCount) names) and `othersCount` (an integer 0..LIMITS.notDelivered,
+ * a group's member bound).
+ */
+export function parseRingView(x: unknown): RingView | null {
+  const o = rec(x);
+  if (!o) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const kind = oneOf(o, "kind", RING_KINDS);
+  const seq = own(o, "seq");
+  if (convId === null || kind === null || typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) return null;
+  if (kind !== "group") return shapeKeys(o, ["convId", "kind", "seq"]) ? { convId, kind, seq } : null;
+  if (!shapeKeys(o, ["convId", "kind", "ringerName", "others", "othersCount", "seq"])) return null;
+  const g = groupRingOf(convId, own(o, "ringerName"), own(o, "others"), own(o, "othersCount"));
+  return g ? { ...g, seq } : null;
+}
+
+/** A group ring's names and count, checked as parseRingView says. */
+function groupRingOf(convId: string, ringer: unknown, others: unknown, count: unknown): CoreRing | null {
+  const ringerName = ringName(ringer);
+  if (ringerName === null || !Array.isArray(others) || typeof count !== "number" || !Number.isSafeInteger(count) ||
+    count < 0 || count > LIMITS.notDelivered || others.length !== Math.min(MAX_RING_NAMES, count)) return null;
+  const names: string[] = [];
+  for (const n of others) {
+    const s = ringName(n);
+    if (s === null) return null;
+    names.push(s);
+  }
+  return { convId, kind: "group", ringerName, others: names, othersCount: count };
+}
+
+/** A `ringing` list: at most MAX_RINGS rings, one per chat, each `seq` once. */
+function ringsOf(x: unknown): RingView[] | null {
+  if (!Array.isArray(x) || x.length > MAX_RINGS) return null;
+  const out: RingView[] = [];
+  const seen = new Set<string>();
+  const seqs = new Set<number>();
+  for (const r of x) {
+    const v = parseRingView(r);
+    if (v === null || seen.has(v.convId) || seqs.has(v.seq)) return null;
+    seen.add(v.convId);
+    seqs.add(v.seq);
+    out.push(v);
+  }
+  return out;
+}
+
+/**
+ * The core's `callRinging` event (facts 12), as the worker reads it: exactly `type`, `convId`
+ * and `ring` (exactly `kind`, `ringerName`, `others`, `othersCount`): a direct ring with
+ * `ringerName` null, no others and a count of 0; a group ring as parseRingView. Anything
+ * else (a call id, a `seq`, an extra key): null. The worker numbers it (RingView.seq).
+ */
+export function parseCoreCallRinging(x: unknown): CoreRing | null {
+  const o = rec(x);
+  if (!o || !onlyKeys(o, ["type", "convId", "ring"]) || own(o, "type") !== "callRinging") return null;
+  const convId = str(o, "convId", LIMITS.id);
+  const r = rec(own(o, "ring"));
+  if (convId === null || !r || !onlyKeys(r, ["kind", "ringerName", "others", "othersCount"])) return null;
+  const kind = oneOf(r, "kind", RING_KINDS);
+  const ringer = own(r, "ringerName");
+  const others = own(r, "others");
+  const count = own(r, "othersCount");
+  if (kind === null) return null;
+  if (kind !== "group") {
+    return ringer === null && Array.isArray(others) && others.length === 0 && count === 0 ? { convId, kind } : null;
+  }
+  return groupRingOf(convId, ringer, others, count);
+}
+
+/** The core's `callRingEnded` event: exactly `type` and `convId`; its chat, or null. */
+export function parseCoreCallRingEnded(x: unknown): string | null {
+  const o = rec(x);
+  if (!o || !onlyKeys(o, ["type", "convId"]) || own(o, "type") !== "callRingEnded") return null;
+  return str(o, "convId", LIMITS.id);
+}
+
+/** `declineCall`, the renderer's action and the shell's command alike: exactly "t" and `convId`. */
+function declineOf(o: Rec): { t: "declineCall"; convId: string } | null {
+  if (!exactKeys(o, ["convId"])) return null;
+  const convId = str(o, "convId", LIMITS.id);
+  return convId ? { t: "declineCall", convId } : null;
 }
 
 /** Exactly 6 ASCII digits (no other digits, no whitespace, no trailing newline). */
@@ -2403,6 +2604,17 @@ function parseForwarded(o: Rec, t: string): Forwarded | null {
       const v = typingOf(o);
       return v ? { t, ...v } : null;
     }
+    case "ringing": {
+      if (!exactKeys(o, ["calls"])) return null;
+      const calls = ringsOf(own(o, "calls"));
+      return calls ? { t, calls } : null;
+    }
+    case "declineFailed": {
+      if (!exactKeys(o, ["convId", "code"])) return null;
+      const convId = str(o, "convId", LIMITS.id);
+      const code = oneOf(o, "code", DECLINE_ERRORS);
+      return convId && code ? { t, convId, code } : null;
+    }
     default:
       return null;
   }
@@ -2596,6 +2808,8 @@ export function parseRendererAction(x: unknown): RendererAction | null {
       return parsePictures(o);
     case "composing":
       return composingOf(o);
+    case "declineCall":
+      return declineOf(o);
     default:
       return null;
   }
@@ -2983,6 +3197,8 @@ export function parseShellCommand(x: unknown): ShellCommand | null {
       return parsePictures(o);
     case "composing":
       return composingOf(o);
+    case "declineCall":
+      return declineOf(o);
     default:
       return null;
   }

@@ -10,7 +10,7 @@
 import {
   COMPOSING_DEBOUNCE_MS, COMPOSING_MS, CORE_LOAD_FAILED_TEXT, HISTORY_DAYS_DEFAULT, LIMITS, REMOVE_REFUSED_TEXT, RESET_CONFIRM, isSendRefusal, parseRendererAction, parseWorkerEvent, rejectedSendBuffer,
   type BuildRefusal, type EmojiPrefs, type Layout, type Notice, type Channel, type CoreState, type NotifyContent, type RendererAction, type Screen, type ShellCommand, type ThemeMode,
-  type AttachmentPurpose, type ErrorCode, type Message, type SendState, type ViewUpdate, type WorkerEvent,
+  type AttachmentPurpose, type ErrorCode, type Message, type RingView, type SendState, type ViewUpdate, type WorkerEvent,
 } from "./protocol.js";
 import { formatSize } from "./bytes.js";
 import { LOADING_TEXT, loadingIndicator } from "./loading.js";
@@ -211,6 +211,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
   // forwarded to a group whose state is "ok" (the core checks it once more).
   const groups = new Map<string, SendState>();
   let openConv: string | null = null;
+  // Calls (facts 12.8): the worker's latest `ringing` list (`ringsAll`), and what of it the
+  // renderer and the notifier were last given (`rings`: known chats only, on the chats screen).
+  // A Decline passes only for a chat of `rings`. Memory only; a lock or screen change empties both.
+  let ringsAll: RingView[] = [];
+  let rings: RingView[] = [];
   // Typing indicators, Desktop's draft path (facts 11.2): the renderer's latest report waits for
   // COMPOSING_DEBOUNCE_MS without another (`composingDraft`, `composingTimer`); then "has text"
   // goes at most once per COMPOSING_MS with a trailing call (`composingAt`, `composingTrailing`),
@@ -358,6 +363,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     askTimer = null;
     notNowAt = null;
     historyPhase = null;
+    // Calls: the renderer that showed the bar is told before it goes, and the notification closes
+    // with the notifier's clear() above.
+    if (rings.length > 0) renderer?.post({ t: "ringing", calls: [] });
+    ringsAll = [];
+    rings = [];
     known.clear();
     groups.clear();
     retrying.clear();
@@ -1030,8 +1040,13 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     textTokens.clear(); // a later answer is for a renderer that is gone
     const old = renderer;
     renderer = null;
+    // Calls: the bar and markers go with the renderer (a fresh one is told the next list).
+    const rang = rings.length > 0;
+    ringsAll = [];
+    rings = [];
     if (!old) return;
     try {
+      if (rang) old.post({ t: "ringing", calls: [] });
       old.post({ t: "wipe" });
     } catch {
       // Gone already: nothing left to wipe.
@@ -1433,6 +1448,11 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         else sendPictures(next);
         return;
       }
+      case "declineCall":
+        // Calls (Review Focus 2): only for a chat that rings now (the worker's list, known, on
+        // the chats screen): a renderer cannot make the core send for any other chat.
+        if (screen === "chats" && rings.some((r) => r.convId === a.convId)) toWorker({ t: "declineCall", convId: a.convId });
+        return;
       case "composing": {
         // Typing indicators: the open chat only, on the chats screen, where its composer may send
         // (a group "ok"; the core refuses unknown chats and message requests too). Desktop's draft
@@ -1771,6 +1791,15 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
         // Typing indicators: for a known chat on the chats screen only; never notifies.
         if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
         return;
+      case "ringing":
+        ringsAll = e.calls;
+        applyRings();
+        return;
+      case "declineFailed":
+        // A fixed code for a known chat, whether or not it still rings: the core ends the ring
+        // before it sends, so a send failure comes after the list without it.
+        if (screen === "chats" && known.has(e.convId)) renderer?.post(e);
+        return;
       case "actionDone":
       case "actionFailed":
         // Ids the renderer was given and fixed codes only; for any known chat (open or not).
@@ -1811,6 +1840,7 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
           } else groups.delete(c.id);
         }
         renderer?.post(e);
+        applyRings(); // a ring that came before its chat was known shows now
         return;
       case "retryDone":
         retrying.delete(e.messageId);
@@ -2112,6 +2142,21 @@ export async function startShell(env: ShellEnv): Promise<ShellHandle> {
     worker.post({ t: "lock" });
     nav?.collapse();
     clearForLock();
+  }
+
+  /**
+   * Give the renderer and the notifier the known chats of the worker's latest ringing list (on
+   * the chats screen only), when it changed (a chat's next ring
+   * is a change: its `seq` is new): the renderer draws the bar and markers, the
+   * notifier raises the call notification for a new one (R11).
+   */
+  function applyRings(): void {
+    if (screen !== "chats") return;
+    const next = ringsAll.filter((r) => known.has(r.convId));
+    if (JSON.stringify(next) === JSON.stringify(rings)) return;
+    rings = next;
+    renderer?.post({ t: "ringing", calls: next });
+    notifier.setCalls(next.map((r) => r.convId));
   }
 
   /**

@@ -169,6 +169,11 @@ pub(crate) async fn locate_target<B: KvBackend + Clone>(
             m
         }
     };
+    // A call line is never a target (no reaction, delete, quote or
+    // tombstone: plan R4). Dropped, not held: nothing will ever match.
+    if msg.call.is_some() {
+        return Ok(Located::Dropped);
+    }
     Ok(Located::Found(Box::new(msg)))
 }
 

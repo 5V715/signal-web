@@ -95,6 +95,13 @@ export class Client {
    */
   composing(convId: string, hasText: boolean): Promise<void>;
   /**
+   * The user declined the call ringing in chat `convId` (core `Client::decline_call`): a hangup
+   * to the caller, or for a group ring a declined ring response to our own devices, as a linked
+   * Desktop. Resolves `null` (the ring ends with a "callRingEnded" event); rejects with an
+   * Error whose message is exactly "no call", "locked" or "send failed", never an id or name.
+   */
+  declineCall(convId: string): Promise<null>;
+  /**
    * Delete all signal-web data from the vault, then lock. Only proceeds when `confirm` is
    * exactly "RESET"; rejects otherwise (nothing changes) or when the wipe failed (locked anyway).
    */

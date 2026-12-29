@@ -46,7 +46,9 @@ use crate::kept::{
     self, KeptRecord, NS_KEEPQ, NS_KEPT, NS_KEPT_INDEX, attachment_id, chunk_count, chunk_key,
 };
 use crate::media;
-use crate::model::{Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus};
+use crate::model::{
+    CallIndexRecord, Event, MAX_ATTACHMENTS_PER_MESSAGE, Message, MessageStatus, NS_CALLIDX,
+};
 use crate::receive::{
     NS_MSGIDX, get_conversation, get_message, msg_ns, put_conversation, put_message, titled,
 };
@@ -225,6 +227,50 @@ async fn track_with<B: KvBackend + Clone>(
     }
 }
 
+/// Delete every call tombstone whose expiry day is over at server time
+/// `now_server_ms` (buffered; [`CallIndexRecord::tombstone_expired`]: kept
+/// [`crate::model::TOMBSTONE_DAYS`] days after the deletion, owner ruling).
+/// How many went. An unreadable entry is left (it counts as a tombstone).
+///
+/// It reads every `callidx` entry, so [`sweep_with`] runs it at most once
+/// per server day ([`expire_tombstones_daily`]).
+async fn remove_expired_tombstones<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    now_server_ms: u64,
+) -> Result<usize, CoreError> {
+    let mut n = 0;
+    for (key, rec) in store
+        .list_with_lenient(NS_CALLIDX, CallIndexRecord::decode)
+        .await?
+    {
+        if rec.tombstone_expired(now_server_ms) {
+            store.delete(NS_CALLIDX, &key).await?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// [`remove_expired_tombstones`] on the first sweep of a server day
+/// (review N3): `last` holds the day done last (`None`: none yet this
+/// session); a sweep on that day or an earlier one (server time stepping
+/// back) does nothing. A tombstone expires on a day boundary, so once a
+/// day loses nothing but up to a day of its 45. `last` moves before the
+/// caller's commit: a failed commit retries the next day.
+async fn expire_tombstones_daily<B: KvBackend + Clone>(
+    store: &EncryptedStore<B>,
+    now_server_ms: u64,
+    last: &Cell<Option<u64>>,
+) -> Result<usize, CoreError> {
+    let today = now_server_ms / 86_400_000;
+    if last.get().is_some_and(|d| d >= today) {
+        return Ok(0);
+    }
+    let n = remove_expired_tombstones(store, now_server_ms).await?;
+    last.set(Some(today));
+    Ok(n)
+}
+
 /// Drop `m`'s index entries (timed and pending; buffered), for a message
 /// deleted outside the sweep.
 pub(crate) async fn untrack<B: KvBackend + Clone>(
@@ -254,6 +300,8 @@ pub(crate) struct Swept {
     pub cleared: Vec<Message>,
     /// Pending timers started.
     pub started: usize,
+    /// Expired call tombstones removed ([`expire_tombstones_daily`]).
+    pub tombstones: usize,
     /// A storage error reading a name record for a conversation's title.
     /// It comes after every write of the sweep (they stand); that
     /// conversation has no `ConversationUpdated` in `events`. Commit and
@@ -263,7 +311,7 @@ pub(crate) struct Swept {
 
 impl Swept {
     pub(crate) fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.started == 0
+        self.removed.is_empty() && self.started == 0 && self.tombstones == 0
     }
 }
 
@@ -277,17 +325,27 @@ pub(crate) async fn sweep<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
 ) -> Result<Swept, CoreError> {
-    sweep_with(store, now_server_ms, kept::KEPT_CHUNK_BYTES, "").await
+    sweep_with(
+        store,
+        now_server_ms,
+        kept::KEPT_CHUNK_BYTES,
+        "",
+        &Cell::default(),
+    )
+    .await
 }
 
-/// [`sweep`] with the kept chunk size (tests lower it) and our ACI `own`
+/// [`sweep`] with the kept chunk size (tests lower it), our ACI `own`
 /// (the titles of the conversation updates: Note to Self,
-/// [`crate::receive::titled`]).
+/// [`crate::receive::titled`]) and the server day whose expired call
+/// tombstones went last (`tombstone_day`; [`expire_tombstones_daily`]:
+/// at most once per server day).
 pub(crate) async fn sweep_with<B: KvBackend + Clone>(
     store: &EncryptedStore<B>,
     now_server_ms: u64,
     chunk: usize,
     own: &str,
+    tombstone_day: &Cell<Option<u64>>,
 ) -> Result<Swept, CoreError> {
     let mut out = Swept::default();
     // Unread incoming messages removed, by conversation.
@@ -341,6 +399,7 @@ pub(crate) async fn sweep_with<B: KvBackend + Clone>(
         }
         store.delete(NS_EXPIRY, &key).await?;
     }
+    out.tombstones = expire_tombstones_daily(store, now_server_ms, tombstone_day).await?;
     // A reply removed later in the same sweep needs no update.
     out.cleared.retain(|r| !out.removed.contains(&r.id));
     // Every write first (unread fix-ups), then the titles: a storage error
@@ -425,6 +484,9 @@ pub(crate) async fn remove<B: KvBackend + Clone>(
     crate::receive::drop_edit_index(store, m).await?;
     crate::receive::drop_quote_index(store, m).await?;
     store.delete(NS_MSGIDX, &m.id).await?;
+    // A call line's index entry goes with it (maximum security: nothing
+    // of the call outlives its line).
+    crate::receive::drop_call_index_of(store, m).await?;
     store.delete(&msg_ns(&m.conv_id), &m.id).await
 }
 

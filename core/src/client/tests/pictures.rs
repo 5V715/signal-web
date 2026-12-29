@@ -617,6 +617,7 @@ fn open_group_queues_its_senders() {
             deleted: false,
             delete_failed: None,
             delivered_some: None,
+            call: None,
             edit_failed: None,
         };
         pool.run_until(crate::receive::put_message(&store, &m))

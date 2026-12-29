@@ -4,11 +4,11 @@
 // the network; it renders nothing and only emits WorkerEvents.
 
 import {
-  ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, LIMITS, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
+  ACTION_ERRORS, ATTACHMENT_SEND_ERRORS, DECLINE_ERRORS, LIMITS, MAX_RINGS, parseCoreCallRingEnded, parseCoreCallRinging, parseCoreActionAnswer, parseCoreMembers, MAX_ATTACHMENT_BYTES, MAX_CONTENT_TYPE, MAX_PICTURE_BYTES, isSas, isSendRefusal, parseConversation, parseCoreHistoryImported,
   parseCoreHistoryStatus, parseCoreNotificationText, parseCoreEmojiPrefs, parseCoreReactionNotify, parseCoreTyping, NOTIFY_CONTENTS, parseCoreSenderNamesChanged, parseCoreLoadAnswer, parseCoreMediaBacklog, parseCoreMediaLoadStatus, parseMessage,
   parseShellCommand, parseWorkerEvent, rejectedSendBuffer, REMOVE_BUSY_TEXT, REMOVE_REFUSED_TEXT,
   type ActionError, type AttachmentCode, type AttachmentSendError, type AttachmentPurpose, type EmojiPrefs, type MemberView, type MentionOut, type StyleOut, type EditKeep, type CloseReason, type Conversation, type Message, type NotifyContent, type ShellCommand, type ThemeMode,
-  type ErrorCode, type VoiceMeta, type WorkerEvent,
+  type DeclineError, type ErrorCode, type RingView, type VoiceMeta, type WorkerEvent,
 } from "./protocol.js";
 
 /** The JS API of core/src/wasm/mod.rs `Client` (a handle on a vault session). */
@@ -95,6 +95,11 @@ export interface CoreClient {
    * setting, the chat or its acceptance). The worker drops a rejection.
    */
   composing(convId: string, hasText: boolean): Promise<void>;
+  /**
+   * Decline the call ringing in `convId` (facts 12.8). Resolves null; rejects with an Error whose
+   * message is exactly one of DECLINE_ERRORS ("no call", "locked", "send failed").
+   */
+  declineCall(convId: string): Promise<null>;
   /** The theme choice: "light" or "dark" ("dark" when none was set; anything else reads as dark). */
   getTheme(): Promise<string>;
   /** Store the theme choice in the vault. */
@@ -246,6 +251,12 @@ export const SEND_FAILURE_TEXTS: readonly string[] = [
 export function actionError(e: unknown): ActionError {
   const m = e instanceof Error ? e.message : "";
   return (ACTION_ERRORS as readonly string[]).includes(m) ? m as ActionError : "send failed";
+}
+
+/** Core rejection of declineCall -> exactly one of DECLINE_ERRORS (anything else: "send failed"). */
+export function declineError(e: unknown): DeclineError {
+  const m = e instanceof Error ? e.message : "";
+  return (DECLINE_ERRORS as readonly string[]).includes(m) ? m as DeclineError : "send failed";
 }
 
 /** Keeps as the core reads them (JSON, exactly start and from), or null for none. */
@@ -535,8 +546,23 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
   let starting = false;
   let lockRequested = false; // lock arrived while pairing was starting: honour it once the handle exists
   let generation = 0; // bumps on lock/unlink: late results of an old client are dropped
+  /**
+   * Calls (facts 12.8): what rings now, per chat, in ring order (core callRinging until its
+   * callRingEnded), at most MAX_RINGS. Memory only; every change posts the full `ringing` list.
+   * Cleared with the generation (a lock ends every ring: the list goes empty). `ringSeq`: the
+   * last ring's number (RingView.seq, final review M3): it counts the rings taken this session,
+   * never a call id or anything of one (the core's event has none), and restarts with it.
+   */
+  const rings = new Map<string, RingView>();
+  let ringSeq = 0;
+  const postRings = (): void => { post({ t: "ringing", calls: [...rings.values()] }); };
   /** A new generation: everything of the old session's sends is forgotten. Returns it. */
   const bumpGeneration = (): number => {
+    if (rings.size > 0) {
+      rings.clear();
+      postRings();
+    }
+    ringSeq = 0;
     for (const v of voiceSends) post({ t: "attachmentSendFailed", convId: v.convId, error: "locked", notSaved: false });
     voiceSends.clear();
     progressAt.clear();
@@ -861,7 +887,26 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         // live receives, deduped, and our own sends; the history import emits none). The
         // shell's notifier needs nothing else; updates (keep, edit, receipts) never count.
         // A message that arrives already deleted for everyone (a tombstone) never notifies.
-        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true) postIncoming(m.convId, m.id, false);
+        // Nor does a call line (facts 12.8; Desktop's saveCallHistory notifies nothing): the
+        // ring has its own notification, and at the "count" level nothing would ask the core.
+        if (e.type === "messageAdded" && m.outgoing === false && m.deleted !== true && m.call === undefined) {
+          postIncoming(m.convId, m.id, false);
+        }
+        return;
+      }
+      case "callRinging": {
+        // Strict: no call id ever passes. A ring in a chat that rings already replaces it in
+        // place, under a new number (so the chat's ring changed, even when it looks the same);
+        // past MAX_RINGS chats a new one is dropped (its end then changes nothing).
+        const r = parseCoreCallRinging(e);
+        if (r === null || (!rings.has(r.convId) && rings.size >= MAX_RINGS)) return;
+        rings.set(r.convId, { ...r, seq: ++ringSeq });
+        postRings();
+        return;
+      }
+      case "callRingEnded": {
+        const convId = parseCoreCallRingEnded(e);
+        if (convId !== null && rings.delete(convId)) postRings();
         return;
       }
       case "reactionNotify": {
@@ -1897,6 +1942,23 @@ export function startWorker(core: CoreModule, relayUrl: string, pageOrigin: stri
         const open = openConv;
         if (!c || !open || open.id !== cmd.convId || open.gen !== generation) return;
         await c.composing(cmd.convId, cmd.hasText).catch(() => {});
+        return;
+      }
+      case "declineCall": {
+        // The shell lets only a ringing chat's Decline through; the core checks again (no call:
+        // "no call"). Success shows as the ring's end (callRingEnded); a failure is a fixed code.
+        const c = client;
+        const { convId } = cmd;
+        if (!c) {
+          post({ t: "declineFailed", convId, code: "locked" });
+          return;
+        }
+        const gen = generation;
+        try {
+          await c.declineCall(convId);
+        } catch (e) {
+          if (gen === generation) post({ t: "declineFailed", convId, code: declineError(e) });
+        }
         return;
       }
       case "markRead": {

@@ -574,7 +574,9 @@ where
                 Ok(None) | Err(CoreError::Decode(_)) => return Err(perr(ERR_BAD_TARGET)),
                 Err(e) => return Err(e),
             };
-            if crate::send::compose::expired(&target, server_now) {
+            // A call-history line is no message: it takes no reaction, edit
+            // or delete (plan R4; its view offers none).
+            if crate::send::compose::expired(&target, server_now) || target.call.is_some() {
                 return Err(perr(ERR_BAD_TARGET));
             }
             // An edit is a send from the composer: it ends our typing in

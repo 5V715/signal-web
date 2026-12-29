@@ -176,6 +176,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
     pub(crate) fn clear_held_state(&self) {
         self.held_edits.borrow_mut().clear();
         self.typing_seen.borrow_mut().clear();
+        self.call_ops.borrow_mut().clear();
+        self.cancelled_rings.borrow_mut().clear();
         self.held_deletes.borrow_mut().clear();
         self.held_reactions.borrow_mut().clear();
         self.held_adders.borrow_mut().clear();
@@ -411,7 +413,8 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 m
             }
         };
-        if msg.conv_id != e.conv_id || msg.deleted || msg.sender != e.author {
+        // A call line is never edited (plan R4).
+        if msg.conv_id != e.conv_id || msg.deleted || msg.call.is_some() || msg.sender != e.author {
             return Ok(Outcome::Dropped);
         }
         let note_to_self = msg.conv_id == self.our_aci_str();
