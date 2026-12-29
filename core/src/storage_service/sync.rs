@@ -304,6 +304,9 @@ pub(crate) struct SyncEnv<'a, B: KvBackend + Clone, F, C, R> {
     pub emit: &'a dyn Fn(&Event),
     /// Ends the session uncommitted (a failure after staging).
     pub end_uncommitted: &'a dyn Fn(),
+    /// Wants another sync (a pin the server took but that was not
+    /// committed locally: the sync applies it).
+    pub want_sync: &'a dyn Fn(),
     /// The connection's end: it cancels the network part (a lock does not
     /// wait for the storage host).
     pub ended: &'a Signal,
@@ -778,19 +781,28 @@ enum Attempt {
 ///    never resent. After the last attempt: [`PinResult::Failed`]
 ///    (DIFFERS: Desktop gives up silently; signal-web shows the error).
 ///
+/// A sync that applied a manifest (`Done`) and is followed by another
+/// attempt, or ends the job undecryptable, gets its handling at once
+/// (`on_done`: the client cancels a stop in progress and applies the
+/// typing setting and blocks); the last sync's outcome is returned for the
+/// same handling ([`PinRun::sync`]).
+///
 /// No lock is held across the network; the connection's end
 /// (`SyncEnv::ended`) cuts every network step and wait:
 /// [`PinResult::Failed`], nothing committed.
-pub(crate) async fn run_pin<B, F, C, R>(
+pub(crate) async fn run_pin<B, F, C, R, H, Fut>(
     s: &SyncEnv<'_, B, F, C, R>,
     change: &PinChange,
     device_id: u32,
+    on_done: H,
 ) -> PinRun
 where
     B: KvBackend + Clone,
     F: TransportFactory,
     C: Clock,
     R: Requester,
+    H: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
     let mut sync = SyncOutcome::Failed;
     for attempt in 0..PIN_ATTEMPTS {
@@ -801,7 +813,12 @@ where
             SyncOutcome::NoKey | SyncOutcome::NoManifest => return end(PinResult::Unavailable),
             SyncOutcome::Undecryptable | SyncOutcome::Failed => return end(PinResult::Failed),
         }
-        match Box::pin(attempt_pin(s, change, device_id)).await {
+        let step = Box::pin(attempt_pin(s, change, device_id)).await;
+        // This sync's outcome is not the one returned: handled now.
+        if sync == SyncOutcome::Done && !matches!(step, Attempt::End(_)) {
+            on_done().await;
+        }
+        match step {
             Attempt::End(result) => return end(result),
             Attempt::Undecryptable => {
                 return PinRun {
@@ -960,8 +977,16 @@ where
             emit_changed(s, &changed).await;
             Attempt::End(PinResult::Written)
         }
-        Committed::Skipped => Attempt::End(PinResult::Written),
-        Committed::Failed => failed,
+        // The server took it, the vault does not have it: a sync applies
+        // it (and its `conversationUpdated`s).
+        Committed::Skipped => {
+            (s.want_sync)();
+            Attempt::End(PinResult::Written)
+        }
+        Committed::Failed => {
+            (s.want_sync)();
+            failed
+        }
     }
 }
 
@@ -1040,20 +1065,22 @@ where
 enum Committed {
     /// Committed: the chats to report.
     Yes(Changed),
-    /// Nothing staged: the store was wiped, the session ended uncommitted
-    /// or the effective key changed (a `Keys` sync; its own sync applies
-    /// the write's manifest).
+    /// Nothing staged: the store was wiped, the session ended uncommitted,
+    /// the effective key changed (a `Keys` sync) or the stored version is
+    /// no longer the one the write follows. A sync applies the write.
     Skipped,
-    /// A failure after staging (the session ends uncommitted) or of the
-    /// commit.
+    /// A vault read under the locks, a staging (the session ends
+    /// uncommitted) or the commit failed.
     Failed,
 }
 
 /// Step 5 of [`attempt_pin`]: under the commit gate and the persist lock
-/// (lock order keep → aci → gate → read-sync → persist), the new pins
-/// ([`record_pins`] of the written record, when they changed) and the new
-/// version with the new ACCOUNT id staged, then committed. What is read
-/// under the locks is prefetched before the gate.
+/// (lock order keep → aci → gate → read-sync → persist), unless the
+/// effective key changed or the stored version is no longer the written
+/// version's predecessor, the new pins ([`record_pins`] of the written
+/// record, when they changed) and the new version with the new ACCOUNT id
+/// staged, then committed. What is read under the locks is prefetched
+/// before the gate.
 async fn commit_pin<B, F, C, R>(
     s: &SyncEnv<'_, B, F, C, R>,
     master: &[u8; 32],
@@ -1082,10 +1109,16 @@ where
         // Read only so far: a failure ends nothing.
         match effective_master(s.store, s.account).await {
             Ok(Some(now)) if *now == *master => {}
-            _ => return Committed::Skipped,
+            Ok(_) => return Committed::Skipped,
+            Err(_) => return Committed::Failed,
+        }
+        match load_state(s.store).await {
+            Ok((v, _)) if v.checked_add(1) == Some(prepared.version) => {}
+            Ok(_) => return Committed::Skipped,
+            Err(_) => return Committed::Failed,
         }
         let Ok(old_pins) = load_pinned(s.store).await else {
-            return Committed::Skipped;
+            return Committed::Failed;
         };
         let written = async {
             let mut ids = BTreeSet::new();

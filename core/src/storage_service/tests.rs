@@ -969,8 +969,9 @@ fn request_shape_and_basic_auth() {
 }
 
 /// `PUT /v1/storage/` (trailing slash) with the storage credentials and
-/// the protobuf type, the body sent as given; 200-399 is written (Desktop
-/// `isSuccess`, WebAPI.preload.ts L394-396), 409 a conflict whose body (up
+/// the protobuf type, the body sent as given; only 2xx is written
+/// (DIFFERS from Desktop's `isSuccess`, `< 400`, WebAPI.preload.ts
+/// L394-396: signal-web follows no redirect), 409 a conflict whose body (up
 /// to the manifest cap, over the 64 KiB of other errors) is dropped,
 /// anything else the status; no `x-signal-timestamp` below 500 is a
 /// network error.
@@ -1009,7 +1010,7 @@ fn write_request_shape() {
     assert_eq!(body, op);
     assert_eq!(opened, [STORAGE_HOST]);
     assert_eq!(a.write().unwrap(), WriteAnswer::Written);
-    for status in [201, 204, 299, 302, 399] {
+    for status in [201, 204, 299] {
         let (a, ..) = run(Call::Write(&op), http(status, true, b""));
         assert_eq!(a.write().unwrap(), WriteAnswer::Written, "{status}");
     }
@@ -1030,7 +1031,10 @@ fn write_request_shape() {
     .into_bytes();
     let (a, ..) = run(Call::Write(&op), over);
     assert!(matches!(a.write(), Err(CoreError::Network(_))));
-    for status in [400, 401, 403, 404, 413, 429, 500, 503] {
+    // DIFFERS: Desktop's `isSuccess` takes anything below 400, after
+    // fetch followed the redirects; signal-web follows none, so a 3xx
+    // took nothing.
+    for status in [300, 301, 302, 399, 400, 401, 403, 404, 413, 429, 500, 503] {
         let (a, ..) = run(Call::Write(&op), http(status, true, b"secret body"));
         match a.write() {
             Err(CoreError::Network(m)) => assert_eq!(m, format!("storage: HTTP {status}")),

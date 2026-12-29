@@ -177,6 +177,8 @@ struct StorageWorld {
     /// Taken and run once before `GET /v1/storage/manifest` (the latest)
     /// is answered.
     before_latest: RefCell<Option<StorageHook>>,
+    /// While set, every write answers this status (nothing written).
+    write_status: Cell<Option<u16>>,
 }
 
 /// The fake storage credentials.
@@ -613,7 +615,9 @@ async fn storage_server(w: Rc<World>, mut s: FakeServer) {
             let op = w.storage.writes.borrow().last().cloned().unwrap();
             let current = manifest.as_ref().map_or(0, |m| m.version);
             let next = op.manifest.clone().unwrap_or_default();
-            if next.version != current + 1 {
+            if let Some(status) = w.storage.write_status.get() {
+                (status, vec![])
+            } else if next.version != current + 1 {
                 (409, manifest.map(|m| m.encode_to_vec()).unwrap_or_default())
             } else {
                 let mut items = w.storage.items.borrow_mut();

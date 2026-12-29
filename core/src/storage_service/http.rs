@@ -268,11 +268,11 @@ pub(crate) enum WriteAnswer {
 
 /// Send `body`, an encoded `WriteOperation`, with `PUT /v1/storage/`.
 ///
-/// - 200-399 → [`WriteAnswer::Written`]: Desktop's `_ajax` succeeds on
-///   `isSuccess`, `status >= 0 && status < 400` (WebAPI.preload.ts
-///   L394-396, L642-651). 0 is fetch's own code for a request that got no
-///   answer and 1xx are interim answers fetch never returns, so the final
-///   statuses it accepts are 200-399.
+/// - 2xx → [`WriteAnswer::Written`]. DIFFERS: Desktop's `_ajax` succeeds
+///   on `isSuccess`, `status >= 0 && status < 400` (WebAPI.preload.ts
+///   L394-396, L642-651), after fetch followed any redirect; signal-web
+///   follows none, so a 3xx took nothing and is a failure like any other
+///   status.
 /// - 409 → [`WriteAnswer::Conflict`]; its body (the current manifest) is
 ///   read up to [`MAX_MANIFEST_BYTES`] and dropped: the job syncs again.
 /// - Anything else → `Network("storage: HTTP {s}")`.
@@ -310,7 +310,7 @@ pub(crate) async fn write_items_with<F: TransportFactory, C: Clock>(
     .await?;
     drop(request);
     match resp.status {
-        200..=399 => Ok(WriteAnswer::Written),
+        200..=299 => Ok(WriteAnswer::Written),
         409 => Ok(WriteAnswer::Conflict),
         s => Err(status_err(s)),
     }

@@ -6869,13 +6869,19 @@ where
             }
             // A queued pin job runs now, without the debounce: its first
             // step is a sync, which takes a wanted one along.
-            let job = s.pin_jobs.borrow_mut().pop_front();
+            // Not once the connection ended: the queued ones are answered
+            // when the worker ends.
+            let job = if ended.is_set() {
+                None
+            } else {
+                s.pin_jobs.borrow_mut().pop_front()
+            };
             if let Some(job) = job {
                 s.storage_pending.set(false);
                 let keys_seen = s.storage_keys_seen.get();
                 // Boxed: the job's future (TLS calls) stays off the
                 // connection future's stack.
-                let run = Box::pin(self.storage_pin(s, chat, ended, &job.change)).await;
+                let run = Box::pin(self.storage_pin(s, chat, sink, ended, &job.change)).await;
                 let cut = Box::pin(self.after_sync(s, sink, run.sync, keys_seen, ended)).await;
                 let written = run.result == PinResult::Written;
                 if written {
@@ -6969,15 +6975,8 @@ where
                 let due = self.clock.now_ms().saturating_add(wait);
                 s.storage_stop.set(Some((due, keys_seen)));
             }
-            // The key works. The setting it may have changed applies
-            // now, after its commit and its `conversationUpdated`s.
-            SyncOutcome::Done => {
-                s.storage_stop.set(None);
-                self.apply_typing_setting(s, sink).await;
-                // Its records may have blocked a typer or a caller.
-                Box::pin(self.drop_blocked_typers(s, sink)).await;
-                Box::pin(self.drop_blocked_rings(s, sink)).await;
-            }
+            // The key works ([`Self::after_done`]).
+            SyncOutcome::Done => self.after_done(s, sink).await,
             // Cut off by the connection's end: the next one tries again.
             SyncOutcome::Failed if ended.is_set() => {
                 s.typing_applied.set(None);
@@ -6990,6 +6989,18 @@ where
             SyncOutcome::Same | SyncOutcome::NoManifest => {}
         }
         false
+    }
+
+    /// The handling of a sync that applied a manifest: a stop in progress
+    /// is cancelled (the key works) and the typing setting it may have
+    /// changed applies now, after its commit and its
+    /// `conversationUpdated`s; its records may have blocked a typer or a
+    /// caller.
+    async fn after_done(&self, s: &Session<B>, sink: &EventSink) {
+        s.storage_stop.set(None);
+        self.apply_typing_setting(s, sink).await;
+        Box::pin(self.drop_blocked_typers(s, sink)).await;
+        Box::pin(self.drop_blocked_rings(s, sink)).await;
     }
 
     /// What [`Client::set_pinned`] answers for a pin job that ended with
@@ -7059,6 +7070,7 @@ where
             }
         };
         let end = || self.end_uncommitted(s);
+        let want = || s.storage_pending.set(true);
         let env = crate::storage_service::sync::SyncEnv {
             store: &s.store,
             receiver: &s.receiver,
@@ -7070,6 +7082,7 @@ where
             storage_key_dropped: &s.storage_key_dropped,
             emit: &emit_to,
             end_uncommitted: &end,
+            want_sync: &want,
             ended,
         };
         crate::storage_service::sync::run_sync(&env).await
@@ -7081,6 +7094,7 @@ where
         &self,
         s: &Session<B>,
         chat: &Chat,
+        out: &EventSink,
         ended: &Signal,
         change: &crate::storage_service::write::PinChange,
     ) -> crate::storage_service::sync::PinRun {
@@ -7095,6 +7109,7 @@ where
             }
         };
         let end = || self.end_uncommitted(s);
+        let want = || s.storage_pending.set(true);
         let env = crate::storage_service::sync::SyncEnv {
             store: &s.store,
             receiver: &s.receiver,
@@ -7106,9 +7121,12 @@ where
             storage_key_dropped: &s.storage_key_dropped,
             emit: &emit_to,
             end_uncommitted: &end,
+            want_sync: &want,
             ended,
         };
-        crate::storage_service::sync::run_pin(&env, change, s.account.device_id).await
+        // A sync that applied a manifest before a retry: its handling now.
+        let on_done = || Box::pin(self.after_done(s, out));
+        crate::storage_service::sync::run_pin(&env, change, s.account.device_id, on_done).await
     }
 
     /// Send the queued read syncs while the connection is up (`ended` not

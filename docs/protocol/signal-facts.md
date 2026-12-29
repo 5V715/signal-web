@@ -4239,10 +4239,12 @@ worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
   another member, or whose account field prost cannot read.
 - **The request, CONFIRMED** (`WebAPI.preload.ts` L871, L2264-2280): `PUT /v1/storage/`
   (trailing slash), `application/x-protobuf`, the storage credentials. Success is `_ajax`'s
-  `isSuccess`, `0 <= status < 400` (L394-396, L642-651); **INFERRED:** 0 is fetch's own code
-  and 1xx never reaches it, so signal-web takes 200-399 as written. 409 returns the current
-  manifest (L2276-2277), which signal-web reads up to the manifest cap and drops. Every other
-  status is a failure. `x-signal-timestamp` is required below 500, as for every storage call.
+  `isSuccess`, `0 <= status < 400` (L394-396, L642-651), after fetch followed any redirect.
+  **DIFFERS:** signal-web follows no redirect, so it takes only 2xx as written; a 3xx took
+  nothing and fails the job (committing v+1 for it would hide the phone's v+1). 409 returns
+  the current manifest (L2276-2277), which signal-web reads up to the manifest cap and drops.
+  Every other status is a failure. `x-signal-timestamp` is required below 500, as for every
+  storage call.
 - **On success, CONFIRMED** (`uploadManifest` L1345-1351): `manifestVersion = version`, both
   backoffs reset, then `FetchLatest{STORAGE_MANIFEST}` to our own devices
   (`SendMessage.preload.ts` L1828-1850; signal-web sends it to our own ACI, where having no
@@ -4265,7 +4267,10 @@ worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
   `storageJobQueue` with the syncs). signal-web: pin jobs queue in the storage worker (at most
   8), run one at a time in the order asked, without the 500 ms debounce. No lock is held across
   the network; the connection's end cuts the job (nothing committed; the next connection
-  syncs, so a write the server took is picked up), and a lock answers `locked`.
+  syncs, so a write the server took is picked up), and a lock answers `locked`; jobs still
+  queued then are answered `unavailable`. A sync inside the job that applied a manifest gets the
+  usual handling (7.5) at once, also before a retry. A write the server took but the vault did
+  not commit (key changed, stored version moved, a vault failure) leaves a sync wanted.
 - **The limit, signal-web:** only a pin of a chat not yet in the record's list is checked:
   with `PIN_LIMIT` listed pins (every ACI, and a `g:` id only when its group record is stored)
   the pin answers `full` and nothing is written. An unpin always runs.
