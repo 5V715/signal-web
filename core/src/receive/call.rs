@@ -423,6 +423,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     others_count: 0,
                 },
                 deadline_ms: 0,
+                order: 0,
             }));
         }
         Ok(done.events)
@@ -638,6 +639,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
             group: Some((*group_id, ring_id)),
             view,
             deadline_ms: 0,
+            order: 0,
         }));
         Ok(done.events)
     }

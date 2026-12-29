@@ -427,7 +427,9 @@ pub(crate) enum RingKind {
 
 /// One ringing call (memory only). `peer`: the caller (1:1) or the
 /// ringer (group); `group`: the group's identifier and the ring id.
-/// `deadline_ms` is on the local clock. `Debug` prints the kind only.
+/// `deadline_ms` is on the local clock; `order` is when it began among
+/// the session's rings (both set when applied). `Debug` prints the kind
+/// only.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Ring {
     pub conv_id: String,
@@ -437,6 +439,7 @@ pub(crate) struct Ring {
     pub group: Option<([u8; 32], i64)>,
     pub view: RingView,
     pub deadline_ms: u64,
+    pub order: u64,
 }
 
 impl fmt::Debug for Ring {
@@ -484,13 +487,16 @@ impl fmt::Debug for RingOp {
 /// where the ring worker takes it at once ([`Self::due`]) and ends it as
 /// a timeout (its line goes Missed). A chat can ring for more than one
 /// call; its `CallRingEnded` goes when its last ring ends, and until then
-/// it shows its newest ring. `Debug` prints the counts only.
+/// it shows its newest ring: an older ring's end emits nothing (the
+/// chat's ring did not change). `Debug` prints the counts only.
 #[derive(Default)]
 pub(crate) struct Rings {
     rings: Vec<Ring>,
     /// Dropped past the bound, not yet ended (bounded by one batch's ops:
     /// the worker drains it after each batch).
     evicted: Vec<Ring>,
+    /// The next ring's `order`.
+    next_order: u64,
 }
 
 impl fmt::Debug for Rings {
@@ -538,6 +544,8 @@ impl Rings {
                     self.evicted.push(old);
                 }
                 ring.deadline_ms = now_ms.saturating_add(ring.timeout_ms());
+                ring.order = self.next_order;
+                self.next_order = self.next_order.saturating_add(1);
                 out.push(Event::CallRinging {
                     conv_id: ring.conv_id.clone(),
                     ring: ring.view.clone(),
@@ -545,11 +553,13 @@ impl Rings {
                 self.rings.push(ring);
             }
             RingOp::End { conv_id, call_id } => {
-                let before = self.rings.len();
-                self.rings
-                    .retain(|r| !(r.conv_id == conv_id && r.call_id == call_id));
-                if self.rings.len() != before {
-                    out.push(self.after_end(&conv_id));
+                if let Some(at) = self
+                    .rings
+                    .iter()
+                    .position(|r| r.conv_id == conv_id && r.call_id == call_id)
+                {
+                    let gone = self.rings.remove(at);
+                    out.extend(self.ended(&gone, &[]));
                 }
             }
             RingOp::EndConv { conv_id } => {
@@ -561,7 +571,7 @@ impl Rings {
 
     /// Take the rings dropped past the bound and those due at `now_ms`
     /// (oldest first). The caller records each as Missed and reports it
-    /// ended ([`Self::ended`]).
+    /// ended ([`Self::ended`], with all of them as `also_taken`).
     pub(crate) fn due(&mut self, now_ms: u64) -> Vec<Ring> {
         let (due, keep): (Vec<Ring>, Vec<Ring>) = std::mem::take(&mut self.rings)
             .into_iter()
@@ -572,10 +582,18 @@ impl Rings {
         out
     }
 
-    /// The event for a chat one of whose rings was taken ([`Self::due`],
-    /// [`Self::take`]).
-    pub(crate) fn ended(&self, conv_id: &str) -> Event {
-        self.after_end(conv_id)
+    /// The event after `gone` was taken ([`Self::due`], [`Self::take`],
+    /// an end): none if a newer ring of its chat still rings or is among
+    /// `also_taken` (taken with it, reported after it), as the chat's
+    /// newest ring did not change; else [`Self::after_end`]. A Decline's
+    /// ring is the chat's newest, so it always has one.
+    pub(crate) fn ended(&self, gone: &Ring, also_taken: &[Ring]) -> Option<Event> {
+        let newer = self
+            .rings
+            .iter()
+            .chain(also_taken)
+            .any(|r| r.conv_id == gone.conv_id && r.order > gone.order);
+        (!newer).then(|| self.after_end(&gone.conv_id))
     }
 
     /// The earliest deadline, if anything rings.

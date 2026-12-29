@@ -11069,6 +11069,66 @@ test("the_phone_card_can_be_dismissed_and_a_new_ring_shows_it_again", () => {
   assert.deepEqual(r.declines(), [{ t: "declineCall", convId: CONV.id }]);
 });
 
+test("closing_a_phone_card_focuses_the_next_close_never_a_decline", () => {
+  // Final re-review NB2: a Close hands the focus to the next card's Close (a second activation
+  // dismisses again, never declines a caller); with no card left, to the dismissed ring's row,
+  // or with a chat open (the list inert) to its ← as opening a chat does. A redraw keeps a
+  // focused Decline or Close on its own control; a swipe with the focus elsewhere moves nothing.
+  const r = callRenderer("phone");
+  const d = r.document;
+  const g = { convId: GROUP.id, kind: "group", ringerName: "Ann", others: [], othersCount: 0, seq: 2 };
+  const tf = trackFocus(d);
+  Object.defineProperty(d, "activeElement", { configurable: true, get: () => tf.last ?? d.body });
+  try {
+    const close = () => r.bar().querySelector(".call-dismiss");
+    const decline = () => r.bar().querySelector(".call-decline");
+    r.h.apply({ t: "ringing", calls: [DIRECT_RING, g] });
+    close().focus();
+    click(d, close());
+    assert.ok(r.bar()?.querySelector(".call-title").textContent === "Team", "the next card");
+    assert.ok(tf.last === close(), "the next card's Close has the focus");
+    assert.ok(tf.last !== decline());
+    click(d, close());
+    assert.ok(r.bar() === null);
+    assert.ok(tf.last === r.rowOf("Team"), "no card left: the dismissed ring's row");
+    assert.deepEqual(r.declines(), [], "nothing declined");
+    // A redraw (a title change) keeps a focused Decline, or a focused Close, on its control.
+    r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 4 }, { ...g, seq: 3 }] });
+    assert.ok(r.bar().querySelector(".call-title").textContent === "Lena");
+    decline().focus();
+    r.h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena B" }, CONV2, GROUP] });
+    assert.ok(tf.last === decline(), "Decline keeps the focus");
+    close().focus();
+    r.h.apply({ t: "conversations", items: [{ ...CONV, title: "Lena C" }, CONV2, GROUP] });
+    assert.ok(tf.last === close(), "Close keeps the focus");
+    // A dismiss with the focused Decline (a swipe): the next card's Close, not its Decline.
+    decline().focus();
+    const inner = r.bar().querySelector(".call-bar-inner");
+    pointer(inner, "pointerdown", { x: 100, y: 60, id: 1 });
+    pointer(inner, "pointerup", { x: 100, y: 0, id: 1 });
+    assert.ok(r.bar()?.querySelector(".call-title").textContent === "Team");
+    assert.ok(tf.last === close(), "swiped with Decline focused: the next card's Close");
+    // A swipe with the focus outside the card moves nothing.
+    const row = r.rowOf("Max");
+    row.focus();
+    pointer(r.bar().querySelector(".call-bar-inner"), "pointerdown", { x: 100, y: 60, id: 2 });
+    pointer(r.bar().querySelector(".call-bar-inner"), "pointerup", { x: 100, y: 0, id: 2 });
+    assert.ok(r.bar() === null);
+    assert.ok(tf.last === row, "the focus stays where it was");
+    // A chat open on phone (the list is inert): the last Close hands the focus to its ←.
+    r.open("Max");
+    r.h.apply({ t: "ringing", calls: [{ ...DIRECT_RING, seq: 9 }] });
+    close().focus();
+    click(d, close());
+    assert.ok(r.bar() === null);
+    assert.ok(tf.last === d.querySelector(".nav-back"), "the open chat's ←");
+    assert.deepEqual(r.declines(), []);
+  } finally {
+    delete d.activeElement;
+    tf.restore();
+  }
+});
+
 test("desktop_and_tablet_bars_are_not_dismissed", () => {
   // Desktop behaviour is unchanged: no dismissing (the control is hidden by the CSS, and a click
   // or swipe there does nothing); a card dismissed on phone shows again on a wider layout.

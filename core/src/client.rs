@@ -4855,11 +4855,11 @@ where
         let Some(ring) = s.rings.borrow_mut().take(conv_id) else {
             return Err(perr(ERR_NO_CALL));
         };
-        let end = s.rings.borrow().ended(conv_id);
+        let end = s.rings.borrow().ended(&ring, &[]);
         s.rings_wake.bump();
         let sink = self.inner.sink.borrow().clone();
-        if let Some(sink) = &sink {
-            emit(sink, &end);
+        if let (Some(sink), Some(end)) = (&sink, &end) {
+            emit(sink, end);
         }
         let blocked = crate::accept::load_blocked(&s.store).await;
         let hidden_by = (ring.peer, ring.group.map(|(g, _)| g));
@@ -7978,11 +7978,15 @@ where
     /// as `typing_expiry` expires typers, also while offline or
     /// reconnecting. Each due ring's line goes Missed under the ACI and the
     /// persist lock ([`Receiver::ring_timed_out`], as `sweep_once`),
-    /// committed, then its `MessageUpdated`, `ConversationUpdated` and
-    /// `CallRingEnded` go to `sink` (the ring ends even when the write
-    /// fails: its line stays as it was). At the end of the session (lock,
-    /// unlink) every ring ends at once and the lines stay as they are;
-    /// nothing is sent.
+    /// committed, then its `MessageUpdated`, `ConversationUpdated` and the
+    /// chat's ring event go to `sink` ([`crate::calls::Rings::ended`]:
+    /// none while a newer ring of the chat rings; the ring ends even when
+    /// the write fails: its line stays as it was). At the end of the
+    /// session (lock, unlink) every ring ends at once and the lines stay
+    /// as they are; nothing is sent. After an unlink this can still emit
+    /// (`CallRingEnded`, or a racing timeout's updates after the wipe);
+    /// the UI worker drops them: on `unlinked` its `dropClient` bumps the
+    /// generation, and events of a stale generation are dropped.
     async fn ring_worker(&self, s: &Session<B>, sink: &EventSink, ended: &Signal) {
         let mut seen = s.rings_wake.count();
         loop {
@@ -7997,13 +8001,14 @@ where
                 return;
             }
             let due = s.rings.borrow_mut().due(self.clock.now_ms());
-            for ring in due {
-                let events = Box::pin(self.time_out_ring(s, &ring)).await;
+            for ring in &due {
+                let events = Box::pin(self.time_out_ring(s, ring)).await;
                 for e in &events {
                     emit(sink, e);
                 }
-                let end = s.rings.borrow().ended(&ring.conv_id);
-                emit(sink, &end);
+                if let Some(end) = s.rings.borrow().ended(ring, &due) {
+                    emit(sink, &end);
+                }
             }
         }
     }

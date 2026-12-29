@@ -173,7 +173,7 @@ Copy (D `_locales/en/messages.json`):
   - An unaccepted chat (`ignore_empty_convo`) gets a Missed line, with no bar and no notification. An offer that came to our PNI is ignored entirely (CS L3463-3474).
 
   DIFFERS.
-- **R6 Disappearing lines (UNCONFIRMED in Desktop's source: remote config).** Lines take the conversation's timer at creation, with `expires_at` = creation (server time) + timer: maximum security. Desktop, when its flag is on, starts the timer when the line is seen. Owner-correctable.
+- **R6 Disappearing lines (UNCONFIRMED in Desktop's source: remote config).** Lines take the conversation's timer at creation, with `expires_at` = the line's received time + timer: the same received-time chain as every message (R7: `d.received_ms`, the local clock only as the receive path's last resort). Maximum security. (Reworded after the final re-review, M1 nit.) Desktop, when its flag is on, starts the timer when the line is seen. Owner-correctable.
 - **R7 Line identity.**
   - A line's id is `"<sender>.<ts>"`, like any message. The sender is the peer (1:1 incoming), our ACI (outgoing), the ringer (group ring), the `groupCallUpdate` sender, or the `CallEvent` peer (direct) or our ACI (group).
   - `ts` is the call's timestamp:

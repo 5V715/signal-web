@@ -5653,12 +5653,13 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   takes the group's timer). A stranger (direct, not accepted for calls, no stored chat) gets
   nothing: no conversation, no line, no event.
 - **Lines and timers (R6, UNCONFIRMED in Desktop: remote config).** A new line takes its chat's
-  timer, started at its creation (server time). Maximum security (owner ruling, Task 3 fix
-  round 1): every removal of a line (its timer, a wipe, a delete from the phone;
-  `expiry::remove` → `receive::drop_call_index_of`) deletes its `callidx` entry too, so no call
-  id, line id or call time outlives the line. A line gone by its timer or a wipe leaves nothing,
-  and a later event for that call can make a new line. Only a delete from the phone leaves a
-  tombstone, which holds nothing but its key and its expiry day (§12.6).
+  timer, started at its received time: the same received-time chain as every message (§12.3,
+  `d.received_ms`; the local clock only as the receive path's last resort). Maximum security
+  (owner ruling, Task 3 fix round 1): every removal of a line (its timer, a wipe, a delete from
+  the phone; `expiry::remove` → `receive::drop_call_index_of`) deletes its `callidx` entry too,
+  so no call id, line id or call time outlives the line. A line gone by its timer or a wipe
+  leaves nothing, and a later event for that call can make a new line. Only a delete from the
+  phone leaves a tombstone, which holds nothing but its key and its expiry day (§12.6).
 - **Saving a line** (CD `saveCallHistory` L1390-1400): every save, an update too, raises the
   chat's `last_ts` to the call-history timestamp and un-hides a chat deleted on the phone.
 - **The 16-ring bound**: a ring dropped past it ends as its timeout would: its line goes Missed
@@ -5876,8 +5877,13 @@ marker and lines (`ui/src/renderer/{main,render,texts}.ts`, `renderer.css`). Mes
     sideways, not starting on a button) or its close control (top right, 48 px, `icu:close`
     "Close") hides the card only: the ring, its row marker and the notification stay, nothing is
     sent and no back level is taken. That ring stays hidden while it rings; a new ring (another
-    chat's, or the same chat's next ring) shows the card again. Desktop and tablet are unchanged:
-    no close control, no swipe, and a card hidden on phone shows there.
+    chat's, or the same chat's next ring) shows the card again; an older ring of the chat
+    ending leaves it hidden (the core emits nothing then: the chat's ring did not change). The
+    card and the Decline shortcut then take the next ring not hidden, or none: a hidden ring
+    has no Decline until it ends (DIFFERS: Android keeps one in the shade). A Close hands the
+    focus to the next card's Close, never its Decline; with no card left, to the ring's row (the
+    search field if it is not listed), or with a chat open to its ←. Desktop and tablet are
+    unchanged: no close control, no swipe, and a card hidden on phone shows there.
   - The bar takes no focus and plays no sound. The Decline is disabled once pressed, while its
     chat still rings that same ring (another chat's ring changing does not re-enable it), until
     its failure. Each ring of the worker's `ringing` list carries `seq`, the worker's own opaque

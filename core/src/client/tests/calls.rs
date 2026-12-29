@@ -1604,6 +1604,100 @@ fn a_reconnect_keeps_the_ring_run() {
     k.lock();
 }
 
+/// Final re-review NB1: a chat shows its newest ring, so when an older
+/// ring of it ends (a hangup) nothing is emitted: the chat's ring did not
+/// change, and a repeated `CallRinging` would bring back a card the user
+/// dismissed on phone. The newest ending shows the next one or ends.
+#[test]
+fn an_older_rings_hangup_leaves_the_chats_ring_as_it_is() {
+    on_big_stack(an_older_rings_hangup_leaves_the_chats_ring_as_it_is_run);
+}
+
+fn an_older_rings_hangup_leaves_the_chats_ring_as_it_is_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&a, 0, 2, &offer(2, false), fresh(2));
+    k.send(&a, 0, 3, &offer(3, false), fresh(3));
+    assert_eq!(ring_events(&k.take()).len(), 3);
+    // The oldest and then the middle one hang up: call 3 still shows.
+    k.send(&a, 0, 4, &hangup(1, 0, None), fresh(4));
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Missed));
+    k.send(&a, 0, 5, &hangup(2, 0, None), fresh(5));
+    assert!(ring_events(&k.take()).is_empty());
+    // A new ring, then the newest hangs up: the chat shows call 3 again.
+    k.send(&a, 0, 6, &offer(4, false), fresh(6));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    k.send(&a, 0, 7, &hangup(4, 0, None), fresh(7));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    // The last one: ended.
+    k.send(&a, 0, 8, &hangup(3, 0, None), fresh(8));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&id)]);
+    k.lock();
+}
+
+/// NB1 on the timeout path: the older ring times out first (it began
+/// first); its line goes Missed and the chat's ring is left as it is.
+/// Two rings of a chat due at once end it once.
+#[test]
+fn an_older_rings_timeout_leaves_the_chats_ring_as_it_is() {
+    on_big_stack(an_older_rings_timeout_leaves_the_chats_ring_as_it_is_run);
+}
+
+fn an_older_rings_timeout_leaves_the_chats_ring_as_it_is_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.take();
+    k.pass(1000);
+    k.send(&a, 0, 2, &offer(2, false), fresh(2));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    k.pass(RING_TIMEOUT_MS - 1000);
+    let evs = k.take();
+    assert!(ring_events(&evs).is_empty(), "{evs:?}");
+    assert_eq!(line_events(&evs).len(), 1);
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Missed));
+    assert_eq!(k.status_of(&id, 2), Some(CallStatus::Pending));
+    k.pass(1000);
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&id)]);
+    assert_eq!(k.status_of(&id, 2), Some(CallStatus::Missed));
+    // Two rings due together: both lines Missed, one end.
+    k.send(&a, 0, 3, &offer(3, false), fresh(3));
+    k.send(&a, 0, 4, &offer(4, false), fresh(4));
+    k.take();
+    k.pass(RING_TIMEOUT_MS);
+    let evs = k.take();
+    assert_eq!(ring_events(&evs), vec![ended_json(&id)]);
+    assert_eq!(line_events(&evs).len(), 2);
+    k.lock();
+}
+
+/// NB1 leaves Decline as it was: it takes the chat's newest ring, so the
+/// chat shows its older one (a real change: the bar's Decline comes back
+/// for it, M3), and that one still times out.
+#[test]
+fn a_decline_shows_the_chats_older_ring() {
+    on_big_stack(a_decline_shows_the_chats_older_ring_run);
+}
+
+fn a_decline_shows_the_chats_older_ring_run() {
+    let mut k = Calls::new();
+    let (a, id) = k.contact();
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    k.send(&a, 0, 2, &offer(2, false), fresh(2));
+    k.take();
+    k.c.pool.run_until(k.c.client.decline_call(&id)).unwrap();
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&id, "audio")]);
+    assert_eq!(k.status_of(&id, 2), Some(CallStatus::Declined));
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Pending));
+    k.pass(RING_TIMEOUT_MS);
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&id)]);
+    assert_eq!(k.status_of(&id, 1), Some(CallStatus::Missed));
+    k.lock();
+}
+
 // ---- Call lines are never targets (plan R4; Task 2 review) ----
 
 fn group_data(key: [u8; 32], ts: u64, f: impl FnOnce(&mut sp::DataMessage)) -> sp::Content {

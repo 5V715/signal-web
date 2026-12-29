@@ -1916,8 +1916,14 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const phone = layout.mode === "phone";
     return pickRing(calls.filter((r) => st.convs.has(r.convId) && !(phone && dismissed.has(ringKey(r)))));
   }
-  /** Draw the bar for shownRing() (or nothing) when what it shows changed; a focused Decline keeps the focus. */
-  function refreshCallBar(): void {
+  /**
+   * Draw the bar for shownRing() (or nothing) when what it shows changed. A focused Decline or
+   * Close keeps the focus on its new node. After a dismiss (`dismissedConv`, the dismissed ring's
+   * chat) with the focus in the card, the next card's Close takes it, never its Decline (a second
+   * activation must not decline a caller, final re-review NB2); with no card left,
+   * focusAfterCards.
+   */
+  function refreshCallBar(dismissedConv: string | null = null): void {
     const slot = ui.callSlot;
     if (!slot) return;
     const r = shownRing();
@@ -1928,9 +1934,13 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
       JSON.stringify([r, conversationTitle(c), c.noteToSelf === true, picture, pressed]);
     if (key === callDrawn) return;
     callDrawn = key;
-    const focused = slot.contains(doc.activeElement);
+    const active = doc.activeElement;
+    const focused = slot.contains(active);
+    const declineFocused = focused && active !== null && slot.querySelector(".call-decline") === active;
+    const closeFocused = focused && active !== null && slot.querySelector(".call-dismiss") === active;
     if (r === null || c === undefined) {
       slot.replaceChildren();
+      if (focused && dismissedConv !== null) focusAfterCards(dismissedConv);
       return;
     }
     const convId = r.convId;
@@ -1939,7 +1949,22 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
     const btn = bar.querySelector<HTMLButtonElement>(".call-decline");
     if (btn && pressed) btn.disabled = true;
     slot.replaceChildren(bar);
-    if (focused) btn?.focus?.();
+    if (focused && (dismissedConv !== null || closeFocused)) bar.querySelector<HTMLElement>(".call-dismiss")?.focus?.();
+    else if (declineFocused) btn?.focus?.();
+  }
+  /**
+   * The focus after the last phone card was dismissed: the dismissed ring's row (else the search
+   * field, as closing a chat does); with a chat open the list is inert, so the chat's ← (as
+   * opening a chat does).
+   */
+  function focusAfterCards(convId: string): void {
+    if (ui.side?.inert === true) {
+      ui.navBack?.focus?.();
+      return;
+    }
+    const row = rowEls.get(convId);
+    if (row) row.focus?.();
+    else ui.search?.focus?.();
   }
   /** Decline the call the bar shows (its button or Ctrl/Alt+Shift+D): once, until the next update. */
   function declineShown(): boolean {
@@ -1953,14 +1978,17 @@ export function startRenderer(win: RendererWindow, doc: Document, opts: Renderer
   }
   /**
    * Dismiss the phone card (its close control or a swipe up, final review M5; Android's heads-up
-   * call card): the card hides, the ring, its row marker and the shortcut's target stay as they
-   * are, nothing is sent. Phone only: Desktop and tablet keep their bar.
+   * call card): the card hides; the ring and its row marker stay, and nothing is sent. The bar
+   * then shows the next ring not dismissed, or nothing, and the Decline shortcut follows it
+   * (declineShown takes shownRing(): it never declines a ring that is not shown, so a dismissed
+   * ring has no Decline until it ends or the layout widens). Phone only: Desktop and tablet keep
+   * their bar.
    */
   function dismissShown(): void {
     const r = st.screen === "chats" && layout.mode === "phone" ? shownRing() : null;
     if (r === null) return;
     dismissed.add(ringKey(r));
-    refreshCallBar();
+    refreshCallBar(r.convId);
   }
   /** The phone card's swipe: a primary pointer down on the card (not on its buttons). */
   let cardSwipe: { pointerId: number; x0: number; y0: number } | null = null;

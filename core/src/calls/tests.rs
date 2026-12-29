@@ -588,6 +588,7 @@ fn ring(conv: &str, call_id: u64, kind: RingKind) -> Ring {
             others_count: 3,
         },
         deadline_ms: 0,
+        order: 0,
     }
 }
 
@@ -657,7 +658,7 @@ fn rings_start_once_end_and_time_out() {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].call_id, 1);
     assert_eq!(due[0].deadline_ms, RING_TIMEOUT_MS);
-    assert_eq!(r.ended("a"), ended("a"));
+    assert_eq!(r.ended(&due[0], &due), Some(ended("a")));
     assert_eq!(r.next_due(), Some(10 + GROUP_RING_TIMEOUT_MS));
     assert_eq!(
         r.ringing(),
@@ -674,19 +675,39 @@ fn a_chat_with_two_rings_ends_with_its_last() {
     r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
     r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
     assert_eq!(r.len(), 2);
-    // One ends: the other still rings in the chat.
-    assert_eq!(
+    // The older ends: the chat's newest ring did not change, nothing
+    // (final re-review NB1).
+    assert!(
         r.apply(
             RingOp::End {
                 conv_id: "a".into(),
                 call_id: 1
             },
             0
-        ),
-        vec![ringing("a")]
+        )
+        .is_empty()
     );
     assert_eq!(r.take("a").map(|x| x.call_id), Some(2));
     assert_eq!(r.take("a"), None);
+    // The newest ends: the chat shows its older one.
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
+    assert_eq!(
+        r.apply(
+            RingOp::End {
+                conv_id: "a".into(),
+                call_id: 2
+            },
+            0
+        ),
+        vec![ringing("a")]
+    );
+    // A Decline takes the newest, so its chat shows the older one (M3).
+    r.apply(RingOp::Start(ring("a", 3, RingKind::Audio)), 0);
+    let taken = r.take("a").unwrap();
+    assert_eq!(taken.call_id, 3);
+    assert_eq!(r.ended(&taken, &[]), Some(ringing("a")));
+    assert_eq!(r.take("a").map(|x| x.call_id), Some(1));
     // A block hides every ring of the chat, once.
     r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
     r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
@@ -694,6 +715,50 @@ fn a_chat_with_two_rings_ends_with_its_last() {
     let gone: std::collections::BTreeSet<String> = ["a".to_owned()].into();
     assert_eq!(r.drop_convs(&gone), vec![ended("a")]);
     assert_eq!(r.len(), 1);
+}
+
+/// NB1 on the timeout path: an older ring's timeout leaves the chat's
+/// ring as it is, also when a newer ring of it is due in the same pass or
+/// began while the older one's line was written.
+#[test]
+fn an_older_rings_timeout_leaves_the_chats_ring() {
+    let mut r = Rings::default();
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 10);
+    r.apply(RingOp::Start(ring("b", 3, RingKind::Audio)), 10);
+    let due = r.due(RING_TIMEOUT_MS);
+    assert_eq!(due.len(), 1);
+    assert_eq!(r.ended(&due[0], &due), None, "a's newest still rings");
+    let due = r.due(RING_TIMEOUT_MS + 10);
+    assert_eq!(due.len(), 2);
+    assert_eq!(r.ended(&due[0], &due), Some(ended("a")));
+    assert_eq!(r.ended(&due[1], &due), Some(ended("b")));
+    // Both of a chat due at once: only the newest ends it.
+    r.apply(RingOp::Start(ring("a", 4, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 5, RingKind::Audio)), 0);
+    let due = r.due(RING_TIMEOUT_MS);
+    assert_eq!(due.len(), 2);
+    assert_eq!(r.ended(&due[0], &due), None);
+    assert_eq!(r.ended(&due[1], &due), Some(ended("a")));
+    // A ring that began after the due one was taken: it shows already.
+    r.apply(RingOp::Start(ring("a", 6, RingKind::Audio)), 0);
+    let due = r.due(RING_TIMEOUT_MS);
+    r.apply(RingOp::Start(ring("a", 7, RingKind::Audio)), 1);
+    assert_eq!(r.ended(&due[0], &due), None);
+    // An evicted ring is the oldest: its chat's newer ring stays.
+    let mut r = Rings::default();
+    r.apply(RingOp::Start(ring("a", 1, RingKind::Audio)), 0);
+    r.apply(RingOp::Start(ring("a", 2, RingKind::Audio)), 0);
+    for i in 0..MAX_RINGS as u64 - 1 {
+        r.apply(
+            RingOp::Start(ring(&format!("c{i}"), 10 + i, RingKind::Audio)),
+            0,
+        );
+    }
+    let due = r.due(0);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].call_id, 1);
+    assert_eq!(r.ended(&due[0], &due), None);
 }
 
 #[test]
@@ -712,7 +777,7 @@ fn rings_are_bounded_oldest_first() {
     let due = r.due(0);
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].conv_id, "c0");
-    assert_eq!(r.ended("c0"), ended("c0"));
+    assert_eq!(r.ended(&due[0], &due), Some(ended("c0")));
     assert_eq!(r.next_due(), Some(RING_TIMEOUT_MS));
     // An evicted ring still ends with the session.
     r.apply(RingOp::Start(ring("newer", 100, RingKind::Audio)), 0);
