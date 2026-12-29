@@ -178,19 +178,21 @@ pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
 }
 
 /// [`seal`] with the iv given (its body, and the vector test). The
-/// plaintext is copied only into the output buffer, allocated at its final
-/// size, and encrypted there in place, so no plaintext copy is left behind.
+/// plaintext is copied only into a `Zeroizing` buffer allocated at its
+/// final size and encrypted there in place; the buffer is moved out (not
+/// copied) once it holds only the ciphertext, and wiped if anything panics
+/// before.
 #[cfg_attr(not(test), expect(dead_code))] // until the pin write (Task 2)
 pub(super) fn seal_with_iv(key: &[u8; 32], iv: &[u8; IV_LEN], plain: &[u8]) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 takes a 32-byte key");
-    let mut out = Vec::with_capacity(IV_LEN + plain.len() + TAG_LEN);
-    out.extend_from_slice(iv);
-    out.extend_from_slice(plain);
+    let mut buf = Zeroizing::new(Vec::with_capacity(IV_LEN + plain.len() + TAG_LEN));
+    buf.extend_from_slice(iv);
+    buf.extend_from_slice(plain);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut out[IV_LEN..])
+        .encrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf[IV_LEN..])
         .expect("a storage record is far below AES-GCM's length limit");
-    out.extend_from_slice(&tag);
-    out
+    buf.extend_from_slice(&tag);
+    std::mem::take(&mut *buf)
 }
 
 const KEYS_WHAT: &str = "account keys";

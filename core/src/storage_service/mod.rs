@@ -28,7 +28,9 @@
 //! service: a pin write changes only `pinnedConversations` of the ACCOUNT
 //! record and, in the manifest, the version, `sourceDevice` and that
 //! record's id; it never creates or changes a master key, storage key or
-//! `recordIkm`, and a missing manifest (404) is not created. Plaintexts are `Zeroizing` and dropped right after decoding; keys are
+//! `recordIkm`, and a missing manifest (404) is not created.
+//!
+//! Plaintexts are `Zeroizing` and dropped right after decoding; keys are
 //! derived for each sync and zeroized on drop; credentials live in memory
 //! only. Errors are fixed strings with at most an HTTP status, and every
 //! type that holds an id or a key has a redacted `Debug`.

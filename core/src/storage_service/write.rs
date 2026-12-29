@@ -196,6 +196,8 @@ fn resolve(f: &Field<'_>) -> Result<Option<String>, WriteError> {
     let mut pin = PinnedConversation::default();
     let merged = pin.merge(f.payload);
     let id = entry_id(&mut pin);
+    #[cfg(test)]
+    tests::note_entry(&pin);
     merged.map_err(|_| WriteError::Malformed)?;
     Ok(id)
 }
@@ -587,4 +589,25 @@ pub(crate) fn prepare_write(
         record,
         body,
     })
+}
+
+/// What the wipe test sees of [`resolve`]: for each entry it decoded,
+/// whether a `groupMasterKey` was left in the decoded message.
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{Pin, PinnedConversation};
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// One flag per resolved entry: `true` when its decoded message
+        /// still held a non-zero `groupMasterKey` byte.
+        pub(in crate::storage_service) static KEY_LEFT: RefCell<Vec<bool>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(in crate::storage_service) fn note_entry(pin: &PinnedConversation) {
+        let left = matches!(&pin.identifier,
+            Some(Pin::GroupMasterKey(k)) if k.iter().any(|b| *b != 0));
+        KEY_LEFT.with(|l| l.borrow_mut().push(left));
+    }
 }

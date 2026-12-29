@@ -1924,6 +1924,13 @@ fn str_entry(aci: Aci) -> Vec<u8> {
     )
 }
 
+/// A's string spelling in upper case (Desktop and the read path accept any
+/// case).
+fn upper_entry(aci: Aci) -> Vec<u8> {
+    let upper = aci.service_id_string().to_uppercase();
+    len_field(14, &len_field(1, &len_field(1, upper.as_bytes())))
+}
+
 /// A `StorageRecord`: the account (field 4), then an unknown wrapper
 /// field 9.
 fn storage_record(account: &[Vec<u8>]) -> Vec<u8> {
@@ -1940,8 +1947,8 @@ struct AccountFixture {
     parts: Vec<Vec<u8>>,
 }
 
-/// `ACCOUNT_PARTS` of the brief, in order; indexes 2 and 8 are A's
-/// entries, 9 is G's.
+/// `ACCOUNT_PARTS` of the brief, in order, with A's upper-case string
+/// spelling added: indexes 2, 8 and 9 are A's entries, 10 is G's.
 fn account_fixture() -> AccountFixture {
     let (a, b, c) = (random_aci(), random_aci(), random_aci());
     let g = gkey(0x33);
@@ -1958,6 +1965,7 @@ fn account_fixture() -> AccountFixture {
         raw_pin(3, &[0x22; 16]),
         raw_pin(5, &[]),
         str_entry(a),
+        upper_entry(a),
         group_entry(&g),
         vec![0x5d, 1, 2, 3, 4],
         fixed64,
@@ -1982,11 +1990,12 @@ fn account_round_trip_keeps_every_other_byte() {
         [a.clone(), g.clone()]
     );
 
-    // Unpin A: both spellings go, every other byte stays.
+    // Unpin A: all three spellings go, every other byte stays.
     let got = rewrite_pins(&record, &PinChange::Unpin(a.clone()))
         .unwrap()
         .unwrap();
     let mut want = f.parts.clone();
+    want.remove(9);
     want.remove(8);
     want.remove(2);
     assert_eq!(hex(&got), hex(&storage_record(&want)));
@@ -1994,7 +2003,7 @@ fn account_round_trip_keeps_every_other_byte() {
     // Pin B: one entry right after G's.
     let got = rewrite_pins(&record, &contact_pin(f.b)).unwrap().unwrap();
     let mut want = f.parts.clone();
-    want.insert(10, bin_entry(f.b));
+    want.insert(11, bin_entry(f.b));
     assert_eq!(hex(&got), hex(&storage_record(&want)));
     let decoded = proto::StorageRecord::decode(&got[..]).unwrap();
     let Some(Record::Account(mut acc)) = decoded.record else {
@@ -2022,8 +2031,21 @@ fn account_round_trip_keeps_every_other_byte() {
         .unwrap()
         .unwrap();
     let mut want = f.parts.clone();
-    want.remove(9);
+    want.remove(10);
     assert_eq!(hex(&got), hex(&storage_record(&want)));
+
+    // The upper-case spelling alone resolves to A too.
+    let only_upper = storage_record(&[upper_entry(f.a)]);
+    assert_eq!(record_pins(&only_upper).unwrap(), vec![a.clone()]);
+    assert!(
+        rewrite_pins(&only_upper, &contact_pin(f.a))
+            .unwrap()
+            .is_none()
+    );
+    let got = rewrite_pins(&only_upper, &PinChange::Unpin(a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hex(&got), hex(&storage_record(&[])));
 }
 
 #[test]
@@ -2539,11 +2561,50 @@ fn write_types_debug_and_errors_carry_no_secrets() {
         };
         assert!(keys_wiped(&rec));
     }
+    // The same through record_pins and resolve: every entry it decodes,
+    // resolved, of the wrong length, a duplicate, past the bound, or one
+    // that fails to decode after its key, has its key wiped.
+    let mut parts = vec![
+        group_entry(&key32),
+        len_field(14, &len_field(4, &[0x5c; 16])),
+    ];
+    parts.push(group_entry(&key32));
+    for n in 0..MAX_PINNED as u8 {
+        parts.push(group_entry(&gkey(n + 1)));
+    }
+    let n_ok = parts.len();
+    let take = || super::write::tests::KEY_LEFT.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    take();
+    assert_eq!(
+        record_pins(&storage_record(&parts)).unwrap().len(),
+        MAX_PINNED
+    );
+    let seen = take();
+    assert_eq!(seen.len(), n_ok);
+    assert!(seen.iter().all(|left| !left), "{seen:?}");
+    // A key, then a group field (wire type 3) that ends the buffer.
+    let mut bad_entry = len_field(4, &key32);
+    bad_entry.push(0x4b);
+    parts.push(len_field(14, &bad_entry));
+    assert_eq!(
+        record_pins(&storage_record(&parts)).unwrap_err(),
+        WriteError::Malformed
+    );
+    let seen = take();
+    assert_eq!(seen.len(), n_ok + 1);
+    assert!(seen.iter().all(|left| !left), "{seen:?}");
+    // The check sees a key that is left: a plain prost decode keeps it.
+    let pin = PinnedConversation::decode(&len_field(4, &key32)[..]).unwrap();
+    super::write::tests::note_entry(&pin);
+    assert_eq!(take(), [true]);
+
     // A contact entry resolves by the read path's rule.
-    let upper = aci_s.to_uppercase();
-    let mut pin = pin_str(&upper);
+    let mut pin = pin_str(&aci_s.clone());
     assert_eq!(entry_id(&mut pin), None); // 0x5c...: not a v4/v7 UUID
     let good = random_aci();
+    let upper = good.service_id_string().to_uppercase();
+    let mut pin = pin_str(&upper);
+    assert_eq!(entry_id(&mut pin), Some(good.service_id_string()));
     let mut pin = pin_bin(good);
     assert_eq!(entry_id(&mut pin), Some(good.service_id_string()));
     let mut pin = pin_str("11111111-1111-4111-8111-111111111111");
