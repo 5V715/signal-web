@@ -423,7 +423,9 @@ test("a_matching_install_clears_an_old_refusal", async () => {
 
 // ---- after "Load new build" cleared the install (ui/src/install-reset.ts) -------------
 // clearInstall releases INSTALL_LOCK before the installer page's navigation takes effect. An
-// update check that gets the lock in that window must leave nothing the installer trips on.
+// update check that gets the lock in that window must leave nothing the installer trips on. Only
+// the old worker's can (the registration is gone, so no new install job runs), and it pins the
+// old key, so it cannot install the offered build.
 
 /** A meta store whose writes are counted (the install was just cleared: it starts empty). */
 function countedMeta() {
@@ -452,7 +454,9 @@ test("after_a_reset_the_old_workers_update_check_writes_no_cache_and_no_pin", as
 test("the_installer_copes_with_a_leftover_install_of_the_offered_build", async () => {
   const k2 = await newKeypair();
   const next = await makeRelease(k2.priv, CONTENT, 0, HEADERS, { channel: "ci-ephemeral" });
-  // A complete leftover: the offered build was installed into the cleared store in the window.
+  // The installer is robust against every leftover shape installRelease can produce (none of
+  // these can arise from the window above; they pin that the installer does not depend on it).
+  // A complete pin and cache of the offered build:
   {
     const caches = new FakeCaches(), meta = memoryMeta();
     await installRelease({ fetchFn: server(next), caches, meta, publicKeyB64: b64(k2.pub) });
