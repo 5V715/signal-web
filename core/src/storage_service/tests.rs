@@ -756,24 +756,32 @@ fn creds() -> Credentials {
 enum Call<'a> {
     Manifest(u64),
     Read(&'a [Vec<u8>]),
+    Write(&'a [u8]),
 }
 
 enum Answer {
     Manifest(Result<ManifestAnswer, CoreError>),
     Read(Result<Vec<proto::StorageItem>, CoreError>),
+    Write(Result<WriteAnswer, CoreError>),
 }
 
 impl Answer {
     fn manifest(self) -> Result<ManifestAnswer, CoreError> {
         match self {
             Self::Manifest(r) => r,
-            Self::Read(_) => panic!("not a manifest call"),
+            _ => panic!("not a manifest call"),
         }
     }
     fn read(self) -> Result<Vec<proto::StorageItem>, CoreError> {
         match self {
             Self::Read(r) => r,
-            Self::Manifest(_) => panic!("not a read call"),
+            _ => panic!("not a read call"),
+        }
+    }
+    fn write(self) -> Result<WriteAnswer, CoreError> {
+        match self {
+            Self::Write(r) => r,
+            _ => panic!("not a write call"),
         }
     }
 }
@@ -815,6 +823,9 @@ fn run(call: Call<'_>, response: Vec<u8>) -> (Answer, String, Vec<u8>, Vec<Strin
         ))),
         Call::Read(keys) => {
             Answer::Read(pool.run_until(read_items_with(roots(), &factory, &clock, &creds, keys)))
+        }
+        Call::Write(body) => {
+            Answer::Write(pool.run_until(write_items_with(roots(), &factory, &clock, &creds, body)))
         }
     };
     let (head, body) = seen.borrow().clone();
@@ -955,6 +966,84 @@ fn request_shape_and_basic_auth() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].key, b"k1");
     assert_eq!(items[0].value, b"v1");
+}
+
+/// `PUT /v1/storage/` (trailing slash) with the storage credentials and
+/// the protobuf type, the body sent as given; 200-399 is written (Desktop
+/// `isSuccess`, WebAPI.preload.ts L394-396), 409 a conflict whose body (up
+/// to the manifest cap, over the 64 KiB of other errors) is dropped,
+/// anything else the status; no `x-signal-timestamp` below 500 is a
+/// network error.
+#[test]
+fn write_request_shape() {
+    let expect_auth = format!("Basic {}", STANDARD.encode("storage-user:storage-pass"));
+    let op = proto::WriteOperation {
+        manifest: Some(proto::StorageManifest {
+            version: 6,
+            value: vec![6; 40],
+        }),
+        insert_item: vec![proto::StorageItem {
+            key: vec![1; 16],
+            value: vec![2; 40],
+        }],
+        delete_key: vec![vec![3; 16]],
+        clear_all: false,
+    }
+    .encode_to_vec();
+    let (a, head, body, opened) = run(Call::Write(&op), http(200, true, b""));
+    assert!(head.starts_with("PUT /v1/storage/ HTTP/1.1\r\n"), "{head}");
+    assert_eq!(header(&head, "host").as_deref(), Some(STORAGE_HOST));
+    assert_eq!(
+        header(&head, "authorization").as_deref(),
+        Some(expect_auth.as_str())
+    );
+    assert_eq!(
+        header(&head, "content-type").as_deref(),
+        Some("application/x-protobuf")
+    );
+    assert_eq!(
+        header(&head, "content-length").as_deref(),
+        Some(op.len().to_string().as_str())
+    );
+    assert_eq!(header(&head, "connection").as_deref(), Some("close"));
+    assert_eq!(body, op);
+    assert_eq!(opened, [STORAGE_HOST]);
+    assert_eq!(a.write().unwrap(), WriteAnswer::Written);
+    for status in [201, 204, 299, 302, 399] {
+        let (a, ..) = run(Call::Write(&op), http(status, true, b""));
+        assert_eq!(a.write().unwrap(), WriteAnswer::Written, "{status}");
+    }
+    // 409 with the current manifest, also one over 64 KiB.
+    let big = proto::StorageManifest {
+        version: 9,
+        value: vec![7; 200 * 1024],
+    }
+    .encode_to_vec();
+    for body in [manifest_body(), big] {
+        let (a, ..) = run(Call::Write(&op), http(409, true, &body));
+        assert_eq!(a.write().unwrap(), WriteAnswer::Conflict);
+    }
+    let over = format!(
+        "HTTP/1.1 409 X\r\nX-Signal-Timestamp: 1\r\nContent-Length: {}\r\n\r\n",
+        MAX_MANIFEST_BYTES + 1
+    )
+    .into_bytes();
+    let (a, ..) = run(Call::Write(&op), over);
+    assert!(matches!(a.write(), Err(CoreError::Network(_))));
+    for status in [400, 401, 403, 404, 413, 429, 500, 503] {
+        let (a, ..) = run(Call::Write(&op), http(status, true, b"secret body"));
+        match a.write() {
+            Err(CoreError::Network(m)) => assert_eq!(m, format!("storage: HTTP {status}")),
+            other => panic!("{status}: {other:?}"),
+        }
+    }
+    for status in [200, 409, 403] {
+        let (a, ..) = run(Call::Write(&op), http(status, false, b""));
+        assert!(
+            matches!(a.write(), Err(CoreError::Network(m)) if m == "storage: no timestamp"),
+            "{status}"
+        );
+    }
 }
 
 #[test]
@@ -1909,7 +1998,7 @@ fn uuid16(aci: Aci) -> [u8; 16] {
 }
 
 /// signal-web's new contact entry: `serviceIdBinary` only.
-fn bin_entry(aci: Aci) -> Vec<u8> {
+pub(crate) fn bin_entry(aci: Aci) -> Vec<u8> {
     len_field(14, &len_field(1, &len_field(3, &uuid16(aci))))
 }
 
@@ -1933,23 +2022,23 @@ fn upper_entry(aci: Aci) -> Vec<u8> {
 
 /// A `StorageRecord`: the account (field 4), then an unknown wrapper
 /// field 9.
-fn storage_record(account: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn storage_record(account: &[Vec<u8>]) -> Vec<u8> {
     let mut out = len_field(4, &account.concat());
     out.extend(len_field(9, b"w"));
     out
 }
 
-struct AccountFixture {
-    a: Aci,
-    b: Aci,
-    c: Aci,
-    g: [u8; 32],
-    parts: Vec<Vec<u8>>,
+pub(crate) struct AccountFixture {
+    pub a: Aci,
+    pub b: Aci,
+    pub c: Aci,
+    pub g: [u8; 32],
+    pub parts: Vec<Vec<u8>>,
 }
 
 /// `ACCOUNT_PARTS` of the brief, in order, with A's upper-case string
 /// spelling added: indexes 2, 8 and 9 are A's entries, 10 is G's.
-fn account_fixture() -> AccountFixture {
+pub(crate) fn account_fixture() -> AccountFixture {
     let (a, b, c) = (random_aci(), random_aci(), random_aci());
     let g = gkey(0x33);
     let pni = format!("PNI:{}", uuid::Uuid::from(random_aci()));

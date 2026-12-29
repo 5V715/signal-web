@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The storage service's HTTP calls (research §1.1-§1.3), read-only:
+//! The storage service's HTTP calls (research §1.1-§1.3): three reads and
+//! the one write, the pin list (signal-facts §7.9):
 //!
 //! - [`credentials`]: `GET /v1/storage/auth` on the chat service (JSON
 //!   `{username, password}`), fresh for each sync and kept in memory only
@@ -8,10 +9,15 @@
 //! - [`fetch_manifest`]: `GET /v1/storage/manifest`, or
 //!   `/v1/storage/manifest/version/{after}` for one newer than `after`
 //!   (WebAPI.preload.ts L2219-2245). 204: [`ManifestAnswer::Same`]; 404:
-//!   [`ManifestAnswer::NoManifest`] (Desktop creates and uploads one; a
-//!   read-only client does nothing, DIFFERS).
+//!   [`ManifestAnswer::NoManifest`] (Desktop creates and uploads one;
+//!   signal-web never creates one, DIFFERS).
 //! - [`read_items`]: `PUT /v1/storage/read` with a `ReadOperation` of at
 //!   most [`MAX_READ_KEYS`] keys (storageConstants.std.ts L4-5).
+//! - [`write_items`]: `PUT /v1/storage/` with one encoded
+//!   `WriteOperation` (Desktop `modifyStorageRecords`, WebAPI.preload.ts
+//!   L871, L2264-2280): [`WriteAnswer::Written`] or, on 409 (the server
+//!   holds a newer manifest), [`WriteAnswer::Conflict`]. Only the pin job
+//!   ([`super::sync::run_pin`]) calls it.
 //!
 //! Each storage call is one TLS 1.3 connection to `storage.signal.org`
 //! (Signal roots only) with one request and `Connection: close`, through
@@ -36,7 +42,7 @@ use crate::CoreError;
 use crate::chat::Clock;
 use crate::client::TransportFactory;
 use crate::net::oneshot::Labels;
-use crate::net::storage_host::{STORAGE_HOST, call};
+use crate::net::storage_host::{STORAGE_HOST, call, call_with_limits};
 use crate::net::tls::{Roots, roots_for_host};
 use crate::send::Requester;
 
@@ -46,6 +52,9 @@ pub(crate) const AUTH_PATH: &str = "/v1/storage/auth";
 pub(crate) const MANIFEST_PATH: &str = "/v1/storage/manifest";
 /// Path of the record read.
 pub(crate) const READ_PATH: &str = "/v1/storage/read";
+/// Path of the write (Desktop `storageModify: 'v1/storage/'`, trailing
+/// slash, WebAPI.preload.ts L871).
+pub(crate) const WRITE_PATH: &str = "/v1/storage/";
 /// Most keys per read (Desktop `MAX_READ_KEYS`, storageConstants.std.ts L4-5;
 /// the server takes 5120).
 pub(crate) const MAX_READ_KEYS: usize = 2500;
@@ -244,6 +253,67 @@ pub(crate) async fn read_items_with<F: TransportFactory, C: Clock>(
     let items =
         proto::StorageItems::decode(&resp.body[..]).map_err(|_| perr("malformed records"))?;
     Ok(items.items)
+}
+
+/// What `PUT /v1/storage/` answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteAnswer {
+    /// The write was taken: the server's manifest is the one sent.
+    Written,
+    /// 409: the server holds another manifest than the one this write
+    /// follows (Desktop: "If we run into a conflict, the current manifest
+    /// is returned", WebAPI.preload.ts L2276-2277). Nothing was written.
+    Conflict,
+}
+
+/// Send `body`, an encoded `WriteOperation`, with `PUT /v1/storage/`.
+///
+/// - 200-399 → [`WriteAnswer::Written`]: Desktop's `_ajax` succeeds on
+///   `isSuccess`, `status >= 0 && status < 400` (WebAPI.preload.ts
+///   L394-396, L642-651). 0 is fetch's own code for a request that got no
+///   answer and 1xx are interim answers fetch never returns, so the final
+///   statuses it accepts are 200-399.
+/// - 409 → [`WriteAnswer::Conflict`]; its body (the current manifest) is
+///   read up to [`MAX_MANIFEST_BYTES`] and dropped: the job syncs again.
+/// - Anything else → `Network("storage: HTTP {s}")`.
+///
+/// An answer below 500 without `x-signal-timestamp` is a network error
+/// (module docs), so a CDN's own answer is never taken for a write.
+pub(crate) async fn write_items<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    creds: &Credentials,
+    body: &[u8],
+) -> Result<WriteAnswer, CoreError> {
+    let roots = roots_for_host(STORAGE_HOST).ok_or_else(|| net("no roots for host"))?;
+    write_items_with(roots, factory, clock, creds, body).await
+}
+
+/// [`write_items`] against `roots` (tests use their own TLS roots).
+pub(crate) async fn write_items_with<F: TransportFactory, C: Clock>(
+    roots: Roots,
+    factory: &F,
+    clock: &C,
+    creds: &Credentials,
+    body: &[u8],
+) -> Result<WriteAnswer, CoreError> {
+    let request = encode_request("PUT", WRITE_PATH.to_owned(), creds, body.to_vec())?;
+    let resp = call_with_limits(
+        factory,
+        clock,
+        roots,
+        &request,
+        MAX_MANIFEST_BYTES,
+        MAX_MANIFEST_BYTES,
+        &LABELS,
+    )
+    .await?;
+    drop(request);
+    match resp.status {
+        200..=399 => Ok(WriteAnswer::Written),
+        409 => Ok(WriteAnswer::Conflict),
+        s => Err(status_err(s)),
+    }
 }
 
 /// The encoded request (zeroized: it carries the credentials).

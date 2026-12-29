@@ -148,6 +148,10 @@ struct World {
     held: RefCell<Vec<WebSocketRequestMessage>>,
 }
 
+/// What the fake storage host runs once before an answer (the phone acts
+/// in between).
+type StorageHook = Box<dyn Fn(&World)>;
+
 /// The fake storage service: off (credentials answer 404) unless `on`.
 #[derive(Default)]
 struct StorageWorld {
@@ -163,6 +167,16 @@ struct StorageWorld {
     gate: RefCell<Option<Rc<Gate>>>,
     /// The gate holds only `PUT /v1/storage/read`.
     gate_reads_only: Cell<bool>,
+    /// The gate holds only `PUT /v1/storage/` (the write).
+    gate_writes_only: Cell<bool>,
+    /// Every `PUT /v1/storage/` the client sent, decoded, in order.
+    writes: RefCell<Vec<crate::storage_service::proto::WriteOperation>>,
+    /// Taken and run once before a write is answered (the phone writes in
+    /// between).
+    before_write: RefCell<Option<StorageHook>>,
+    /// Taken and run once before `GET /v1/storage/manifest` (the latest)
+    /// is answered.
+    before_latest: RefCell<Option<StorageHook>>,
 }
 
 /// The fake storage credentials.
@@ -534,7 +548,13 @@ async fn storage_server(w: Rc<World>, mut s: FakeServer) {
         .log
         .borrow_mut()
         .push((line.clone(), head.clone(), body.clone()));
-    let held = !w.storage.gate_reads_only.get() || line.starts_with("PUT /v1/storage/read ");
+    let held = if w.storage.gate_reads_only.get() {
+        line.starts_with("PUT /v1/storage/read ")
+    } else if w.storage.gate_writes_only.get() {
+        line.starts_with("PUT /v1/storage/ ")
+    } else {
+        true
+    };
     let gate = w.storage.gate.borrow().clone().filter(|_| held);
     if let Some(g) = gate {
         futures::future::poll_fn(|cx| {
@@ -549,6 +569,20 @@ async fn storage_server(w: Rc<World>, mut s: FakeServer) {
     }
     let mut parts = line.split(' ');
     let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+    if (method, path) == ("PUT", "/v1/storage/") {
+        let op = proto::WriteOperation::decode(&body[..]).unwrap();
+        w.storage.writes.borrow_mut().push(op.clone());
+        let hook = w.storage.before_write.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook(&w);
+        }
+    }
+    if (method, path) == ("GET", "/v1/storage/manifest") {
+        let hook = w.storage.before_latest.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook(&w);
+        }
+    }
     let manifest = w.storage.manifest.borrow().clone();
     let (status, out) = match (method, path) {
         ("GET", "/v1/storage/manifest") => match manifest {
@@ -572,6 +606,26 @@ async fn storage_server(w: Rc<World>, mut s: FakeServer) {
                 .filter_map(|k| items.get(k).cloned())
                 .collect();
             (200, proto::StorageItems { items: found }.encode_to_vec())
+        }
+        // The write: only on top of the current manifest (else 409 with
+        // it, as the server answers).
+        ("PUT", "/v1/storage/") => {
+            let op = w.storage.writes.borrow().last().cloned().unwrap();
+            let current = manifest.as_ref().map_or(0, |m| m.version);
+            let next = op.manifest.clone().unwrap_or_default();
+            if next.version != current + 1 {
+                (409, manifest.map(|m| m.encode_to_vec()).unwrap_or_default())
+            } else {
+                let mut items = w.storage.items.borrow_mut();
+                for k in &op.delete_key {
+                    items.remove(k);
+                }
+                for i in op.insert_item {
+                    items.insert(i.key.clone(), i);
+                }
+                *w.storage.manifest.borrow_mut() = Some(next);
+                (200, vec![])
+            }
         }
         _ => (405, vec![]),
     };

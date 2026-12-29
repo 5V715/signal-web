@@ -3762,10 +3762,11 @@ Desktop = 2ad75a9 (2026-12-17); research: `acceptance-research-2026-12-23.md` §
   the DELETE lands while their batch is staged (asked again under the persist lock; the staged
   items move from `messages` to `skipped_expired`).
 
-### 7.4 The storage service reader (read-only)
+### 7.4 The storage service reader
 
 Research §1.1-§1.5, §1.8; signal-web: `core/src/storage_service/` (`keys`, `http`, `records`),
-proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy).
+proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy). The reader's
+one write, the pin list, is §7.9.
 
 - **Credentials, CONFIRMED** (`textsecure/WebAPI.preload.ts` L857, L1468-1471, L2067-2075):
   `GET /v1/storage/auth` on the chat service answers JSON `{username, password}`; the storage
@@ -3774,7 +3775,7 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   sync, memory only, zeroized (`http::Credentials`). **INFERRED:** a username with `:` or an
   empty field is rejected (Basic auth could not carry it).
 - **Host and headers, CONFIRMED** (`config/production.json` L3; WebAPI.preload.ts L2219-2262):
-  `storage.signal.org`, `application/x-protobuf` for all three calls. signal-web sends it as
+  `storage.signal.org`, `application/x-protobuf` for all its calls. signal-web sends it as
   `Content-Type` and `Accept`, one TLS connection per call with `Connection: close`, and the
   timeouts of the group state fetch.
 - **`x-signal-timestamp` is required, CONFIRMED** (WebAPI.preload.ts L544-567): an answer from
@@ -3786,7 +3787,8 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
 - **Manifest, CONFIRMED** (WebAPI.preload.ts L2219-2245; storage.preload.ts L1652-1666):
   `GET /v1/storage/manifest` for the latest, `.../version/{v}` for one newer than `v`; 204 = no
   newer one. **DIFFERS: 404** (no manifest): Desktop creates and uploads one; signal-web does
-  nothing (`ManifestAnswer::NoManifest`) and never writes to the storage service.
+  nothing (`ManifestAnswer::NoManifest`): it never creates a manifest, and a pin from
+  signal-web is refused without one (§7.9).
 - **Version check, CONFIRMED** (storage.preload.ts L2940-2953): a version `<=` the local one is
   rejected, except 0/0 (`ManifestError::Stale`). **INFERRED:** a plaintext `ManifestRecord`
   whose version differs from the answer's, or listing more than 50 000 identifiers, is
@@ -3809,7 +3811,9 @@ proto `core/proto/SignalStorage.proto` (package `signalstorage`, a trimmed copy)
   setting (11.3) only: of `AccountRecord` the trimmed proto declares only `typingIndicators` (8,
   Desktop `protos/SignalStorage.proto` L280) and `pinnedConversations` (14), so the profile
   key, payment entropy, e164 and every other account field are skipped by prost and never
-  become fields in memory.
+  become fields in memory. A pin job (§7.9) also reads the ACCOUNT record of the latest
+  manifest by itself, as raw `StorageRecord` bytes that it rewrites at the wire level (only
+  `pinnedConversations` changes); those bytes are `Zeroizing` and dropped after the write.
 - **Reading, CONFIRMED** (research §1.5): `PUT /v1/storage/read` takes at most
   2500 keys (`storageConstants.std.ts` L4-5). A requested key without an item is no error
   (L2474-2542). The whole batch fails, in Desktop's order (storage.preload.ts L2481-2525): an
@@ -3905,9 +3909,11 @@ the client's storage worker.
   after its debounce) or when a sync meanwhile applied a manifest (the key works).
 - **No key, CONFIRMED** (storage.preload.ts L2888-2897): a sync without a storage key resets the
   backoff and sends one `Request{KEYS}`.
-- **Never written, CONFIRMED read-only (DIFFERS from Desktop's uploads):** no `PUT /v1/storage/`,
-  no manifest created on 404, no re-key; the backoff is never reset by an upload (Desktop's
-  `uploadManifest` L1346-1347), only by a sync without a key.
+- **One write kind, the pin list (DIFFERS from Desktop's uploads of every record type):** the
+  only `PUT /v1/storage/` is a pin job's (§7.9), which changes `pinnedConversations` of the
+  ACCOUNT record only; no manifest is created on 404, nothing is re-keyed. The backoff is reset
+  by a sync without a key and, **CONFIRMED** (`uploadManifest` L1345-1347), by a successful
+  write.
 
 ### 7.6 Who added us to a group
 
@@ -4006,8 +4012,9 @@ frame's batch.
 
 Spec: `docs/superpowers/specs/2026-12-28-pinned-chats-design.md`; signal-web:
 `storage_service::records::pinned_ids`, `storage_service::pinned` (`PinnedRecord`), the storage
-sync (7.5). Desktop at `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Storage part; read-only:
-signal-web never pins and never writes to the storage service.
+sync (7.5). Desktop at `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Storage part: how the
+phone's pins are read and stored. signal-web's own pins are written to the storage service and
+stored after the server took them: §7.9.
 
 - **The record, CONFIRMED** (`protos/SignalStorage.proto` L73-87 (L78), `AccountRecord`
   L198-338, L212-227, L286):
@@ -4144,8 +4151,8 @@ Spec: `docs/superpowers/specs/2026-12-29-pin-from-web-design.md`; signal-web:
 `storage_service::wire`, `storage_service::write` (`rewrite_pins`, `rewrite_manifest`,
 `open_manifest`, `prepare_write`), `storage_service::keys::seal`. Desktop at
 `2ad75a9dd52da7ff64b042232400183c406ed4a3`. Write format part: the one write signal-web makes to
-the storage service, the pin list. (The storage job that sends it, the UI and the copy follow
-in their own bullets.)
+the storage service, the pin list. (The storage job that sends it follows below; the UI and
+the copy follow in their own bullets.)
 
 - **The request, CONFIRMED** (`protos/SignalStorage.proto` L34-39, L67):
   `WriteOperation { StorageManifest manifest = 1; repeated StorageItem insertItem = 2; repeated
@@ -4215,6 +4222,64 @@ in their own bullets.)
   fails to decode); the sealing buffer is allocated at its final size and encrypted in place.
   The write's types print no id, key or raw in `Debug`, and its errors carry nothing. The
   prost `Bytes` residual of 7.4 applies to each decoded pin entry.
+
+The pin job (`storage_service::sync::run_pin`, `http::write_items`, the client's storage
+worker, `Client::set_pinned`, `Sender::send_fetch_latest`):
+
+- **A sync first, CONFIRMED** (`storage.preload.ts` `upload` L3040-3056): the job runs a
+  normal sync (7.5), then reads the latest manifest. `version = manifestVersion + 1` (L3058).
+  signal-web: the latest manifest must be the version just applied; a newer one (the phone
+  wrote in between) counts as a conflict, an older one fails the job, nothing written.
+  **INFERRED:** Desktop rebuilds from its own merged state; signal-web rebuilds from the
+  server's ACCOUNT record of that manifest, so a write never carries an older copy of a field
+  the phone changed.
+- **The ACCOUNT record must read as an account** (signal-web's own rule): its bytes must
+  decode with prost as a `StorageRecord` holding `account`, as the read path and Desktop read
+  it, else nothing is written; the wire rewriter alone would accept a record prost reads as
+  another member, or whose account field prost cannot read.
+- **The request, CONFIRMED** (`WebAPI.preload.ts` L871, L2264-2280): `PUT /v1/storage/`
+  (trailing slash), `application/x-protobuf`, the storage credentials. Success is `_ajax`'s
+  `isSuccess`, `0 <= status < 400` (L394-396, L642-651); **INFERRED:** 0 is fetch's own code
+  and 1xx never reaches it, so signal-web takes 200-399 as written. 409 returns the current
+  manifest (L2276-2277), which signal-web reads up to the manifest cap and drops. Every other
+  status is a failure. `x-signal-timestamp` is required below 500, as for every storage call.
+- **On success, CONFIRMED** (`uploadManifest` L1345-1351): `manifestVersion = version`, both
+  backoffs reset, then `FetchLatest{STORAGE_MANIFEST}` to our own devices
+  (`SendMessage.preload.ts` L1828-1850; signal-web sends it to our own ACI, where having no
+  other device is no error). signal-web commits v+1, the new ACCOUNT id and the new pins in one
+  commit, under the commit gate and the persist lock, then reports each chat whose pin index
+  changed (`ConversationUpdated`). When the store was wiped, the session ended or the effective
+  key changed meanwhile, nothing is committed locally; the next sync applies the write.
+- **Conflicts, CONFIRMED** (`storage.preload.ts` L3080-3090; `conflictBackOff` L170-174,
+  L1325-1338; `BackOff.std.ts` L66-73, L82-84): on 409 Desktop sleeps 1 s, 5 s, then gives up
+  when the backoff is full: at most 3 attempts. **DIFFERS:** signal-web's waits are per job
+  (`PIN_ATTEMPTS`, `CONFLICT_WAIT_MS`), where Desktop's `conflictBackOff` persists until a
+  success; and a job that gives up shows the error toast, where Desktop gives up silently.
+  Each attempt starts again from the sync.
+- **No key, CONFIRMED** (`upload` L3007-3018): no storage key → backoff reset and one
+  `Request{KEYS}`, nothing written (signal-web: the job's sync ends `NoKey`, the worker's usual
+  handling, and the pin answers `unavailable`).
+- **404, signal-web:** no manifest → nothing is created and the pin answers `unavailable`
+  (Desktop creates one, 7.4).
+- **Serialized, CONFIRMED** (`storage.preload.ts` L3264-3289: the upload runs in
+  `storageJobQueue` with the syncs). signal-web: pin jobs queue in the storage worker (at most
+  8), run one at a time in the order asked, without the 500 ms debounce. No lock is held across
+  the network; the connection's end cuts the job (nothing committed; the next connection
+  syncs, so a write the server took is picked up), and a lock answers `locked`.
+- **The limit, signal-web:** only a pin of a chat not yet in the record's list is checked:
+  with `PIN_LIMIT` listed pins (every ACI, and a `g:` id only when its group record is stored)
+  the pin answers `full` and nothing is written. An unpin always runs.
+- **The target, signal-web:** a pin takes an ACI that the pins can name (`isValidUuid`, not
+  reserved, canonical) or a `g:` id whose group record is stored (its master key is written);
+  anything else is refused before anything is queued (`failed`). So the rewriter's refusal of a
+  target that would not read back (above) cannot come from the UI.
+- **DIFFERS: an e164-only pin of a chat survives our unpin.** signal-web never knows a contact's
+  e164, so an entry the phone wrote with only the e164 of X does not resolve to X and is kept
+  when signal-web unpins X; the phone may still show X pinned. Modern clients write the ACI, so
+  this is rare; unpinning X on the phone removes it.
+- **Errors, signal-web:** `Client::set_pinned` fails only with `full`, `unavailable`, `locked` or
+  `failed` (`PIN_ERRORS`, `pin_error_text`); none carries anything of the record, the manifest,
+  the credentials or the keys.
 
 ## 8. Phone layout and installed app
 

@@ -9,8 +9,9 @@
 //! through [`read_response`]. The whole call has a deadline of
 //! [`FETCH_TIMEOUT_MS`]; no bytes for [`IDLE_TIMEOUT_MS`] fails it too. The
 //! 2xx body is capped by the caller, other bodies at 64 KiB (read, then
-//! discarded). The encoded request, which carries the Authorization
-//! header, lives in a zeroized buffer, and so do the header strings.
+//! discarded) unless the caller gives its own cap ([`call_with_limits`]).
+//! The encoded request, which carries the Authorization header, lives in a
+//! zeroized buffer, and so do the header strings and the body.
 //!
 //! **`x-signal-timestamp` is required** on every answer with a status below
 //! 500: without it the answer did not come from a Signal server (the CDN in
@@ -71,6 +72,8 @@ pub(crate) fn encode_request(
     };
     let encoded = request.encode().map(Zeroizing::new);
     drop(Zeroizing::new(std::mem::take(&mut request.headers)));
+    // The pin write's body (pin from web Task 2) is wiped as well.
+    drop(Zeroizing::new(std::mem::take(&mut request.body)));
     encoded.map_err(|_| labels.err("invalid request"))
 }
 
@@ -85,8 +88,31 @@ pub(crate) async fn call<F: TransportFactory, C: Clock>(
     limit: u64,
     labels: &Labels,
 ) -> Result<Response, CoreError> {
+    call_with_limits(
+        factory,
+        clock,
+        roots,
+        request,
+        limit,
+        ERROR_BODY_LIMIT,
+        labels,
+    )
+    .await
+}
+
+/// [`call`] with the cap `other_limit` for bodies other than 2xx (the pin
+/// write reads a 409's body, the current manifest, up to the manifest cap).
+pub(crate) async fn call_with_limits<F: TransportFactory, C: Clock>(
+    factory: &F,
+    clock: &C,
+    roots: Roots,
+    request: &[u8],
+    limit: u64,
+    other_limit: u64,
+    labels: &Labels,
+) -> Result<Response, CoreError> {
     let resp = {
-        let work = exchange(factory, clock, roots, request, limit, labels).fuse();
+        let work = exchange(factory, clock, roots, request, limit, other_limit, labels).fuse();
         let deadline = clock.sleep_ms(FETCH_TIMEOUT_MS).fuse();
         futures::pin_mut!(work, deadline);
         futures::select_biased! {
@@ -107,12 +133,13 @@ async fn exchange<F: TransportFactory, C: Clock>(
     roots: Roots,
     request: &[u8],
     limit: u64,
+    other_limit: u64,
     labels: &Labels,
 ) -> Result<Response, CoreError> {
     let mut tls = TlsStream::new(STORAGE_HOST, roots)?;
     tls.write_app(request)?;
     let transport = factory.open(STORAGE_HOST).await?;
-    let mut parser = ResponseParser::with_body_limits(limit, ERROR_BODY_LIMIT);
+    let mut parser = ResponseParser::with_body_limits(limit, other_limit);
     let resp = read_response(
         &mut tls,
         &transport,

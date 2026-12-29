@@ -41,10 +41,7 @@ pub(crate) mod pinned;
 pub(crate) mod records;
 pub(crate) mod sync;
 pub(crate) mod typing;
-// Until the storage job's pin write (pin from web Task 2) calls them.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod wire;
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) mod write;
 
 /// The trimmed `SignalStorage.proto` (package `signalstorage`), with the

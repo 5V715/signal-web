@@ -170,7 +170,6 @@ pub(crate) fn open(key: &[u8; 32], value: &[u8]) -> Result<Zeroizing<Vec<u8>>, U
 /// (`getrandom03::fill`), no associated data: `iv ‖ ciphertext ‖ tag(16)`,
 /// what [`open`] opens (Desktop `encryptProfile`, Crypto.node.ts L613-626).
 /// The result is a ciphertext, so a plain `Vec`.
-#[cfg_attr(not(test), expect(dead_code))] // until the pin write (Task 2)
 pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
     let mut iv = [0u8; IV_LEN];
     getrandom03::fill(&mut iv).expect("system RNG unavailable");
@@ -182,7 +181,6 @@ pub(crate) fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
 /// final size and encrypted there in place; the buffer is moved out (not
 /// copied) once it holds only the ciphertext, and wiped if anything panics
 /// before.
-#[cfg_attr(not(test), expect(dead_code))] // until the pin write (Task 2)
 pub(super) fn seal_with_iv(key: &[u8; 32], iv: &[u8; IV_LEN], plain: &[u8]) -> Vec<u8> {
     let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 takes a 32-byte key");
     let mut buf = Zeroizing::new(Vec::with_capacity(IV_LEN + plain.len() + TAG_LEN));

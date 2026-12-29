@@ -3,8 +3,10 @@
 //! The pinned chats (signal-facts §7.8): the conversation ids the
 //! ACCOUNT record's `pinnedConversations` names, in its order
 //! ([`super::records::pinned_ids`]), kept in the vault as a
-//! [`PinnedRecord`] next to the stored manifest version. Read-only: the
-//! phone pins, signal-web never writes a pin.
+//! [`PinnedRecord`] next to the stored manifest version. The phone's pins
+//! arrive with each sync; signal-web's own pin or unpin is written to the
+//! storage service first ([`super::sync::run_pin`], signal-facts §7.9) and
+//! stored here only after the server took it.
 //!
 //! An id is a contact's ACI (ours for Note to Self) or a group's `g:` id
 //! ([`crate::receive::group_conversation_id`]); nothing else of the
