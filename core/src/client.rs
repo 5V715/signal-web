@@ -7481,8 +7481,6 @@ where
             // This batch's ring changes, in envelope order; applied after
             // the commit too.
             let mut rings = crate::calls::Batch::default();
-            // The chats this batch wiped: their rings end after the commit.
-            let mut wiped: std::collections::BTreeSet<String> = Default::default();
             let mut ended = false;
             let mut cur = req;
             loop {
@@ -7508,7 +7506,6 @@ where
                 if let Ok(evs) = s.receiver.handle(&cur.body, ts).await {
                     note_typing(&mut typing, &evs, s.receiver.take_typing_seen());
                     rings.extend(s.receiver.take_call_ops());
-                    wiped.extend(s.receiver.take_wiped_convs());
                     events.extend(evs);
                     acks.push(cur.id);
                 } else {
@@ -7516,7 +7513,6 @@ where
                     // not).
                     s.receiver.take_typing_seen();
                     s.receiver.take_call_ops();
-                    s.receiver.take_wiped_convs();
                 }
                 if acks.len() >= BATCH_MAX
                     || self.clock.now_ms().saturating_sub(started) >= BATCH_WINDOW_MS
@@ -7591,16 +7587,6 @@ where
                         emit(sink, e);
                     }
                     s.rings_wake.bump();
-                }
-                // A chat wiped on the phone ends its rings (its lines went).
-                if !wiped.is_empty() {
-                    let evs = s.rings.borrow_mut().drop_convs(&wiped);
-                    for e in &evs {
-                        emit(sink, e);
-                    }
-                    if !evs.is_empty() {
-                        s.rings_wake.bump();
-                    }
                 }
                 // A block of this batch hides its typers and ends its rings
                 // at once, as Desktop's row turns "Blocked" (a STARTED or an

@@ -738,6 +738,19 @@ fn batch_applies_in_envelope_order() {
         vec![ringing("a"), ended("a"), ringing("b")]
     );
     assert_eq!(r.len(), 1);
+    // A wipe's end applies in order: a ring after it stays on.
+    let mut b = Batch::default();
+    b.extend(vec![
+        RingOp::EndConv {
+            conv_id: "b".into(),
+        },
+        RingOp::Start(ring("b", 3, RingKind::Audio)),
+        RingOp::EndConv {
+            conv_id: "none".into(),
+        },
+    ]);
+    assert_eq!(b.apply(&mut r, 0), vec![ended("b"), ringing("b")]);
+    assert_eq!(r.len(), 1);
 }
 
 #[test]

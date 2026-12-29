@@ -467,6 +467,8 @@ pub(crate) enum RingOp {
     Start(Ring),
     /// The call ended (hung up, answered or declined elsewhere, cancelled).
     End { conv_id: String, call_id: u64 },
+    /// Every ring of the chat ends (its history was wiped on the phone).
+    EndConv { conv_id: String },
 }
 
 impl fmt::Debug for RingOp {
@@ -474,6 +476,7 @@ impl fmt::Debug for RingOp {
         match self {
             Self::Start(r) => f.debug_tuple("Start").field(r).finish(),
             Self::End { .. } => f.debug_struct("End").finish_non_exhaustive(),
+            Self::EndConv { .. } => f.debug_struct("EndConv").finish_non_exhaustive(),
         }
     }
 }
@@ -550,6 +553,9 @@ impl Rings {
                 if self.rings.len() != before {
                     out.push(self.after_end(&conv_id));
                 }
+            }
+            RingOp::EndConv { conv_id } => {
+                out.extend(self.drop_convs(&std::iter::once(conv_id).collect()));
             }
         }
         out

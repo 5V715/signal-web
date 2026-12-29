@@ -5591,13 +5591,17 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
   (RR `call_fsm.rs` L640-646: propagated back to us); otherwise the line of (the sender's chat,
   call id) follows `NORMAL`/`NEED_PERMISSION` → `LocalRemoteHangup`, `ACCEPTED` →
   `LocalAccepted`, `DECLINED`/`BUSY` → `LocalMissed`, and its ring ends. With no index entry
-  it is ignored. A hangup from anyone else names their own chat, never another's ring.
+  the line part is ignored, and the ring still ends (RingRTC drives it; the line may be gone by
+  its timer). A hangup from anyone else names their own chat, never another's ring.
   INFERRED: in a chat not accepted for calls a hangup is ignored, so a request's Missed line
   stays Missed (Desktop handled the offer raw and never gave it to RingRTC, which ignores a
   hangup for a call it does not know).
-- **Group rings** follow §12.2 (checks, outcomes, the ringer rule). The cancelled ring ids are
-  memory only (the newest 64, cleared on lock and wipe; Desktop keeps them in its database:
-  INFERRED, no effect within a session). A ring rings even when its call already has a line:
+- **Group rings** follow §12.2 (checks, outcomes, the ringer rule). **DIFFERS, cancelled ring
+  ids stay in memory only** (the newest 64, cleared on lock and wipe), for minimal stored data:
+  Desktop persists them (`processGroupCallRingCancellation`,
+  `wasGroupCallRingPreviouslyCanceled`). So after a re-lock, a ring id re-sent within its 60 s
+  age rings again, even for a call already answered on the phone; within a session it makes no
+  difference. A ring rings even when its call already has a line:
   the era id and the ring id give the same call id (RR `group_call.rs` `RingId::from_era_id`),
   and the caller's `groupCallUpdate` often comes first; its "started" line turns `Ringing` and
   takes the ringer as its creator. The same ring again while it rings shows no second bar. A
@@ -5645,7 +5649,8 @@ session, applied by the client's `serve` after the batch's commit (as typing, §
 - **Saving a line** (CD `saveCallHistory` L1390-1400): every save, an update too, raises the
   chat's `last_ts` to the call-history timestamp and un-hides a chat deleted on the phone.
 - **The 16-ring bound**: a ring dropped past it ends as its timeout would: its line goes Missed
-  (`calls::Rings`, the ring worker). A wipe of the chat ends its rings after that commit.
+  (`calls::Rings`, the ring worker). A wipe of the chat ends its rings in envelope order
+  (`RingOp::EndConv` in the batch): a call after the wipe in the same batch still rings.
 
 ---
 

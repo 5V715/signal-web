@@ -24,7 +24,8 @@
 //!   one naming our own device (not `Normal`), or in a chat not accepted
 //!   for calls (RingRTC never saw that offer), is ignored. Otherwise the
 //!   line of (the sender's chat, call id) follows Desktop's transition and
-//!   its ring ends (plan R8); with no index entry it is ignored.
+//!   its ring ends (plan R8). With no index entry the line part is
+//!   ignored; the ring still ends (its line may be gone by its timer).
 //! - **Group ring** (Desktop `#handleGroupCallRingUpdate`, L3680-3824,
 //!   RingRTC `call_manager.rs` L1977-2030): the group passes
 //!   [`Receiver::call_group`]. A ring rings whatever line its call has
@@ -72,8 +73,6 @@ struct NewLine {
 /// What [`Receiver::call_line`] did.
 struct LineDone {
     events: Vec<Event>,
-    /// The call had an index entry (a line or a tombstone) before.
-    indexed: bool,
 }
 
 /// Whether `sender` passes the group gate typing and calls share (Desktop
@@ -356,11 +355,11 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 d.received_ms,
             )
             .await?;
-        if done.indexed {
-            self.call_ops
-                .borrow_mut()
-                .push(RingOp::End { conv_id, call_id });
-        }
+        // The ring ends whatever the history holds (RingRTC drives it): its
+        // line may be gone by its timer. Only the sender's own chat.
+        self.call_ops
+            .borrow_mut()
+            .push(RingOp::End { conv_id, call_id });
         Ok(done.events)
     }
 
@@ -825,21 +824,15 @@ impl<B: KvBackend + Clone> Receiver<B> {
     ) -> Result<LineDone, CoreError> {
         let (call_id, group, ringer) = call;
         let (mut conv, names) = conv;
-        let skip = |indexed| LineDone {
-            events: vec![],
-            indexed,
-        };
+        let skip = || LineDone { events: vec![] };
         let Some(idx) = self.call_index(&conv.id, call_id).await? else {
             let Some(new) = new else {
-                return Ok(skip(false));
+                return Ok(skip());
             };
             let events = self
                 .create_line(&mut conv, names, call_id, ev, ev_ts, new, received_ms)
                 .await?;
-            return Ok(LineDone {
-                events,
-                indexed: false,
-            });
+            return Ok(LineDone { events });
         };
         let CallIndexRecord::V1 {
             line_id: Some(line_id),
@@ -847,20 +840,20 @@ impl<B: KvBackend + Clone> Receiver<B> {
             deleted: false,
         } = idx
         else {
-            return Ok(skip(true));
+            return Ok(skip());
         };
         let mut m = match get_message(&self.store, &conv.id, &line_id).await {
             Ok(Some(m)) => m,
             // Gone (its timer ran out) or unreadable: a tombstone.
-            Ok(None) | Err(CoreError::Decode(_)) => return Ok(skip(true)),
+            Ok(None) | Err(CoreError::Decode(_)) => return Ok(skip()),
             Err(e) => return Err(e),
         };
         let own = self.our_aci_str();
         let Some(line) = m.call.as_mut() else {
-            return Ok(skip(true));
+            return Ok(skip());
         };
         if line.group != group || line.call_id != call_id {
-            return Ok(skip(true));
+            return Ok(skip());
         }
         let before = line.clone();
         if line.group
@@ -872,7 +865,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 Some(own.as_str())
             };
             if line_ringer.is_some_and(|l| l != r) {
-                return Ok(skip(true));
+                return Ok(skip());
             }
             let incoming = r != own;
             if incoming != line.incoming {
@@ -880,7 +873,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                     && line.creator.is_none()
                     && line.status == CallStatus::GenericGroupCall;
                 if !unknown_creator {
-                    return Ok(skip(true));
+                    return Ok(skip());
                 }
                 line.incoming = incoming;
             }
@@ -890,7 +883,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
         }
         let Some(status) = calls::transition(Some(before.status), ev, line.group, line.incoming)
         else {
-            return Ok(skip(true));
+            return Ok(skip());
         };
         line.status = status;
         let ts = calls::transition_ts(Some((before.status, idx_ts)), ev, ev_ts.unwrap_or(idx_ts));
@@ -920,10 +913,7 @@ impl<B: KvBackend + Clone> Receiver<B> {
                 conversation: self.titled_event(conv, None).await?,
             });
         }
-        Ok(LineDone {
-            events,
-            indexed: true,
-        })
+        Ok(LineDone { events })
     }
 
     /// Desktop's `saveCallHistory` for the chat (CD L1390-1400): `last_ts`

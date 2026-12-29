@@ -2040,3 +2040,82 @@ fn a_wipe_ends_that_chats_ring_run() {
     assert_eq!(ring_events(&k.take()), vec![ended_json(&bid)]);
     k.lock();
 }
+
+// ---- Fix round 2 ----
+
+/// Re-review NB1: a hangup ends its ring even when the line (and so its
+/// index entry) is already gone by its disappearing timer: RingRTC drives
+/// the ring, whatever the call history holds.
+#[test]
+fn a_hangup_ends_the_ring_after_its_line_expired() {
+    on_big_stack(a_hangup_ends_the_ring_after_its_line_expired_run);
+}
+
+fn a_hangup_ends_the_ring_after_its_line_expired_run() {
+    let mut k = Calls::new();
+    let (a, aid) = k.contact();
+    let id = aid.clone();
+    k.with_store(|store| async move {
+        let mut c = crate::receive::get_conversation(&store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        c.expire_timer_s = Some(5);
+        crate::receive::put_conversation(&store, &c).await.unwrap();
+    });
+    // The sweep runs every 60 s from the connection: ring 30 s into it,
+    // so the line is swept (at 60 s) while it still rings (until 90 s).
+    k.pass(30_000);
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&aid, "audio")]);
+    k.pass(30_000);
+    k.pass(1_000);
+    assert!(k.lines(&aid).is_empty(), "swept");
+    assert!(k.index(&aid, 1).is_none());
+    k.take();
+    k.send(&a, 0, 2, &hangup(1, 0, None), fresh(2));
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    k.lock();
+}
+
+/// Re-review NB2: a wipe ends the rings in envelope order: an offer after
+/// the phone's DELETE in the same batch still rings.
+#[test]
+fn a_wipe_ends_only_the_rings_before_it_in_the_batch() {
+    on_big_stack(a_wipe_ends_only_the_rings_before_it_in_the_batch_run);
+}
+
+fn a_wipe_ends_only_the_rings_before_it_in_the_batch_run() {
+    let mut k = Calls::new();
+    let own = k.own_phone();
+    let (a, aid) = k.contact();
+    // A known contact: the chat stays accepted for calls after the wipe.
+    k.name(&a.aci, "Ada");
+    k.send(&a, 0, 1, &offer(1, false), fresh(1));
+    assert_eq!(ring_events(&k.take()), vec![ringing_json(&aid, "audio")]);
+    use sp::sync_message::message_request_response::Type;
+    let delete = k.sync_envelope(
+        &own,
+        2,
+        sp::sync_message::Content::MessageRequestResponse(
+            sp::sync_message::MessageRequestResponse {
+                thread_aci: Some(aid.clone()),
+                r#type: Some(Type::Delete as i32),
+                ..Default::default()
+            },
+        ),
+    );
+    let call = k.envelope(&a, 0, &offer(2, false), fresh(3));
+    k.push_batch(vec![(2, delete), (3, call)]);
+    // The old ring ends with the wipe; the new one rings after it.
+    assert_eq!(
+        ring_events(&k.take()),
+        vec![ended_json(&aid), ringing_json(&aid, "audio")]
+    );
+    assert_eq!(k.status_of(&aid, 2), Some(CallStatus::Pending));
+    // Still on: only its timeout ends it, as Missed.
+    k.pass(RING_TIMEOUT_MS);
+    assert_eq!(ring_events(&k.take()), vec![ended_json(&aid)]);
+    assert_eq!(k.status_of(&aid, 2), Some(CallStatus::Missed));
+    k.lock();
+}

@@ -1828,11 +1828,6 @@ pub struct Receiver<B: KvBackend + Clone> {
     /// The `X-Signal-Timestamp` of the delivery being handled (set by the
     /// client before each envelope; `None`: none), for the message age.
     delivery_header_ms: Cell<Option<u64>>,
-    /// Chats whose history was wiped by the envelope being handled
-    /// ([`Self::wipe_history`]); drained per envelope by `serve`
-    /// ([`Self::take_wiped_convs`]), which ends their rings after the
-    /// batch's commit. Memory only.
-    wiped_convs: RefCell<Vec<String>>,
 }
 
 /// Why a storage sync is wanted ([`Receiver::take_storage_wanted`]).
@@ -1950,7 +1945,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
             call_ops: RefCell::new(vec![]),
             cancelled_rings: RefCell::default(),
             delivery_header_ms: Cell::new(None),
-            wiped_convs: RefCell::new(vec![]),
         })
     }
 
@@ -2151,13 +2145,6 @@ impl<B: KvBackend + Clone> Receiver<B> {
     /// applies the batch's after its commit.
     pub(crate) fn take_call_ops(&self) -> Vec<crate::calls::RingOp> {
         std::mem::take(&mut *self.call_ops.borrow_mut())
-    }
-
-    /// The chats wiped since the last call (cleared): `serve` ends their
-    /// rings after the batch's commit (and drops the list when `handle`
-    /// failed).
-    pub(crate) fn take_wiped_convs(&self) -> Vec<String> {
-        std::mem::take(&mut *self.wiped_convs.borrow_mut())
     }
 
     /// The `X-Signal-Timestamp` of the next delivery (`None`: it had none),
@@ -3798,9 +3785,14 @@ impl<B: KvBackend + Clone> Receiver<B> {
             self.drop_held_reactions_of(&m);
         }
         // Its calls are forgotten: a later hangup or ring finds no line,
-        // and its ring ends after the commit.
+        // and its rings end, in envelope order (a call after the wipe in
+        // the same batch still rings).
         self.drop_call_index(conv_id).await?;
-        self.wiped_convs.borrow_mut().push(conv_id.to_owned());
+        self.call_ops
+            .borrow_mut()
+            .push(crate::calls::RingOp::EndConv {
+                conv_id: conv_id.to_owned(),
+            });
         self.store.delete(NS_SENTIN, conv_id).await?;
         // The session's listed answer goes with the flag.
         self.sent_listed.forget(conv_id);
@@ -4175,7 +4167,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
             };
             // A tombstone has no send state left to show (and a failed
             // delete lives apart, in `delete_failed`).
-            // A call line takes no receipt (plan R2).
+            // A call line takes no receipt (plan R2). A defensive safety
+            // net only: the record rules (`call_line_valid`) make every line
+            // `outgoing: false`, so `!msg.outgoing` already skips it.
             if !msg.outgoing
                 || msg.deleted
                 || msg.call.is_some()
@@ -4443,7 +4437,9 @@ impl<B: KvBackend + Clone> Receiver<B> {
         let Some((mut conv, mut msg)) = self.load(id).await? else {
             return Ok((vec![], None));
         };
-        // A call line is read already and is never marked (plan R2).
+        // A call line is never marked read (plan R2). A defensive safety
+        // net only: the record rules (`call_line_valid`) make every line
+        // `Read` and not outgoing, so the other checks already skip it.
         if msg.outgoing || msg.call.is_some() || !msg.status.is_upgrade(MessageStatus::Read) {
             return Ok((vec![], None));
         }
