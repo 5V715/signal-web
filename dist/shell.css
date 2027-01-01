@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Colour palette shared by the shell page and the renderer (ui/build.mjs prepends this
+   file, as written, to shell.css and renderer.css). Dark by default, from the first frame
+   (no system preference is read); light via data-theme="light". The shell sets data-theme
+   on both documents ("light" | "dark"). Contrast is checked by test/contrast.test.mjs.
+   The QR code does not use the palette: it stays dark-on-light in both themes. */
+:root {
+  color-scheme: dark;
+  --bg: #121417;
+  --surface: #1c1f24;
+  --text: #e6e8eb;
+  --text-2: #c3c7ce;
+  --muted: #9ba1ab;
+  --border: #2e333b;
+  --border-strong: #707783;
+  --subtle: #2a2e35;
+  --primary: #2b64d8;
+  --primary-hover: #2558c4;
+  --on-primary: #ffffff;
+  --on-primary-muted: #eef3fe;
+  --accent: #78a2f5;
+  --primary-soft: #1e2a42;
+  --primary-soft-text: #b4cbfa;
+  --danger: #ff9a8f;
+  --danger-bg: #3a1e1c;
+  --danger-border: #7d3a33;
+  --danger-solid: #a3261c;
+  --warn-bg: #36280f;
+  --warn-text: #f4c27c;
+  --warn-text-2: #f4c27c;
+  --warn-border: #8a6326;
+  --ok-bg: #15301f;
+  --ok-text: #93d9ac;
+  --alert-solid: #8f1d14;
+  --overlay: rgba(0, 0, 0, 0.6);
+  /* The composer's spoiler background: Desktop's $color-gray-45 (#848484) darkened to keep --text at 4.5:1. */
+  --draft-spoiler: #686868;
+  /* The composer's selection, see-through: the mirror's text shows under the textarea's (--accent at 28 %). */
+  --draft-selection: rgba(120, 162, 245, 0.28);
+  /* Raised menus (the chat list's row menu): a lighter surface and a shadow, as Desktop's menu and
+     Android's popup (signal_colorSurface2, elevation 20) stand off the list. */
+  --menu-surface: #262a31;
+  --menu-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --text: #1b1d22;
+  --text-2: #3d4250;
+  --muted: #5f6573;
+  --border: #e3e5e9;
+  --border-strong: #838994;
+  --subtle: #e9ebef;
+  --primary: #1f5bd6;
+  --primary-hover: #16469f;
+  --on-primary: #ffffff;
+  --on-primary-muted: #dbe6fb;
+  --accent: #1f5bd6;
+  --primary-soft: #e8effc;
+  --primary-soft-text: #16469f;
+  --danger: #a3261c;
+  --danger-bg: #fdf0ef;
+  --danger-border: #e2a39d;
+  --danger-solid: #a3261c;
+  --warn-bg: #fff4e5;
+  --warn-text: #6b3d00;
+  --warn-text-2: #7a4a0c;
+  --warn-border: #d9a560;
+  --ok-bg: #eaf6ef;
+  --ok-text: #1d5c37;
+  --alert-solid: #8f1d14;
+  --overlay: rgba(27, 29, 34, 0.45);
+  /* The composer's spoiler background: Desktop's $color-gray-25. */
+  --draft-spoiler: #b9b9b9;
+  /* The composer's selection, see-through (--accent at 25 %). */
+  --draft-selection: rgba(31, 91, 214, 0.25);
+  /* Raised menus: white on the light list, set off by the shadow. */
+  --menu-surface: #ffffff;
+  --menu-shadow: 0 4px 16px rgba(27, 29, 34, 0.18);
+}
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Loading indicators (src/loading.ts), shared by the shell page and the renderer: ui/build.mjs
+   puts this file, after palette.css, into both shell.css and the renderer's inlined style.
+   Muted text and an indeterminate bar, an --accent
+   segment in a --border-strong outline (both measured 3:1 on --surface and --bg in
+   test/contrast.test.mjs, no opacity). No animation under prefers-reduced-motion: the bar
+   is not shown and the text says it. */
+.loading { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px; color: var(--muted); font-size: 14px; }
+.loading[hidden] { display: none; }
+.progress {
+  position: relative; width: 160px; max-width: 100%; height: 6px; box-sizing: border-box;
+  border: 1px solid var(--border-strong); border-radius: 3px; overflow: hidden;
+}
+.progress-fill { position: absolute; top: 0; bottom: 0; left: 0; width: 40%; background: var(--accent); }
+.progress.indeterminate .progress-fill { animation: progress-slide 1.2s ease-in-out infinite; }
+@keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) {
+  .progress.indeterminate { display: none; }
+}
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Shell page: hosts the renderer iframe, the link dialog and its own alert screens.
+   ui/build.mjs prepends palette.css (the colours, light and dark). */
+html, body { margin: 0; height: 100%; }
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text); background: var(--bg);
+}
+/* Inset by the safe areas (notch, gesture bar): env() is 0 inside the iframe, so the shell keeps
+   them free and its --bg fills the strips. Every inset is 0 on desktop: as before. 100dvh with
+   interactive-widget=resizes-content (the viewport meta): the frame ends above the keyboard. */
+iframe.renderer {
+  display: block; border: 0;
+  margin: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  /* Without dvh (older browsers) the next line is dropped and this one stays. */
+  height: calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+}
+.shell-card {
+  max-width: 480px; margin: 15vh auto 0; padding: 32px; box-sizing: border-box;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+}
+.shell-card h1 { margin: 0 0 12px; font-size: 22px; font-weight: 600; }
+.shell-card p { margin: 0; font-size: 15px; line-height: 1.5; color: var(--text-2); }
+.shell-card.danger { border-color: var(--danger-border); background: var(--danger-bg); }
+.shell-card.danger h1 { color: var(--danger); }
+.shell-card.danger p { color: var(--text); }
+.shell-card.warn { border-color: var(--warn-border); background: var(--warn-bg); }
+.shell-card.warn p { color: var(--text); }
+.overlay {
+  position: fixed; inset: 0; background: var(--overlay);
+  display: flex; align-items: center; justify-content: center; padding: 16px;
+}
+.dialog {
+  width: 100%; max-width: 480px; background: var(--surface); border-radius: 16px; padding: 24px;
+  border: 1px solid var(--border);
+  box-sizing: border-box; display: flex; flex-direction: column; gap: 12px;
+}
+.dialog h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.dialog p { margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-2); }
+.dialog .host { font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.dialog .url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px;
+  background: var(--bg); color: var(--text); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere;
+  max-height: 30vh; overflow-y: auto; unicode-bidi: plaintext;
+}
+.dialog .actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 4px; }
+.dialog button {
+  height: 40px; padding: 0 16px; border-radius: 10px; font: inherit; font-size: 14px; cursor: pointer;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+}
+.dialog button.open, .dialog button.allow { border: 0; background: var(--primary); color: var(--on-primary); font-weight: 600; }
+.dialog button.danger { border: 0; background: var(--danger-solid); color: #ffffff; font-weight: 600; }
+.dialog button:disabled { opacity: 0.5; cursor: default; }
+.dialog label { font-size: 13px; font-weight: 500; color: var(--text); }
+.dialog input {
+  height: 40px; padding: 0 12px; border-radius: 10px; font: inherit; font-size: 14px;
+  border: 1px solid var(--border-strong); background: var(--bg); color: var(--text);
+}
+
+.shell-card.loading { align-items: center; }
+
+/* Phone and tablet (the shell's own data-layout, ui/src/nav.ts): its dialogs are bottom sheets. */
+:root[data-layout] .overlay { align-items: flex-end; padding: 0; }
+:root[data-layout] .dialog { max-width: none; border-radius: 16px 16px 0 0; }
+
+/* Voice notes (shell-owned, ui/src/voice-strip.ts). The mic sits exactly over the renderer's
+   empty Send slot (R3): the frame's right and bottom offsets for the layout (--mic-*, set by
+   placeMic) plus the safe-area insets the frame is inset by; 44px as .send. */
+.voice-mic {
+  position: fixed; z-index: 1; box-sizing: border-box; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%;
+  right: calc(var(--mic-right, 24px) + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--mic-bottom, 20px) + env(safe-area-inset-bottom, 0px));
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+  background: var(--primary); color: var(--on-primary);
+}
+.voice-mic:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.voice-mic[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+/* The strip: a shell dialog docked at the bottom (R4), over the composer; the renderer is inert. */
+.overlay.voice-strip { align-items: flex-end; padding: 0; background: transparent; }
+.dialog.voice-box {
+  max-width: none; border-radius: 0; border-width: 1px 0 0; gap: 8px;
+  padding: 12px calc(24px + env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) calc(24px + env(safe-area-inset-left, 0px));
+}
+:root[data-layout] .dialog.voice-box { border-radius: 0; }
+.voice-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dialog .voice-row button { flex: none; height: 44px; }
+.dialog .voice-row button.primary { border: 0; background: var(--primary); color: var(--on-primary); font-weight: 600; }
+.voice-time { flex: none; font-variant-numeric: tabular-nums; font-size: 15px; color: var(--text); min-width: 4ch; }
+.voice-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); }
+.voice-strip[data-phase="starting"] .voice-dot { opacity: 0.4; }
+.voice-grow { flex: 1; }
+/* Desktop's live level: the newest on the right; older ones scroll out on the left. */
+.voice-bars { flex: 1; min-width: 0; height: 32px; display: flex; align-items: center; justify-content: flex-end; gap: 2px; overflow: hidden; }
+.voice-bars span { flex: none; width: 2px; border-radius: 1px; background: var(--text-2); height: max(2px, calc(var(--h, 0) * 32px)); }
+.dialog .voice-row button.voice-play { width: 44px; padding: 0; border-radius: 50%; position: relative; }
+.voice-play::after {
+  content: ""; position: absolute; left: 16px; top: 13px; border-style: solid;
+  border-width: 9px 0 9px 14px; border-color: transparent transparent transparent currentColor;
+}
+.voice-play[data-playing="true"]::after { left: 14px; top: 14px; width: 4px; height: 16px; border: 0; border-left: 5px solid currentColor; border-right: 5px solid currentColor; }
+.dialog p.voice-hint { font-size: 12px; }
+.dialog p.voice-text { color: var(--text); }
+.voice-strip[data-phase="limit"] .voice-row, .voice-strip[data-phase="failed"] .voice-row, .voice-strip[data-phase="refused"] .voice-row, .voice-strip[data-phase="denied"] .voice-row,
+.voice-strip[data-phase="error"] .voice-row { justify-content: flex-end; }
+@media (prefers-reduced-motion: no-preference) {
+  .voice-strip[data-phase="recording"] .voice-dot { animation: voice-pulse 1s ease-in-out infinite alternate; }
+}
+@keyframes voice-pulse { from { opacity: 1; } to { opacity: 0.35; } }
