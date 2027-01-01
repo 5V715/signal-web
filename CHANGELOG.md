@@ -4,6 +4,52 @@ Owner-signed releases of signal-web. A tag `vX.Y.Z` sets the manifest version
 (`X*1000000 + Y*1000 + Z`); installed clients accept only a higher one
 ([docs/RELEASE.md](docs/RELEASE.md)). Numbers in brackets are pull requests.
 
+## v0.2.1 - 2027-01-01
+
+The conversation view catches up with Signal Desktop: formatted text, voice
+notes, typing indicators, incoming-call notices and pinned chats.
+
+### Added
+
+- **Text formatting.** Bold, italic, strikethrough, monospace and spoiler, in
+  bubbles, quotes and the reply bar, received and sent. A link that touches a
+  hidden spoiler is clickable only once the spoiler is revealed, and received
+  links are scanned linearly and clamped, so a huge styled message cannot
+  freeze the renderer (#31). Hidden spoilers sparkle as in Signal's apps, in
+  pure CSS and still for reduced motion (#33).
+- **Voice notes.** Received audio gets Desktop's player: waveform, play/pause,
+  seek and the speed button; the bytes play from memory and are zero-filled
+  afterwards. Recording, preview and send live in a shell-owned strip over the
+  composer, through an AudioWorklet into MP3 with the vendored
+  `@signalapp/lame` (sha256-pinned, in the signed manifest). Only the trusted
+  shell may use the microphone (#34).
+- **Typing indicators,** as Desktop: validated and bounded on receive, online
+  only and never stored, with Desktop's throttle on send and Android's look on
+  the phone layout (#38).
+- **Call notices.** An app-wide incoming-call bar (a heads-up card on phones),
+  decline by button or Ctrl/Alt+Shift+D, a marker on the ringing chat, call
+  lines in the conversation and an anonymous notification while the tab is
+  hidden. signal-web still places and answers no calls (#39).
+- **Pinned chats.** Pinned / Chats sections follow the phone's order, read from
+  the storage-service account record (#37). Pinning and unpinning from
+  signal-web writes that record back, so the phone and every linked device
+  follow: right-click or the chat header menu on desktop and tablet, long-press
+  on phones, at most 4 pins, and the pin appears once the write is saved (#41).
+- **Note to Self** is titled as Desktop titles it, instead of the raw
+  conversation id (#35).
+- **Load new build,** a one-click switch for CI installs, where each build is
+  signed with its own throwaway key. Release installs keep the unchanged
+  warning and never get the button (#40).
+
+### Fixed
+
+- A revealed spoiler in an outgoing bubble kept its cover, so the text was
+  unreadable in both themes (#32).
+- A conversation list load that straddled an update undid it: a chat pinned by
+  a storage sync showed as pinned, then jumped back down (#41).
+- CI: the bundle test and the Chrome end-to-end files raced over `ui/build`
+  (#36).
+
 ## v0.2.0 - 2026-12-27
 
 signal-web can now take part in conversations, not only 1:1 text: groups,
